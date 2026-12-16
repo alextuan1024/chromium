@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <iterator>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,7 +26,9 @@
 #include "base/strings/string_view_util.h"
 #include "base/time/time.h"
 #include "base/types/expected.h"
+#include "build/build_config.h"
 #include "components/sync/protocol/webauthn_credential_specifics.pb.h"
+#include "components/trusted_vault/trusted_vault_key_and_version.h"
 #include "components/webauthn/core/browser/device_authorization/device_authorization_features.h"
 #include "crypto/aead.h"
 #include "crypto/hash.h"
@@ -37,6 +40,7 @@
 #include "device/fido/attestation_statement.h"
 #include "device/fido/attested_credential_data.h"
 #include "device/fido/authenticator_data.h"
+#include "device/fido/public/features.h"
 #include "device/fido/public/fido_constants.h"
 #include "device/fido/public_key.h"
 
@@ -166,6 +170,101 @@ std::string EncryptAesGcm(base::span<const uint8_t> key,
       {base::as_string_view(nonce), base::as_string_view(ciphertext)});
 }
 
+// Decrypts and parses `WebauthnCredentialSpecifics.encrypted` into `out` (which
+// must be non-null) using `trusted_vault_key`.
+bool DecryptEncryptedField(
+    base::span<const uint8_t> trusted_vault_key,
+    std::string_view encrypted,
+    sync_pb::WebauthnCredentialSpecifics_Encrypted* out) {
+  base::expected<std::vector<uint8_t>, AesGcmDecryptionError> decrypted =
+      DecryptAesGcm(DerivePasskeyEncryptionSecret(trusted_vault_key), encrypted,
+                    kAadWebauthnCredentialSpecificsEncrypted);
+  if (!decrypted.has_value()) {
+    DVLOG(1) << "WebauthnCredentialSpecifics.encrypted "
+             << ToString(decrypted.error());
+    return false;
+  }
+  sync_pb::WebauthnCredentialSpecifics_Encrypted msg;
+  if (!msg.ParseFromString(base::as_string_view(*decrypted))) {
+    DVLOG(1) << "Parsing WebauthnCredentialSpecifics.encrypted failed";
+    return false;
+  }
+  *out = std::move(msg);
+  return true;
+}
+
+// Decrypts and parses the outer Trusted Vault layer of
+// `WebauthnCredentialSpecifics.security_domain_encrypted` into `out` (which
+// must be non-null) using `trusted_vault_key`.
+bool DecryptSecurityDomainEncryptedOuterLayer(
+    base::span<const uint8_t> trusted_vault_key,
+    std::string_view security_domain_encrypted,
+    sync_pb::WebauthnCredentialSpecifics_SecurityDomainEncrypted* out) {
+  base::expected<std::vector<uint8_t>, AesGcmDecryptionError>
+      security_domain_decrypted =
+          DecryptAesGcm(DerivePasskeyEncryptionSecret(trusted_vault_key),
+                        security_domain_encrypted,
+                        kAadWebauthnCredentialSpecificsSecurityDomainEncrypted);
+  if (!security_domain_decrypted.has_value()) {
+    DVLOG(1) << "WebauthnCredentialSpecifics.security_domain_encrypted "
+             << ToString(security_domain_decrypted.error());
+    return false;
+  }
+  sync_pb::WebauthnCredentialSpecifics_SecurityDomainEncrypted
+      security_domain_msg;
+  if (!security_domain_msg.ParseFromString(
+          base::as_string_view(*security_domain_decrypted))) {
+    DVLOG(1) << "Parsing WebauthnCredentialSpecifics.security_domain_encrypted "
+                "failed";
+    return false;
+  }
+  *out = std::move(security_domain_msg);
+  return true;
+}
+
+// Decrypts the legacy `WebauthnCredentialSpecifics.private_key` field using
+// `trusted_vault_key`.
+base::expected<std::vector<uint8_t>, AesGcmDecryptionError>
+DecryptPrivateKeyField(base::span<const uint8_t> trusted_vault_key,
+                       std::string_view private_key) {
+  base::expected<std::vector<uint8_t>, AesGcmDecryptionError> decrypted =
+      DecryptAesGcm(DerivePasskeyEncryptionSecret(trusted_vault_key),
+                    private_key, kAadWebauthnCredentialSpecificsPrivateKey);
+  if (!decrypted.has_value()) {
+    DVLOG(1) << "WebauthnCredentialSpecifics.private_key "
+             << ToString(decrypted.error());
+  }
+  return decrypted;
+}
+
+// Returns whether `trusted_vault_key` decrypts the outer Trusted Vault
+// encryption layer of `specifics`.
+bool IsTrustedVaultKeyValidForPasskey(
+    base::span<const uint8_t> trusted_vault_key,
+    const sync_pb::WebauthnCredentialSpecifics& specifics) {
+  switch (specifics.encrypted_data_case()) {
+    case sync_pb::WebauthnCredentialSpecifics::kEncrypted: {
+      sync_pb::WebauthnCredentialSpecifics_Encrypted msg;
+      return DecryptEncryptedField(trusted_vault_key, specifics.encrypted(),
+                                   &msg);
+    }
+    case sync_pb::WebauthnCredentialSpecifics::kSecurityDomainEncrypted: {
+      sync_pb::WebauthnCredentialSpecifics_SecurityDomainEncrypted
+          security_domain_msg;
+      return DecryptSecurityDomainEncryptedOuterLayer(
+          trusted_vault_key, specifics.security_domain_encrypted(),
+          &security_domain_msg);
+    }
+    case sync_pb::WebauthnCredentialSpecifics::kPrivateKey:
+      return DecryptPrivateKeyField(trusted_vault_key, specifics.private_key())
+          .has_value();
+    case sync_pb::WebauthnCredentialSpecifics::ENCRYPTED_DATA_NOT_SET:
+      DVLOG(1) << "WebauthnCredentialSpecifics.encrypted_data not set";
+      return false;
+  }
+  NOTREACHED();
+}
+
 }  // namespace
 
 ExtensionOutputData::ExtensionOutputData() = default;
@@ -256,11 +355,11 @@ std::pair<sync_pb::WebauthnCredentialSpecifics, std::vector<uint8_t>>
 GeneratePasskeyAndEncryptSecrets(
     std::string_view rp_id,
     const PasskeyModel::UserEntity& user_entity,
-    base::span<const uint8_t> trusted_vault_key,
-    int32_t trusted_vault_key_version,
+    const trusted_vault::TrustedVaultKeyAndVersion& trusted_vault_key,
     base::optional_ref<const DeviceAuthorizationKey> device_authorization_key,
     const ExtensionInputData& extension_input_data,
-    ExtensionOutputData* extension_output_data) {
+    ExtensionOutputData* extension_output_data,
+    device::CoseAlgorithmIdentifier algorithm) {
   sync_pb::WebauthnCredentialSpecifics specifics;
   specifics.set_sync_id(base::RandBytesAsString(kSyncIdLength));
   specifics.set_credential_id(
@@ -272,7 +371,16 @@ GeneratePasskeyAndEncryptSecrets(
   specifics.set_creation_time(base::Time::Now().InMillisecondsSinceUnixEpoch());
 
   sync_pb::WebauthnCredentialSpecifics_Encrypted encrypted;
-  auto ec_key = crypto::keypair::PrivateKey::GenerateEcP256();
+  const crypto::keypair::PrivateKey ec_key = [&] {
+    switch (algorithm) {
+      case device::CoseAlgorithmIdentifier::kEs256:
+        return crypto::keypair::PrivateKey::GenerateEcP256();
+      case device::CoseAlgorithmIdentifier::kEs384:
+        return crypto::keypair::PrivateKey::GenerateEcP384();
+      default:
+        NOTREACHED();
+    }
+  }();
   std::vector<uint8_t> private_key_pkcs8 = ec_key.ToPrivateKeyInfo();
   encrypted.set_private_key(
       {private_key_pkcs8.begin(), private_key_pkcs8.end()});
@@ -285,7 +393,6 @@ GeneratePasskeyAndEncryptSecrets(
             features::kDeviceAuthorizationPasskeyEncryption)
             ? specifics.has_security_domain_encrypted()
             : specifics.has_encrypted());
-  specifics.set_key_version(trusted_vault_key_version);
 
   if (extension_output_data) {
     *extension_output_data = extension_input_data.ToOutputData(encrypted);
@@ -301,32 +408,12 @@ bool DecryptWebauthnCredentialSpecificsData(
     const sync_pb::WebauthnCredentialSpecifics& in,
     sync_pb::WebauthnCredentialSpecifics_Encrypted* out) {
   switch (in.encrypted_data_case()) {
-    case sync_pb::WebauthnCredentialSpecifics::kEncrypted: {
-      base::expected<std::vector<uint8_t>, AesGcmDecryptionError> decrypted =
-          DecryptAesGcm(DerivePasskeyEncryptionSecret(trusted_vault_key),
-                        in.encrypted(),
-                        kAadWebauthnCredentialSpecificsEncrypted);
-      if (!decrypted.has_value()) {
-        DVLOG(1) << "WebauthnCredentialSpecifics.encrypted "
-                 << ToString(decrypted.error());
-        return false;
-      }
-      sync_pb::WebauthnCredentialSpecifics_Encrypted msg;
-      if (!msg.ParseFromString(base::as_string_view(*decrypted))) {
-        DVLOG(1) << "Parsing WebauthnCredentialSpecifics.encrypted failed";
-        return false;
-      }
-      *out = std::move(msg);
-      return true;
-    }
+    case sync_pb::WebauthnCredentialSpecifics::kEncrypted:
+      return DecryptEncryptedField(trusted_vault_key, in.encrypted(), out);
     case sync_pb::WebauthnCredentialSpecifics::kPrivateKey: {
       base::expected<std::vector<uint8_t>, AesGcmDecryptionError> decrypted =
-          DecryptAesGcm(DerivePasskeyEncryptionSecret(trusted_vault_key),
-                        in.private_key(),
-                        kAadWebauthnCredentialSpecificsPrivateKey);
+          DecryptPrivateKeyField(trusted_vault_key, in.private_key());
       if (!decrypted.has_value()) {
-        DVLOG(1) << "WebauthnCredentialSpecifics.private_key "
-                 << ToString(decrypted.error());
         return false;
       }
       *out = sync_pb::WebauthnCredentialSpecifics_Encrypted();
@@ -346,23 +433,11 @@ bool DecryptWebauthnCredentialSpecificsData(
         DVLOG(1) << "Missing device authorization key";
         return false;
       }
-      base::expected<std::vector<uint8_t>, AesGcmDecryptionError>
-          security_domain_decrypted = DecryptAesGcm(
-              DerivePasskeyEncryptionSecret(trusted_vault_key),
-              in.security_domain_encrypted(),
-              kAadWebauthnCredentialSpecificsSecurityDomainEncrypted);
-      if (!security_domain_decrypted.has_value()) {
-        DVLOG(1) << "WebauthnCredentialSpecifics.security_domain_encrypted "
-                 << ToString(security_domain_decrypted.error());
-        return false;
-      }
       sync_pb::WebauthnCredentialSpecifics_SecurityDomainEncrypted
           security_domain_msg;
-      if (!security_domain_msg.ParseFromString(
-              base::as_string_view(*security_domain_decrypted))) {
-        DVLOG(1) << "Parsing "
-                    "WebauthnCredentialSpecifics.security_domain_encrypted "
-                    "failed";
+      if (!DecryptSecurityDomainEncryptedOuterLayer(
+              trusted_vault_key, in.security_domain_encrypted(),
+              &security_domain_msg)) {
         return false;
       }
       base::expected<std::vector<uint8_t>, AesGcmDecryptionError> decrypted =
@@ -393,8 +468,54 @@ bool DecryptWebauthnCredentialSpecificsData(
   NOTREACHED();
 }
 
+bool DecryptWebauthnCredentialSpecificsData(
+    base::span<const trusted_vault::TrustedVaultKeyAndVersion>
+        trusted_vault_keys,
+    base::span<const uint8_t> device_authorization_key,
+    const sync_pb::WebauthnCredentialSpecifics& in,
+    sync_pb::WebauthnCredentialSpecifics_Encrypted* out) {
+  // Security domain key epochs are strictly positive (>= 1). Older iOS Chrome
+  // builds hardcoded `key_version` to `0`, so treat unset or non-positive
+  // `key_version` as unknown and fall back to trial decryption.
+  const bool has_valid_key_version =
+      in.has_key_version() && in.key_version() > 0;
+  for (const trusted_vault::TrustedVaultKeyAndVersion& key_with_version :
+       std::views::reverse(trusted_vault_keys)) {
+    if (has_valid_key_version && key_with_version.version != in.key_version()) {
+      continue;
+    }
+    if (DecryptWebauthnCredentialSpecificsData(
+            key_with_version.key, device_authorization_key, in, out)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasValidTrustedVaultKeyForPasskey(
+    base::span<const trusted_vault::TrustedVaultKeyAndVersion>
+        trusted_vault_keys,
+    const sync_pb::WebauthnCredentialSpecifics& specifics) {
+  // Security domain key epochs are strictly positive (>= 1). Older iOS Chrome
+  // builds hardcoded `key_version` to `0`, so treat unset or non-positive
+  // `key_version` as unknown and fall back to trial decryption.
+  const bool has_valid_key_version =
+      specifics.has_key_version() && specifics.key_version() > 0;
+  for (const trusted_vault::TrustedVaultKeyAndVersion& key_with_version :
+       std::views::reverse(trusted_vault_keys)) {
+    if (has_valid_key_version &&
+        key_with_version.version != specifics.key_version()) {
+      continue;
+    }
+    if (IsTrustedVaultKeyValidForPasskey(key_with_version.key, specifics)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool EncryptWebauthnCredentialSpecificsData(
-    base::span<const uint8_t> trusted_vault_key,
+    const trusted_vault::TrustedVaultKeyAndVersion& trusted_vault_key,
     base::optional_ref<const DeviceAuthorizationKey> device_authorization_key,
     const sync_pb::WebauthnCredentialSpecifics_Encrypted& in,
     sync_pb::WebauthnCredentialSpecifics* out) {
@@ -423,16 +544,18 @@ bool EncryptWebauthnCredentialSpecificsData(
       return false;
     }
     *out->mutable_security_domain_encrypted() =
-        EncryptAesGcm(DerivePasskeyEncryptionSecret(trusted_vault_key),
+        EncryptAesGcm(DerivePasskeyEncryptionSecret(trusted_vault_key.key),
                       security_domain_plaintext,
                       kAadWebauthnCredentialSpecificsSecurityDomainEncrypted);
+    out->set_key_version(trusted_vault_key.version);
     out->set_device_authorization_key_version(
         device_authorization_key->version());
     return true;
   }
   *out->mutable_encrypted() =
-      EncryptAesGcm(DerivePasskeyEncryptionSecret(trusted_vault_key), plaintext,
-                    kAadWebauthnCredentialSpecificsEncrypted);
+      EncryptAesGcm(DerivePasskeyEncryptionSecret(trusted_vault_key.key),
+                    plaintext, kAadWebauthnCredentialSpecificsEncrypted);
+  out->set_key_version(trusted_vault_key.version);
   return true;
 }
 
@@ -462,9 +585,12 @@ device::AttestationObject MakeAttestationObjectForCreation(
 
   using Flag = device::AuthenticatorData::Flag;
   std::unique_ptr<device::PublicKey> public_key =
-      device::PublicKey::FromSpkiDer(
-          base::strict_cast<int32_t>(device::CoseAlgorithmIdentifier::kEs256),
-          public_key_spki_der);
+      device::PublicKey::FromSpkiDer(public_key_spki_der);
+  CHECK(public_key);
+  CHECK(public_key->algorithm == base::strict_cast<int32_t>(
+                                     device::CoseAlgorithmIdentifier::kEs256) ||
+        public_key->algorithm == base::strict_cast<int32_t>(
+                                     device::CoseAlgorithmIdentifier::kEs384));
   device::AttestedCredentialData attested_credential_data(
       kGpmAaguid, credential_id, std::move(public_key));
   uint8_t flags = base::strict_cast<uint8_t>(Flag::kTestOfUserPresence) |
@@ -487,17 +613,58 @@ std::optional<std::vector<uint8_t>> GenerateEcSignature(
     base::span<const uint8_t> signed_over_data) {
   auto ec_private_key =
       crypto::keypair::PrivateKey::FromPrivateKeyInfo(pkcs8_ec_private_key);
-  if (!ec_private_key || !ec_private_key->IsEcP256()) {
+  if (!ec_private_key) {
     return std::nullopt;
   }
 
-  return crypto::sign::Sign(crypto::sign::SignatureKind::ECDSA_SHA256,
-                            *ec_private_key, signed_over_data);
+  if (ec_private_key->IsEcP256()) {
+    return crypto::sign::Sign(crypto::sign::SignatureKind::ECDSA_SHA256,
+                              *ec_private_key, signed_over_data);
+  }
+  if (ec_private_key->IsEcP384() &&
+      base::FeatureList::IsEnabled(device::kWebAuthnGpmPasskeysP384Assert)) {
+    return crypto::sign::Sign(crypto::sign::SignatureKind::ECDSA_SHA384,
+                              *ec_private_key, signed_over_data);
+  }
+  return std::nullopt;
 }
 
 bool IsSupportedAlgorithm(int32_t algorithm) {
-  return algorithm ==
-         base::strict_cast<int32_t>(device::CoseAlgorithmIdentifier::kEs256);
+  if (algorithm ==
+      base::strict_cast<int32_t>(device::CoseAlgorithmIdentifier::kEs256)) {
+    return true;
+  }
+#if !BUILDFLAG(IS_IOS)
+  // TODO(crbug.com/595219682): Wire up P-384 creation on iOS and remove the
+  // buildflag guard.
+  if (algorithm ==
+          base::strict_cast<int32_t>(device::CoseAlgorithmIdentifier::kEs384) &&
+      base::FeatureList::IsEnabled(device::kWebAuthnGpmPasskeysP384Create) &&
+      base::FeatureList::IsEnabled(device::kWebAuthnGpmPasskeysP384Assert)) {
+    return true;
+  }
+#endif
+  return false;
+}
+
+base::optional_ref<const DeviceAuthorizationKey>
+FindLatestDeviceAuthorizationKey(const DeviceAuthorizationKeys& keys) {
+  if (keys.keys().empty()) {
+    return std::nullopt;
+  }
+  return *std::ranges::max_element(keys.keys(), {},
+                                   &DeviceAuthorizationKey::version);
+}
+
+std::optional<base::span<const uint8_t>> FindDeviceAuthorizationKeyWithVersion(
+    const DeviceAuthorizationKeys& keys,
+    int32_t version) {
+  const auto key =
+      std::ranges::find(keys.keys(), version, &DeviceAuthorizationKey::version);
+  if (key == keys.keys().end()) {
+    return std::nullopt;
+  }
+  return base::as_byte_span(key->key());
 }
 
 }  // namespace webauthn::passkey_model_utils

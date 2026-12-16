@@ -8,6 +8,7 @@ import {MetricsInternalsBrowserProxyImpl} from 'chrome://metrics-internals/brows
 import type {FieldTrialState, HashNameMap, KeyValue, MetricsInternalsBrowserProxy, RuntimeMutableFeature, SeedType, Trial} from 'chrome://metrics-internals/browser_proxy.js';
 import type {FieldTrialsAppElement} from 'chrome://metrics-internals/field_trials.js';
 import type {CwtKeyInfo} from 'chrome://metrics-internals/private_metrics.js';
+import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
 import {assertDeepEquals, assertEquals, assertFalse, assertNotEquals, assertTrue} from 'chrome://webui-test/chai_assert.js';
 import {TestBrowserProxy} from 'chrome://webui-test/test_browser_proxy.js';
 
@@ -205,14 +206,17 @@ suite('FieldTrialsTest', function() {
       }
       const groups: DisplayedGroup[] =
           Array.from(trialDiv.querySelectorAll<HTMLElement>('.experiment-row'))
-              .map(experimentRow => ({
-                     title: experimentRow.querySelector('.experiment-name')!
-                                .textContent.trim(),
-                     enrolled: experimentRow.dataset['enrolled'] === '1',
-                     overridden: experimentRow
-                                     .querySelector<HTMLInputElement>(
-                                         '.override input')!.checked,
-                   }));
+              .map(experimentRow => {
+                return {
+                  title:
+                      experimentRow.querySelector(
+                                       '.experiment-name')!.textContent.trim(),
+                  enrolled: experimentRow.dataset['enrolled'] === '1',
+                  overridden: experimentRow
+                                  .querySelector<HTMLInputElement>(
+                                      '.override input')!.checked,
+                };
+              });
       if (groups.length) {
         displayedTrials.push({
           title: trialDiv.querySelector('.trial-header')!.textContent.trim(),
@@ -246,6 +250,7 @@ suite('FieldTrialsTest', function() {
   }
 
   setup(() => {
+    loadTimeData.overrideValues({canModifyMetricsInternals: true});
     MetricsInternalsBrowserProxyImpl.setInstance(
         fakeBrowser = new FakeBrowser());
     localStorage.clear();
@@ -450,5 +455,25 @@ suite('FieldTrialsTest', function() {
     assertEquals(
         'Red (#somehash)', displayedTrials[0]!.title,
         JSON.stringify(displayedTrials));
+  });
+
+  test('read-only mode disables overrides', async function() {
+    loadTimeData.overrideValues({canModifyMetricsInternals: false});
+    fakeBrowser.trialState = {
+      trials: [makeTrial('Red')],
+      restartRequired: true,
+    };
+    await makeApp();
+
+    assertEquals('true', app.dataset['readOnly']);
+    const checkboxes = Array.from(
+        app.shadowRoot!.querySelectorAll<HTMLInputElement>('.override input'));
+    assertEquals(2, checkboxes.length);
+    for (const checkbox of checkboxes) {
+      assertTrue(checkbox.disabled);
+      checkbox.click();
+    }
+    assertEquals(0, fakeBrowser.getCallCount('setTrialEnrollState'));
+    assertEquals(undefined, app.dataset['needsRestart']);
   });
 });

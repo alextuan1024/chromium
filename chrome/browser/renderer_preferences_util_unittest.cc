@@ -5,11 +5,14 @@
 #include "chrome/browser/renderer_preferences_util.h"
 
 #include <array>
+#include <optional>
+#include <string>
+#include <vector>
 
 #include "base/memory/raw_ptr.h"
+#include "base/values.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/test/base/testing_profile.h"
-#include "components/autofill/core/common/autofill_prefs.h"
 #include "components/content_settings/core/common/content_settings_pattern.h"
 #include "components/prefs/pref_service.h"
 #include "components/sync_preferences/testing_pref_service_syncable.h"
@@ -20,8 +23,6 @@
 #include "third_party/blink/public/common/peerconnection/webrtc_ip_handling_policy.h"
 #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
 #include "third_party/blink/public/mojom/peerconnection/webrtc_ip_handling_policy.mojom-shared.h"
-#include "ui/events/event_constants.h"
-#include "ui/events/keycodes/keyboard_codes.h"
 
 class RendererPreferencesUtilTest : public testing::Test {
  public:
@@ -52,6 +53,29 @@ TEST_F(RendererPreferencesUtilTest, WebRTCPostQuantumKeyAgreement) {
     EXPECT_EQ(renderer_preferences.webrtc_post_quantum_key_agreement,
               expected_values[i]);
   }
+}
+
+TEST_F(RendererPreferencesUtilTest, WebRTCRtpHeaderEncryptionEnabled) {
+  blink::RendererPreferences renderer_preferences;
+  renderer_preferences_util::UpdateFromSystemSettings(&renderer_preferences,
+                                                      &profile_);
+  EXPECT_FALSE(renderer_preferences.webrtc_rtp_header_encryption_enabled);
+
+  for (bool enabled : {false, true}) {
+    profile_.GetTestingPrefService()->SetManagedPref(
+        prefs::kWebRTCRtpHeaderEncryptionEnabled, base::Value(enabled));
+    renderer_preferences_util::UpdateFromSystemSettings(&renderer_preferences,
+                                                        &profile_);
+    EXPECT_EQ(renderer_preferences.webrtc_rtp_header_encryption_enabled,
+              enabled);
+  }
+
+  profile_.GetTestingPrefService()->RemoveManagedPref(
+      prefs::kWebRTCRtpHeaderEncryptionEnabled);
+  renderer_preferences_util::UpdateFromSystemSettings(&renderer_preferences,
+                                                      &profile_);
+  EXPECT_EQ(renderer_preferences.webrtc_rtp_header_encryption_enabled,
+            std::nullopt);
 }
 
 TEST_F(RendererPreferencesUtilTest, WebRTCIPHandlingPolicy) {
@@ -136,42 +160,24 @@ TEST_F(RendererPreferencesUtilTest, WebRTCIPHandlingURLValidEntries) {
             blink::mojom::WebRtcIpHandlingPolicy::kDefault);
 }
 
-TEST_F(RendererPreferencesUtilTest, AutofillAtMemoryShortcut) {
+TEST_F(RendererPreferencesUtilTest, WebRtcLocalIpsAllowedUrls) {
+  {
+    blink::RendererPreferences renderer_preferences;
+    renderer_preferences_util::UpdateFromSystemSettings(&renderer_preferences,
+                                                        &profile_);
+    EXPECT_TRUE(renderer_preferences.webrtc_local_ips_allowed_urls.empty());
+  }
+
+  profile_.GetTestingPrefService()->SetManagedPref(
+      prefs::kWebRtcLocalIpsAllowedUrls, base::ListValue()
+                                             .Append("https://www.example.com")
+                                             .Append("*example.com*"));
   blink::RendererPreferences renderer_preferences;
   renderer_preferences_util::UpdateFromSystemSettings(&renderer_preferences,
                                                       &profile_);
-  EXPECT_EQ(renderer_preferences.autofill_shortcut_key_code, ui::VKEY_UNKNOWN);
-  EXPECT_EQ(renderer_preferences.autofill_shortcut_modifiers, 0);
-
-  pref_service_->SetString(autofill::prefs::kAutofillAtMemoryShortcut,
-                           "Ctrl+Shift+Y");
-  renderer_preferences_util::UpdateFromSystemSettings(&renderer_preferences,
-                                                      &profile_);
-  EXPECT_EQ(renderer_preferences.autofill_shortcut_key_code, ui::VKEY_Y);
-  EXPECT_EQ(renderer_preferences.autofill_shortcut_modifiers,
-            ui::EF_CONTROL_DOWN | ui::EF_SHIFT_DOWN);
-}
-
-TEST_F(RendererPreferencesUtilTest, AutofillAtMemoryDoubleCtrlTriggerEnabled) {
-  blink::RendererPreferences renderer_preferences;
-  renderer_preferences_util::UpdateFromSystemSettings(&renderer_preferences,
-                                                      &profile_);
-  EXPECT_TRUE(
-      renderer_preferences.autofill_at_memory_double_ctrl_trigger_enabled);
-
-  pref_service_->SetBoolean(
-      autofill::prefs::kAutofillAtMemoryDoubleCtrlTriggerEnabled, false);
-  renderer_preferences_util::UpdateFromSystemSettings(&renderer_preferences,
-                                                      &profile_);
-  EXPECT_FALSE(
-      renderer_preferences.autofill_at_memory_double_ctrl_trigger_enabled);
-
-  pref_service_->SetBoolean(
-      autofill::prefs::kAutofillAtMemoryDoubleCtrlTriggerEnabled, true);
-  renderer_preferences_util::UpdateFromSystemSettings(&renderer_preferences,
-                                                      &profile_);
-  EXPECT_TRUE(
-      renderer_preferences.autofill_at_memory_double_ctrl_trigger_enabled);
+  EXPECT_EQ(
+      renderer_preferences.webrtc_local_ips_allowed_urls,
+      (std::vector<std::string>{"https://www.example.com", "*example.com*"}));
 }
 
 TEST_F(RendererPreferencesUtilTest, GlobalPrivacyControlSettingEnabled) {

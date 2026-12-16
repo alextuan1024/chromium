@@ -13,6 +13,7 @@
 #include "chrome/browser/actor/resources/grit/actor_browser_resources.h"
 #include "chrome/browser/actor/ui/actor_ui_interactive_browser_test.h"
 #include "chrome/browser/actor/ui/actor_ui_tab_controller.h"
+#include "chrome/browser/glic/actor/glic_actor_flow_delegate.h"
 #include "chrome/browser/glic/test_support/glic_test_environment.h"
 #include "chrome/browser/glic/widget/glic_view.h"
 #include "chrome/browser/ui/browser_commands.h"
@@ -33,6 +34,7 @@
 #include "chrome/common/chrome_features.h"
 #include "chrome/test/base/ui_test_utils.h"
 #include "chrome/test/interaction/interaction_test_util_browser.h"
+#include "components/actor/core/actor_surface_handle.h"
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/test/browser_test.h"
 #include "ui/base/interaction/element_identifier.h"
@@ -215,7 +217,9 @@ IN_PROC_BROWSER_TEST_F(ActorUiHandoffButtonControllerInteractiveUiTest,
 
 IN_PROC_BROWSER_TEST_F(ActorUiHandoffButtonControllerInteractiveUiTest,
                        GlicSidePanelTogglesOnWhenButtonClicked) {
-  StartActingOnTab();
+  glic::GlicActorFlowDelegate flow_delegate;
+  StartActingOnTab(actor::webui::mojom::TaskDuration::kDefault,
+                   flow_delegate.GetWeakPtr());
   RunTestSequence(ClearOmniboxFocus(), EnsureNotPresent(kSidePanelElementId),
                   EnsureNotPresent(kGlicViewElementId),
                   InAnyContext(WaitForShow(
@@ -356,8 +360,9 @@ class ActorUiHandoffButtonSplitViewTest
     task_id = actor_keyed_service()->CreateTask(actor::TestTaskSourceInfo(),
                                                 NoEnterprisePolicyChecker());
     TestFuture<actor::mojom::ActionResultPtr> future;
-    actor_keyed_service()->GetTask(task_id)->AddTab(
-        tab->GetHandle(), /*stop_task_on_detach=*/true, future.GetCallback());
+    actor_keyed_service()->GetTask(task_id)->AddActorSurface(
+        ActorSurfaceHandle::From(tab->GetHandle()),
+        /*stop_task_on_detach=*/true, future.GetCallback());
     ExpectOkResult(future);
 
     actor::PerformActionsFuture result_future;

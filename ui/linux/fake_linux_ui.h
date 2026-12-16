@@ -23,7 +23,6 @@ class FakeLinuxUi : public LinuxUiAndTheme {
   gfx::Image GetIconForContentType(const std::string& content_type,
                                    int size,
                                    float scale) const override;
-  base::flat_map<std::string, std::string> GetKeyboardLayoutMap() override;
 #if BUILDFLAG(ENABLE_PRINTING)
   std::unique_ptr<printing::PrintDialogLinuxInterface> CreatePrintDialog(
       printing::PrintingContextLinux* context) override;
@@ -40,10 +39,6 @@ class FakeLinuxUi : public LinuxUiAndTheme {
                                                  int text_flags) override;
   gfx::FontRenderParams GetDefaultFontRenderParams() override;
   bool AnimationsEnabled() const override;
-  void AddWindowButtonOrderObserver(
-      ui::WindowButtonOrderObserver* observer) override;
-  void RemoveWindowButtonOrderObserver(
-      ui::WindowButtonOrderObserver* observer) override;
   bool PrimaryPasteEnabled() const override;
   int GetWindowDragThresholdPx() const override;
   WindowFrameAction GetWindowFrameAction(
@@ -63,6 +58,7 @@ class FakeLinuxUi : public LinuxUiAndTheme {
   void SetDarkTheme(bool dark) override;
   void SetColorScheme(std::optional<bool> prefer_dark) override;
   void SetAccentColor(std::optional<SkColor> accent_color) override;
+  void SetHighContrast(bool high_contrast) override;
   std::unique_ptr<ui::NavButtonProvider> CreateNavButtonProvider(
       FrameType type) override;
   ui::WindowFrameProvider* GetWindowFrameProvider(FrameType type,

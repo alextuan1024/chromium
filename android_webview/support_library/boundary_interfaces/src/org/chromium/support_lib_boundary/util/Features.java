@@ -573,7 +573,7 @@ public class Features {
     public static final String GOOGLE_ACCOUNTS_CALLBACK = "GOOGLE_ACCOUNTS_CALLBACK_V1";
 
     // WebSettingsCompat.setWebGraphicsEnabled
-    // WebSettingsCompat.getWebGraphicsEnabled
+    // WebSettingsCompat.isWebGraphicsEnabled
     public static final String WEB_GRAPHICS_ENABLED = "WEB_GRAPHICS_ENABLED";
 
     // WebGPU.getWGPUProcGetProcAddress
@@ -586,7 +586,25 @@ public class Features {
     // WebDownload.getMimeType
     // WebDownload.getContentLength
     // WebDownload.getSuggestedFilename
+    // WebDownload.isExplicitDownload
+    // WebDownload.isForMainFrame
+    // WebDownload.hasGesture
     // WebDownload.saveTo
     // WebDownload.cancel
     public static final String DOWNLOAD_HANDLER = "DOWNLOAD_HANDLER";
+
+    // Page.getCanonicalUrl
+    public static final String PAGE_GET_CANONICAL_URL = "PAGE_GET_CANONICAL_URL";
+
+    // WebStorageCompat.deleteBrowsingData(WebStorage, DeleteBrowsingDataOptions, ...)
+    // WebStorageCompat.getBrowsingDataSites
+    public static final String WEB_STORAGE_SELECTIVE_BROWSING_DATA_CLEARING =
+            "WEB_STORAGE_SELECTIVE_BROWSING_DATA_CLEARING";
+
+    // WebViewCompat.setInset
+    public static final String INSET_V1 = "INSET_V1";
+
+    // WebSettingsCompat.setWebSearchHandledByApp
+    // WebSettingsCompat.isWebSearchHandledByApp
+    public static final String WEB_SEARCH_HANDLED_BY_APP = "WEB_SEARCH_HANDLED_BY_APP";
 }

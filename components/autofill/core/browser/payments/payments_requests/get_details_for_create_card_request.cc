@@ -7,11 +7,14 @@
 #include <stdint.h>
 
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "base/functional/callback.h"
+#include "base/i18n/language_tag.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
 #include "base/notreached.h"
@@ -31,7 +34,7 @@ const char kGetDetailsForCreateCardRequestPath[] =
 GetDetailsForCreateCardRequest::GetDetailsForCreateCardRequest(
     const std::string& unique_country_code,
     const std::vector<ClientBehaviorConstants>& client_behavior_signals,
-    const std::string& app_locale,
+    const base::i18n::LanguageTag& app_locale,
     base::OnceCallback<void(PaymentsAutofillClient::PaymentsRpcResult,
                             const std::u16string&,
                             std::unique_ptr<base::DictValue>,
@@ -60,7 +63,7 @@ std::string GetDetailsForCreateCardRequest::GetRequestContentType() {
 std::string GetDetailsForCreateCardRequest::GetRequestContent() {
   base::DictValue request_dict;
   base::DictValue context;
-  context.Set("language_code", app_locale_);
+  context.Set("language_code", app_locale_.tag_string());
   context.Set("billable_service", billable_service_number_);
   if (billing_customer_number_ != 0) {
     context.Set("customer_context",
@@ -92,7 +95,8 @@ std::string GetDetailsForCreateCardRequest::GetRequestContent() {
 
 void GetDetailsForCreateCardRequest::ParseResponse(
     const base::DictValue& response) {
-  if (const auto* context_token = response.FindString("context_token")) {
+  if (std::optional<std::string_view> context_token =
+          response.FindStr("context_token")) {
     context_token_ = base::UTF8ToUTF16(*context_token);
   }
 
@@ -103,8 +107,8 @@ void GetDetailsForCreateCardRequest::ParseResponse(
   }
 
   if (const base::DictValue* card_details = response.FindDict("card_details")) {
-    if (const auto* supported_card_bin_ranges_string =
-            card_details->FindString("supported_card_bin_ranges_string")) {
+    if (std::optional<std::string_view> supported_card_bin_ranges_string =
+            card_details->FindStr("supported_card_bin_ranges_string")) {
       supported_card_bin_ranges_ =
           ParseSupportedCardBinRangesString(*supported_card_bin_ranges_string);
     }

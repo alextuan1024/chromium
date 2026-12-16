@@ -94,7 +94,9 @@ void TestImageCaptionModelBroker::SetUnavailable(
     optimization_guide::mojom::ModelUnavailableReason reason) {
   unavailable_reason_ = reason;
   for (const auto& subscriber : subscribers_) {
-    subscriber->Unavailable(reason, /*detailed_reason=*/std::nullopt);
+    subscriber->Unavailable(
+        optimization_guide::mojom::ModelUnavailableInfo::New(
+            reason, /*detailed_reason=*/std::nullopt));
   }
   subscribers_.FlushForTesting();
 }
@@ -143,8 +145,8 @@ void TestImageCaptionModelBroker::Subscribe(
   }
   remote->CapabilitiesUpdated(capabilities);
   if (unavailable_reason.has_value()) {
-    remote->Unavailable(*unavailable_reason,
-                        /*detailed_reason=*/std::nullopt);
+    remote->Unavailable(optimization_guide::mojom::ModelUnavailableInfo::New(
+        *unavailable_reason, /*detailed_reason=*/std::nullopt));
     return;
   }
   mojo::PendingRemote<optimization_guide::mojom::ModelSolution> solution;
@@ -170,12 +172,20 @@ void TestImageCaptionModelBroker::GetConfig(
   std::move(callback).Run(std::nullopt);
 }
 
+void TestImageCaptionModelBroker::CheckAvailability(
+    const std::string& use_case,
+    const on_device_model::Capabilities& capabilities,
+    CheckAvailabilityCallback callback) {
+  std::move(callback).Run(nullptr);
+}
+
 void TestImageCaptionModelBroker::AddModelDownloadProgressObserver(
     const std::string& use_case,
     mojo::PendingRemote<on_device_model::mojom::DownloadObserver> observer) {}
 
 void TestImageCaptionModelBroker::RequestAssetsFor(
-    const std::string& use_case) {}
+    const std::string& use_case,
+    optimization_guide::mojom::AssetRequestPriority priority) {}
 
 void TestImageCaptionModelBroker::CreateSession(
     mojo::PendingReceiver<on_device_model::mojom::Session> session,
@@ -184,6 +194,10 @@ void TestImageCaptionModelBroker::CreateSession(
       params->capabilities.Has(on_device_model::CapabilityFlags::kImageInput));
   session_receivers_.Add(this, std::move(session));
 }
+
+void TestImageCaptionModelBroker::CreateDecisionSession(
+    on_device_model::mojom::DecisionQueryPtr query,
+    mojo::PendingReceiver<on_device_model::mojom::DecisionSession> session) {}
 
 void TestImageCaptionModelBroker::ReportHealthyCompletion() {
   reported_healthy_completion_ = true;
@@ -231,6 +245,12 @@ void TestImageCaptionModelBroker::GetSizeInTokens(
 void TestImageCaptionModelBroker::Score(const std::string& text,
                                         ScoreCallback callback) {
   std::move(callback).Run(0.0f);
+}
+
+void TestImageCaptionModelBroker::ScoreTokens(
+    const std::vector<std::string>& texts,
+    ScoreTokensCallback callback) {
+  std::move(callback).Run(std::vector<float>(texts.size(), 0.0f));
 }
 
 void TestImageCaptionModelBroker::GetProbabilitiesBlocking(

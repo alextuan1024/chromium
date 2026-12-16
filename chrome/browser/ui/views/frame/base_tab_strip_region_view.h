@@ -48,7 +48,6 @@ class BaseTabStripRegionView : public TabStripRegionView {
     return tab_strip_controller_.get();
   }
 
-  TabDragTarget* GetTabDragTarget(const gfx::Point& point_in_screen) override;
   virtual gfx::Rect GetTabStripDraggableBounds() const = 0;
 
   // TabStripRegionView:
@@ -67,6 +66,7 @@ class BaseTabStripRegionView : public TabStripRegionView {
       std::optional<tab_groups::TabGroupId> new_focused_group_id,
       std::optional<tab_groups::TabGroupId> old_focused_group_id) override {}
   TabDragContext* GetDragContext() override;
+  TabDragTarget* GetTabDragTarget(const gfx::Point& point_in_screen) override;
   std::optional<BrowserRootView::DropIndex> GetDropIndex(
       const ui::DropTargetEvent& event) override;
   BrowserRootView::DropTarget* GetDropTarget(
@@ -84,6 +84,11 @@ class BaseTabStripRegionView : public TabStripRegionView {
   bool TraverseUsingUpDownKeys() override;
   std::unique_ptr<ExpandOnHoverLock> GetExpandOnHoverLock(
       ExpandOnHoverLockType lock_type) override;
+
+  // TabHoverCardHost:
+  int GetShowDelayWidth(
+      const HoverCardAnchorTarget* anchor_target) const override;
+  bool IsTabStripFocused() const override;
 
   // BrowserRootView::DropTarget:
   void HandleDragUpdate(
@@ -134,6 +139,8 @@ class BaseTabStripRegionView : public TabStripRegionView {
                                const tabs::TabInterface* tab) const;
   views::View* GetGroupHeaderView(const tab_groups::TabGroupId& group_id) const;
   bool IsDragging() const;
+  virtual bool IsAnimatingOrResizing() const;
+  void MaybeRefreshHoverState();
 
   BrowserView* browser_view() const { return browser_view_; }
   actions::ActionItem* root_action_item() const { return root_action_item_; }
@@ -171,11 +178,13 @@ class BaseTabStripRegionView : public TabStripRegionView {
   raw_ptr<TabDragHandler> drag_handler_ = nullptr;
   std::unique_ptr<DropArrow> drop_arrow_;
 
-  std::unique_ptr<RootTabCollectionNode> root_node_;
-  std::unique_ptr<TabStripCollectionController> tab_strip_controller_;
-
+  // Must outlive `root_node_` (whose `TabStripView` holds hide locks and whose
+  // child views are anchor targets) and `tab_strip_controller_`.
   std::unique_ptr<TabHoverCardController> hover_card_controller_;
   std::unique_ptr<HoverTabSelector> hover_tab_selector_;
+
+  std::unique_ptr<RootTabCollectionNode> root_node_;
+  std::unique_ptr<TabStripCollectionController> tab_strip_controller_;
 
   std::optional<base::CallbackListSubscription> on_children_added_subscription_;
   std::optional<base::CallbackListSubscription>

@@ -17,6 +17,7 @@
 #include "components/contextual_tasks/public/contextual_task.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "third_party/omnibox_proto/chrome_aim_entry_point.pb.h"
+#include "ui/gfx/geometry/size.h"
 #include "url/gurl.h"
 
 namespace content {
@@ -127,6 +128,7 @@ class MockContextualTasksPanelController
   MOCK_METHOD(size_t, GetNumberOfActiveTasks, (), (const, override));
   MOCK_METHOD(void, MoveTaskUiToNewTab, (), (override));
   MOCK_METHOD(void, NotifyExpandToFullTabStateChanged, (), (override));
+  MOCK_METHOD(void, NotifyResultsPageChanged, (), (override));
   MOCK_METHOD(bool, CanExpandToFullTab, (), (const, override));
   MOCK_METHOD(void,
               ShowPageInfoBubble,
@@ -138,6 +140,7 @@ class MockContextualTasksPanelController
               (),
               (override));
   MOCK_METHOD(void, AnnounceAlert, (const std::u16string& text), (override));
+  MOCK_METHOD(gfx::Size, GetContentViewportSize, (), (const, override));
   MOCK_METHOD(void,
               RecordTimeToHandshakeComplete,
               (content::WebContents*),

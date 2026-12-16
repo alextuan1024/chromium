@@ -25,6 +25,7 @@
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
+#include "base/strings/string_view_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner_thread_mode.h"
 #include "base/task/thread_pool.h"
@@ -43,6 +44,7 @@
 #include "dbus/object_path.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "third_party/skia/include/core/SkCanvas.h"
+#include "third_party/skia/include/core/SkData.h"
 #include "third_party/skia/include/core/SkStream.h"
 #include "third_party/skia/include/svg/SkSVGCanvas.h"
 #include "ui/base/models/menu_model.h"
@@ -116,25 +118,26 @@ const char kSignalStatusNotifierHostRegistered[] =
 const char kPropertyValueCategory[] = "ApplicationStatus";
 const char kPropertyValueStatus[] = "Active";
 
-class RefCountedSkData final : public base::RefCountedMemory {
- public:
-  explicit RefCountedSkData(const sk_sp<SkData>& data) : data_(data) {}
-
-  RefCountedSkData(const RefCountedSkData&) = delete;
-  RefCountedSkData& operator=(const RefCountedSkData&) = delete;
-
- private:
-  friend class RefCountedThreadSafe<RefCountedSkData>;
-
-  // RefCountedMemory:
-  base::span<const uint8_t> AsSpan() const LIFETIME_BOUND override {
-    return gfx::SkDataToSpan(data_);
+// GTK recolors any "-symbolic" SVG with the foreground color, but KDE's
+// KIconLoader only recolors elements that use currentColor, by replacing the
+// "current-color-scheme" stylesheet with one that sets the color of the
+// "ColorScheme-Text" class. Wrap the contents of the root <svg> element in such
+// a group so the icon follows the panel color on both.
+std::string MakeSvgSymbolic(std::string svg) {
+  const size_t root_start = svg.find("<svg");
+  const size_t root_end = svg.find('>', root_start);
+  const size_t root_close = svg.rfind("</svg>");
+  if (root_end == std::string::npos || root_close == std::string::npos ||
+      root_close < root_end) {
+    return svg;
   }
-
-  ~RefCountedSkData() override = default;
-
-  sk_sp<SkData> const data_;
-};
+  svg.insert(root_close, "</g>");
+  svg.insert(root_end + 1,
+             "<style id=\"current-color-scheme\" type=\"text/css\">"
+             ".ColorScheme-Text { color:#000000; }</style>"
+             "<g class=\"ColorScheme-Text\" fill=\"currentColor\">");
+  return svg;
+}
 
 int NextServiceId() {
   static int status_icon_count = 0;
@@ -290,7 +293,9 @@ void StatusIconLinuxDbus::SetIcon(const gfx::VectorIcon& icon) {
     gfx::Canvas gfx_canvas(&paint_canvas, 1);
     gfx::PaintVectorIcon(&gfx_canvas, icon, SK_ColorBLACK);
   }
-  auto data = base::MakeRefCounted<RefCountedSkData>(svg_stream.detachAsData());
+  sk_sp<SkData> svg_data = svg_stream.detachAsData();
+  auto data = base::MakeRefCounted<base::RefCountedString>(MakeSvgSymbolic(
+      std::string(base::as_string_view(gfx::SkDataToSpan(svg_data)))));
 
   icon_task_runner_->PostTaskAndReplyWithResult(
       FROM_HERE,
@@ -326,11 +331,15 @@ void StatusIconLinuxDbus::UpdatePlatformContextMenu(ui::MenuModel* model) {
 
 void StatusIconLinuxDbus::RefreshPlatformContextMenu() {
   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
-  // This codepath gets called for property changes like changed labels or
-  // icons, but also for layout changes like deleted items.
-  // TODO(thomasanderson): Split this into two methods so we can avoid
-  // rebuilding the menu for simple property changes.
-  UpdateMenuImpl(delegate_->GetMenuModel(), true);
+  // Only properties of existing items changed (other changes go through
+  // UpdatePlatformContextMenu()), so send the new properties instead of
+  // rebuilding the menu.
+  if (!menu_) {
+    return;
+  }
+  menu_->AllMenuItemsPropertiesUpdated();
+  // The views fallback menu caches item state, so recreate it on next use.
+  menu_runner_.reset();
 }
 
 void StatusIconLinuxDbus::ExecuteCommand(int command_id, int event_flags) {
@@ -488,8 +497,8 @@ void StatusIconLinuxDbus::OnHostRegisteredResponse(
                      weak_factory_.GetWeakPtr()));
   UpdateMenuImpl(delegate_->GetMenuModel(), false);
 
-  // Initialize properties map.
-  SetProperty<"b">(kPropertyItemIsMenu, false, false);
+  // Initialize properties map. `kPropertyItemIsMenu` is set by
+  // UpdateMenuImpl().
   SetProperty<"i">(kPropertyWindowId, 0, false);
   SetProperty<"o">(kPropertyMenu, dbus::ObjectPath(kPathDbusMenu), false);
   SetProperty<"s">(kPropertyAttentionIconName, "", false);
@@ -663,6 +672,13 @@ void StatusIconLinuxDbus::UpdateMenuImpl(ui::MenuModel* model,
       std::make_unique<ConcatMenuModel>(click_action_menu_.get(), model);
   menu_->SetModel(concat_menu_.get(), send_signal);
   menu_runner_.reset();
+
+  // Without a click action, Activate() does nothing, so ask the host to show
+  // the menu on a primary click instead. Like the click action item above,
+  // this assumes observers are added before the menu or tool tip is set, which
+  // holds for all callers.
+  SetProperty<"b">(kPropertyItemIsMenu, !delegate_->HasClickAction(),
+                   send_signal);
 }
 
 void StatusIconLinuxDbus::OnGetProperty(

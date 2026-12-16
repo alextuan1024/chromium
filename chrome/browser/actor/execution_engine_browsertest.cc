@@ -8,6 +8,7 @@
 #include <string_view>
 #include <tuple>
 
+#include "base/auto_reset.h"
 #include "base/command_line.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
@@ -22,7 +23,6 @@
 #include "base/test/test_future.h"
 #include "base/threading/thread_restrictions.h"
 #include "chrome/browser/actor/actor_keyed_service.h"
-#include "chrome/browser/actor/actor_surface_handle.h"
 #include "chrome/browser/actor/actor_task.h"
 #include "chrome/browser/actor/actor_test_util.h"
 #include "chrome/browser/actor/site_policy.h"
@@ -60,6 +60,7 @@
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/ui_test_utils.h"
 #include "components/actor/core/actor_features.h"
+#include "components/actor/core/actor_surface_handle.h"
 #include "components/actor/core/actor_switches.h"
 #include "components/actor/public/mojom/actor_types.mojom.h"
 #include "components/javascript_dialogs/app_modal_dialog_controller.h"
@@ -101,7 +102,6 @@
 #if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 #include "chrome/browser/safe_browsing/test_safe_browsing_service.h"
 #include "components/safe_browsing/core/browser/db/fake_database_manager.h"
-#include "components/safe_browsing/core/common/features.h"
 #endif
 
 #if BUILDFLAG(IS_CHROMEOS)
@@ -286,7 +286,7 @@ IN_PROC_BROWSER_TEST_F(ExecutionEngineCrossProfileBrowserTest,
   Profile& profile2 = profiles::testing::CreateProfileSync(
       profile_manager, profile_manager->GenerateNextProfileDirectoryPath());
 
-  BrowserWindowInterface* browser2 = CreateBrowserWindow(
+  BrowserWindowInterface* browser2 = CreateBrowserWindowForTesting(
       BrowserWindowCreateParams(&profile2, /*from_user_gesture=*/true));
   chrome::NewTab(browser2, NewTabTypes::kNoUserAction);
   tabs::TabInterface* tab2 = browser2->GetActiveTabInterface();
@@ -483,8 +483,8 @@ IN_PROC_BROWSER_TEST_F(ExecutionEngineBrowserTest, PrerenderBlockedSite) {
       web_contents(), content::JsReplace("setBlockedSite($1);", blocked_url)));
 
   base::RunLoop loop;
-  actor_task().AddTab(
-      active_tab()->GetHandle(),
+  actor_task().AddActorSurface(
+      ActorSurfaceHandle::From(active_tab()->GetHandle()),
       /*stop_task_on_detach=*/true,
       base::BindLambdaForTesting([&](mojom::ActionResultPtr result) {
         EXPECT_TRUE(IsOk(*result));
@@ -554,9 +554,11 @@ IN_PROC_BROWSER_TEST_F(ExecutionEngineBrowserTest, HistoryBackIsChecked) {
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), first_url));
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), second_url));
 
-  actor_task().AddTab(active_tab()->GetHandle(),
-                      /*stop_task_on_detach=*/true, base::DoNothing());
-  ASSERT_TRUE(actor_task().IsActingOnTab(active_tab()->GetHandle()));
+  actor_task().AddActorSurface(
+      ActorSurfaceHandle::From(active_tab()->GetHandle()),
+      /*stop_task_on_detach=*/true, base::DoNothing());
+  ASSERT_TRUE(actor_task().IsActingOnActorSurface(
+      ActorSurfaceHandle::From(active_tab()->GetHandle())));
 
   // A `history.back()` navigation should be classified as renderer-initiated
   // (even though the initiator is std::nullopt), and should be blocked by
@@ -640,8 +642,8 @@ IN_PROC_BROWSER_TEST_F(ExecutionEnginePixelBrowserTest,
   content::SimulateEndOfPaintHoldingOnPrimaryMainFrame(web_contents());
 
   base::RunLoop loop;
-  actor_task().AddTab(
-      active_tab()->GetHandle(),
+  actor_task().AddActorSurface(
+      ActorSurfaceHandle::From(active_tab()->GetHandle()),
       /*stop_task_on_detach=*/true,
       base::BindLambdaForTesting([&](mojom::ActionResultPtr result) {
         EXPECT_TRUE(IsOk(*result));
@@ -769,8 +771,8 @@ class ExecutionEngineDropdownCaptureOopifBrowserTest
 
   void DoStateTransitions() {
     base::RunLoop loop;
-    actor_task().AddTab(
-        active_tab()->GetHandle(),
+    actor_task().AddActorSurface(
+        ActorSurfaceHandle::From(active_tab()->GetHandle()),
         /*stop_task_on_detach=*/true,
         base::BindLambdaForTesting([&](mojom::ActionResultPtr result) {
           EXPECT_TRUE(IsOk(*result));
@@ -910,7 +912,7 @@ IN_PROC_BROWSER_TEST_P(ExecutionEngineFileSystemAccessApiBrowserTest,
                        FilePickerForFileSystemAccessApiBlocked) {
   const base::FilePath test_file = CreateTestFile("");
 
-  ::ui::SelectFileDialog::SetFactory(
+  ::ui::ScopedSetSelectFileDialogFactory dialog_factory(
       std::make_unique<SelectPredeterminedFileDialogFactory>(
           std::vector<base::FilePath>{test_file}));
   ASSERT_TRUE(ui_test_utils::NavigateToURL(
@@ -1024,8 +1026,9 @@ IN_PROC_BROWSER_TEST_P(ExecutionEngineSkipBeforeUnloadBrowserTest,
                        SkipBeforeUnloadDialogAndNavigate) {
   if (IsActorActive()) {
     base::test::TestFuture<mojom::ActionResultPtr> future;
-    actor_task().AddTab(active_tab()->GetHandle(), /*stop_task_on_detach=*/true,
-                        future.GetCallback());
+    actor_task().AddActorSurface(
+        ActorSurfaceHandle::From(active_tab()->GetHandle()),
+        /*stop_task_on_detach=*/true, future.GetCallback());
     mojom::ActionResultPtr result = future.Take();
     ASSERT_TRUE(IsOk(*result));
   } else {
@@ -1281,7 +1284,7 @@ class ExecutionEngineUrlGatingBrowserTest : public InProcessBrowserTest {
         actor_service->CreateTask(TestTaskSourceInfo(), &policy_checker_);
     ActorTask* task = actor_service->GetTask(task_id);
     ASSERT_TRUE(task);
-    WaitTool::SetNoDelayForTesting();
+    base::AutoReset<bool> no_delay = WaitTool::SetNoDelayForTesting();
     std::unique_ptr<ToolRequest> tool_request =
         MakeWaitRequest(browser()->tab_strip_model()->GetActiveTab());
     ASSERT_TRUE(tool_request->RequiresUrlCheckInCurrentTab());
@@ -1375,7 +1378,7 @@ IN_PROC_BROWSER_TEST_F(ExecutionEngineUrlGatingMissingBlocklistBrowserTest,
       actor_service->CreateTask(TestTaskSourceInfo(), &policy_checker_);
   ActorTask* task = actor_service->GetTask(task_id);
   ASSERT_TRUE(task);
-  WaitTool::SetNoDelayForTesting();
+  base::AutoReset<bool> no_delay = WaitTool::SetNoDelayForTesting();
   std::unique_ptr<ToolRequest> tool_request =
       MakeWaitRequest(browser()->tab_strip_model()->GetActiveTab());
   ASSERT_TRUE(tool_request->RequiresUrlCheckInCurrentTab());
@@ -1414,27 +1417,10 @@ class ExecutionEngineUrlGatingSafeBrowsingBrowserTest
         dangerous_url, safe_browsing::SBThreatType::SB_THREAT_TYPE_URL_MALWARE);
   }
 
-  void AddPhishingUrl(const GURL& phishing_url) {
-    fake_safe_browsing_database_manager_->AddDangerousUrl(
-        phishing_url, safe_browsing::SBThreatType::SB_THREAT_TYPE_URL_PHISHING);
-  }
-
  private:
   scoped_refptr<safe_browsing::FakeSafeBrowsingDatabaseManager>
       fake_safe_browsing_database_manager_;
   safe_browsing::TestSafeBrowsingServiceFactory safe_browsing_factory_;
-};
-
-class ExecutionEngineUrlGatingDelayedWarningBrowserTest
-    : public ExecutionEngineUrlGatingSafeBrowsingBrowserTest {
- public:
-  ExecutionEngineUrlGatingDelayedWarningBrowserTest() {
-    scoped_feature_list_.InitAndEnableFeature(safe_browsing::kDelayedWarnings);
-  }
-  ~ExecutionEngineUrlGatingDelayedWarningBrowserTest() override = default;
-
- private:
-  base::test::ScopedFeatureList scoped_feature_list_;
 };
 
 class ExecutionEngineUrlGatingNoSafetyChecksBrowserTest
@@ -1453,14 +1439,6 @@ IN_PROC_BROWSER_TEST_F(ExecutionEngineUrlGatingSafeBrowsingBrowserTest,
       embedded_https_test_server().GetURL("c.com", "/title1.html");
   AddDangerousUrl(dangerous_url);
   CheckUrl(dangerous_url, false);
-}
-
-IN_PROC_BROWSER_TEST_F(ExecutionEngineUrlGatingDelayedWarningBrowserTest,
-                       BlockPhishingSiteWithDelayedWarning) {
-  const GURL phishing_url =
-      embedded_https_test_server().GetURL("c.com", "/title1.html");
-  AddPhishingUrl(phishing_url);
-  CheckUrl(phishing_url, false);
 }
 
 IN_PROC_BROWSER_TEST_F(ExecutionEngineUrlGatingSafeBrowsingBrowserTest,

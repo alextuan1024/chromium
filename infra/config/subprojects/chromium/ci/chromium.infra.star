@@ -236,6 +236,23 @@ packager_builder(
     },
 )
 
+def _android_sdk_system_image(sdk_version, image_type, arch, *, sdk_channel = None):
+    pkg = {
+        "sdk_package_name": "system-images/{}/{}/{}".format(
+            sdk_version,
+            image_type,
+            arch,
+        ),
+        "cipd_yaml": "third_party/android_sdk/cipd/system_images/{}/{}/{}.yaml".format(
+            sdk_version,
+            image_type,
+            arch,
+        ),
+    }
+    if sdk_channel:
+        pkg["sdk_channel"] = sdk_channel
+    return pkg
+
 packager_builder(
     name = "android-sdk-packager",
     description_html = "Packages Android SDK tools and platforms for Chromium Android builds.",
@@ -300,79 +317,24 @@ packager_builder(
                 "cipd_yaml": "third_party/android_sdk/cipd/platform-tools/mac.yaml",
                 "target_os": "mac",
             },
-            {
-                "sdk_package_name": "system-images/android-29/google_apis/x86",
-                "cipd_yaml": "third_party/android_sdk/cipd/system_images/android-29/google_apis/x86.yaml",
-            },
-            {
-                "sdk_package_name": "system-images/android-30/google_apis/x86",
-                "cipd_yaml": "third_party/android_sdk/cipd/system_images/android-30/google_apis/x86.yaml",
-            },
-            # use x86_64 since sdkmanager don't ship x86 for android-31 and above.
-            {
-                "sdk_package_name": "system-images/android-31/google_apis/x86_64",
-                "cipd_yaml": "third_party/android_sdk/cipd/system_images/android-31/google_apis/x86_64.yaml",
-            },
-            {
-                "sdk_package_name": "system-images/android-32/google_apis/x86_64",
-                "cipd_yaml": "third_party/android_sdk/cipd/system_images/android-32/google_apis/x86_64.yaml",
-            },
-            {
-                "sdk_package_name": "system-images/android-33/google_apis/x86_64",
-                "cipd_yaml": "third_party/android_sdk/cipd/system_images/android-33/google_apis/x86_64.yaml",
-            },
-            {
-                "sdk_package_name": "system-images/android-34/google_apis/x86_64",
-                "cipd_yaml": "third_party/android_sdk/cipd/system_images/android-34/google_apis/x86_64.yaml",
-            },
-            {
-                "sdk_package_name": "system-images/android-34-ext9/android-automotive/x86_64",
-                "cipd_yaml": "third_party/android_sdk/cipd/system_images/android-34/android-automotive/x86_64.yaml",
-            },
-            {
-                "sdk_package_name": "system-images/android-35/google_apis/x86_64",
-                "cipd_yaml": "third_party/android_sdk/cipd/system_images/android-35/google_apis/x86_64.yaml",
-            },
-            {
-                "sdk_package_name": "system-images/android-35/google_apis_tablet/x86_64",
-                "cipd_yaml": "third_party/android_sdk/cipd/system_images/android-35/google_apis_tablet/x86_64.yaml",
-            },
-            {
-                "sdk_package_name": "system-images/android-36/google_apis/arm64-v8a",
-                "cipd_yaml": "third_party/android_sdk/cipd/system_images/android-36/google_apis/arm64-v8a.yaml",
-            },
-            {
-                "sdk_package_name": "system-images/android-36/google_apis/x86_64",
-                "cipd_yaml": "third_party/android_sdk/cipd/system_images/android-36/google_apis/x86_64.yaml",
-            },
-            {
-                "sdk_package_name": "system-images/android-37.1/android-desktop/arm64-v8a",
-                "cipd_yaml": "third_party/android_sdk/cipd/system_images/android-37.1/android-desktop/arm64-v8a.yaml",
-                "sdk_channel": "BETA",
-            },
-            {
-                "sdk_package_name": "system-images/android-37.1/android-desktop/x86_64",
-                "cipd_yaml": "third_party/android_sdk/cipd/system_images/android-37.1/android-desktop/x86_64.yaml",
-                "sdk_channel": "BETA",
-            },
-            {
-                "sdk_package_name": "system-images/android-37.2/google_apis_ps16k/arm64-v8a",
-                "cipd_yaml": "third_party/android_sdk/cipd/system_images/android-37.2/google_apis_ps16k/arm64-v8a.yaml",
-            },
-            {
-                "sdk_package_name": "system-images/android-37.2/google_apis_ps16k/x86_64",
-                "cipd_yaml": "third_party/android_sdk/cipd/system_images/android-37.2/google_apis_ps16k/x86_64.yaml",
-            },
-            {
-                "sdk_package_name": "system-images/android-canary-20261104/google_apis_ps16k/arm64-v8a",
-                "cipd_yaml": "third_party/android_sdk/cipd/system_images/android-canary-20261104/google_apis_ps16k/arm64-v8a.yaml",
-                "sdk_channel": "CANARY",
-            },
-            {
-                "sdk_package_name": "system-images/android-canary-20261104/google_apis_ps16k/x86_64",
-                "cipd_yaml": "third_party/android_sdk/cipd/system_images/android-canary-20261104/google_apis_ps16k/x86_64.yaml",
-                "sdk_channel": "CANARY",
-            },
+            _android_sdk_system_image("android-29", "google_apis", "x86"),
+            _android_sdk_system_image("android-30", "google_apis", "x86"),
+            # Use x86_64 since sdkmanager doesn't ship x86 for android-31 and above.
+            _android_sdk_system_image("android-31", "google_apis", "x86_64"),
+            _android_sdk_system_image("android-32", "google_apis", "x86_64"),
+            _android_sdk_system_image("android-33", "google_apis", "x86_64"),
+            _android_sdk_system_image("android-34", "google_apis", "x86_64"),
+            _android_sdk_system_image("android-34-ext9", "android-automotive", "x86_64"),
+            _android_sdk_system_image("android-35", "google_apis", "x86_64"),
+            _android_sdk_system_image("android-35", "google_apis_tablet", "x86_64"),
+            _android_sdk_system_image("android-36", "google_apis", "arm64-v8a"),
+            _android_sdk_system_image("android-36", "google_apis", "x86_64"),
+            _android_sdk_system_image("android-37.1", "android-desktop", "arm64-v8a", sdk_channel = "BETA"),
+            _android_sdk_system_image("android-37.1", "android-desktop", "x86_64", sdk_channel = "BETA"),
+            _android_sdk_system_image("android-37.2", "google_apis_ps16k", "arm64-v8a"),
+            _android_sdk_system_image("android-37.2", "google_apis_ps16k", "x86_64"),
+            _android_sdk_system_image("android-canary-20261104", "google_apis_ps16k", "arm64-v8a", sdk_channel = "CANARY"),
+            _android_sdk_system_image("android-canary-20261104", "google_apis_ps16k", "x86_64", sdk_channel = "CANARY"),
         ],
     },
 )
@@ -424,7 +386,7 @@ packager_builder(
     name = "rts-model-packager",
     description_html = "Builds and packages the Regression Test Selection (RTS) model daily.",
     executable = "recipe:chromium_rts/create_model",
-    schedule = "0 9 * * *",  # at 1AM or 2AM PT (depending on DST), once a day.
+    schedule = "0 6 * * *",  # at 10PM or 11PM PT (depending on DST), once a day.
     triggered_by = [],
     builderless = False,
     cores = None,
@@ -433,7 +395,8 @@ packager_builder(
         short_name = "create-model",
     ),
     contact_team_email = "chrome-test-infra-mx@google.com",
-    execution_timeout = 10 * time.hour,
+    # TODO(crbug.com/586929050): Tighten back down once create-model is faster.
+    execution_timeout = 12 * time.hour,
     notifies = [
         luci.notifier(
             name = "rts-model-packager-notifier",
@@ -461,45 +424,66 @@ ci.builder(
 
 luci.bucket(
     name = "ssci",
-    acls = [
-        acl.entry(
+    bindings = [
+        luci.binding(
             roles = [
-                acl.BUILDBUCKET_READER,
-                acl.SCHEDULER_READER,
+                "role/buildbucket.reader",
+                "role/scheduler.reader",
             ],
             groups = "all",
         ),
-        acl.entry(
-            roles = [acl.SCHEDULER_OWNER],
+        luci.binding(
+            roles = "role/scheduler.owner",
             groups = ["mdb/chrome-troopers", "mdb/chops-security-oncallers"],
         ),
     ],
 )
 
-ci.builder(
-    name = "chromium-ssci-linux-amd64",
-    # TODO(b/464370790): Move this to CI bucket when recipe development is complete.
-    bucket = "ssci",
-    description_html = "Triggers Crowbar workflows on chromium/src.",
-    executable = "recipe:chromium/crowbar",
-    # TODO(b/464370790): Make this a routine job (regular update) and CI
-    # triggered job (after submitting a CL modifying Crowbar spec) in the prod
-    # pool when recipe development is complete.
-    schedule = "triggered",
-    triggered_by = [],
-    pool = "luci.chromium.provenance.ci",
-    builderless = False,
-    cores = None,
-    os = os.LINUX_ANY,
-    console_view_entry = consoles.console_view_entry(
-        category = "packager|crowbar",
-        short_name = "ssci",
-    ),
-    contact_team_email = "chops-security-core@google.com",
-    properties = {
-        "crowbar_role": "ROLE_CI_BUILDER",
-    },
-    service_account = "chromium-roller@chops-crowbar.iam.gserviceaccount.com",
-    shadow_pool = None,
-    shadow_service_account = None,
+def crowbar_ci_builder(*, crowbar_role, **kwargs):
+    return ci.builder(
+        bucket = "ssci",
+        executable = "recipe:chromium/crowbar",
+        # TODO(b/464370790): Enable poller / routine schedules after verifying
+        # end-to-end functionality.
+        schedule = "triggered",
+        triggered_by = [],
+        pool = "luci.chromium.provenance.ci",
+        builderless = False,
+        cores = None,
+        os = os.LINUX_ANY,
+        caches = [
+            swarming.cache(
+                name = "crowbar",
+                path = "crowbar",
+            ),
+        ],
+        console_view_entry = consoles.console_view_entry(
+            category = "packager|crowbar",
+        ),
+        contact_team_email = "chops-security-core@google.com",
+        properties = {
+            "crowbar_role": crowbar_role,
+        },
+        service_account = "chromium-roller@chops-crowbar.iam.gserviceaccount.com",
+        shadow_pool = None,
+        shadow_service_account = None,
+        **kwargs
+    )
+
+crowbar_ci_builder(
+    name = "crowbar-builder-linux-amd64",
+    description_html = "Builds Crowbar packages and reconciles checked-in third-party code on chromium/src.",
+    crowbar_role = "ROLE_CI_BUILDER",
+)
+
+crowbar_ci_builder(
+    name = "crowbar-resolver-linux-amd64",
+    description_html = "Resolves latest upstream releases of Crowbar packages on chromium/src.",
+    crowbar_role = "ROLE_CI_RESOLVER",
+)
+
+crowbar_ci_builder(
+    name = "crowbar-promoter-linux-amd64",
+    description_html = "Promotes mature upstreams of Crowbar packages on chromium/src.",
+    crowbar_role = "ROLE_CI_PROMOTER",
 )

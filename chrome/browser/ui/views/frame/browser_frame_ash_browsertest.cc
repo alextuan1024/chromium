@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include "ash/shell.h"
 #include "ash/wm/window_state.h"
 #include "ash/wm/wm_event.h"
 #include "chrome/browser/ui/browser_window.h"
@@ -13,17 +14,19 @@
 #include "chrome/test/base/ui_test_utils.h"
 #include "content/public/test/browser_test.h"
 #include "ui/base/mojom/window_show_state.mojom.h"
+#include "ui/decoration/highlight_border.h"
 #include "ui/display/display.h"
 #include "ui/display/screen.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_observer.h"
+#include "ui/wm/core/decoration_controller.h"
 
 namespace {
 
 class BrowserTestParam : public InProcessBrowserTest,
                          public testing::WithParamInterface<bool> {
  public:
-  BrowserTestParam() = default;
+  BrowserTestParam() { set_exit_when_last_browser_closes(false); }
 
   BrowserTestParam(const BrowserTestParam&) = delete;
   BrowserTestParam& operator=(const BrowserTestParam&) = delete;
@@ -39,24 +42,26 @@ class BrowserTestParam : public InProcessBrowserTest,
 // logic is disabled while for tabbed browser windows, it is enabled.
 IN_PROC_BROWSER_TEST_P(BrowserTestParam,
                        TabbedOrAppBrowserWindowAutoManagementTest) {
+  Profile* profile = browser()->GetProfile();
   // Default |browser()| is not used by this test.
-  browser()->GetWindow()->Close();
+  CloseBrowserSynchronously(browser());
 
   // Open a new browser window (app or tabbed depending on a parameter).
   bool is_test_app = CreateV1App();
-  auto create_params = [this, is_test_app]() {
+  auto create_params = [profile, is_test_app]() {
     return is_test_app ? BrowserWindowCreateParams::CreateForApp(
                              "test_browser_app", /*trusted_source=*/true,
-                             gfx::Rect(), browser()->GetProfile(),
+                             gfx::Rect(), profile,
                              /*user_gesture=*/true)
-                       : BrowserWindowCreateParams(browser()->GetProfile(),
+                       : BrowserWindowCreateParams(profile,
                                                    /*from_user_gesture=*/true);
   };
   gfx::Rect original_bounds(gfx::Rect(150, 250, 510, 150));
   BrowserWindowCreateParams params = create_params();
   params.initial_show_state = ui::mojom::WindowShowState::kNormal;
   params.initial_bounds = original_bounds;
-  BrowserWindowInterface* browser = CreateBrowserWindow(std::move(params));
+  BrowserWindowInterface* browser =
+      CreateBrowserWindowForTesting(std::move(params));
   browser->GetWindow()->Show();
 
   // The bounds passed via |initial_bounds| should be respected regardless of
@@ -66,11 +71,11 @@ IN_PROC_BROWSER_TEST_P(BrowserTestParam,
   // Close the browser and re-create the browser window with the same app name.
   // Don't provide initial bounds. The bounds should have been saved, but for
   // tabbed windows, the position should be auto-managed.
-  browser->GetWindow()->Close();
+  CloseBrowserSynchronously(browser);
   BrowserWindowCreateParams params2 = create_params();
   params2.initial_show_state = ui::mojom::WindowShowState::kNormal;
   params2.initial_bounds = gfx::Rect();
-  browser = CreateBrowserWindow(std::move(params2));
+  browser = CreateBrowserWindowForTesting(std::move(params2));
   browser->GetWindow()->Show();
 
   // For tabbed browser window, it will be centered to work area by auto window
@@ -117,6 +122,37 @@ IN_PROC_BROWSER_TEST_F(BrowserFrameAshTest, SnappedWindowSaveBounds) {
   new_browser->GetWindow()->Show();
   aura::Window* new_window = new_browser->GetWindow()->GetNativeWindow();
   EXPECT_EQ(snapped_size, new_window->GetBoundsInScreen().size());
+}
+
+// Tests that a browser window displays a highlight border with `kHalfInsets`
+// when restored, and hides it when maximized or fullscreen.
+IN_PROC_BROWSER_TEST_F(BrowserFrameAshTest, HighlightBorder) {
+  aura::Window* window = browser()->GetWindow()->GetNativeWindow();
+  views::Widget* widget = views::Widget::GetWidgetForNativeWindow(window);
+  ASSERT_FALSE(widget->IsMaximized());
+
+  wm::DecorationController* decoration_controller =
+      ash::Shell::Get()->decoration_controller();
+  EXPECT_TRUE(decoration_controller->IsHighlightBorderVisibleForWindow(window));
+  const ui::decoration::HighlightBorder* highlight_border =
+      wm::DecorationController::GetHighlightBorderForWindow(window);
+  ASSERT_TRUE(highlight_border);
+  EXPECT_EQ(ui::decoration::HighlightBorder::InsetsType::kHalfInsets,
+            highlight_border->insets_type());
+
+  widget->Maximize();
+  EXPECT_FALSE(
+      decoration_controller->IsHighlightBorderVisibleForWindow(window));
+
+  widget->Restore();
+  EXPECT_TRUE(decoration_controller->IsHighlightBorderVisibleForWindow(window));
+
+  ui_test_utils::ToggleFullscreenModeAndWait(browser());
+  EXPECT_FALSE(
+      decoration_controller->IsHighlightBorderVisibleForWindow(window));
+
+  ui_test_utils::ToggleFullscreenModeAndWait(browser());
+  EXPECT_TRUE(decoration_controller->IsHighlightBorderVisibleForWindow(window));
 }
 
 INSTANTIATE_TEST_SUITE_P(BrowserTestTabbedOrApp,

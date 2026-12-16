@@ -54,7 +54,6 @@ class ExtensionFrameHost : public mojom::LocalFrameHost {
                           GetAppInstallStateCallback callback) override;
   void Request(mojom::RequestParamsPtr params,
                RequestCallback callback) override;
-  void ResponseAck(const base::Uuid& request_uuid) override;
   void WatchedPageChange(
       const std::vector<std::string>& css_selectors) override;
   void DetailedConsoleMessageAdded(
@@ -92,6 +91,11 @@ class ExtensionFrameHost : public mojom::LocalFrameHost {
       const std::optional<std::string>& document_id,
       extensions::mojom::ChannelType channel_type,
       const std::string& channel_name,
+      const PortId& port_id,
+      mojo::PendingAssociatedRemote<extensions::mojom::MessagePort> port,
+      mojo::PendingAssociatedReceiver<extensions::mojom::MessagePortHost>
+          port_host) override;
+  void OpenChannelToDriver(
       const PortId& port_id,
       mojo::PendingAssociatedRemote<extensions::mojom::MessagePort> port,
       mojo::PendingAssociatedReceiver<extensions::mojom::MessagePortHost>

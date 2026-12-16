@@ -175,7 +175,7 @@ BrowserAccessibilityManager::AsBrowserAccessibilityManager() const {
 BrowserAccessibilityManager::BrowserAccessibilityManager(
     AXNodeIdDelegate& node_id_delegate,
     AXPlatformTreeManagerDelegate* delegate)
-    : AXPlatformTreeManager(std::make_unique<AXSerializableTree>()),
+    : AXPlatformTreeManager(std::make_unique<AXTree>()),
       delegate_(delegate),
       node_id_delegate_(node_id_delegate),
       user_is_navigating_away_(false),
@@ -532,15 +532,16 @@ bool BrowserAccessibilityManager::OnAccessibilityEvents(
     UpdateDeviceScaleFactor();
 
   // Optionally merge multiple tree updates into fewer updates.
-  const std::vector<AXTreeUpdate>* tree_updates = &details.updates;
+  std::vector<AXTreeUpdate>* tree_updates = &details.updates;
   std::vector<AXTreeUpdate> merged_tree_updates;
   if (MergeAXTreeUpdates(details.updates, &merged_tree_updates)) {
     tree_updates = &merged_tree_updates;
   }
 
   // Process all changes to the accessibility tree first.
-  for (const AXTreeUpdate& tree_update : *tree_updates) {
-    if (!ax_tree()->Unserialize(tree_update)) {
+  for (AXTreeUpdate& tree_update : *tree_updates) {
+    const size_t update_nodes_size = tree_update.nodes.size();
+    if (!ax_tree()->Unserialize(std::move(tree_update))) {
       // This is a fatal error, but if there is a delegate, it will handle the
       // error result and recover by re-creating the manager. After a max
       // threshold number of errors is reached, it will crash the browser.
@@ -559,7 +560,7 @@ bool BrowserAccessibilityManager::OnAccessibilityEvents(
     // means a node just got repeated or something harmless like that,
     // but it should still be investigated and could be the sign of a
     // performance issue.
-    CHECK_LE(static_cast<int>(tree_update.nodes.size()), ax_tree()->size(),
+    CHECK_LE(static_cast<int>(update_nodes_size), ax_tree()->size(),
              base::NotFatalUntil::M163);
     // Every node in the AXTree must also be in BAM's map. However, the BAM map
     // can have extra nodes, specifically extra mac nodes from AXTableInfo.
@@ -1356,23 +1357,6 @@ void BrowserAccessibilityManager::SetValue(const BrowserAccessibility& node,
   AXPlatform::GetInstance().OnActionFromAssistiveTech();
 }
 
-namespace {
-
-// Converts the kind of an `AXPosition` to the offset type sent to the renderer
-// in `AXActionData`. Null positions have no offset type.
-std::optional<ax::mojom::OffsetType> ToOffsetType(AXPositionKind kind) {
-  switch (kind) {
-    case AXPositionKind::NULL_POSITION:
-      return std::nullopt;
-    case AXPositionKind::TREE_POSITION:
-      return ax::mojom::OffsetType::kChild;
-    case AXPositionKind::TEXT_POSITION:
-      return ax::mojom::OffsetType::kText;
-  }
-}
-
-}  // namespace
-
 void BrowserAccessibilityManager::SetSelection(
     const AXActionData& action_data) {
   if (!delegate_)
@@ -1386,6 +1370,12 @@ void BrowserAccessibilityManager::SetSelection(
   if (!delegate_ || range.IsNull())
     return;
 
+  SetSelection(CreateSetSelectionActionData(range));
+}
+
+AXActionData BrowserAccessibilityManager::CreateSetSelectionActionData(
+    const BrowserAccessibility::AXRange& range) const {
+  CHECK(!range.IsNull());
   // TODO(crbug.com/527726308): Add affinity to AXActionData and pass it to
   // blink to avoid ambiguity.
   AXActionData action_data;
@@ -1393,15 +1383,12 @@ void BrowserAccessibilityManager::SetSelection(
   action_data.anchor_offset = range.anchor()->IsTextPosition()
                                   ? range.anchor()->text_offset()
                                   : range.anchor()->child_index();
-  action_data.anchor_offset_type = ToOffsetType(range.anchor()->kind());
   action_data.focus_node_id = range.focus()->anchor_id();
   action_data.focus_offset = range.focus()->IsTextPosition()
                                  ? range.focus()->text_offset()
                                  : range.focus()->child_index();
-  action_data.focus_offset_type = ToOffsetType(range.focus()->kind());
   action_data.action = ax::mojom::Action::kSetSelection;
-  delegate_->AccessibilityPerformAction(action_data);
-  AXPlatform::GetInstance().OnActionFromAssistiveTech();
+  return action_data;
 }
 
 void BrowserAccessibilityManager::ReplaceRanges(
@@ -2082,7 +2069,7 @@ bool BrowserAccessibilityManager::IsWebContentSource() const {
 
 AXTreeUpdate BrowserAccessibilityManager::SnapshotAXTreeForTesting() {
   std::unique_ptr<AXTreeSource<const AXNode*, AXTreeData*, AXNodeData>>
-      tree_source(ax_serializable_tree()->CreateTreeSource());
+      tree_source = CreateAXTreeSource(ax_tree());
   AXTreeSerializer<const AXNode*, std::vector<const AXNode*>, AXTreeUpdate*,
                    AXTreeData*, AXNodeData>
       serializer(tree_source.get());
@@ -2264,6 +2251,7 @@ void BrowserAccessibilityManager::CollectChangedNodesAndParentsForAtomicUpdate(
     AXTree* tree,
     const std::vector<AXTreeObserver::Change>& changes,
     absl::flat_hash_set<AXPlatformNode*>* nodes_needing_update) {
+  nodes_needing_update->reserve(nodes_needing_update->size() + changes.size());
   // The nodes that need to be updated are all of the nodes that were changed,
   // plus some parents.
   for (const auto& change : changes) {

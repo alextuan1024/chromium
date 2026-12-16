@@ -98,6 +98,7 @@
 
 #include "base/check_is_test.h"
 #include "base/compiler_specific.h"
+#include "base/containers/to_vector.h"
 #include "base/memory/unsafe_shared_memory_region.h"
 #include "base/no_destructor.h"
 #include "base/notreached.h"
@@ -128,6 +129,8 @@
 #include "third_party/blink/public/platform/task_type.h"
 #include "third_party/blink/public/platform/web_isolated_world_info.h"
 #include "third_party/blink/public/platform/web_security_origin.h"
+#include "third_party/blink/public/platform/web_text_input_info.h"
+#include "third_party/blink/public/platform/web_text_input_type.h"
 #include "third_party/blink/public/platform/web_url_error.h"
 #include "third_party/blink/public/web/blink.h"
 #include "third_party/blink/public/web/web_associated_url_loader_options.h"
@@ -265,6 +268,8 @@
 #include "third_party/blink/renderer/platform/bindings/exception_state.h"
 #include "third_party/blink/renderer/platform/bindings/script_forbidden_scope.h"
 #include "third_party/blink/renderer/platform/bindings/source_location.h"
+#include "third_party/blink/renderer/platform/exported/wrapped_resource_request.h"
+#include "third_party/blink/renderer/platform/exported/wrapped_resource_response.h"
 #include "third_party/blink/renderer/platform/fonts/font_cache.h"
 #include "third_party/blink/renderer/platform/graphics/color.h"
 #include "third_party/blink/renderer/platform/graphics/graphics_context.h"
@@ -306,6 +311,8 @@
 namespace blink {
 
 namespace {
+
+constexpr int kExtraCharsBeforeAndAfterSelection = 100;
 
 int g_frame_count = 0;
 
@@ -821,6 +828,11 @@ void WebLocalFrameImpl::Close(DetachReason detach_reason) {
   }
 
   client_ = nullptr;
+  selection_text_ = g_empty_string;
+  selection_text_offset_ = 0;
+  selection_range_ = gfx::Range::InvalidRange();
+  has_selection_ = false;
+  selection_set_by_script_ = false;
 
   if (dev_tools_agent_) {
     dev_tools_agent_.Clear();
@@ -1319,6 +1331,9 @@ void WebLocalFrameImpl::StartReload(WebFrameLoadType frame_load_type) {
 
 void WebLocalFrameImpl::ReloadImage(const WebNode& web_node) {
   Node* node = web_node;  // Use implicit WebNode->Node* cast.
+  if (!node || !node->isConnected()) {
+    return;
+  }
   HitTestResult hit_test_result;
   hit_test_result.SetInnerNode(node);
   hit_test_result.SetToShadowHostIfInUAShadowRoot();
@@ -1566,6 +1581,13 @@ void WebLocalFrameImpl::RemoveSpellingMarkersUnderWords(
   GetFrame()->RemoveSpellingMarkersUnderWords(converted_words);
 }
 
+void WebLocalFrameImpl::RemoveSpellingMarkersIf(
+    base::FunctionRef<bool(const WebString& marker_text)> matches) {
+  GetFrame()->RemoveSpellingMarkersIf([matches](const String& marker_text) {
+    return matches(WebString(marker_text));
+  });
+}
+
 bool WebLocalFrameImpl::HasSelection() const {
   DCHECK(GetFrame());
   WebPluginContainerImpl* plugin_container =
@@ -1578,11 +1600,31 @@ bool WebLocalFrameImpl::HasSelection() const {
   // needs to be audited.  See http://crbug.com/590369 for more details.
   GetFrame()->GetDocument()->UpdateStyleAndLayout(
       DocumentUpdateReason::kSelection);
+  if (!GetFrame()) {
+    return false;
+  }
   if (EditContext* edit_context =
           GetFrame()->GetInputMethodController().GetActiveEditContext()) {
     return edit_context->selectionStart() != edit_context->selectionEnd();
   }
   return GetFrame()->Selection().ComputeVisibleSelectionInDomTree().IsRange();
+}
+
+bool WebLocalFrameImpl::IsSelectionSetByScript() {
+  // Plugins keep their own selection.
+  if (GetFrame()->GetWebPluginContainer()) {
+    return false;
+  }
+  // `EditContext` editors apply user selections from script too
+  // (`updateSelection()`), so treat their selections as user selections only
+  // while handling user input.
+  if (GetFrame()->GetInputMethodController().GetActiveEditContext()) {
+    WebFrameWidgetImpl* widget = LocalRootFrameWidget();
+    return (!widget || (!widget->HandlingInputEvent() &&
+                        !widget->HandlingSelectRange())) &&
+           !LocalFrame::HasTransientUserActivation(GetFrame());
+  }
+  return GetFrame()->Selection().IsSetByScript();
 }
 
 WebRange WebLocalFrameImpl::SelectionRange() const {
@@ -1609,6 +1651,9 @@ WebString WebLocalFrameImpl::SelectionAsText() const {
   // needs to be audited.  See http://crbug.com/590369 for more details.
   GetFrame()->GetDocument()->UpdateStyleAndLayout(
       DocumentUpdateReason::kSelection);
+  if (!GetFrame()) {
+    return WebString();
+  }
 
   String text;
   if (EditContext* edit_context =
@@ -1645,8 +1690,127 @@ WebString WebLocalFrameImpl::SelectionAsMarkup() const {
 void WebLocalFrameImpl::TextSelectionChanged(const WebString& selection_text,
                                              uint32_t offset,
                                              const gfx::Range& range) {
-  GetFrame()->TextSelectionChanged(selection_text, offset, range,
-                                   HasSelection());
+  const bool has_selection = HasSelection();
+  if (!GetFrame()) {
+    return;
+  }
+  // Called by embedders/plugins (e.g. PDF), not page script.
+  GetFrame()->TextSelectionChanged(selection_text, offset, range, has_selection,
+                                   /*set_by_script=*/false);
+}
+
+void WebLocalFrameImpl::DidChangeSelection(bool is_selection_empty,
+                                           SyncCondition force_sync) {
+  if (Client()) {
+    Client()->DidChangeSelection(is_selection_empty);
+  }
+
+  if (!GetFrame()) {
+    return;
+  }
+
+  WebFrameWidgetImpl* widget = LocalRootFrameWidget();
+  if (!widget) {
+    return;
+  }
+
+  // `EditContext::updateSelection` can be invoked from async event handlers
+  // (e.g. selectionchange) outside of an input-event scope. We must still
+  // propagate selection to the browser when an EditContext is active.
+  if (!widget->HandlingInputEvent() && !widget->HandlingSelectRange() &&
+      !input_method_controller_.IsEditContextActive()) {
+    return;
+  }
+
+  if (is_selection_empty) {
+    selection_text_ = g_empty_string;
+  }
+
+  // UpdateTextInputState should be called before SyncSelectionIfRequired.
+  // UpdateTextInputState may send TextInputStateChanged to notify the focus
+  // was changed, and SyncSelectionIfRequired may send SelectionChanged
+  // to notify the selection was changed. Focus change should be notified
+  // before selection change.
+  widget->UpdateTextInputState();
+  SyncSelectionIfRequired(force_sync);
+}
+
+void WebLocalFrameImpl::SyncSelectionIfRequired(SyncCondition force_sync) {
+  if (!GetFrame()) {
+    return;
+  }
+
+  WebRange selection = input_method_controller_.GetSelectionOffsets();
+  if (selection.IsNull() || !GetFrame()) {
+    return;
+  }
+
+  const WebTextInputType text_input_type =
+      input_method_controller_.TextInputType();
+  if (!GetFrame()) {
+    return;
+  }
+
+  String text;
+  size_t offset = 0;
+  gfx::Range range(selection.StartOffset(), selection.EndOffset());
+
+  if (text_input_type != kWebTextInputTypeNone) {
+    // If current focused element is editable, we will send 100 more chars
+    // before and after selection. It is for input method surrounding text
+    // feature.
+    if (selection.StartOffset() > kExtraCharsBeforeAndAfterSelection) {
+      offset = selection.StartOffset() - kExtraCharsBeforeAndAfterSelection;
+    } else {
+      offset = 0;
+    }
+    size_t length =
+        selection.EndOffset() - offset + kExtraCharsBeforeAndAfterSelection;
+    WebString value = input_method_controller_.TextInputInfo().value;
+    text = value.IsNull() ? g_empty_string
+                          : String(value.Substring(offset, length));
+  } else {
+    offset = selection.StartOffset();
+    text = SelectionAsText();
+    if (text.IsNull()) {
+      text = g_empty_string;
+    }
+    // http://crbug.com/101435
+    // In some case, SelectionAsText() returned text's length is not
+    // equal to the length returned from GetSelectionOffsets(). So we
+    // have to set the range according to text.length().
+    range.set_end(range.start() + text.length());
+  }
+
+  if (!GetFrame()) {
+    return;
+  }
+
+  const bool has_selection = HasSelection();
+  if (!GetFrame()) {
+    return;
+  }
+
+  const bool set_by_script = IsSelectionSetByScript();
+
+  // Sometimes we get repeated DidChangeSelection calls when the selection
+  // hasn't actually changed. We don't want to report these because it will
+  // cause us to continually claim the X clipboard.
+  if (force_sync == SyncCondition::kForced ||
+      selection_text_offset_ != offset || selection_range_ != range ||
+      selection_text_ != text || has_selection_ != has_selection ||
+      selection_set_by_script_ != set_by_script) {
+    selection_text_ = text;
+    selection_text_offset_ = offset;
+    selection_range_ = range;
+    has_selection_ = has_selection;
+    selection_set_by_script_ = set_by_script;
+    GetFrame()->TextSelectionChanged(text, base::checked_cast<uint32_t>(offset),
+                                     range, has_selection, set_by_script);
+  }
+  if (WebFrameWidgetImpl* widget = LocalRootFrameWidget()) {
+    widget->UpdateSelectionBounds();
+  }
 }
 
 bool WebLocalFrameImpl::SelectAroundCaret(
@@ -1830,8 +1994,7 @@ bool WebLocalFrameImpl::SetEditableSelectionOffsets(int start, int end) {
   TRACE_EVENT0("blink", "WebLocalFrameImpl::setEditableSelectionOffsets");
   if (EditContext* edit_context =
           GetFrame()->GetInputMethodController().GetActiveEditContext()) {
-    edit_context->SetSelection(start, end, /*sync_selection=*/true,
-                               /*dispatch_text_update_event=*/true);
+    edit_context->SetSelectionFromIME(start, end);
     return true;
   }
 
@@ -2261,6 +2424,7 @@ WebLocalFrame* WebLocalFrame::CreateMainFrame(
         interface_broker,
     const LocalFrameToken& frame_token,
     const DocumentToken& document_token,
+    const base::UnguessableToken& devtools_navigation_token,
     const InitiatorStateToken& initiator_state_token,
     std::unique_ptr<WebPolicyContainer> policy_container,
     WebFrame* opener,
@@ -2268,11 +2432,12 @@ WebLocalFrame* WebLocalFrame::CreateMainFrame(
     network::mojom::blink::WebSandboxFlags sandbox_flags,
     const WebURL& creator_base_url,
     std::unique_ptr<base::UnguessableToken> sandbox_origin_token) {
+  CHECK(!devtools_navigation_token.is_empty());
   return WebLocalFrameImpl::CreateMainFrame(
       web_view, client, interface_registry, std::move(interface_broker),
       frame_token, opener, name, sandbox_flags, document_token,
       initiator_state_token, std::move(policy_container), creator_base_url,
-      std::move(sandbox_origin_token));
+      std::move(sandbox_origin_token), devtools_navigation_token);
 }
 
 WebLocalFrame* WebLocalFrame::CreateProvisional(
@@ -2284,10 +2449,11 @@ WebLocalFrame* WebLocalFrame::CreateProvisional(
     WebFrame* previous_frame,
     const FramePolicy& frame_policy,
     const WebString& name,
-    WebView* web_view) {
+    WebView* web_view,
+    const base::UnguessableToken& devtools_navigation_token) {
   return WebLocalFrameImpl::CreateProvisional(
       client, interface_registry, std::move(interface_broker), frame_token,
-      previous_frame, frame_policy, name, web_view);
+      previous_frame, frame_policy, name, web_view, devtools_navigation_token);
 }
 
 WebLocalFrameImpl* WebLocalFrameImpl::CreateMainFrame(
@@ -2303,7 +2469,8 @@ WebLocalFrameImpl* WebLocalFrameImpl::CreateMainFrame(
     const InitiatorStateToken& initiator_state_token,
     std::unique_ptr<WebPolicyContainer> policy_container,
     const WebURL& creator_base_url,
-    std::unique_ptr<base::UnguessableToken> sandbox_origin_token) {
+    std::unique_ptr<base::UnguessableToken> sandbox_origin_token,
+    const base::UnguessableToken& devtools_navigation_token) {
   auto* frame = MakeGarbageCollected<WebLocalFrameImpl>(
       base::PassKey<WebLocalFrameImpl>(),
       mojom::blink::TreeScopeType::kDocument, client, interface_registry,
@@ -2319,10 +2486,11 @@ WebLocalFrameImpl* WebLocalFrameImpl::CreateMainFrame(
 
   frame->InitializeCoreFrame(
       page, nullptr, nullptr, nullptr, FrameInsertType::kInsertInConstructor,
-      name, opener ? &ToCoreFrame(*opener)->window_agent_factory() : nullptr,
-      opener, document_token, initiator_state_token,
-      std::move(interface_broker), std::move(policy_container), storage_key,
-      creator_base_url, sandbox_flags, std::move(sandbox_origin_token));
+      name, /*unique_name=*/g_empty_string,
+      opener ? &ToCoreFrame(*opener)->window_agent_factory() : nullptr, opener,
+      document_token, initiator_state_token, std::move(interface_broker),
+      std::move(policy_container), storage_key, creator_base_url, sandbox_flags,
+      std::move(sandbox_origin_token), devtools_navigation_token);
   return frame;
 }
 
@@ -2334,7 +2502,8 @@ WebLocalFrameImpl* WebLocalFrameImpl::CreateProvisional(
     WebFrame* previous_web_frame,
     const FramePolicy& frame_policy,
     const WebString& name,
-    WebView* web_view) {
+    WebView* web_view,
+    const base::UnguessableToken& devtools_navigation_token) {
   DCHECK(client);
   Frame* previous_frame = ToCoreFrame(*previous_web_frame);
   DCHECK(name.IsEmpty() || name.Equals(previous_frame->Tree().GetName()));
@@ -2369,12 +2538,18 @@ WebLocalFrameImpl* WebLocalFrameImpl::CreateProvisional(
   // provisional frame with a random DocumentToken rather than plumbing it
   // through from //content. The fact that provisional frames have an initial
   // document is a weird implementation detail and this is an attempt to
-  // minimize its visibility/usefulness.
+  // minimize its visibility/usefulness. However, `devtools_navigation_token`
+  // is plumbed from //content so early swaps (`SwapInImmediately()`) keep
+  // browser and renderer loaderId parity even when no navigation commits.
   Page* page_for_provisional_frame = To<WebViewImpl>(web_view)->GetPage();
+  // Clone the current unique name so web tests that log frame unique names
+  // output something meaningful. At `Swap()` time, the unique name will be
+  // updated to the latest value.
   web_frame->InitializeCoreFrame(
       *page_for_provisional_frame, MakeGarbageCollected<DummyFrameOwner>(),
       previous_web_frame->Parent(), nullptr, FrameInsertType::kInsertLater,
-      name, &ToCoreFrame(*previous_web_frame)->window_agent_factory(),
+      name, previous_frame->UniqueName(),
+      &ToCoreFrame(*previous_web_frame)->window_agent_factory(),
       previous_web_frame->Opener(), DocumentToken(),
       /*initiator_state_token=*/InitiatorStateToken(),
       std::move(interface_broker),
@@ -2382,7 +2557,8 @@ WebLocalFrameImpl* WebLocalFrameImpl::CreateProvisional(
       /*creator_base_url=*/NullUrl(), sandbox_flags,
       /*sandbox_origin_token=*/
       std::make_unique<base::UnguessableToken>(
-          base::UnguessableToken::Create()));
+          base::UnguessableToken::Create()),
+      devtools_navigation_token);
 
   LocalFrame* new_frame = web_frame->GetFrame();
 
@@ -2497,6 +2673,7 @@ void WebLocalFrameImpl::InitializeCoreFrame(
     WebFrame* previous_sibling,
     FrameInsertType insert_type,
     const AtomicString& name,
+    const String& unique_name,
     WindowAgentFactory* window_agent_factory,
     WebFrame* opener,
     const DocumentToken& document_token,
@@ -2506,15 +2683,16 @@ void WebLocalFrameImpl::InitializeCoreFrame(
     const StorageKey& storage_key,
     const KURL& creator_base_url,
     network::mojom::blink::WebSandboxFlags sandbox_flags,
-    std::unique_ptr<base::UnguessableToken> sandbox_origin_token) {
+    std::unique_ptr<base::UnguessableToken> sandbox_origin_token,
+    const base::UnguessableToken& devtools_navigation_token) {
   InitializeCoreFrameInternal(
-      page, owner, parent, previous_sibling, insert_type, name,
-      window_agent_factory, opener, document_token, initiator_state_token,
-      std::move(interface_broker),
+      page, owner, parent, previous_sibling, insert_type, name, unique_name,
+      /*freeze_unique_name=*/false, window_agent_factory, opener,
+      document_token, initiator_state_token, std::move(interface_broker),
       PolicyContainer::CreateFromWebPolicyContainer(
           std::move(policy_container)),
       storage_key, ukm::kInvalidSourceId, creator_base_url, sandbox_flags,
-      std::move(sandbox_origin_token));
+      std::move(sandbox_origin_token), devtools_navigation_token);
 }
 
 void WebLocalFrameImpl::InitializeCoreFrameInternal(
@@ -2524,6 +2702,8 @@ void WebLocalFrameImpl::InitializeCoreFrameInternal(
     WebFrame* previous_sibling,
     FrameInsertType insert_type,
     const AtomicString& name,
+    const String& unique_name,
+    bool freeze_unique_name,
     WindowAgentFactory* window_agent_factory,
     WebFrame* opener,
     const DocumentToken& document_token,
@@ -2534,7 +2714,8 @@ void WebLocalFrameImpl::InitializeCoreFrameInternal(
     ukm::SourceId document_ukm_source_id,
     const KURL& creator_base_url,
     network::mojom::blink::WebSandboxFlags sandbox_flags,
-    std::unique_ptr<base::UnguessableToken> sandbox_origin_token) {
+    std::unique_ptr<base::UnguessableToken> sandbox_origin_token,
+    const base::UnguessableToken& devtools_navigation_token) {
   Frame* parent_frame = parent ? ToCoreFrame(*parent) : nullptr;
   Frame* previous_sibling_frame =
       previous_sibling ? ToCoreFrame(*previous_sibling) : nullptr;
@@ -2543,6 +2724,8 @@ void WebLocalFrameImpl::InitializeCoreFrameInternal(
       previous_sibling_frame, insert_type, GetLocalFrameToken(),
       window_agent_factory, interface_registry_, std::move(interface_broker)));
   frame_->Tree().SetName(name);
+  frame_->InitializeUniqueName(base::PassKey<WebLocalFrameImpl>(), unique_name,
+                               freeze_unique_name);
 
   // See sandbox inheritance: content/browser/renderer_host/sandbox_flags.md
   //
@@ -2570,9 +2753,10 @@ void WebLocalFrameImpl::InitializeCoreFrameInternal(
 
   // We must call init() after frame_ is assigned because it is referenced
   // during init().
-  frame_->Init(opener_frame, document_token, initiator_state_token,
-               std::move(policy_container), storage_key, document_ukm_source_id,
-               creator_base_url, std::move(sandbox_origin_token));
+  frame_->Init(opener_frame, document_token, devtools_navigation_token,
+               initiator_state_token, std::move(policy_container), storage_key,
+               document_ukm_source_id, creator_base_url,
+               std::move(sandbox_origin_token));
 
   if (!owner) {
     // This trace event is needed to detect the main frame of the
@@ -2626,14 +2810,27 @@ LocalFrame* WebLocalFrameImpl::CreateChildFrame(
   // this identifier.
   ukm::SourceId document_ukm_source_id = ukm::NoURLSourceId();
 
+  // Unique names are normally derived from the initial browsing context name.
+  // When `name` is empty, fall back to the owner element's subresource
+  // attribute (e.g. `data` for <object>, `src` for <embed>) for unique name
+  // generation without changing the browsing context name itself.
+  bool is_created_by_script = ToIsolate(GetFrame())->InContext();
+  AtomicString requested_name =
+      name.empty() ? owner_element->getAttribute(
+                         owner_element->SubResourceAttributeName())
+                   : name;
+  String unique_name = GetFrame()->GenerateNewChildFrameUniqueName(
+      base::PassKey<WebLocalFrameImpl>(), requested_name, is_created_by_script);
+
   auto complete_initialization =
       [this, owner_element, &policy_container_remote, &policy_container_data,
-       &name, document_ukm_source_id](
+       &name, &unique_name, is_created_by_script, document_ukm_source_id](
           WebLocalFrame* new_child_frame, const DocumentToken& document_token,
           const InitiatorStateToken& initiator_state_token,
           CrossVariantMojoRemote<mojom::BrowserInterfaceBrokerInterfaceBase>
               interface_broker,
-          std::unique_ptr<base::UnguessableToken> sandbox_origin_token) {
+          std::unique_ptr<base::UnguessableToken> sandbox_origin_token,
+          const base::UnguessableToken& devtools_navigation_token) {
         // The initial empty document's credentialless bit is the union of:
         // - its parent's credentialless bit.
         // - its frame's credentialless attribute.
@@ -2646,28 +2843,21 @@ LocalFrame* WebLocalFrameImpl::CreateChildFrame(
                 std::move(policy_container_data));
 
         KURL creator_base_url(owner_element->GetDocument().BaseURL());
-        To<WebLocalFrameImpl>(new_child_frame)
-            ->InitializeCoreFrameInternal(
-                *GetFrame()->GetPage(), owner_element, this, LastChild(),
-                FrameInsertType::kInsertInConstructor, name,
-                &GetFrame()->window_agent_factory(), nullptr, document_token,
-                initiator_state_token, std::move(interface_broker),
-                std::move(policy_container),
-                GetFrame()->DomWindow()->GetStorageKey(),
-                document_ukm_source_id, creator_base_url,
-                network::mojom::blink::WebSandboxFlags::kNone,
-                std::move(sandbox_origin_token));
+        auto* child_web_frame = To<WebLocalFrameImpl>(new_child_frame);
+        child_web_frame->InitializeCoreFrameInternal(
+            *GetFrame()->GetPage(), owner_element, this, LastChild(),
+            FrameInsertType::kInsertInConstructor, name, unique_name,
+            is_created_by_script, &GetFrame()->window_agent_factory(), nullptr,
+            document_token, initiator_state_token, std::move(interface_broker),
+            std::move(policy_container),
+            GetFrame()->DomWindow()->GetStorageKey(), document_ukm_source_id,
+            creator_base_url, network::mojom::blink::WebSandboxFlags::kNone,
+            std::move(sandbox_origin_token), devtools_navigation_token);
       };
 
-  // FIXME: Using subResourceAttributeName as fallback is not a perfect
-  // solution. subResourceAttributeName returns just one attribute name. The
-  // element might not have the attribute, and there might be other attributes
-  // which can identify the element.
   WebLocalFrameImpl* webframe_child =
       To<WebLocalFrameImpl>(client_->CreateChildFrame(
-          scope, name,
-          owner_element->getAttribute(
-              owner_element->SubResourceAttributeName()),
+          scope, name, unique_name, is_created_by_script,
           std::move(frame_policy), owner_properties, owner_element->OwnerType(),
           WebPolicyContainerBindParams{std::move(policy_container_receiver)},
           document_ukm_source_id, complete_initialization));
@@ -2787,6 +2977,11 @@ void WebLocalFrameImpl::DidCommitLoad() {
   if (frame_widget_ && ShouldWarmUpCompositor()) {
     frame_widget_->WarmUpCompositor();
   }
+  // Ensure we will propagate the main frame and viewport rect when the main
+  // frame commits even if the rect does not change across navigations.
+  if (!Parent()) {
+    ResetMainFrameRects();
+  }
 }
 
 void WebLocalFrameImpl::DidFailLoad(const ResourceError& error,
@@ -2812,10 +3007,6 @@ void WebLocalFrameImpl::DidFinish() {
   Client()->DidFinishLoad();
 }
 
-void WebLocalFrameImpl::DidFinishLoadForPrinting() {
-  Client()->DidFinishLoadForPrinting();
-}
-
 HitTestResult WebLocalFrameImpl::HitTestResultForVisualViewportPos(
     const gfx::Point& pos_in_viewport) {
   gfx::Point root_frame_point(
@@ -2835,15 +3026,6 @@ void WebLocalFrameImpl::SetAutofillClient(WebAutofillClient* autofill_client) {
 
 WebAutofillClient* WebLocalFrameImpl::AutofillClient() {
   return autofill_client_;
-}
-
-void WebLocalFrameImpl::SetRecordReplayClient(
-    WebRecordReplayClient* record_replay_client) {
-  record_replay_client_ = record_replay_client;
-}
-
-WebRecordReplayClient* WebLocalFrameImpl::RecordReplayClient() {
-  return record_replay_client_;
 }
 
 void WebLocalFrameImpl::SetContentCaptureClient(
@@ -2925,6 +3107,8 @@ void WebLocalFrameImpl::CommitNavigation(
   DCHECK(!navigation_params->url.ProtocolIs("javascript"));
   if (navigation_params->is_synchronous_commit_for_bug_778318) {
     DCHECK(WebDocumentLoader::WillLoadUrlAsEmpty(navigation_params->url));
+    navigation_params->devtools_navigation_token =
+        GetFrame()->Loader().GetDocumentLoader()->GetDevToolsNavigationToken();
     navigation_params->storage_key = GetFrame()->DomWindow()->GetStorageKey();
     navigation_params->document_ukm_source_id =
         GetFrame()->DomWindow()->UkmSourceID();
@@ -3350,14 +3534,6 @@ void WebLocalFrameImpl::AddInspectorIssueImpl(
           InspectorIssue::Create(std::move(info)))));
 }
 
-void WebLocalFrameImpl::AddUserReidentificationIssueImpl(
-    std::optional<std::string> devtools_request_id,
-    const WebURL& affected_request_url) {
-  DCHECK(GetFrame());
-  AuditsIssue::ReportUserReidentificationResourceBlockedIssue(
-      GetFrame(), devtools_request_id, affected_request_url);
-}
-
 void WebLocalFrameImpl::AddGenericIssueImpl(
     mojom::blink::GenericIssueErrorType error_type,
     int violating_node_id) {
@@ -3636,13 +3812,11 @@ void WebLocalFrameImpl::FlushInputForTesting(base::OnceClosure done_callback) {
   frame_widget_->FlushInputForTesting(std::move(done_callback));
 }
 
-void WebLocalFrameImpl::SetTargetToCurrentHistoryItem(const WebString& target) {
-  current_history_item_->SetTarget(target);
-}
-
 void WebLocalFrameImpl::UpdateCurrentHistoryItem() {
-  current_history_item_ = WebHistoryItem(
-      GetFrame()->Loader().GetDocumentLoader()->GetHistoryItem());
+  current_history_item_ =
+      GetFrame()->Loader().GetDocumentLoader()->GetHistoryItem();
+  CHECK(current_history_item_);
+  current_history_item_->SetTarget(GetFrame()->UniqueName());
 }
 
 PageState WebLocalFrameImpl::CurrentHistoryItemToPageState() {
@@ -3707,12 +3881,37 @@ void WebLocalFrameImpl::DidSetPageLifecycleState(
   }
 }
 
+void WebLocalFrameImpl::OnMainFrameRectangleChanged(
+    const gfx::Rect& main_frame_rect) {
+  if (main_frame_rect != main_frame_rect_) {
+    main_frame_rect_ = main_frame_rect;
+    for (auto& observer : metrics_observers_) {
+      observer.OnMainFrameRectangleChanged(main_frame_rect);
+    }
+  }
+}
+
+void WebLocalFrameImpl::OnMainFrameViewportRectangleChanged(
+    const gfx::Rect& main_frame_viewport_rect) {
+  if (main_frame_viewport_rect != main_frame_viewport_rect_) {
+    main_frame_viewport_rect_ = main_frame_viewport_rect;
+    for (auto& observer : metrics_observers_) {
+      observer.OnMainFrameViewportRectangleChanged(main_frame_viewport_rect);
+    }
+  }
+}
+
 void WebLocalFrameImpl::OnMainFrameAdRectangleChanged(
     int element_id,
     const gfx::Rect& ad_rect) {
-  for (auto& observer : observers_) {
+  for (auto& observer : metrics_observers_) {
     observer.OnMainFrameAdRectangleChanged(element_id, ad_rect);
   }
+}
+
+void WebLocalFrameImpl::ResetMainFrameRects() {
+  main_frame_rect_.reset();
+  main_frame_viewport_rect_.reset();
 }
 
 void WebLocalFrameImpl::DidChangePerformanceTiming() {
@@ -3772,6 +3971,19 @@ void WebLocalFrameImpl::DidObserveNewFeatureUsage(
   }
 }
 
+void WebLocalFrameImpl::DidLoadResourceFromMemoryCache(
+    const ResourceRequest& request,
+    const ResourceResponse& response) {
+  if (metrics_observers_.empty()) {
+    return;
+  }
+  WrappedResourceRequest wrapped_request(request);
+  WrappedResourceResponse wrapped_response(response);
+  for (auto& observer : metrics_observers_) {
+    observer.DidLoadResourceFromMemoryCache(wrapped_request, wrapped_response);
+  }
+}
+
 void WebLocalFrameImpl::DidObserveSoftNavigation(
     SoftNavigationMetricsForReporting metrics) {
   for (auto& observer : observers_) {
@@ -3812,6 +4024,40 @@ void WebLocalFrameImpl::DidAddMessageToConsole(const WebConsoleMessage& message,
   for (auto& observer : observers_) {
     observer.DidAddMessageToConsole(message, source_name, source_line,
                                     stack_trace);
+  }
+}
+
+void WebLocalFrameImpl::OnStop() {
+  for (auto& observer : observers_) {
+    observer.OnStop();
+  }
+}
+
+void WebLocalFrameImpl::ScriptedPrint() {
+  WebFrameWidgetImpl* widget = LocalRootFrameWidget();
+  bool user_initiated = widget && widget->HandlingInputEvent();
+  for (auto& observer : observers_) {
+    observer.ScriptedPrint(user_initiated);
+  }
+}
+
+void WebLocalFrameImpl::DidFinishLoadForPrinting() {
+  for (auto& observer : observers_) {
+    observer.DidFinishLoadForPrinting();
+  }
+}
+
+void WebLocalFrameImpl::DidMatchCSS(const Vector<String>& added_selectors,
+                                    const Vector<String>& removed_selectors) {
+  if (observers_.empty()) {
+    return;
+  }
+  std::vector<WebString> newly_matching_selectors =
+      base::ToVector(added_selectors, ToWebString);
+  std::vector<WebString> stopped_matching_selectors =
+      base::ToVector(removed_selectors, ToWebString);
+  for (auto& observer : observers_) {
+    observer.DidMatchCSS(newly_matching_selectors, stopped_matching_selectors);
   }
 }
 

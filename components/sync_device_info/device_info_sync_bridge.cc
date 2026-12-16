@@ -13,7 +13,6 @@
 #include <string>
 #include <utility>
 
-#include "base/compiler_specific.h"
 #include "base/containers/flat_set.h"
 #include "base/containers/span.h"
 #include "base/containers/to_vector.h"
@@ -22,6 +21,7 @@
 #include "base/location.h"
 #include "base/logging.h"
 #include "base/memory/ptr_util.h"
+#include "base/metrics/histogram_functions.h"
 #include "base/observer_list.h"
 #include "base/run_loop.h"
 #include "base/strings/string_split.h"
@@ -30,6 +30,7 @@
 #include "base/trace_event/trace_event.h"
 #include "build/build_config.h"
 #include "components/sync/base/data_type.h"
+#include "components/sync/base/sync_util.h"
 #include "components/sync/base/time.h"
 #include "components/sync/engine/commit_and_get_updates_types.h"
 #include "components/sync/model/data_type_activation_request.h"
@@ -123,14 +124,13 @@ SpecificsToPhoneAsASecurityKeyInfo(const DeviceInfoSpecifics& specifics) {
   if (from.secret().size() != to.secret.size()) {
     return std::nullopt;
   }
-  UNSAFE_TODO(memcpy(to.secret.data(), from.secret().data(), to.secret.size()));
+  base::span(to.secret).copy_from(base::as_byte_span(from.secret()));
 
   if (from.peer_public_key_x962().size() != to.peer_public_key_x962.size()) {
     return std::nullopt;
   }
-  UNSAFE_TODO(memcpy(to.peer_public_key_x962.data(),
-                     from.peer_public_key_x962().data(),
-                     to.peer_public_key_x962.size()));
+  base::span(to.peer_public_key_x962)
+      .copy_from(base::as_byte_span(from.peer_public_key_x962()));
 
   return to;
 }
@@ -171,9 +171,12 @@ std::string GetVersionNumberFromSpecifics(
   return specifics.chrome_version();
 }
 
-// Returns true if |speifics| represents a client that is
-// chromium-based and hence exposed in DeviceInfoTracker.
+// Returns true if `specifics` represents a Chrome browser client that should be
+// exposed in `DeviceInfoTracker`.
 bool IsChromeClient(const DeviceInfoSpecifics& specifics) {
+  if (IsIgsaSyncUserAgent(specifics.sync_user_agent())) {
+    return false;
+  }
   return specifics.has_chrome_version_info() || specifics.has_chrome_version();
 }
 
@@ -341,10 +344,14 @@ std::unique_ptr<DeviceInfoSpecifics> MakeLocalDeviceSpecifics(
   specifics->set_pulse_interval_in_minutes(info.pulse_interval().InMinutes());
 
   FeatureSpecificFields* feature_fields = specifics->mutable_feature_fields();
+  // Set `send_tab_to_self_receiving_enabled` to `false` for `iGSA` (which
+  // embeds `//ios/web_view` without `SEND_TAB_TO_SELF` support) and `true` for
+  // Chrome browser clients.
   // TODO(crbug.com/573435919): Stop populating
   // `send_tab_to_self_receiving_enabled` once M157 (which still reads it with a
   // default of `false`) passes the Sync client support horizon.
-  feature_fields->set_send_tab_to_self_receiving_enabled(true);
+  feature_fields->set_send_tab_to_self_receiving_enabled(
+      !IsIgsaSyncUserAgent(info.sync_user_agent()));
   feature_fields->set_send_tab_to_self_receiving_type(
       ToSendTabReceivingTypeProto(info.send_tab_to_self_receiving_type()));
 
@@ -1110,10 +1117,18 @@ bool DeviceInfoSyncBridge::ReconcileLocalAndStored() {
   auto iter = all_data_.find(current_info->guid());
   CHECK(iter != all_data_.end());
 
-  // Convert |iter->second| to a DeviceInfo for comparison.
+  // Convert `iter->second` to a `DeviceInfo` for comparison, and verify that
+  // the persisted `send_tab_to_self_receiving_enabled` proto field matches the
+  // local client type.
   const DeviceInfo& previous_device_info = iter->second.device_info();
+  const bool expected_send_tab_receiving_enabled =
+      !IsIgsaSyncUserAgent(current_info->sync_user_agent());
   if (IsStoredLocalDeviceInfoStillAccurate(&previous_device_info,
                                            current_info) &&
+      iter->second.specifics()
+              .feature_fields()
+              .send_tab_to_self_receiving_enabled() ==
+          expected_send_tab_receiving_enabled &&
       !force_reupload_for_test_) {
     if (pulse_timer_.IsRunning()) {
       // No need to update the |pulse_timer| since nothing has changed.
@@ -1160,11 +1175,17 @@ void DeviceInfoSyncBridge::SendLocalDataWithBatch(
     std::unique_ptr<DataTypeStore::WriteBatch> batch) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   CHECK(store_);
-  DCHECK(local_device_info_provider_->GetLocalDeviceInfo());
+  const DeviceInfo* local_device_info =
+      local_device_info_provider_->GetLocalDeviceInfo();
+  CHECK(local_device_info);
   DCHECK(change_processor()->IsTrackingMetadata());
 
-  std::unique_ptr<DeviceInfoSpecifics> specifics = MakeLocalDeviceSpecifics(
-      *local_device_info_provider_->GetLocalDeviceInfo());
+  base::UmaHistogramEnumeration(
+      "Sync.DeviceInfo.GlicExperimentalTriggeringStateOnCommit",
+      local_device_info->glic_experimental_triggering_state());
+
+  std::unique_ptr<DeviceInfoSpecifics> specifics =
+      MakeLocalDeviceSpecifics(*local_device_info);
   change_processor()->Put(specifics->cache_guid(), CopyToEntityData(*specifics),
                           batch->GetMetadataChangeList());
   StoreSpecifics(std::move(*specifics), batch.get());

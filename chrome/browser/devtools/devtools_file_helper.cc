@@ -14,6 +14,7 @@
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
+#include "base/functional/callback_helpers.h"
 #include "base/json/string_escape.h"
 #include "base/json/values_util.h"
 #include "base/no_destructor.h"
@@ -70,6 +71,16 @@ static const char kIllegalPath[] = "<illegal path>";
 static const char kIllegalType[] = "<illegal type>";
 static const char kPermissionDenied[] = "<permission denied>";
 static const char kSelectionCancelled[] = "<selection cancelled>";
+
+void RejectDisallowedAutomaticFileSystem(
+    const std::string& file_system_path,
+    const base::Uuid& file_system_uuid,
+    DevToolsFileHelper::ConnectCallback connect_callback) {
+  DVLOG(1) << "Rejected automatic file system "
+           << base::GetQuotedJSONString(file_system_path) << " with UUID "
+           << file_system_uuid << " (session is not allowed to connect).";
+  std::move(connect_callback).Run(false);
+}
 
 base::FilePath& GetLastSavePath() {
   static base::NoDestructor<base::FilePath> last_save_path;
@@ -231,22 +242,28 @@ void DevToolsFileHelper::Save(const std::string& url,
                               SelectFileCallback select_file_callback,
                               SaveCallback save_callback,
                               CanceledCallback canceled_callback) {
+  if (user_mediated_saves_only_) {
+    save_as = true;
+  }
   auto it = saved_files_.find(url);
   if (it != saved_files_.end() && !save_as) {
-    SaveToFileSelected(url, content, is_base64, std::move(save_callback),
+    SaveToFileSelected(url, content, is_base64,
+                       /*expected_user_mediated_saves_only=*/false,
+                       std::move(save_callback), base::DoNothing(),
                        ui::SelectedFileInfo(it->second));
     return;
   }
 
-  const base::DictValue& file_map =
-      profile_->GetPrefs()->GetDict(prefs::kDevToolsEditedFiles);
   base::FilePath initial_path;
-
-  if (const base::Value* path_value =
-          file_map.Find(devtools::Md5OfUrlAsHexForDevTools(url))) {
-    std::optional<base::FilePath> path = base::ValueToFilePath(*path_value);
-    if (path) {
-      initial_path = std::move(*path);
+  if (!user_mediated_saves_only_) {
+    const base::DictValue& file_map =
+        profile_->GetPrefs()->GetDict(prefs::kDevToolsEditedFiles);
+    if (const base::Value* path_value =
+            file_map.Find(devtools::Md5OfUrlAsHexForDevTools(url))) {
+      std::optional<base::FilePath> path = base::ValueToFilePath(*path_value);
+      if (path) {
+        initial_path = std::move(*path);
+      }
     }
   }
 
@@ -275,11 +292,14 @@ void DevToolsFileHelper::Save(const std::string& url,
     }
   }
 
+  auto [cancel_on_dialog, cancel_on_stale] =
+      base::SplitOnceCallback(std::move(canceled_callback));
   std::move(select_file_callback)
       .Run(base::BindOnce(&DevToolsFileHelper::SaveToFileSelected,
                           weak_factory_.GetWeakPtr(), url, content, is_base64,
-                          std::move(save_callback)),
-           std::move(canceled_callback), initial_path);
+                          user_mediated_saves_only_, std::move(save_callback),
+                          std::move(cancel_on_stale)),
+           std::move(cancel_on_dialog), initial_path);
 }
 
 void DevToolsFileHelper::Append(const std::string& url,
@@ -294,30 +314,47 @@ void DevToolsFileHelper::Append(const std::string& url,
       std::move(callback));
 }
 
+void DevToolsFileHelper::RestrictToUserMediatedSaves() {
+  if (user_mediated_saves_only_) {
+    return;
+  }
+  user_mediated_saves_only_ = true;
+  saved_files_.clear();
+}
+
 void DevToolsFileHelper::SaveToFileSelected(
     const std::string& url,
     std::string content,
     bool is_base64,
+    bool expected_user_mediated_saves_only,
     SaveCallback callback,
+    CanceledCallback canceled_callback,
     const ui::SelectedFileInfo& file_info) {
+  if (expected_user_mediated_saves_only != user_mediated_saves_only_) {
+    std::move(canceled_callback).Run();
+    return;
+  }
   GetLastSavePath() = file_info.path();
   saved_files_[url] = file_info;
 
-  ScopedDictPrefUpdate update(profile_->GetPrefs(),
-                              prefs::kDevToolsEditedFiles);
-  base::DictValue& files_map = update.Get();
+  if (!user_mediated_saves_only_) {
+    ScopedDictPrefUpdate update(profile_->GetPrefs(),
+                                prefs::kDevToolsEditedFiles);
+    base::DictValue& files_map = update.Get();
 
 #if BUILDFLAG(IS_ANDROID)
-  // On Android, the selected file path can be a content URL that isn't supposed
-  // to be shown to the user. In that case, store the display name instead.
-  base::FilePath path_in_prefs = file_info.display_name.empty()
-                                     ? file_info.path()
-                                     : base::FilePath(file_info.display_name);
+    // On Android, the selected file path can be a content URL that isn't
+    // supposed to be shown to the user. In that case, store the display name
+    // instead.
+    base::FilePath path_in_prefs = file_info.display_name.empty()
+                                       ? file_info.path()
+                                       : base::FilePath(file_info.display_name);
 #else
-  base::FilePath path_in_prefs = file_info.path();
+    base::FilePath path_in_prefs = file_info.path();
 #endif  // BUILDFLAG(IS_ANDROID)
-  files_map.Set(devtools::Md5OfUrlAsHexForDevTools(url),
-                base::FilePathToValue(path_in_prefs));
+    files_map.Set(devtools::Md5OfUrlAsHexForDevTools(url),
+                  base::FilePathToValue(path_in_prefs));
+  }
 
   std::string file_system_path = file_info.path().AsUTF8Unsafe();
   // Run 'SaveCallback' only once we have actually written the file, but
@@ -369,8 +406,15 @@ void DevToolsFileHelper::ConnectAutomaticFileSystem(
     const base::Uuid& file_system_uuid,
     bool add_if_missing,
     const HandlePermissionsCallback& handle_permissions_callback,
+    CanConnectCallback can_connect_callback,
     ConnectCallback connect_callback) {
   CHECK(file_system_uuid.is_valid(), base::NotFatalUntil::M161);
+  CHECK(can_connect_callback);
+  if (!can_connect_callback.Run()) {
+    RejectDisallowedAutomaticFileSystem(file_system_path, file_system_uuid,
+                                        std::move(connect_callback));
+    return;
+  }
 
   // Reject invalid, root, network, relative, or dot-referencing paths
   // synchronously to avoid performing any filesystem existence/presence checks.
@@ -398,7 +442,7 @@ void DevToolsFileHelper::ConnectAutomaticFileSystem(
             &DevToolsFileHelper::CheckBlocklistAndConnectAutomaticFileSystem,
             weak_factory_.GetWeakPtr(), file_system_path, file_system_uuid,
             add_if_missing, handle_permissions_callback,
-            std::move(connect_callback)));
+            std::move(can_connect_callback), std::move(connect_callback)));
     return;
   }
 
@@ -406,7 +450,8 @@ void DevToolsFileHelper::ConnectAutomaticFileSystem(
   // deny access.
   CheckBlocklistAndConnectAutomaticFileSystem(
       file_system_path, file_system_uuid, add_if_missing,
-      handle_permissions_callback, std::move(connect_callback),
+      handle_permissions_callback, std::move(can_connect_callback),
+      std::move(connect_callback),
       content::FileSystemAccessPermissionContext::SensitiveEntryResult::kAbort);
 }
 
@@ -415,8 +460,14 @@ void DevToolsFileHelper::CheckBlocklistAndConnectAutomaticFileSystem(
     const base::Uuid& file_system_uuid,
     bool add_if_missing,
     const HandlePermissionsCallback& handle_permissions_callback,
+    CanConnectCallback can_connect_callback,
     ConnectCallback connect_callback,
     content::FileSystemAccessPermissionContext::SensitiveEntryResult result) {
+  if (!can_connect_callback.Run()) {
+    RejectDisallowedAutomaticFileSystem(file_system_path, file_system_uuid,
+                                        std::move(connect_callback));
+    return;
+  }
   if (result != content::FileSystemAccessPermissionContext::
                     SensitiveEntryResult::kAllowed) {
     LOG(ERROR) << "Rejected automatic file system " << file_system_path
@@ -462,15 +513,21 @@ void DevToolsFileHelper::CheckBlocklistAndConnectAutomaticFileSystem(
                weak_factory_.GetWeakPtr(), std::move(file_system_path),
                std::move(file_system_uuid),
                std::move(handle_permissions_callback),
-               std::move(connect_callback)));
+               std::move(can_connect_callback), std::move(connect_callback)));
 }
 
 void DevToolsFileHelper::ConnectMissingAutomaticFileSystem(
     const std::string& file_system_path,
     const base::Uuid& file_system_uuid,
     const HandlePermissionsCallback& handle_permissions_callback,
+    CanConnectCallback can_connect_callback,
     ConnectCallback connect_callback,
     bool directory_exists) {
+  if (!can_connect_callback.Run()) {
+    RejectDisallowedAutomaticFileSystem(file_system_path, file_system_uuid,
+                                        std::move(connect_callback));
+    return;
+  }
   if (!directory_exists) {
     LOG(ERROR) << "Rejected automatic file system " << file_system_path
                << " with UUID " << file_system_uuid << " because that"
@@ -490,15 +547,21 @@ void DevToolsFileHelper::ConnectMissingAutomaticFileSystem(
   handle_permissions_callback.Run(
       file_system_path, message,
       BindOnce(&DevToolsFileHelper::ConnectUserConfirmedAutomaticFileSystem,
-               weak_factory_.GetWeakPtr(), std::move(connect_callback),
-               file_system_path, file_system_uuid));
+               weak_factory_.GetWeakPtr(), file_system_path, file_system_uuid,
+               std::move(can_connect_callback), std::move(connect_callback)));
 }
 
 void DevToolsFileHelper::ConnectUserConfirmedAutomaticFileSystem(
-    ConnectCallback connect_callback,
     const std::string& file_system_path,
     const base::Uuid& file_system_uuid,
+    CanConnectCallback can_connect_callback,
+    ConnectCallback connect_callback,
     bool allowed) {
+  if (!can_connect_callback.Run()) {
+    RejectDisallowedAutomaticFileSystem(file_system_path, file_system_uuid,
+                                        std::move(connect_callback));
+    return;
+  }
   VLOG(1) << "User " << (allowed ? "allowed" : "denied")
           << " adding automatic file system " << file_system_path
           << " with UUID " << file_system_uuid << ".";
@@ -509,6 +572,11 @@ void DevToolsFileHelper::ConnectUserConfirmedAutomaticFileSystem(
   auto path = base::FilePath::FromUTF8Unsafe(file_system_path);
   auto type = file_system_uuid.AsLowercaseString();
   AddUserConfirmedFileSystem(type, path, allowed);
+  if (allowed && file_watcher_) {
+    // Register synchronously while `can_connect_callback` is still valid,
+    // instead of waiting for the posted pref-change task.
+    UpdateFileSystemPathsOnUI();
+  }
 
   std::move(connect_callback).Run(allowed);
 }
@@ -634,9 +702,11 @@ bool DevToolsFileHelper::IsFileInFileSystem(const std::string& file_path) {
   if (path.ReferencesParent()) {
     return false;
   }
+  path = path.NormalizePathSeparators().StripTrailingSeparators();
   for (const auto& pair : file_system_paths_) {
-    base::FilePath file_system_path =
-        base::FilePath::FromUTF8Unsafe(pair.first);
+    base::FilePath file_system_path = base::FilePath::FromUTF8Unsafe(pair.first)
+                                          .NormalizePathSeparators()
+                                          .StripTrailingSeparators();
     if (file_system_path == path || file_system_path.IsParent(path)) {
       return true;
     }

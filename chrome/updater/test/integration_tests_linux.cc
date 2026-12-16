@@ -27,6 +27,7 @@
 #include "base/values.h"
 #include "base/version.h"
 #include "build/branding_buildflags.h"
+#include "build/build_config.h"
 #include "chrome/updater/activity.h"
 #include "chrome/updater/activity_impl_util_posix.h"
 #include "chrome/updater/constants.h"
@@ -128,6 +129,7 @@ void Clean(UpdaterScope scope) {
 
   if (IsSystemInstall(scope)) {
     ASSERT_NO_FATAL_FAILURE(UninstallEnterpriseCompanionApp());
+    DMCleanup(scope);
   }
 }
 
@@ -158,6 +160,7 @@ void ExpectClean(UpdaterScope scope) {
   EXPECT_FALSE(SystemdUnitsInstalled(scope));
   if (IsSystemInstall(scope)) {
     ASSERT_NO_FATAL_FAILURE(ExpectEnterpriseCompanionAppNotInstalled());
+    ExpectDMClean(scope);
   }
 }
 
@@ -206,9 +209,8 @@ std::vector<TestUpdaterVersion> GetRealUpdaterLowerVersions(
 
   // Linux currently does not have a way to get version information for the
   // executable via `FileVersionInfo`.
-  return {{old_updater_path.Append(
-               base::StrCat({kExecutableName, kExecutableSuffix})),
-           {}}};
+  return {{.updater_setup_path = old_updater_path.Append(
+               base::StrCat({kExecutableName, kExecutableSuffix}))}};
 }
 
 void SetupFakeLegacyUpdater(UpdaterScope scope) {

@@ -39,10 +39,6 @@
 @property(nonatomic, strong) LegacyToolbarButtonFactory* buttonFactory;
 // Layout Guide Center.
 @property(nonatomic, strong) LayoutGuideCenter* layoutGuideCenter;
-// Whether the location bar is currently focused. This is used to prevent
-// updating the location bar container height when the multiline omnibox is
-// enabled, as it's already handled by the toolbar height delegate.
-@property(nonatomic, assign) BOOL locationBarFocused;
 // View controller for the location bar containing the omnibox. Nil when the
 // toolbar doesn't have the omnibox.
 @property(nonatomic, weak) UIViewController* locationBarViewController;
@@ -83,6 +79,12 @@
 // Highlights the tab grid button if `highlight` is YES, resets to original
 // color if NO.
 - (void)IPHHighlightTabGridButton:(BOOL)highlight;
+// Hides the control buttons while the vertical sidebar (iPhone Duo folded)
+// shows them, or lets them follow their usual visibility rules again. Hidden
+// buttons release their named layout guides and don't take them back, so that
+// the sidebar's buttons can own them. The view must be loaded: the toolbars are
+// in the browser view by the time the sidebar shows.
+- (void)setControlButtonsHiddenForVerticalSidebar:(BOOL)hidden;
 // Used for any additional clean up on shutdown.
 - (void)disconnect;
 

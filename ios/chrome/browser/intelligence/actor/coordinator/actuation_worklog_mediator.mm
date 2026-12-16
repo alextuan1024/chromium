@@ -7,6 +7,7 @@
 #import "ios/chrome/browser/intelligence/actor/coordinator/actor_task_data_source.h"
 #import "ios/chrome/browser/intelligence/actor/coordinator/actuation_suggestions_consumer.h"
 #import "ios/chrome/browser/intelligence/actor/coordinator/actuation_worklog_entries_diff.h"
+#import "ios/chrome/browser/intelligence/actor/ui/actuation_intervention_consumer.h"
 #import "ios/chrome/browser/intelligence/actor/ui/actuation_worklog_consumer.h"
 #import "ios/chrome/browser/intelligence/actor/ui/actuation_worklog_view_data.h"
 
@@ -52,12 +53,16 @@
   _state = nil;
   [self.consumer setActuationActive:NO];
   [self.consumer reset];
-  [self.suggestionsConsumer setSuggestions:nil forActiveWorklogItem:nil];
+  [self.interventionConsumer setIntervention:nil];
+  [self.suggestionsConsumer setSuggestions:nil
+                   selectedSuggestionIndex:NSNotFound
+                      forActiveWorklogItem:nil];
 }
 
 - (void)disconnect {
   [self stopObservingDataSource];
   self.consumer = nil;
+  self.interventionConsumer = nil;
   self.suggestionsConsumer = nil;
 }
 
@@ -78,13 +83,13 @@
   _state = state;
 
   [self.consumer setActuationActive:state.actuationActive];
-  [self.consumer setHeaderPrimaryAction:state.headerPrimaryAction];
   [self.consumer setHeaderContentVariants:state.headerContent];
   [self updateEntriesWithDiff:diff
                     lastEntry:state.entries.lastObject
                      animated:animated];
-  [self.consumer setIntervention:state.intervention];
+  [self.interventionConsumer setIntervention:state.intervention];
   [self.suggestionsConsumer setSuggestions:state.suggestions
+                   selectedSuggestionIndex:state.selectedSuggestionIndex
                       forActiveWorklogItem:state.suggestionsEntry.item];
 }
 
@@ -125,15 +130,23 @@
   [_actionHandler pauseTask];
 }
 
+#pragma mark - ActuationInterventionMutator
+
+// Also declared by `ActuationWorklogMutator`, for the header.
 - (void)didTriggerInterventionAction:(ActuationInterventionAction*)action {
   [_actionHandler resolveInterventionWithAction:action];
+}
+
+- (void)didSubmitText:(NSString*)text
+      forIntervention:(ActuationInterventionData*)intervention {
+  [_actionHandler resolveIntervention:intervention withReply:text];
 }
 
 #pragma mark - ActuationSuggestionsDelegate
 
 - (void)suggestionsCoordinator:(ActuationSuggestionsCoordinator*)coordinator
-           didSelectSuggestion:(ActorFormSuggestion*)suggestion {
-  [_actionHandler selectSuggestion:suggestion];
+    didSelectSuggestionAtIndex:(NSInteger)index {
+  [_actionHandler selectSuggestionAtIndex:index];
 }
 
 @end

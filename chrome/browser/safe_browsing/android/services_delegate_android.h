@@ -5,12 +5,13 @@
 #ifndef CHROME_BROWSER_SAFE_BROWSING_ANDROID_SERVICES_DELEGATE_ANDROID_H_
 #define CHROME_BROWSER_SAFE_BROWSING_ANDROID_SERVICES_DELEGATE_ANDROID_H_
 
+#include <memory>
+
 #include "chrome/browser/safe_browsing/services_delegate.h"
 #include "components/safe_browsing/core/common/safe_browsing_prefs.h"
 
 namespace safe_browsing {
 
-class AndroidTelemetryService;
 class DownloadProtectionService;
 
 // Android ServicesDelegate implementation. Create via
@@ -50,18 +51,12 @@ class ServicesDelegateAndroid : public ServicesDelegate {
       const SBProtocolConfig& config) override;
   void StopOnUIThread(bool shutdown) override;
 
-  void CreateTelemetryService(Profile* profile) override;
-  void RemoveTelemetryService(Profile* profile) override;
-
   // Creates DownloadProtectionService instance and releases ownership to
   // caller.
   DownloadProtectionService* CreateDownloadProtectionService();
 
   // Notifies DownloadProtectionService of profile shutdown.
   void OnProfileWillBeDestroyed(Profile* profile) override;
-
-  // The telemetry service tied to the current profile.
-  std::unique_ptr<AndroidTelemetryService> telemetry_service_;
 
   std::unique_ptr<DownloadProtectionService> download_service_;
 

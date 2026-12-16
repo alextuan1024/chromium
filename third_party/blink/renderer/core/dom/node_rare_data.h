@@ -138,7 +138,7 @@ class CORE_EXPORT NodeRareData final : public GarbageCollected<NodeRareData> {
 
   enum {
     kConnectedFrameCountBits = 10,  // Must fit Page::maxNumberOfFrames.
-    kNumberOfElementFlags = 9,
+    kNumberOfElementFlags = 8,
     kNumberOfDynamicRestyleFlags = 14
   };
 
@@ -200,6 +200,7 @@ class CORE_EXPORT NodeRareData final : public GarbageCollected<NodeRareData> {
       const AtomicString& document_transition_tag = g_null_atom) const;
   bool HasAnyPseudos() const;
   bool HasScrollButtonOrMarkerGroupPseudos() const;
+  bool HasAXIncludedPseudos() const;
   PseudoElementData::PseudoElementVector GetPseudoElements() const;
 
   [[nodiscard]] RareDataUpdate<void> AddColumnPseudoElement(
@@ -646,7 +647,12 @@ class CORE_EXPORT NodeRareData final : public GarbageCollected<NodeRareData> {
     return UNSAFE_BUFFERS(ArrayBase()[GetFieldIndex(field_id)]);
   }
 
-  NodeRareDataField* GetField(FieldId field_id) const;
+  NodeRareDataField* GetField(FieldId field_id) const {
+    if (HasField(field_id)) {
+      return ArraySlot(field_id);
+    }
+    return nullptr;
+  }
   [[nodiscard]] NodeRareData* SetField(FieldId field_id,
                                        NodeRareDataField* field);
   void SetFieldToNullIfExists(FieldId field_id);

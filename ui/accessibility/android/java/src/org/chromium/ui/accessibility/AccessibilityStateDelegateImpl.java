@@ -13,7 +13,7 @@ import static android.view.accessibility.AccessibilityManager.FLAG_CONTENT_TEXT;
 
 import static org.chromium.build.NullUtil.assumeNonNull;
 import static org.chromium.ui.accessibility.AccessibilityState.AUTOFILL_COMPAT_ACCESSIBILITY_SERVICE_ID;
-import static org.chromium.ui.accessibility.AccessibilityState.KNOWN_SCREEN_READER_SERVICE_IDS;
+import static org.chromium.ui.accessibility.AccessibilityState.GOOGLE_TALKBACK_SERVICE_ID;
 import static org.chromium.ui.accessibility.AccessibilityState.SAMSUNG_TALKBACK_PACKAGE_NAME;
 
 import android.accessibilityservice.AccessibilityServiceInfo;
@@ -22,6 +22,7 @@ import android.app.UiModeManager.ContrastChangeListener;
 import android.content.ComponentName;
 import android.content.ContentResolver;
 import android.content.Context;
+import android.content.res.Configuration;
 import android.database.ContentObserver;
 import android.net.Uri;
 import android.os.Build;
@@ -146,7 +147,6 @@ class AccessibilityStateDelegateImpl
     private boolean mExtraStateInitialized;
     private boolean mDisplayInversionEnabled;
     private boolean mHighContrastEnabled;
-    private int mFontWeightAdjustment;
     private int mTextCursorBlinkInterval = AccessibilityState.DEFAULT_TEXT_CURSOR_BLINK_INTERVAL_MS;
     private float mAnimatorDurationScale;
 
@@ -303,7 +303,19 @@ class AccessibilityStateDelegateImpl
 
     @Override
     public int getFontWeightAdjustment() {
-        return mFontWeightAdjustment;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            return 0;
+        }
+        return ContextUtils.getApplicationContext()
+                .getResources()
+                .getConfiguration()
+                .fontWeightAdjustment;
+    }
+
+    @Override
+    public boolean prefersBoldText() {
+        int adjustment = getFontWeightAdjustment();
+        return adjustment > 0 && adjustment != Configuration.FONT_WEIGHT_ADJUSTMENT_UNDEFINED;
     }
 
     @Override
@@ -546,13 +558,6 @@ class AccessibilityStateDelegateImpl
 
         Context context = ContextUtils.getApplicationContext();
 
-        // Update the font weight adjustment (e.g. bold text setting).
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            mFontWeightAdjustment = context.getResources().getConfiguration().fontWeightAdjustment;
-        } else {
-            mFontWeightAdjustment = 0;
-        }
-
         // Update the user show password preferences.
         int textShowPasswordSetting =
                 Settings.System.getInt(
@@ -628,7 +633,7 @@ class AccessibilityStateDelegateImpl
         boolean isGoogleTalkBackEnabled = false;
         boolean isSamsungTalkBackEnabled = false;
         for (ServiceProperties service : mServiceProperties) {
-            if (KNOWN_SCREEN_READER_SERVICE_IDS.equals(service.id)) {
+            if (GOOGLE_TALKBACK_SERVICE_ID.equals(service.id)) {
                 isGoogleTalkBackEnabled = true;
             }
             if (isSamsungTalkBack(service.id)) {
@@ -902,8 +907,8 @@ class AccessibilityStateDelegateImpl
         if (!mHasRegisteredObserversOnUiThread) {
             registerObserversOnUiThread();
         } else {
-            // AccessibilityStateDelegateImpl does not register an observer for properties such as
-            // {@link getFontWeightAdjustment()}. Recompute the properties now.
+            // AccessibilityStateDelegateImpl does not register observers for all properties.
+            // Recompute the properties now.
             processServicesChange();
             processExtraStateChange();
         }

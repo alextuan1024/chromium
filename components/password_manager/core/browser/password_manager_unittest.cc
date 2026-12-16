@@ -54,8 +54,10 @@
 #include "components/password_manager/core/browser/mock_webauthn_credentials_delegate.h"
 #include "components/password_manager/core/browser/password_autofill_manager.h"
 #include "components/password_manager/core/browser/password_bubble_experiment.h"
+#include "components/password_manager/core/browser/password_change/mock_password_change_service.h"
 #include "components/password_manager/core/browser/password_change/password_change_service_interface.h"
 #include "components/password_manager/core/browser/password_form.h"
+#include "components/password_manager/core/browser/password_form_digest.h"
 #include "components/password_manager/core/browser/password_form_manager.h"
 #include "components/password_manager/core/browser/password_form_manager_for_ui.h"
 #include "components/password_manager/core/browser/password_generation_frame_helper.h"
@@ -64,6 +66,7 @@
 #include "components/password_manager/core/browser/password_manager_driver.h"
 #include "components/password_manager/core/browser/password_manager_metrics_util.h"
 #include "components/password_manager/core/browser/password_manager_test_utils.h"
+#include "components/password_manager/core/browser/password_manager_util.h"
 #include "components/password_manager/core/browser/password_store/actionable_error.h"
 #include "components/password_manager/core/browser/password_store/password_form_converters.h"
 #include "components/password_manager/core/browser/password_store/password_store_interface.h"
@@ -90,6 +93,7 @@
 #include "services/network/test/test_network_context.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "url/gurl.h"
 #include "url/origin.h"
 
 #if BUILDFLAG(IS_ANDROID)
@@ -194,24 +198,6 @@ class MockStoreResultFilter : public StubCredentialsFilter {
   MOCK_CONST_METHOD1(ShouldSaveGaiaPasswordHash, bool(const PasswordForm&));
   MOCK_CONST_METHOD1(ShouldSaveEnterprisePasswordHash,
                      bool(const PasswordForm&));
-};
-
-class MockPasswordChangeService : public PasswordChangeServiceInterface {
- public:
-  MOCK_METHOD(bool, IsPasswordChangeAvailable, (), (const, override));
-  MOCK_METHOD(bool,
-              IsPasswordChangeSupported,
-              (const LeakedPasswordDetails&, bool),
-              (const, override));
-  MOCK_METHOD(void,
-              RecordLoginAttemptQuality,
-              (password_manager::LogInWithChangedPasswordOutcome, const GURL&),
-              (const, override));
-  MOCK_METHOD(void, AddChangePasswordUrlOverride, (const GURL&), (override));
-  MOCK_METHOD(PasswordChangeCredentialsProvider*,
-              GetCredentialsProviderForActorSurface,
-              (int32_t),
-              (override));
 };
 
 class MockPasswordManagerClient : public StubPasswordManagerClient {
@@ -331,6 +317,7 @@ class MockPasswordManagerClient : public StubPasswordManagerClient {
               (override));
 #endif  // BUILDFLAG(IS_ANDROID)
   MOCK_METHOD(bool, IsNewTabPage, (), (const, override));
+  MOCK_METHOD(bool, WasLastNavigationHTTPError, (), (const, override));
   MOCK_METHOD(profile_metrics::BrowserProfileType,
               GetProfileType,
               (),
@@ -385,6 +372,10 @@ class MockPasswordManagerDriver : public StubPasswordManagerDriver {
   MockPasswordManagerDriver() {
     ON_CALL(*this, GetId()).WillByDefault(Return(DriverId(1)));
     ON_CALL(*this, IsInPrimaryMainFrame()).WillByDefault(Return(true));
+    ON_CALL(*this, IsDirectChildOfPrimaryMainFrame())
+        .WillByDefault(Return(false));
+    ON_CALL(*this, IsNestedWithinFencedFrame()).WillByDefault(Return(false));
+    ON_CALL(*this, HasCrossOriginAncestor()).WillByDefault(Return(false));
     ON_CALL(*this, GetLastCommittedOrigin())
         .WillByDefault(testing::ReturnRef(origin_));
   }
@@ -406,6 +397,9 @@ class MockPasswordManagerDriver : public StubPasswordManagerDriver {
               (),
               (override));
   MOCK_METHOD(bool, IsInPrimaryMainFrame, (), (const, override));
+  MOCK_METHOD(bool, IsDirectChildOfPrimaryMainFrame, (), (const, override));
+  MOCK_METHOD(bool, IsNestedWithinFencedFrame, (), (const, override));
+  MOCK_METHOD(bool, HasCrossOriginAncestor, (), (const, override));
   MOCK_METHOD(const GURL&, GetLastCommittedURL, (), (const, override));
   MOCK_METHOD(const url::Origin&,
               GetLastCommittedOrigin,
@@ -450,8 +444,8 @@ void SanitizeFormData(FormData* form) {
 const ukm::mojom::UkmEntry* GetMetricEntry(
     const ukm::TestUkmRecorder& test_ukm_recorder,
     std::string_view entry) {
-  std::vector<raw_ptr<const ukm::mojom::UkmEntry, DanglingUntriaged>>
-      ukm_entries = test_ukm_recorder.GetEntriesByName(entry);
+  std::vector<raw_ptr<const ukm::mojom::UkmEntry>> ukm_entries =
+      test_ukm_recorder.GetEntriesByName(entry);
   EXPECT_EQ(1u, ukm_entries.size());
   return ukm_entries[0];
 }
@@ -889,6 +883,14 @@ class PasswordManagerTestBase : public testing::Test {
     manager()->OnPasswordFormSubmitted(&driver_, form_data);
   }
 
+  void AcceptGeneratedPassword(const FormData& form_data,
+                               std::u16string password) {
+    PasswordString generated(std::move(password));
+    EXPECT_CALL(driver_, GeneratedPasswordAccepted(generated));
+    manager()->OnGeneratedPasswordAccepted(
+        &driver_, form_data, form_data.fields()[1].renderer_id(), generated);
+  }
+
   void SetDriverOrigin(const url::Origin& origin) { driver_origin_ = origin; }
 
   void SetAffiliatedAndGroupedRealms(
@@ -1003,6 +1005,7 @@ TEST_P(PasswordManagerTest, GeneratedPasswordFormSubmitEmptyStore) {
 
   // Simulate the user generating the password and submitting the form.
   const std::u16string generated_password = u"GeNeRaTeDRaNdOmPa$$";
+  AcceptGeneratedPassword(form_data, generated_password);
   manager()->OnPresaveGeneratedPassword(&driver_, form_data,
                                         generated_password);
   task_environment_.RunUntilIdle();
@@ -1035,7 +1038,9 @@ TEST_P(PasswordManagerTest, GeneratedPasswordFormSubmitEmptyStore) {
 }
 
 TEST_P(PasswordManagerTest, GeneratedPasswordFormSubmit_SavingDisabled) {
-  EXPECT_CALL(client_, IsSavingAndFillingEnabled).WillRepeatedly(Return(false));
+  bool saving_enabled = true;
+  EXPECT_CALL(client_, IsSavingAndFillingEnabled)
+      .WillRepeatedly(testing::ReturnPointee(&saving_enabled));
 
   std::vector<FormData> observed;
   FormData form_data(MakeSignUpFormData());
@@ -1043,8 +1048,11 @@ TEST_P(PasswordManagerTest, GeneratedPasswordFormSubmit_SavingDisabled) {
   manager()->OnPasswordFormsParsed(&driver_, observed);
   manager()->OnPasswordFormsRendered(&driver_, observed);
 
-  // Simulate the user generating the password.
+  // Accept generation while saving is enabled, then disable saving before
+  // presaving so this directly exercises the saving-disabled check.
   const std::u16string generated_password = u"GeNeRaTeDRaNdOmPa$$";
+  AcceptGeneratedPassword(form_data, generated_password);
+  saving_enabled = false;
   manager()->OnPresaveGeneratedPassword(&driver_, form_data,
                                         generated_password);
   task_environment_.RunUntilIdle();
@@ -3651,6 +3659,7 @@ TEST_P(PasswordManagerTest, PasswordGeneration_FailedSubmission) {
                            url::Origin::Create(form_data.url()),
                            base::optional_ref<const GURL>(form_data.url())))
       .WillRepeatedly(Return(true));
+  AcceptGeneratedPassword(form_data, form_data.fields()[1].value());
   manager()->OnPresaveGeneratedPassword(&driver_, form_data,
                                         form_data.fields()[1].value());
   task_environment_.RunUntilIdle();
@@ -3687,6 +3696,7 @@ TEST_P(PasswordManagerTest, PasswordGenerationPasswordEdited_FailedSubmission) {
                            url::Origin::Create(form_data.url()),
                            base::optional_ref<const GURL>(form_data.url())))
       .WillRepeatedly(Return(true));
+  AcceptGeneratedPassword(form_data, form_data.fields()[1].value());
   manager()->OnPresaveGeneratedPassword(&driver_, form_data,
                                         form_data.fields()[1].value());
   task_environment_.RunUntilIdle();
@@ -3730,6 +3740,7 @@ TEST_P(PasswordManagerTest,
                            url::Origin::Create(form_data.url()),
                            base::optional_ref<const GURL>(form_data.url())))
       .WillRepeatedly(Return(true));
+  AcceptGeneratedPassword(form_data, form_data.fields()[1].value());
   manager()->OnPresaveGeneratedPassword(&driver_, form_data,
                                         form_data.fields()[1].value());
   task_environment_.RunUntilIdle();
@@ -3769,6 +3780,7 @@ TEST_P(PasswordManagerTest,
                            url::Origin::Create(form_data.url()),
                            base::optional_ref<const GURL>(form_data.url())))
       .WillRepeatedly(Return(true));
+  AcceptGeneratedPassword(form_data, form_data.fields()[1].value());
   manager()->OnPresaveGeneratedPassword(&driver_, form_data,
                                         form_data.fields()[1].value());
   task_environment_.RunUntilIdle();
@@ -3807,6 +3819,7 @@ TEST_P(PasswordManagerTest, PasswordGenerationUsernameChanged) {
                            url::Origin::Create(form_data.url()),
                            base::optional_ref<const GURL>(form_data.url())))
       .WillRepeatedly(Return(true));
+  AcceptGeneratedPassword(form_data, form_data.fields()[1].value());
   manager()->OnPresaveGeneratedPassword(&driver_, form_data,
                                         form_data.fields()[1].value());
 
@@ -3848,6 +3861,7 @@ TEST_P(PasswordManagerTest, PasswordGenerationPresavePassword) {
 
   // The user accepts a generated password.
   form.password_value = PasswordString(u"password");
+  AcceptGeneratedPassword(form.form_data, form.password_value.value());
   manager()->OnPresaveGeneratedPassword(&driver_, form.form_data,
                                         form.password_value.value());
   task_environment_.RunUntilIdle();
@@ -3925,6 +3939,7 @@ TEST_P(PasswordManagerTest, PasswordGenerationPresavePasswordAndLogin) {
     if (found_matched_logins_in_store) {
       presaved_form.username_value.clear();
     }
+    AcceptGeneratedPassword(form.form_data, form.password_value.value());
     manager()->OnPresaveGeneratedPassword(&driver_, form.form_data,
                                           form.password_value.value());
     task_environment_.RunUntilIdle();
@@ -3974,6 +3989,7 @@ TEST_P(PasswordManagerTest, SetGenerationElementAndTypeForForm) {
       &driver_, form.form_data.renderer_id(),
       form.form_data.fields()[1].renderer_id(),
       autofill::password_generation::PasswordGenerationType::kAutomatic);
+  AcceptGeneratedPassword(form.form_data, form.password_value.value());
   manager()->OnPresaveGeneratedPassword(&driver_, form.form_data,
                                         form.password_value.value());
 
@@ -3991,6 +4007,7 @@ TEST_P(PasswordManagerTest, GenerationTriggersFormManagerCreation) {
   EXPECT_TRUE(form.fields()[1].IsPasswordInputElement());
   PasswordString generated_password;
 
+  ON_CALL(client_, IsSavingAndFillingEnabled).WillByDefault(Return(true));
   EXPECT_CALL(driver_, GeneratedPasswordAccepted)
       .WillOnce(SaveArg<0>(&generated_password));
   manager()->OnGeneratedPasswordAccepted(&driver_, form,
@@ -3999,6 +4016,51 @@ TEST_P(PasswordManagerTest, GenerationTriggersFormManagerCreation) {
 
   EXPECT_THAT(manager()->form_managers(), SizeIs(1));
   EXPECT_EQ(generated_password, u"generated_password");
+}
+
+// Tests that generation callbacks after `IsSavingAndFillingEnabled` turns false
+// mid-page neither accept a new password nor delete a presaved one.
+TEST_P(PasswordManagerTest, GenerationIgnoredWhenSavingDisabledMidPage) {
+  FormData form(MakeSignUpFormData());
+  manager()->OnPasswordFormsParsed(&driver_, {form});
+  ASSERT_TRUE(base::test::RunUntil(
+      [&] { return manager()->HaveFormManagersReceivedData(&driver_); }));
+
+  bool saving_enabled = true;
+  ON_CALL(client_, IsSavingAndFillingEnabled)
+      .WillByDefault(testing::ReturnPointee(&saving_enabled));
+  AcceptGeneratedPassword(form, form.fields()[1].value());
+  manager()->OnPresaveGeneratedPassword(&driver_, form,
+                                        form.fields()[1].value());
+  ASSERT_FALSE(GetAllLoginsSync(store_.get()).empty());
+
+  saving_enabled = false;
+  EXPECT_CALL(driver_, GeneratedPasswordAccepted).Times(0);
+  manager()->SetGenerationElementAndTypeForForm(
+      &driver_, form.renderer_id(), form.fields()[1].renderer_id(),
+      autofill::password_generation::PasswordGenerationType::kAutomatic);
+  manager()->OnGeneratedPasswordAccepted(&driver_, form,
+                                         form.fields()[1].renderer_id(),
+                                         PasswordString(u"generated_password"));
+  manager()->OnPasswordNoLongerGenerated(&driver_, form);
+  EXPECT_FALSE(GetAllLoginsSync(store_.get()).empty());
+}
+
+// Tests that an existing `PasswordFormManager` stops sending fill data when
+// `IsFillingEnabled` turns false during the store fetch or before a refill.
+TEST_P(PasswordManagerTest, FillingBlockedWhenFillingDisabledAfterFormParsed) {
+  store_->AddLogin(FromPasswordForm(MakeSavedForm()));
+  const FormData form(MakeSimpleFormData());
+  bool filling_enabled = true;
+  ON_CALL(client_, IsFillingEnabled)
+      .WillByDefault(testing::ReturnPointee(&filling_enabled));
+
+  EXPECT_CALL(driver_, PropagateFillDataOnParsingCompletion).Times(0);
+  manager()->OnPasswordFormsParsed(&driver_, {form});
+  filling_enabled = false;
+  ASSERT_TRUE(base::test::RunUntil(
+      [&] { return manager()->HaveFormManagersReceivedData(&driver_); }));
+  manager()->OnPasswordFormsParsed(&driver_, {form});
 }
 
 TEST_P(PasswordManagerTest, UpdateFormManagers) {
@@ -4381,6 +4443,7 @@ TEST_P(PasswordManagerTest, ManualFallbackForSaving_GeneratedPassword) {
   std::unique_ptr<PasswordFormManagerForUI> form_manager_to_save;
   EXPECT_CALL(client_, ShowManualFallbackForSaving(_, true, false))
       .WillOnce(MoveArg<0>(&form_manager_to_save));
+  AcceptGeneratedPassword(form.form_data, form.password_value.value());
   manager()->OnPresaveGeneratedPassword(&driver_, form.form_data,
                                         form.password_value.value());
   manager()->OnInformAboutUserInput(&driver_, form.form_data);
@@ -6987,6 +7050,356 @@ TEST_P(PasswordManagerTest, DontStartLeakDetectionForSingleUsernameSubmission) {
   manager()->OnPasswordFormsRendered(&driver_, observed);
 }
 
+// Verifies that a form submission inside a cross-origin iframe does not start a
+// tab-level credential leak check upon completion.
+TEST_P(PasswordManagerTest,
+       DontStartLeakDetectionForCrossOriginIframeSubmission) {
+  auto mock_factory =
+      std::make_unique<testing::StrictMock<MockLeakDetectionCheckFactory>>();
+  MockLeakDetectionCheckFactory* weak_factory = mock_factory.get();
+  manager()->set_leak_factory(std::move(mock_factory));
+  EXPECT_CALL(client_, IsSavingAndFillingEnabled).WillRepeatedly(Return(true));
+
+  FormData iframe_form_data(MakeSimpleFormData());
+  const GURL iframe_url("https://other-site.example.org/login");
+  iframe_form_data.set_url(iframe_url);
+  iframe_form_data.set_action(iframe_url);
+
+  MockPasswordManagerDriver iframe_driver;
+  iframe_driver.set_origin(url::Origin::Create(iframe_url));
+  ON_CALL(iframe_driver, IsInPrimaryMainFrame()).WillByDefault(Return(false));
+  ON_CALL(iframe_driver, HasCrossOriginAncestor()).WillByDefault(Return(true));
+  ON_CALL(iframe_driver, GetId()).WillByDefault(Return(DriverId(123)));
+
+  manager()->OnPasswordFormsParsed(&iframe_driver, {iframe_form_data});
+  manager()->OnPasswordFormSubmitted(&iframe_driver, iframe_form_data);
+  task_environment_.RunUntilIdle();
+
+  EXPECT_CALL(*weak_factory, TryCreateLeakCheck).Times(0);
+  manager()->OnDynamicFormSubmission(
+      &iframe_driver, autofill::mojom::SubmissionIndicatorEvent::XHR_SUCCEEDED);
+  task_environment_.RunUntilIdle();
+}
+
+// Verifies that legitimate first-party login iframes (same-origin to the main
+// frame with no cross-origin ancestor) still run credential leak detection.
+TEST_P(PasswordManagerTest, StartLeakDetectionForSameOriginIframeSubmission) {
+  auto mock_factory =
+      std::make_unique<testing::StrictMock<MockLeakDetectionCheckFactory>>();
+  MockLeakDetectionCheckFactory* weak_factory = mock_factory.get();
+  manager()->set_leak_factory(std::move(mock_factory));
+  EXPECT_CALL(client_, IsSavingAndFillingEnabled).WillRepeatedly(Return(true));
+
+  FormData iframe_form_data(MakeSimpleFormData());
+  MockPasswordManagerDriver iframe_driver;
+  iframe_driver.set_origin(url::Origin::Create(iframe_form_data.url()));
+  ON_CALL(iframe_driver, IsInPrimaryMainFrame()).WillByDefault(Return(false));
+  ON_CALL(iframe_driver, HasCrossOriginAncestor()).WillByDefault(Return(false));
+  ON_CALL(iframe_driver, GetId()).WillByDefault(Return(DriverId(123)));
+
+  manager()->OnPasswordFormsParsed(&iframe_driver, {iframe_form_data});
+  manager()->OnPasswordFormSubmitted(&iframe_driver, iframe_form_data);
+  task_environment_.RunUntilIdle();
+
+  auto check_instance = std::make_unique<MockLeakDetectionCheck>();
+  EXPECT_CALL(*check_instance, Start);
+  EXPECT_CALL(*weak_factory, TryCreateLeakCheck)
+      .WillOnce(Return(ByMove(std::move(check_instance))));
+  manager()->OnPasswordFormsRendered(&iframe_driver, /*visible_forms_data=*/{});
+  task_environment_.RunUntilIdle();
+}
+
+// Verifies that if a cross-origin iframe submits a password form while a
+// main-frame submission is already provisionally saved, the iframe submission
+// does not overwrite `GetSubmittedManager()`, allowing the main-frame login to
+// complete its save prompt and leak check on post-submit render.
+TEST_P(PasswordManagerTest,
+       CrossOriginIframeDoesNotPreemptMainFrameSubmission) {
+  auto mock_factory =
+      std::make_unique<testing::StrictMock<MockLeakDetectionCheckFactory>>();
+  MockLeakDetectionCheckFactory* weak_factory = mock_factory.get();
+  manager()->set_leak_factory(std::move(mock_factory));
+  EXPECT_CALL(client_, IsSavingAndFillingEnabled).WillRepeatedly(Return(true));
+
+  // Submit a password form in the primary main frame.
+  FormData main_form_data(MakeSimpleFormData());
+  manager()->OnPasswordFormsParsed(&driver_, {main_form_data});
+  manager()->OnPasswordFormsRendered(&driver_, {main_form_data});
+  task_environment_.RunUntilIdle();
+  OnPasswordFormSubmitted(main_form_data);
+
+  // Before the main-frame navigation completes, submit a form in a cross-origin
+  // iframe; it should be ignored rather than replacing the main-frame manager.
+  FormData iframe_form_data(MakeSimpleFormData());
+  const GURL iframe_url("https://other-site.example.org/login");
+  iframe_form_data.set_url(iframe_url);
+  iframe_form_data.set_action(iframe_url);
+  test_api(iframe_form_data).field(0).set_value(u"iframe_user");
+
+  MockPasswordManagerDriver iframe_driver;
+  iframe_driver.set_origin(url::Origin::Create(iframe_url));
+  ON_CALL(iframe_driver, IsInPrimaryMainFrame()).WillByDefault(Return(false));
+  ON_CALL(iframe_driver, HasCrossOriginAncestor()).WillByDefault(Return(true));
+  ON_CALL(iframe_driver, GetId()).WillByDefault(Return(DriverId(123)));
+
+  manager()->OnPasswordFormsParsed(&iframe_driver, {iframe_form_data});
+  manager()->OnPasswordFormSubmitted(&iframe_driver, iframe_form_data);
+  task_environment_.RunUntilIdle();
+
+  // Rendering in the iframe does not complete the main-frame submission.
+  EXPECT_CALL(*weak_factory, TryCreateLeakCheck).Times(0);
+  EXPECT_CALL(client_, PromptUserToSaveOrUpdatePassword).Times(0);
+  manager()->OnPasswordFormsRendered(&iframe_driver, /*visible_forms_data=*/{});
+  task_environment_.RunUntilIdle();
+  Mock::VerifyAndClearExpectations(weak_factory);
+  Mock::VerifyAndClearExpectations(&client_);
+
+  // When the main frame finishes rendering without the login form, the original
+  // main-frame credentials still trigger leak detection and the save prompt.
+  EXPECT_CALL(client_, IsSavingAndFillingEnabled).WillRepeatedly(Return(true));
+  auto check_instance = std::make_unique<MockLeakDetectionCheck>();
+  EXPECT_CALL(*check_instance,
+              Start(Eq(LeakDetectionInitiator::kSignInCheck),
+                    Field(&PasswordForm::username_value,
+                          Eq(main_form_data.fields()[0].value())),
+                    _));
+  EXPECT_CALL(*weak_factory, TryCreateLeakCheck)
+      .WillOnce(Return(ByMove(std::move(check_instance))));
+  EXPECT_CALL(client_, PromptUserToSaveOrUpdatePassword);
+  manager()->OnPasswordFormsRendered(&driver_, /*visible_forms_data=*/{});
+  task_environment_.RunUntilIdle();
+}
+
+// Verifies that a top-level main-frame navigation drops an active cross-origin
+// iframe submission rather than carrying it into
+// `owned_submitted_form_manager_`.
+TEST_P(PasswordManagerTest,
+       DidNavigateMainFrameDropsCrossOriginIframeSubmission) {
+  auto mock_factory =
+      std::make_unique<testing::StrictMock<MockLeakDetectionCheckFactory>>();
+  MockLeakDetectionCheckFactory* weak_factory = mock_factory.get();
+  manager()->set_leak_factory(std::move(mock_factory));
+  EXPECT_CALL(client_, IsSavingAndFillingEnabled).WillRepeatedly(Return(true));
+
+  FormData iframe_form_data(MakeSimpleFormData());
+  const GURL iframe_url("https://other-site.example.org/login");
+  iframe_form_data.set_url(iframe_url);
+  iframe_form_data.set_action(iframe_url);
+
+  MockPasswordManagerDriver iframe_driver;
+  iframe_driver.set_origin(url::Origin::Create(iframe_url));
+  ON_CALL(iframe_driver, IsInPrimaryMainFrame()).WillByDefault(Return(false));
+  ON_CALL(iframe_driver, HasCrossOriginAncestor()).WillByDefault(Return(true));
+  ON_CALL(iframe_driver, GetId()).WillByDefault(Return(DriverId(123)));
+
+  manager()->OnPasswordFormsParsed(&iframe_driver, {iframe_form_data});
+  manager()->OnPasswordFormSubmitted(&iframe_driver, iframe_form_data);
+  task_environment_.RunUntilIdle();
+  ASSERT_TRUE(manager()->GetSubmittedManagerForTest());
+
+  // Main-frame navigation must drop the cross-origin subframe submission.
+  manager()->DidNavigateMainFrame(/*form_may_be_submitted=*/true);
+  EXPECT_FALSE(manager()->GetSubmittedManagerForTest());
+
+  EXPECT_CALL(*weak_factory, TryCreateLeakCheck).Times(0);
+  EXPECT_CALL(client_, PromptUserToSaveOrUpdatePassword).Times(0);
+  manager()->OnPasswordFormsRendered(&driver_, /*visible_forms_data=*/{});
+  task_environment_.RunUntilIdle();
+}
+
+// Verifies that unrelated main-frame `OnPasswordFormsRendered()` calls (both
+// normal and HTTP error navigations) neither complete nor reset an active
+// cross-origin iframe submission.
+TEST_P(PasswordManagerTest,
+       MainFrameRenderAndHttpErrorDoNotAffectCrossOriginIframeSubmission) {
+  auto mock_factory =
+      std::make_unique<testing::StrictMock<MockLeakDetectionCheckFactory>>();
+  MockLeakDetectionCheckFactory* weak_factory = mock_factory.get();
+  manager()->set_leak_factory(std::move(mock_factory));
+  EXPECT_CALL(client_, IsSavingAndFillingEnabled).WillRepeatedly(Return(true));
+
+  FormData iframe_form_data(MakeSimpleFormData());
+  const GURL iframe_url("https://other-site.example.org/login");
+  iframe_form_data.set_url(iframe_url);
+  iframe_form_data.set_action(iframe_url);
+
+  MockPasswordManagerDriver iframe_driver;
+  iframe_driver.set_origin(url::Origin::Create(iframe_url));
+  ON_CALL(iframe_driver, IsInPrimaryMainFrame()).WillByDefault(Return(false));
+  ON_CALL(iframe_driver, HasCrossOriginAncestor()).WillByDefault(Return(true));
+  ON_CALL(iframe_driver, GetId()).WillByDefault(Return(DriverId(123)));
+
+  manager()->OnPasswordFormsParsed(&iframe_driver, {iframe_form_data});
+  manager()->OnPasswordFormSubmitted(&iframe_driver, iframe_form_data);
+  task_environment_.RunUntilIdle();
+  ASSERT_TRUE(manager()->GetSubmittedManagerForTest());
+
+  // Normal main-frame render must not complete the cross-origin iframe
+  // submission.
+  EXPECT_CALL(*weak_factory, TryCreateLeakCheck).Times(0);
+  EXPECT_CALL(client_, PromptUserToSaveOrUpdatePassword).Times(0);
+  manager()->OnPasswordFormsRendered(&driver_, /*visible_forms_data=*/{});
+  task_environment_.RunUntilIdle();
+  EXPECT_TRUE(manager()->GetSubmittedManagerForTest());
+
+  // Unrelated main-frame HTTP error must not call `OnLoginFailed()` and reset
+  // the active cross-origin iframe submission.
+  ON_CALL(client_, WasLastNavigationHTTPError()).WillByDefault(Return(true));
+  manager()->OnPasswordFormsRendered(&driver_, /*visible_forms_data=*/{});
+  task_environment_.RunUntilIdle();
+  EXPECT_TRUE(manager()->GetSubmittedManagerForTest());
+
+  // Once the submitting iframe itself finishes rendering without an HTTP error,
+  // it can still prompt to save (without triggering tab-level leak detection).
+  ON_CALL(client_, WasLastNavigationHTTPError()).WillByDefault(Return(false));
+  EXPECT_CALL(client_, PromptUserToSaveOrUpdatePassword);
+  manager()->OnPasswordFormsRendered(&iframe_driver, /*visible_forms_data=*/{});
+  task_environment_.RunUntilIdle();
+}
+
+// Verifies that a direct-child PSL-matched login iframe (e.g.
+// `login.example.com` embedded directly by `www.example.com`) is treated as
+// first-party and still starts credential leak detection.
+TEST_P(PasswordManagerTest,
+       StartLeakDetectionForDirectChildPslMatchedIframeSubmission) {
+  auto mock_factory =
+      std::make_unique<testing::StrictMock<MockLeakDetectionCheckFactory>>();
+  MockLeakDetectionCheckFactory* weak_factory = mock_factory.get();
+  manager()->set_leak_factory(std::move(mock_factory));
+  EXPECT_CALL(client_, IsSavingAndFillingEnabled).WillRepeatedly(Return(true));
+
+  const GURL main_frame_url("https://www.example.com/");
+  ON_CALL(client_, GetLastCommittedURL)
+      .WillByDefault(ReturnRef(main_frame_url));
+
+  FormData iframe_form_data(MakeSimpleFormData());
+  const GURL iframe_url("https://login.example.com/signin");
+  iframe_form_data.set_url(iframe_url);
+  iframe_form_data.set_action(iframe_url);
+
+  MockPasswordManagerDriver iframe_driver;
+  iframe_driver.set_origin(url::Origin::Create(iframe_url));
+  ON_CALL(iframe_driver, IsInPrimaryMainFrame()).WillByDefault(Return(false));
+  ON_CALL(iframe_driver, IsDirectChildOfPrimaryMainFrame())
+      .WillByDefault(Return(true));
+  ON_CALL(iframe_driver, HasCrossOriginAncestor()).WillByDefault(Return(true));
+  ON_CALL(iframe_driver, IsNestedWithinFencedFrame())
+      .WillByDefault(Return(false));
+  ON_CALL(iframe_driver, GetId()).WillByDefault(Return(DriverId(123)));
+
+  manager()->OnPasswordFormsParsed(&iframe_driver, {iframe_form_data});
+  manager()->OnPasswordFormSubmitted(&iframe_driver, iframe_form_data);
+  task_environment_.RunUntilIdle();
+
+  auto check_instance = std::make_unique<MockLeakDetectionCheck>();
+  EXPECT_CALL(*check_instance, Start);
+  EXPECT_CALL(*weak_factory, TryCreateLeakCheck)
+      .WillOnce(Return(ByMove(std::move(check_instance))));
+  manager()->OnPasswordFormsRendered(&iframe_driver, /*visible_forms_data=*/{});
+  task_environment_.RunUntilIdle();
+}
+
+#if !BUILDFLAG(IS_IOS)
+// Verifies that a same-origin iframe embedded beneath a cross-origin
+// intermediate ancestor (A -> B -> A "sandwich") is treated as cross-origin and
+// does not start credential leak detection.
+TEST_P(PasswordManagerTest,
+       DontStartLeakDetectionForSandwichedSameOriginIframeSubmission) {
+  auto mock_factory =
+      std::make_unique<testing::StrictMock<MockLeakDetectionCheckFactory>>();
+  MockLeakDetectionCheckFactory* weak_factory = mock_factory.get();
+  manager()->set_leak_factory(std::move(mock_factory));
+  EXPECT_CALL(client_, IsSavingAndFillingEnabled).WillRepeatedly(Return(true));
+
+  FormData iframe_form_data(MakeSimpleFormData());
+  MockPasswordManagerDriver iframe_driver;
+  iframe_driver.set_origin(url::Origin::Create(iframe_form_data.url()));
+  ON_CALL(iframe_driver, IsInPrimaryMainFrame()).WillByDefault(Return(false));
+  ON_CALL(iframe_driver, IsDirectChildOfPrimaryMainFrame())
+      .WillByDefault(Return(false));
+  ON_CALL(iframe_driver, HasCrossOriginAncestor()).WillByDefault(Return(true));
+  ON_CALL(iframe_driver, IsNestedWithinFencedFrame())
+      .WillByDefault(Return(false));
+  ON_CALL(iframe_driver, GetId()).WillByDefault(Return(DriverId(123)));
+
+  manager()->OnPasswordFormsParsed(&iframe_driver, {iframe_form_data});
+  manager()->OnPasswordFormSubmitted(&iframe_driver, iframe_form_data);
+  task_environment_.RunUntilIdle();
+
+  EXPECT_CALL(*weak_factory, TryCreateLeakCheck).Times(0);
+  manager()->OnPasswordFormsRendered(&iframe_driver, /*visible_forms_data=*/{});
+  task_environment_.RunUntilIdle();
+}
+
+// Verifies that a PSL-matched iframe embedded beneath a cross-origin
+// intermediate ancestor (A -> B -> sub.A) is treated as cross-origin and does
+// not start credential leak detection.
+TEST_P(PasswordManagerTest,
+       DontStartLeakDetectionForSandwichedPslMatchedIframeSubmission) {
+  auto mock_factory =
+      std::make_unique<testing::StrictMock<MockLeakDetectionCheckFactory>>();
+  MockLeakDetectionCheckFactory* weak_factory = mock_factory.get();
+  manager()->set_leak_factory(std::move(mock_factory));
+  EXPECT_CALL(client_, IsSavingAndFillingEnabled).WillRepeatedly(Return(true));
+
+  const GURL main_frame_url("https://www.example.com/");
+  ON_CALL(client_, GetLastCommittedURL)
+      .WillByDefault(ReturnRef(main_frame_url));
+
+  FormData iframe_form_data(MakeSimpleFormData());
+  const GURL iframe_url("https://login.example.com/signin");
+  iframe_form_data.set_url(iframe_url);
+  iframe_form_data.set_action(iframe_url);
+
+  MockPasswordManagerDriver iframe_driver;
+  iframe_driver.set_origin(url::Origin::Create(iframe_url));
+  ON_CALL(iframe_driver, IsInPrimaryMainFrame()).WillByDefault(Return(false));
+  ON_CALL(iframe_driver, IsDirectChildOfPrimaryMainFrame())
+      .WillByDefault(Return(false));
+  ON_CALL(iframe_driver, HasCrossOriginAncestor()).WillByDefault(Return(true));
+  ON_CALL(iframe_driver, IsNestedWithinFencedFrame())
+      .WillByDefault(Return(false));
+  ON_CALL(iframe_driver, GetId()).WillByDefault(Return(DriverId(123)));
+
+  manager()->OnPasswordFormsParsed(&iframe_driver, {iframe_form_data});
+  manager()->OnPasswordFormSubmitted(&iframe_driver, iframe_form_data);
+  task_environment_.RunUntilIdle();
+
+  EXPECT_CALL(*weak_factory, TryCreateLeakCheck).Times(0);
+  manager()->OnPasswordFormsRendered(&iframe_driver, /*visible_forms_data=*/{});
+  task_environment_.RunUntilIdle();
+}
+
+// Verifies that a form submission inside a fenced frame is treated as
+// cross-origin and does not start credential leak detection.
+TEST_P(PasswordManagerTest, DontStartLeakDetectionForFencedFrameSubmission) {
+  auto mock_factory =
+      std::make_unique<testing::StrictMock<MockLeakDetectionCheckFactory>>();
+  MockLeakDetectionCheckFactory* weak_factory = mock_factory.get();
+  manager()->set_leak_factory(std::move(mock_factory));
+  EXPECT_CALL(client_, IsSavingAndFillingEnabled).WillRepeatedly(Return(true));
+
+  FormData iframe_form_data(MakeSimpleFormData());
+  MockPasswordManagerDriver iframe_driver;
+  iframe_driver.set_origin(url::Origin::Create(iframe_form_data.url()));
+  ON_CALL(iframe_driver, IsInPrimaryMainFrame()).WillByDefault(Return(false));
+  ON_CALL(iframe_driver, IsDirectChildOfPrimaryMainFrame())
+      .WillByDefault(Return(false));
+  ON_CALL(iframe_driver, HasCrossOriginAncestor()).WillByDefault(Return(false));
+  ON_CALL(iframe_driver, IsNestedWithinFencedFrame())
+      .WillByDefault(Return(true));
+  ON_CALL(iframe_driver, GetId()).WillByDefault(Return(DriverId(123)));
+
+  manager()->OnPasswordFormsParsed(&iframe_driver, {iframe_form_data});
+  manager()->OnPasswordFormSubmitted(&iframe_driver, iframe_form_data);
+  task_environment_.RunUntilIdle();
+
+  EXPECT_CALL(*weak_factory, TryCreateLeakCheck).Times(0);
+  manager()->OnPasswordFormsRendered(&iframe_driver, /*visible_forms_data=*/{});
+  task_environment_.RunUntilIdle();
+}
+#endif  // !BUILDFLAG(IS_IOS)
+
 TEST_P(PasswordManagerTest, ParsingNewFormsTriggersSettingFetch) {
   // Check that seeing the form for the first time triggers fetching settings.
   std::vector<FormData> observed;
@@ -7642,6 +8055,168 @@ TEST_P(PasswordManagerTest, DateLastFilledIsUpdated) {
 }
 
 INSTANTIATE_TEST_SUITE_P(, PasswordManagerTest, ::testing::Bool());
+
+class PasswordManagerBlocklistedOriginTest : public PasswordManagerTest {
+ protected:
+  void SetUp() override {
+    PasswordManagerTest::SetUp();
+    ON_CALL(client_, IsSavingAndFillingEnabled).WillByDefault(Return(true));
+  }
+
+  PasswordForm AddSavedFormForRealm(std::string_view signon_realm) {
+    PasswordForm saved_match = MakeSavedForm();
+    saved_match.signon_realm = std::string(signon_realm);
+    saved_match.url = GURL(signon_realm);
+    store_->AddLogin(password_manager::FromPasswordForm(saved_match));
+    return saved_match;
+  }
+
+  PasswordForm AddBlocklistedEntry(const PasswordForm& form) {
+    PasswordForm blocklisted_form =
+        password_manager_util::MakeNormalizedBlocklistedForm(
+            PasswordFormDigest(form));
+    store_->AddLogin(password_manager::FromPasswordForm(blocklisted_form));
+    return blocklisted_form;
+  }
+
+  // Loads `form`, populates it with `saved_match`'s credentials, submits it,
+  // and returns the manager passed to `PromptUserToSaveOrUpdatePassword()`.
+  std::unique_ptr<PasswordFormManagerForUI>
+  SubmitMatchingCredentialsAndCaptureSavePrompt(
+      PasswordForm form,
+      const PasswordForm& saved_match) {
+    test_api(form.form_data).field(0).set_value(saved_match.username_value);
+    test_api(form.form_data)
+        .field(1)
+        .set_value(saved_match.password_value.value());
+
+    std::unique_ptr<PasswordFormManagerForUI> form_manager_to_save;
+    EXPECT_CALL(client_,
+                PromptUserToSaveOrUpdatePassword(_, /*update_password=*/false))
+        .WillOnce(MoveArgAndReturn<0>(&form_manager_to_save, true));
+
+    manager()->OnPasswordFormsParsed(&driver_, {form.form_data});
+    manager()->OnPasswordFormsRendered(&driver_, {form.form_data});
+    EXPECT_TRUE(base::test::RunUntil(
+        [&]() { return manager()->HaveFormManagersReceivedData(&driver_); }));
+
+    OnPasswordFormSubmitted(form.form_data);
+    manager()->OnPasswordFormsRendered(&driver_, {});
+    testing::Mock::VerifyAndClearExpectations(&client_);
+    return form_manager_to_save;
+  }
+
+  testing::Matcher<const TestPasswordStore::PasswordMap&>
+  HasOnlySavedAndBlocklistedForms(const PasswordForm& saved_match,
+                                  const PasswordForm& blocklisted_form) const {
+    return UnorderedElementsAre(
+        Pair(saved_match.signon_realm, ElementsAre(FormMatches(saved_match))),
+        Pair(blocklisted_form.signon_realm,
+             ElementsAre(testing::AllOf(
+                 FormMatches(blocklisted_form),
+                 testing::Field(&PasswordForm::blocked_by_user, true)))));
+  }
+};
+
+// Grouped credentials are filtered out on iOS (see `PasswordFormManager`).
+#if !BUILDFLAG(IS_IOS)
+TEST_P(PasswordManagerBlocklistedOriginTest, DoesNotSilentlySaveGroupedMatch) {
+  PasswordForm saved_match =
+      AddSavedFormForRealm("https://affiliated.example.com/");
+  PasswordForm password_form = MakeSimpleForm();
+  PasswordForm blocklisted_form = AddBlocklistedEntry(password_form);
+  SetAffiliatedAndGroupedRealms(
+      PasswordFormDigest(password_form),
+      /*affiliated_realms=*/{password_form.signon_realm},
+      /*grouped_realms=*/{saved_match.signon_realm, password_form.signon_realm},
+      /*repeatedly=*/true);
+
+  std::unique_ptr<PasswordFormManagerForUI> form_manager_to_save =
+      SubmitMatchingCredentialsAndCaptureSavePrompt(password_form, saved_match);
+
+  ASSERT_TRUE(form_manager_to_save);
+  EXPECT_TRUE(form_manager_to_save->IsBlocklisted());
+  EXPECT_EQ(form_manager_to_save->GetPendingCredentials().match_type,
+            affiliations::MatchType::kGrouped);
+  EXPECT_THAT(GetAllLoginsSync(store_.get()),
+              HasOnlySavedAndBlocklistedForms(saved_match, blocklisted_form));
+}
+#endif  // !BUILDFLAG(IS_IOS)
+
+TEST_P(PasswordManagerBlocklistedOriginTest,
+       DoesNotSilentlySaveAffiliatedWebMatch) {
+  PasswordForm saved_match =
+      AddSavedFormForRealm("https://affiliated.example.com/");
+  PasswordForm password_form = MakeSimpleForm();
+  PasswordForm blocklisted_form = AddBlocklistedEntry(password_form);
+  SetAffiliatedAndGroupedRealms(
+      PasswordFormDigest(password_form),
+      /*affiliated_realms=*/
+      {saved_match.signon_realm, password_form.signon_realm},
+      /*grouped_realms=*/{},
+      /*repeatedly=*/true);
+
+  std::unique_ptr<PasswordFormManagerForUI> form_manager_to_save =
+      SubmitMatchingCredentialsAndCaptureSavePrompt(password_form, saved_match);
+
+  ASSERT_TRUE(form_manager_to_save);
+  EXPECT_TRUE(form_manager_to_save->IsBlocklisted());
+  EXPECT_EQ(form_manager_to_save->GetPendingCredentials().match_type,
+            affiliations::MatchType::kAffiliated);
+  EXPECT_THAT(GetAllLoginsSync(store_.get()),
+              HasOnlySavedAndBlocklistedForms(saved_match, blocklisted_form));
+}
+
+TEST_P(PasswordManagerBlocklistedOriginTest,
+       DoesNotSilentlySaveAffiliatedAndroidMatch) {
+  PasswordForm android_match = MakeAndroidCredential();
+  store_->AddLogin(password_manager::FromPasswordForm(android_match));
+  PasswordForm password_form = MakeSimpleForm();
+  PasswordForm blocklisted_form = AddBlocklistedEntry(password_form);
+  SetAffiliatedAndGroupedRealms(
+      PasswordFormDigest(password_form),
+      /*affiliated_realms=*/{android_match.signon_realm},
+      /*grouped_realms=*/{},
+      /*repeatedly=*/true);
+
+  std::unique_ptr<PasswordFormManagerForUI> form_manager_to_save =
+      SubmitMatchingCredentialsAndCaptureSavePrompt(password_form,
+                                                    android_match);
+
+  ASSERT_TRUE(form_manager_to_save);
+  EXPECT_TRUE(form_manager_to_save->IsBlocklisted());
+  EXPECT_EQ(form_manager_to_save->GetPendingCredentials().match_type,
+            affiliations::MatchType::kAffiliated);
+  EXPECT_THAT(GetAllLoginsSync(store_.get()),
+              HasOnlySavedAndBlocklistedForms(android_match, blocklisted_form));
+}
+
+TEST_P(PasswordManagerBlocklistedOriginTest, DoesNotSilentlySavePSLMatch) {
+  // Move off the fixture's `google.com` realm because
+  // `IsPublicSuffixDomainMatch()` restricts PSL matching between `google.com`
+  // hosts.
+  PasswordForm saved_match = AddSavedFormForRealm("https://login.example.com/");
+  PasswordForm password_form = MakeSimpleForm();
+  password_form.signon_realm = "https://other.example.com/";
+  password_form.url = GURL("https://other.example.com/login");
+  password_form.form_data.set_url(password_form.url);
+  SetDriverOrigin(url::Origin::Create(password_form.url));
+  PasswordForm blocklisted_form = AddBlocklistedEntry(password_form);
+
+  std::unique_ptr<PasswordFormManagerForUI> form_manager_to_save =
+      SubmitMatchingCredentialsAndCaptureSavePrompt(password_form, saved_match);
+
+  ASSERT_TRUE(form_manager_to_save);
+  EXPECT_TRUE(form_manager_to_save->IsBlocklisted());
+  EXPECT_EQ(form_manager_to_save->GetPendingCredentials().match_type,
+            affiliations::MatchType::kPSL);
+  EXPECT_THAT(GetAllLoginsSync(store_.get()),
+              HasOnlySavedAndBlocklistedForms(saved_match, blocklisted_form));
+}
+
+INSTANTIATE_TEST_SUITE_P(,
+                         PasswordManagerBlocklistedOriginTest,
+                         ::testing::Bool());
 
 enum class PredictionSource {
   ID_ATTRIBUTE = 0,

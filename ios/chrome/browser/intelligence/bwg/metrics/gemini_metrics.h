@@ -7,6 +7,8 @@
 
 #import <Foundation/Foundation.h>
 
+#import <optional>
+
 #import "ios/public/provider/chrome/browser/bwg/gemini_api.h"
 
 namespace base {
@@ -16,11 +18,17 @@ class TimeTicks;
 
 namespace contextual_cueing {
 enum class ContextualCueingDecision;
+enum class ContextualCueingInteraction;
+enum class CueFormFactor;
 }  // namespace contextual_cueing
 
 namespace optimization_guide {
 enum class OptimizationGuideDecision;
 }  // namespace optimization_guide
+
+namespace page_content_annotations {
+enum class CategoryType;
+}  // namespace page_content_annotations
 
 namespace gemini {
 enum class EntryPoint;
@@ -59,9 +67,6 @@ extern const char kGeminiFirstRunStateHistogram[];
 // UMA histogram key for IOS.Gemini.EntryPoint.
 extern const char kEntryPointHistogram[];
 
-// UMA histogram key for IOS.Gemini.SignInRequiredSnackbar.Shown.
-extern const char kSignInRequiredSnackbarShownHistogram[];
-
 // UMA histogram key for IOS.Gemini.EntryPoint.Available.
 extern const char kEntryPointAvailableHistogram[];
 
@@ -71,11 +76,18 @@ extern const char kEntryPointDisabledByQuotaHistogram[];
 // UMA histogram key for IOS.Gemini.FRE.EntryPoint.
 extern const char kFirstRunEntryPointHistogram[];
 
-// UMA histogram key for IOS.Gemini.FRE.PromoAction.
-extern const char kFirstRunPromoActionHistogram[];
-
 // UMA histogram key for IOS.Gemini.FRE.ConsentAction.
 extern const char kFirstRunConsentActionHistogram[];
+
+// UMA histogram key for IOS.Gemini.Actor.FRE.ConsentAction.
+inline constexpr char kActorFirstRunConsentActionHistogram[] =
+    "IOS.Gemini.Actor.FRE.ConsentAction";
+
+// UMA histogram keys for IOS.Gemini.FRE.ConsentAction.{Accept, Dismiss,
+// LinkClick}, which record the entry point that triggered the FRE.
+extern const char kFirstRunConsentActionAcceptHistogram[];
+extern const char kFirstRunConsentActionDismissHistogram[];
+extern const char kFirstRunConsentActionLinkClickHistogram[];
 
 // UMA histogram key for IOS.Gemini.Session.PromptCount.
 extern const char kSessionPromptCountHistogram[];
@@ -104,8 +116,7 @@ extern const char kFloatyDismissedStateHistogram[];
 // UMA histogram key for IOS.Gemini.PageAvailability.
 extern const char kGeminiPageAvailabilityHistogram[];
 
-// Enum for the IOS.Gemini.FirstRun.PromoAction and
-// IOS.Gemini.FirstRun.ConsentAction histograms.
+// Enum for the IOS.Gemini.FRE.ConsentAction histogram.
 // LINT.IfChange(IOSGeminiFirstRunAction)
 enum class IOSGeminiFirstRunAction {
   kAccept = 0,
@@ -115,11 +126,13 @@ enum class IOSGeminiFirstRunAction {
 };
 // LINT.ThenChange(/tools/metrics/histograms/metadata/ios/enums.xml:IOSGeminiFirstRunAction)
 
-// Records the user action on the FRE Promo.
-void RecordFirstRunPromoAction(IOSGeminiFirstRunAction action);
+// Records the user action on the FRE Consent Screen, and the `entry_point` that
+// triggered the FRE for that action.
+void RecordFirstRunConsentAction(IOSGeminiFirstRunAction action,
+                                 gemini::EntryPoint entry_point);
 
-// Records the user action on the FRE Consent Screen.
-void RecordFirstRunConsentAction(IOSGeminiFirstRunAction action);
+// Records the user action on the Gemini Actor FRE Consent Screen.
+void RecordActorFirstRunConsentAction(IOSGeminiFirstRunAction action);
 
 // Enum for the IOS.Gemini.Live.FREOutcome histogram.
 // LINT.IfChange(IOSGeminiLiveFREOutcome)
@@ -300,7 +313,8 @@ enum class IOSGeminiFirstPromptSubmissionMethod {
   kOnboardingKeepLearning = 26,
   kAppSwitcherSummarize = 27,
   kLivePrompt = 28,
-  kMaxValue = kLivePrompt,
+  kContextualCue = 29,
+  kMaxValue = kContextualCue,
 };
 // LINT.ThenChange(
 //   /tools/metrics/histograms/metadata/ios/enums.xml:IOSGeminiFirstPromptSubmissionMethod,
@@ -544,9 +558,6 @@ void RecordGeminiSessionLengthByType(base::TimeDelta session_duration,
 // Can be called once every 10 minutes to avoid spam logging.
 void RecordGeminiEntryPointImpression(gemini::EntryPoint entry_point);
 
-// Records when the sign-in required snackbar is shown.
-void RecordSignInRequiredSnackbarShown(gemini::EntryPoint entry_point);
-
 // Records when the Gemini entry point is available to the user.
 // Only used for entry points that are not available on almost all pages.
 // For example the edit menu entry point is only available once the user has
@@ -562,6 +573,9 @@ void RecordGeminiQuotaReached();
 // Records that the Gemini FRE was shown.
 void RecordFirstRunShown();
 
+// Records that the Gemini Actor FRE was shown.
+void RecordActorFirstRunShown();
+
 // Records user action for first response received.
 void RecordFirstResponseReceived();
 
@@ -574,14 +588,6 @@ void RecordPromptSubmissionMethod(IOSGeminiFirstPromptSubmissionMethod method);
 // Records that the user received a response from Gemini with a boolean
 // indicating whether a generated image was included in the response.
 void RecordGeminiResponseReceived(bool generated_image_included);
-
-// Records that the user tapped the "Get Started" button on the Gemini FRE promo
-// screen.
-void RecordFirstRunPromoAccept();
-
-// Records that the user tapped the "Cancel" button on the Gemini FRE promo
-// screen.
-void RecordFirstRunPromoDismiss();
 
 // Records that the user accepted the Gemini FRE consent.
 void RecordFirstRunConsentAccept();
@@ -802,5 +808,67 @@ enum class GeminiAppSwitcherAccountStatus {
 // AI Summarization intent.
 void RecordGeminiAppSwitcherAccountStatus(
     GeminiAppSwitcherAccountStatus status);
+
+// UMA histogram key for IOS.Gemini.Suggestions.Settings.Enabled.
+extern const char kGeminiSuggestionsSettingEnabledHistogram[];
+
+// Records whether the Gemini suggestions preference is `enabled`. Recorded once
+// per profile, when its `GeminiService` is created.
+void RecordGeminiSuggestionsSettingEnabled(bool enabled);
+
+// UMA histogram key for IOS.ContextualCueing.CueFormFactor.Shown.
+extern const char kContextualCueFormFactorShownHistogram[];
+
+// UMA histogram key for IOS.ContextualCueing.CueShown.Category.
+extern const char kContextualCueShownCategoryHistogram[];
+
+// UMA histogram key for IOS.ContextualCueing.CueInteraction.
+extern const char kContextualCueInteractionHistogram[];
+
+// UMA histogram key for IOS.ContextualCueing.CueInteraction.Infobar.
+extern const char kContextualCueInteractionInfobarHistogram[];
+
+// UMA histogram key for IOS.ContextualCueing.CueInteraction.OmniboxChip.
+extern const char kContextualCueInteractionOmniboxChipHistogram[];
+
+// UMA histogram key for IOS.ContextualCueing.CueInteraction.Category.Education.
+extern const char kContextualCueInteractionEducationHistogram[];
+
+// UMA histogram key for IOS.ContextualCueing.CueInteraction.Category.Shopping.
+extern const char kContextualCueInteractionShoppingHistogram[];
+
+// UMA histogram key for IOS.ContextualCueing.CueInteraction.Category.Travel.
+extern const char kContextualCueInteractionTravelHistogram[];
+
+// UMA histogram key for IOS.ContextualCueing.CueShownLatency.
+extern const char kContextualCueShownLatencyHistogram[];
+
+// Vertical category associated with a presented contextual cue.
+// Used for the `IOS.ContextualCueing.CueShown.Category` histogram.
+// These values are persisted to logs. Entries should not be renumbered and
+// numeric values should never be reused.
+// LINT.IfChange(IOSContextualCueCategory)
+enum class IOSContextualCueCategory {
+  kUnknown = 0,
+  kEducation = 1,
+  kShopping = 2,
+  kTravel = 3,
+  kMaxValue = kTravel,
+};
+// LINT.ThenChange(//tools/metrics/histograms/metadata/ios/enums.xml:IOSContextualCueCategory)
+
+// Records that a contextual cue was shown with `form_factor`, optional vertical
+// `category`, and optional end-to-end `latency` since classification started.
+void RecordContextualCueShown(
+    contextual_cueing::CueFormFactor form_factor,
+    std::optional<page_content_annotations::CategoryType> category,
+    std::optional<base::TimeDelta> latency);
+
+// Records `interaction` on a shown contextual cue with `form_factor` and
+// optional vertical `category`.
+void RecordContextualCueInteraction(
+    contextual_cueing::ContextualCueingInteraction interaction,
+    contextual_cueing::CueFormFactor form_factor,
+    std::optional<page_content_annotations::CategoryType> category);
 
 #endif  // IOS_CHROME_BROWSER_INTELLIGENCE_BWG_METRICS_GEMINI_METRICS_H_

@@ -37,6 +37,14 @@ chromium-metrics-reviews@google.com.
   <variant name="SwitchTab"/>
 </variants>
 
+<variants name="AISessionStartState">
+  <variant name="Available"
+      summary="model and dependencies already available on disk at create()
+               time"/>
+  <variant name="DownloadRequired"
+      summary="model or dependency required download at create() time"/>
+</variants>
+
 <!-- LINT.IfChange(LanguageModelExpectedInputOrOutput) -->
 
 <variants name="LanguageModelExpectedInputOrOutput">
@@ -68,6 +76,7 @@ chromium-metrics-reviews@google.com.
   <variant name="LanguageModel" summary="AI language model session"/>
   <variant name="Proofreader" summary="AI proofreader session"/>
   <variant name="Rewriter" summary="AI rewriter session"/>
+  <variant name="SemanticEmbedder" summary="AI semantic embedder session"/>
   <variant name="Summarizer" summary="AI summarizer session"/>
   <variant name="Translator" summary="AI translator session"/>
   <variant name="Writer" summary="AI writer session"/>
@@ -127,7 +136,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="AI.LanguageModel.APIUsage.{LanguageModelFunctionName}.OptionsType"
-    enum="LanguageModelCreateOptionsType" expires_after="2027-03-16">
+    enum="LanguageModelCreateOptionsType" expires_after="2027-05-23">
   <owner>iahouma@google.com</owner>
   <owner>ohjerry@google.com</owner>
   <owner>chrome-chia-dev@google.com</owner>
@@ -142,7 +151,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="AI.LanguageModel.APIUsage.{LanguageModelFunctionName}.SamplingMode"
-    enum="AILanguageModelSamplingMode" expires_after="2027-03-16">
+    enum="AILanguageModelSamplingMode" expires_after="2027-05-23">
   <owner>iahouma@google.com</owner>
   <owner>ohjerry@google.com</owner>
   <owner>chrome-chia-dev@google.com</owner>
@@ -157,7 +166,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="AI.LanguageModel.APIUsage.{LanguageModelFunctionName}.TemperatureX1000"
-    units="tempX1000" expires_after="2027-03-16">
+    units="tempX1000" expires_after="2027-05-23">
   <owner>iahouma@google.com</owner>
   <owner>ohjerry@google.com</owner>
   <owner>chrome-chia-dev@google.com</owner>
@@ -188,7 +197,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="AI.LanguageModel.APIUsage.{LanguageModelFunctionName}.TopK"
-    units="tokens" expires_after="2027-03-16">
+    units="tokens" expires_after="2027-05-23">
   <owner>iahouma@google.com</owner>
   <owner>ohjerry@google.com</owner>
   <owner>chrome-chia-dev@google.com</owner>
@@ -221,7 +230,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="AI.LanguageModel.APIUsage.{LanguageModelFunctionName}.{LanguageModelExpectedInputOrOutput}.Type"
-    enum="LanguageModelInputType" expires_after="2027-03-16">
+    enum="LanguageModelInputType" expires_after="2027-05-23">
   <owner>iahouma@google.com</owner>
   <owner>ohjerry@google.com</owner>
   <owner>chrome-chia-dev@google.com</owner>
@@ -301,7 +310,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="AI.SemanticEmbedder.PassageEmbeddingsGenerationThreadDuration{SignatureStr}"
-    units="ms" expires_after="2027-03-16">
+    units="ms" expires_after="2027-05-30">
   <owner>yinguang@chromium.org</owner>
   <owner>chrome-chia-dev@google.com</owner>
   <summary>
@@ -370,6 +379,20 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram name="AI.Session.LanguageModel.RepetitionGuardOutcome"
+    enum="AILanguageModelRepetitionGuardOutcome" expires_after="2027-06-11">
+  <owner>iahouma@google.com</owner>
+  <owner>msw@chromium.org</owner>
+  <owner>chrome-chia-dev@google.com</owner>
+  <owner>src/chrome/browser/ai/OWNERS</owner>
+  <summary>
+    Records the repetition guard outcome for an unconstrained `LanguageModel`
+    prompt generation when `AILanguageModelRepetitionGuard` is active. Recorded
+    once per response when generation completes, truncates at the output token
+    limit, or is halted early due to a repeating suffix.
+  </summary>
+</histogram>
+
 <histogram name="AI.Session.LanguageModel.ThinkingEffort"
     enum="AILanguageModelThinkingEffort" expires_after="2027-09-20">
   <owner>iahouma@google.com</owner>
@@ -384,7 +407,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="AI.Session.{SessionType}.ContextTime" units="ms"
-    expires_after="2027-03-16">
+    expires_after="2027-06-13">
   <owner>iahouma@google.com</owner>
   <owner>ohjerry@google.com</owner>
   <owner>chrome-chia-dev@google.com</owner>
@@ -397,7 +420,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="AI.Session.{SessionType}.ContextTokens" units="tokens"
-    expires_after="2027-03-16">
+    expires_after="2027-05-23">
   <owner>iahouma@google.com</owner>
   <owner>ohjerry@google.com</owner>
   <owner>chrome-chia-dev@google.com</owner>
@@ -422,8 +445,56 @@ chromium-metrics-reviews@google.com.
   <token key="SessionType" variants="SessionType"/>
 </histogram>
 
+<histogram name="AI.Session.{SessionType}.CreateDuration.{StartState}"
+    units="ms" expires_after="2027-06-02">
+  <owner>memmott@chromium.org</owner>
+  <owner>mustjab@microsoft.com</owner>
+  <owner>chrome-chia-dev@google.com</owner>
+  <owner>src/chrome/browser/ai/OWNERS</owner>
+  <summary>
+    End-to-end wall-clock time for a successful {SessionType} create() call to
+    resolve when {StartState}, including any model or adapter download and
+    session initialization. Recorded once when {SessionType}.create() resolves
+    successfully; not recorded for failed create() calls, when initial
+    availability is unavailable, or for cloned sessions.
+  </summary>
+  <token key="SessionType" variants="SessionType"/>
+  <token key="StartState" variants="AISessionStartState"/>
+</histogram>
+
+<histogram name="AI.Session.{SessionType}.CreateResult"
+    enum="AISessionCreateResult" expires_after="2027-06-02">
+  <owner>memmott@chromium.org</owner>
+  <owner>mustjab@microsoft.com</owner>
+  <owner>chrome-chia-dev@google.com</owner>
+  <owner>src/chrome/browser/ai/OWNERS</owner>
+  <summary>
+    Records the terminal outcome (success or specific failure/rejection reason)
+    once when a {SessionType}.create() invocation settles or is aborted across
+    all device availability states. In the case of multiple errors, only the
+    first terminal outcome is recorded; not recorded for cloned sessions.
+  </summary>
+  <token key="SessionType" variants="SessionType"/>
+</histogram>
+
+<histogram name="AI.Session.{SessionType}.CreateResult.{StartState}"
+    enum="AISessionCreateResult" expires_after="2027-06-02">
+  <owner>memmott@chromium.org</owner>
+  <owner>mustjab@microsoft.com</owner>
+  <owner>chrome-chia-dev@google.com</owner>
+  <owner>src/chrome/browser/ai/OWNERS</owner>
+  <summary>
+    Records the terminal outcome (success or specific failure/rejection reason)
+    once when an eligible {SessionType}.create() invocation ({StartState})
+    settles or is aborted. Not recorded when initial availability is unavailable
+    or for cloned sessions.
+  </summary>
+  <token key="SessionType" variants="SessionType"/>
+  <token key="StartState" variants="AISessionStartState"/>
+</histogram>
+
 <histogram name="AI.Session.{SessionType}.FirstResponseTime" units="ms"
-    expires_after="2027-03-16">
+    expires_after="2027-05-23">
   <owner>iahouma@google.com</owner>
   <owner>ohjerry@google.com</owner>
   <owner>chrome-chia-dev@google.com</owner>
@@ -436,7 +507,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="AI.Session.{SessionType}.PromptRequestSize" units="characters"
-    expires_after="2027-03-16">
+    expires_after="2027-05-23">
   <owner>iahouma@google.com</owner>
   <owner>ohjerry@google.com</owner>
   <owner>chrome-chia-dev@google.com</owner>
@@ -449,7 +520,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="AI.Session.{SessionType}.PromptResponseCallbackCount"
-    units="times" expires_after="2027-03-16">
+    units="times" expires_after="2027-05-23">
   <owner>iahouma@google.com</owner>
   <owner>ohjerry@google.com</owner>
   <owner>chrome-chia-dev@google.com</owner>
@@ -462,7 +533,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="AI.Session.{SessionType}.PromptResponseSize"
-    units="characters" expires_after="2027-03-16">
+    units="characters" expires_after="2027-11-15">
   <owner>iahouma@google.com</owner>
   <owner>ohjerry@google.com</owner>
   <owner>chrome-chia-dev@google.com</owner>
@@ -488,7 +559,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="AI.Session.{SessionType}.ResponseCompleteTime" units="ms"
-    expires_after="2027-03-16">
+    expires_after="2027-05-23">
   <owner>iahouma@google.com</owner>
   <owner>ohjerry@google.com</owner>
   <owner>chrome-chia-dev@google.com</owner>
@@ -530,7 +601,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="AI.Summarizer.APIUsage.{WritingAssistanceFunctionName}.CoreOptionType"
-    enum="WritingAssistanceMetricsOptionType" expires_after="2027-03-16">
+    enum="WritingAssistanceMetricsOptionType" expires_after="2027-05-23">
   <owner>iahouma@google.com</owner>
   <owner>ohjerry@google.com</owner>
   <owner>chrome-chia-dev@google.com</owner>
@@ -544,7 +615,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="AI.Translation.LoadTranslateKitErrorCode"
-    enum="WinGetLastError" expires_after="2027-03-16">
+    enum="WinGetLastError" expires_after="2027-11-15">
   <owner>iahouma@google.com</owner>
   <owner>ohjerry@google.com</owner>
   <owner>evliu@google.com</owner>
@@ -628,7 +699,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="AI.{WritingAssistanceType}.APIUsage.{WritingAssistanceFunctionName}.CoreOptionFormat"
-    enum="WritingAssistanceMetricsOptionFormat" expires_after="2027-03-16">
+    enum="WritingAssistanceMetricsOptionFormat" expires_after="2027-05-23">
   <owner>iahouma@google.com</owner>
   <owner>ohjerry@google.com</owner>
   <owner>chrome-chia-dev@google.com</owner>
@@ -644,7 +715,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="AI.{WritingAssistanceType}.APIUsage.{WritingAssistanceFunctionName}.CoreOptionLength"
-    enum="WritingAssistanceMetricsOptionLength" expires_after="2027-03-16">
+    enum="WritingAssistanceMetricsOptionLength" expires_after="2027-05-23">
   <owner>iahouma@google.com</owner>
   <owner>ohjerry@google.com</owner>
   <owner>chrome-chia-dev@google.com</owner>
@@ -676,7 +747,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="AI.{WritingAssistanceType}.APIUsage.{WritingAssistanceFunctionName}.{LanguageMetric}"
-    enum="LocaleCodeBCP47" expires_after="2027-03-16">
+    enum="LocaleCodeBCP47" expires_after="2027-05-23">
   <owner>iahouma@google.com</owner>
   <owner>ohjerry@google.com</owner>
   <owner>chrome-chia-dev@google.com</owner>

@@ -11,6 +11,7 @@ import static org.junit.Assert.assertNull;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Matrix;
@@ -36,6 +37,7 @@ import org.chromium.chrome.browser.ntp_customization.NtpCustomizationUtils;
 import org.chromium.chrome.browser.ntp_customization.NtpCustomizationUtils.NtpBackgroundType;
 import org.chromium.chrome.browser.ntp_customization.R;
 import org.chromium.chrome.browser.ntp_customization.theme.upload_image.BackgroundImageInfo;
+import org.chromium.chrome.browser.profiles.ProfileManager;
 
 /** Tests for {@link NtpBackgroundDataUploadImage}. */
 @RunWith(BaseRobolectricTestRunner.class)
@@ -51,8 +53,11 @@ public class NtpBackgroundDataUploadImageUnitTest {
     private static final String FILE_ID_HASH_2 = "fileIdHash2";
     private static final String TEST_FILE_ID_HASH = "test_file_id_hash";
 
+    private Context mContext;
+
     @Before
     public void setUp() {
+        mContext = ContextUtils.getApplicationContext();
         NtpCustomizationConfigManager.setInstanceForTesting(mNtpCustomizationConfigManager);
     }
 
@@ -62,20 +67,36 @@ public class NtpBackgroundDataUploadImageUnitTest {
         BackgroundImageInfo info2 = new BackgroundImageInfo(new Matrix(), new Matrix(), null, null);
         NtpBackgroundDataUploadImage data1 =
                 new NtpBackgroundDataUploadImage(
-                        PlatformType.ANDROID, info1, /* bitmap= */ null, Color.RED, FILE_ID_HASH_1);
+                        PlatformType.ANDROID,
+                        info1,
+                        /* bitmap= */ null,
+                        Color.RED,
+                        FILE_ID_HASH_1,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         NtpBackgroundDataUploadImage data2 =
                 new NtpBackgroundDataUploadImage(
-                        PlatformType.ANDROID, info2, /* bitmap= */ null, Color.RED, FILE_ID_HASH_1);
+                        PlatformType.ANDROID,
+                        info2,
+                        /* bitmap= */ null,
+                        Color.RED,
+                        FILE_ID_HASH_1,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         NtpBackgroundDataUploadImage data3 =
                 new NtpBackgroundDataUploadImage(
                         PlatformType.ANDROID,
                         info1,
                         /* bitmap= */ null,
                         Color.BLUE,
-                        FILE_ID_HASH_1);
+                        FILE_ID_HASH_1,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         NtpBackgroundDataUploadImage data4 =
                 new NtpBackgroundDataUploadImage(
-                        PlatformType.ANDROID, info1, /* bitmap= */ null, Color.RED, FILE_ID_HASH_2);
+                        PlatformType.ANDROID,
+                        info1,
+                        /* bitmap= */ null,
+                        Color.RED,
+                        FILE_ID_HASH_2,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
 
         assertEquals(data1, data2);
         assertNotEquals(data1, data3);
@@ -96,8 +117,11 @@ public class NtpBackgroundDataUploadImageUnitTest {
         landscapeMatrix.setScale(0.5f, 0.5f);
         BackgroundImageInfo backgroundImageInfo =
                 new BackgroundImageInfo(portraitMatrix, landscapeMatrix, null, null);
+        // The profile base name isn't saved to JSON, so the restored data uses the given one.
+        String restoredProfileBaseName = "Profile 1";
         String filePath =
-                NtpCustomizationUtils.createUploadImageFileInDirForTesting(TEST_FILE_ID_HASH)
+                NtpCustomizationUtils.createUploadImageFileInDirForTesting(
+                                TEST_FILE_ID_HASH, restoredProfileBaseName)
                         .getAbsolutePath();
         @PlatformType int platformType = PlatformType.ANDROID;
         @ColorInt Integer primaryColor = Color.BLUE;
@@ -108,11 +132,14 @@ public class NtpBackgroundDataUploadImageUnitTest {
                         backgroundImageInfo,
                         /* bitmap= */ null,
                         primaryColor,
-                        TEST_FILE_ID_HASH);
+                        TEST_FILE_ID_HASH,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
 
         JSONObject json = data.toJson();
-        NtpBackgroundDataUploadImage restored = NtpBackgroundDataUploadImage.fromJson(json);
+        NtpBackgroundDataUploadImage restored =
+                NtpBackgroundDataUploadImage.fromJson(json, restoredProfileBaseName);
 
+        assertEquals(restoredProfileBaseName, restored.getProfileBaseName());
         assertEquals(platformType, restored.getPlatformType());
         assertEquals(NtpBackgroundType.IMAGE_FROM_DISK, restored.getBackgroundType());
         assertEquals(filePath, restored.getLastUploadImageFilePath());
@@ -127,8 +154,8 @@ public class NtpBackgroundDataUploadImageUnitTest {
                 landscapeMatrix.toShortString(),
                 restored.getBackgroundImageInfo().getLandscapeMatrix().toShortString());
         assertEquals(
-                ContextUtils.getApplicationContext().getString(R.string.accessibility_upload_image),
-                restored.getContentDescription());
+                mContext.getString(R.string.accessibility_upload_image),
+                restored.getContentDescription(mContext));
     }
 
     @Test
@@ -140,7 +167,8 @@ public class NtpBackgroundDataUploadImageUnitTest {
                         info,
                         mBitmap,
                         /* primaryColor= */ null,
-                        FILE_ID_HASH);
+                        FILE_ID_HASH,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         assertEquals(mBitmap, data.getImageBitmapForTesting());
 
         NtpBackgroundDataUploadImage dataWithoutBitmap =
@@ -149,7 +177,8 @@ public class NtpBackgroundDataUploadImageUnitTest {
                         info,
                         /* bitmap= */ null,
                         /* primaryColor= */ null,
-                        FILE_ID_HASH);
+                        FILE_ID_HASH,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         assertNull(dataWithoutBitmap.getImageBitmapForTesting());
     }
 
@@ -162,7 +191,8 @@ public class NtpBackgroundDataUploadImageUnitTest {
                         info,
                         mBitmap,
                         /* primaryColor= */ null,
-                        FILE_ID_HASH);
+                        FILE_ID_HASH,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
 
         data.getBitmapOrLoadImage(mCallback);
         verify(mCallback).onResult(mBitmap);
@@ -178,7 +208,8 @@ public class NtpBackgroundDataUploadImageUnitTest {
                         info,
                         mBitmap,
                         /* primaryColor= */ null,
-                        FILE_ID_HASH);
+                        FILE_ID_HASH,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         when(mNtpCustomizationConfigManager.getNtpBackgroundData()).thenReturn(currentData);
 
         // The testData does not have a bitmap, but is equal to currentData (same path).
@@ -188,7 +219,8 @@ public class NtpBackgroundDataUploadImageUnitTest {
                         info,
                         /* bitmap= */ null,
                         /* primaryColor= */ null,
-                        FILE_ID_HASH);
+                        FILE_ID_HASH,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
 
         testData.getBitmapOrLoadImage(mCallback);
         verify(mCallback).onResult(mBitmap);
@@ -210,7 +242,8 @@ public class NtpBackgroundDataUploadImageUnitTest {
                         info,
                         mBitmap,
                         /* primaryColor= */ null,
-                        FILE_ID_HASH);
+                        FILE_ID_HASH,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         when(mNtpCustomizationConfigManager.getNtpBackgroundData()).thenReturn(currentData);
 
         // Another uploaded image: it has its own file, so the current bitmap doesn't fit it.
@@ -220,7 +253,8 @@ public class NtpBackgroundDataUploadImageUnitTest {
                         info,
                         /* bitmap= */ null,
                         /* primaryColor= */ null,
-                        "other_file_id_hash");
+                        "other_file_id_hash",
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
 
         testData.getBitmapOrLoadImage(mCallback);
         RobolectricUtil.runAllBackgroundAndUi();
@@ -237,9 +271,10 @@ public class NtpBackgroundDataUploadImageUnitTest {
                         info,
                         /* bitmap= */ null,
                         /* primaryColor= */ null,
-                        FILE_ID_HASH);
+                        FILE_ID_HASH,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         assertEquals(
-                ContextUtils.getApplicationContext().getString(R.string.accessibility_upload_image),
-                data.getContentDescription());
+                mContext.getString(R.string.accessibility_upload_image),
+                data.getContentDescription(mContext));
     }
 }

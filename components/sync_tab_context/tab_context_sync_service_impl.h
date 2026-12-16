@@ -14,15 +14,19 @@
 #include "base/memory/weak_ptr.h"
 #include "base/task/sequenced_task_runner.h"
 #include "components/sync/model/data_type_store.h"
-#include "components/sync/protocol/encryption.pb.h"
 #include "components/sync_tab_context/container_id.h"
 #include "components/sync_tab_context/ephemeral_key_fetcher.h"
 #include "components/sync_tab_context/tab_context_sync_service.h"
 #include "components/sync_tab_context/upload_outcome.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
 
+class GaiaId;
+
+namespace crypto::tink {
+class KeysetHandle;
+}  // namespace crypto::tink
+
 namespace syncer {
-class AgileSymmetricKeySet;
 class DataTypeControllerDelegate;
 }  // namespace syncer
 
@@ -46,6 +50,7 @@ class TabContextSyncServiceImpl : public TabContextSyncService {
   ~TabContextSyncServiceImpl() override;
 
   // TabContextSyncService implementation.
+  GaiaId GetTrackedGaiaId() const override;
   std::optional<ContainerId> CreateContainer() override;
   std::optional<ContainerId> CreateContainerPossiblyUnencryptedEphemeral()
       override;
@@ -61,36 +66,49 @@ class TabContextSyncServiceImpl : public TabContextSyncService {
   GetSyncControllerDelegateForContainer() override;
   base::WeakPtr<syncer::DataTypeControllerDelegate>
   GetSyncControllerDelegateForItem() override;
-  bool IsActiveForTesting() const override;
 
  private:
+  // Returns the pending ephemeral container for `container_id` if one exists
+  // and belongs to `expected_gaia_id`, or `nullptr` otherwise.
+  PendingEphemeralContainer* FindPendingEphemeralContainer(
+      const ContainerId& container_id,
+      const GaiaId& expected_gaia_id);
+  const PendingEphemeralContainer* FindPendingEphemeralContainer(
+      const ContainerId& container_id,
+      const GaiaId& expected_gaia_id) const;
+
   // Returns the encryption key set for `container_id` from either
-  // `container_bridge_` or `pending_ephemeral_containers_`, or `nullptr` if not
-  // found. The returned pointer is only guaranteed to remain valid while
-  // neither `container_bridge_` nor `pending_ephemeral_containers_` is mutated
-  // (i.e. it must not be retained across tasks).
-  const syncer::AgileSymmetricKeySet* GetEncryptionKeyForContainer(
-      const ContainerId& container_id) const;
+  // `container_bridge_` or `pending_ephemeral_containers_` (if matching
+  // `expected_gaia_id`), or `nullptr` if not found. The returned pointer is
+  // only guaranteed to remain valid while neither `container_bridge_` nor
+  // `pending_ephemeral_containers_` is mutated (i.e. it must not be retained
+  // across tasks).
+  const crypto::tink::KeysetHandle* GetEncryptionKeyForContainer(
+      const ContainerId& container_id,
+      const GaiaId& expected_gaia_id) const;
 
   // Called when a `PendingEphemeralContainer` finishes fetching its initial
   // ephemeral key (or permanently fails).
   void OnPendingEphemeralContainerCompleted(
       const ContainerId& container_id,
+      const GaiaId& expected_gaia_id,
       std::optional<std::string> pre_minted_access_token);
 
   // Called asynchronously when `backend_task_runner_` finishes compressing and
   // encrypting the page context.
   void OnPageContextCompressedAndEncrypted(
       const ContainerId& container_id,
+      const GaiaId& expected_gaia_id,
       const std::string& entry_id,
       base::OnceCallback<void(UploadOutcome)> callback,
-      std::optional<sync_pb::EncryptedData> encrypted_content);
+      std::optional<std::string> encrypted_content);
 
   // Called asynchronously when `ephemeral_key_fetcher_` finishes fetching an
   // ephemeral key for a `GetContainerAccessToken()` request. Encrypts the
   // container's key set and runs `cb`.
   void OnEphemeralKeyFetchedForAccessToken(
       const ContainerId& container_id,
+      const GaiaId& expected_gaia_id,
       base::OnceCallback<void(std::optional<std::string>)> cb,
       std::optional<EphemeralKeyFetcher::Result> result);
 

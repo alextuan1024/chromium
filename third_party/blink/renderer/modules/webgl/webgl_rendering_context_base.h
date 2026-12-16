@@ -33,6 +33,7 @@
 #include "base/byte_size.h"
 #include "base/check_op.h"
 #include "base/compiler_specific.h"
+#include "base/feature_list.h"
 #include "base/memory/raw_ptr_exclusion.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/numerics/checked_math.h"
@@ -77,6 +78,10 @@ class VideoFrameSharedImageCache;
 }
 
 namespace blink {
+
+// Kill-switch for calling ClearIfComposited() before exporting the back buffer
+// in GetImage() and CopyRenderingResultsToVideoFrame().
+MODULES_EXPORT BASE_DECLARE_FEATURE(kWebGLClearBeforeExport);
 
 class AcceleratedStaticBitmapImage;
 class CanvasNon2DResourceProvider;
@@ -128,7 +133,7 @@ class ScopedRGBEmulationColorMask {
 
  public:
   ScopedRGBEmulationColorMask(WebGLRenderingContextBase*,
-                              GLboolean* color_mask,
+                              const std::array<GLboolean, 4>& color_mask,
                               DrawingBuffer*);
   ~ScopedRGBEmulationColorMask();
 
@@ -582,6 +587,7 @@ class MODULES_EXPORT WebGLRenderingContextBase
   void RestoreScissorBox();
   void RestoreClearColor();
   void RestoreColorMask();
+  void RestoreArrayBinding();
   void RestoreVertexArrayObjectBinding();
   void RestoreProgram();
   void RestoreActiveTexture();
@@ -770,13 +776,17 @@ class MODULES_EXPORT WebGLRenderingContextBase
   void DrawWrapper(const char* func_name,
                    CanvasPerformanceMonitor::DrawType draw_type,
                    Func draw_func) {
+    if (!ValidateFramebufferStatus(func_name, framebuffer_binding_)) {
+      return;
+    }
+
     if (!bound_vertex_array_object_->IsAllEnabledAttribBufferBound()) {
       SynthesizeGLError(GL_INVALID_OPERATION, func_name,
                         "no buffer is bound to enabled attribute");
       return;
     }
 
-    ScopedRGBEmulationColorMask emulation_color_mask(this, color_mask_.data(),
+    ScopedRGBEmulationColorMask emulation_color_mask(this, color_mask_,
                                                      drawing_buffer_.get());
     OnBeforeDrawCall(draw_type);
     draw_func();
@@ -1171,7 +1181,10 @@ class MODULES_EXPORT WebGLRenderingContextBase
     kJustClear,
     // Combine webgl.clear() API with the backbuffer clear, so webgl.clear()
     // doesn't have to call glClear() again.
-    kCombinedClear
+    kCombinedClear,
+    // A backbuffer clear is needed, but was skipped because the caller's
+    // operation is discarded (e.g., GL_RASTERIZER_DISCARD is enabled).
+    kClearNeededButDiscarded,
   };
   enum ClearCaller {
     // Caller of ClearIfComposited is a user-level draw or clear call.
@@ -1805,6 +1818,11 @@ class MODULES_EXPORT WebGLRenderingContextBase
                             GLenum type,
                             int64_t offset);
 
+  // Helper function to validate that the passed framebuffer, which may be null,
+  // is complete and, if it's an opaque framebuffer, that it's within a valid
+  // XRFrame. Produces a synthetic INVALID_FRAMEBUFFER_OPERATION on failure.
+  bool ValidateFramebufferStatus(const char* function_name, WebGLFramebuffer*);
+
   // Helper function to check if the byte length of {data} fits into an integer
   // of type {T.} If so, the byte length is stored in {data_length}.
   template <typename T>
@@ -2041,6 +2059,7 @@ class MODULES_EXPORT WebGLRenderingContextBase
   static unsigned max_active_webgl_contexts_on_worker_;
 
   void addProgramCompletionQuery(WebGLProgram* program, GLuint query);
+  void removeProgramCompletionQuery(WebGLProgram* program);
   void clearProgramCompletionQueries();
   bool checkProgramCompletionQueryAvailable(WebGLProgram* program,
                                             bool* completed);

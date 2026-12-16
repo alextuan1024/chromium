@@ -139,7 +139,6 @@ source_set("unit_tests") {
     "borealis_disk_cleanup_manager_unittest.cc",
     "borealis_features_unittest.cc",
     "borealis_hardware_checker_unittest.cc",
-    "borealis_util_unittest.cc",
     "borealis_window_manager_unittest.cc",
   ]
 
@@ -161,8 +160,9 @@ source_set("unit_tests") {
     "//chrome/browser/ash/guest_os/public",
     "//chrome/browser/ash/login/users:test_support",
     "//chrome/common:chrome_features",
-    "//chrome/test:test_support",
     "//chrome/test:test_support_unit",
+    "//chrome/test/base:chrome_ash_test_base",
+    "//chrome/test/base:testing_profile",
     "//chromeos/ash/components/borealis",
     "//chromeos/ash/components/dbus",
     "//chromeos/ash/components/dbus:vm_applications_apps_proto",

@@ -94,11 +94,25 @@ BASE_DECLARE_FEATURE(kContextHubTabContextSyncStorage);
 // smart search.
 BASE_DECLARE_FEATURE_PARAM(base::TimeDelta, kSmartSearchTimeout);
 
+// Overrides the timeout of the Context Memory Service `FetchContext()` call
+// for Project Resume. Defaults to 10 minutes since server-side synthesis
+// across Gmail, Calendar, and Drive can take several minutes.
+BASE_DECLARE_FEATURE_PARAM(base::TimeDelta, kProjectResumeTimeout);
+
+// The time-to-live (TTL) for Project Resume cards stored in the in-memory
+// cache.
+BASE_DECLARE_FEATURE_PARAM(base::TimeDelta, kProjectResumeCacheTtl);
+
 // Whether the fishfood feedback UI and export flow are enabled for Topics.
 BASE_DECLARE_FEATURE_PARAM(bool, kTopicsFishfoodFeedback);
 
 // URL of the Google Form where raters upload exported Topics feedback JSON.
 BASE_DECLARE_FEATURE_PARAM(std::string, kTopicsFeedbackFormUrl);
+
+// Whether Record and Replay uses the dedicated `kRecordReplay` MES feature and
+// `RecordReplayRequest`/`RecordReplayResponse` protos instead of the legacy
+// `kContextHub` path.
+BASE_DECLARE_FEATURE_PARAM(bool, kRecordReplayUseDedicatedMes);
 
 }  // namespace context_hub::features
 

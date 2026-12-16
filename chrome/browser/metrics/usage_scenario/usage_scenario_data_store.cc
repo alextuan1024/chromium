@@ -222,15 +222,18 @@ void UsageScenarioDataStoreImpl::OnSleepEvent() {
 void UsageScenarioDataStoreImpl::OnVideoStartsInVisibleTab() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   ++visible_tabs_playing_video_;
-  CHECK_GE(current_visible_window_count_, visible_tabs_playing_video_,
-           base::NotFatalUntil::M161);
+  // TODO(crbug.com/586403286): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK_GE(current_visible_window_count_, visible_tabs_playing_video_);
   if (visible_tabs_playing_video_ == 1)
     playing_video_in_active_tab_since_ = tick_clock_->NowTicks();
 }
 
 void UsageScenarioDataStoreImpl::OnVideoStopsInVisibleTab() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  CHECK_GT(visible_tabs_playing_video_, 0U, base::NotFatalUntil::M161);
+  // TODO(crbug.com/590403111): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK_GT(visible_tabs_playing_video_, 0U);
   --visible_tabs_playing_video_;
 
   // If this was the last visible tab playing video then the interval data

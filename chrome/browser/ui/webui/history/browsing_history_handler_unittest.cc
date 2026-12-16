@@ -18,6 +18,9 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
+#include "base/i18n/icubridge/date_time_formatter.h"
+#include "base/i18n/icubridge/icu_bridge.h"
+#include "base/i18n/time_formatting.h"
 #include "base/memory/raw_ptr.h"
 #include "base/run_loop.h"
 #include "base/strings/utf_string_conversions.h"
@@ -41,8 +44,8 @@
 #include "chrome/browser/glic/test_support/mock_glic_keyed_service.h"
 #include "chrome/browser/history/history_service_factory.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
-#include "chrome/browser/ui/hats/hats_service_factory.h"
-#include "chrome/browser/ui/hats/mock_hats_service.h"
+#include "chrome/browser/signin/identity_test_environment_profile_adaptor.h"
+#include "chrome/browser/ui/ui_features.h"
 #include "chrome/common/chrome_features.h"
 #include "chrome/common/glic_enums.mojom.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
@@ -75,10 +78,15 @@
 #include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "ui/base/l10n/l10n_util.h"
+#include "ui/base/l10n/time_format.h"
 #include "ui/base/mojom/window_open_disposition.mojom.h"
-#include "ui/base/window_open_disposition.h"
 #include "ui/webui/resources/cr_components/history/history.mojom.h"
 #include "url/gurl.h"
+
+#if !BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/ui/hats/hats_service_factory.h"  // nogncheck
+#include "chrome/browser/ui/hats/mock_hats_service.h"     // nogncheck
+#endif  // !BUILDFLAG(IS_ANDROID)
 
 using testing::_;
 
@@ -94,6 +102,7 @@ class MockBrowsingHistoryService : public BrowsingHistoryService {
               GetSyncedDevicesForFiltering,
               (),
               (const, override));
+  MOCK_METHOD(void, RetryPendingWebHistoryNow, (), (override));
 };
 
 namespace {
@@ -165,6 +174,10 @@ class BrowsingHistoryHandlerWithWebUIForTesting
     return static_cast<history::MockBrowsingHistoryService*>(
         get_browsing_history_service_for_testing());
   }
+
+#if BUILDFLAG(IS_ANDROID)
+  MOCK_METHOD(void, ShowPasswordSettings, (), (override));
+#endif
 
  private:
   base::SimpleTestClock test_clock_;
@@ -287,11 +300,12 @@ class BrowsingHistoryHandlerTest : public ChromeRenderViewHostTestHarness {
   }
 
   TestingProfile::TestingFactories GetTestingFactories() const override {
-    return {
-        TestingProfile::TestingFactory{
-            BookmarkModelFactory::GetInstance(),
-            BookmarkModelFactory::GetDefaultFactory()},
-    };
+    return IdentityTestEnvironmentProfileAdaptor::
+        GetIdentityTestEnvironmentFactoriesWithAppendedFactories({
+            TestingProfile::TestingFactory{
+                BookmarkModelFactory::GetInstance(),
+                BookmarkModelFactory::GetDefaultFactory()},
+        });
   }
 
   content::TestWebUI* web_ui() { return web_ui_.get(); }
@@ -380,6 +394,7 @@ TEST_F(BrowsingHistoryHandlerTest, MdTruncatesTitles) {
 #endif
 
 #if !BUILDFLAG(IS_CHROMEOS)
+#if !BUILDFLAG(IS_ANDROID)
 TEST_F(BrowsingHistoryHandlerTest, RequestAccountInfo) {
   // Check that the account info is sent to the page.
   signin::IdentityManager* identity_manager =
@@ -447,6 +462,7 @@ TEST_F(BrowsingHistoryHandlerTest, SendsUpdatedInfoOnAccountChange) {
 
   mock_page()->FlushForTesting();
 }
+#endif  // !BUILDFLAG(IS_ANDROID)
 
 TEST_F(BrowsingHistoryHandlerTest, IncludeActorVisits) {
   std::u16string query = u"test";
@@ -455,6 +471,11 @@ TEST_F(BrowsingHistoryHandlerTest, IncludeActorVisits) {
 
   MockHistoryServiceCall(query, options);
   RunQueryHistory("test");
+}
+
+TEST_F(BrowsingHistoryHandlerTest, RetryPendingWebHistoryNow) {
+  EXPECT_CALL(*handler()->mock_service(), RetryPendingWebHistoryNow()).Times(1);
+  handler()->RetryPendingWebHistoryNow();
 }
 
 #if !BUILDFLAG(IS_ANDROID)
@@ -540,6 +561,92 @@ TEST_F(BrowsingHistoryHandlerTest, QueryHistoryWithClientIds) {
                           /*domain=*/"", base::DoNothing());
 }
 
+TEST_F(BrowsingHistoryHandlerTest, DateRelativeDay) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(features::kHistoryPageRefresh);
+
+  const base::Time now = PretendNow();
+  BrowsingHistoryService::HistoryEntry today_entry;
+  today_entry.url = GURL("http://today.com");
+  today_entry.time = now - base::Hours(1);
+  BrowsingHistoryService::HistoryEntry older_entry;
+  older_entry.url = GURL("http://older.com");
+  older_entry.time = now - base::Days(5);
+
+  QueryOptions options;
+  MockHistoryServiceCall(u"", options, {today_entry, older_entry});
+  auto results_mojom = RunQueryHistory("");
+  ASSERT_EQ(2u, results_mojom->value.size());
+
+  // Today and yesterday: the relative day followed by the full date.
+  EXPECT_EQ(
+      l10n_util::GetStringFUTF8(
+          IDS_HISTORY_DATE_WITH_RELATIVE_TIME,
+          ui::TimeFormat::RelativeDate(today_entry.time, now.LocalMidnight()),
+          base::TimeFormatFriendlyDate(today_entry.time)),
+      results_mojom->value[0]->date_relative_day);
+
+  // Older days: the full date.
+  EXPECT_EQ(base::UTF16ToUTF8(base::TimeFormatFriendlyDate(older_entry.time)),
+            results_mojom->value[1]->date_relative_day);
+}
+
+TEST_F(BrowsingHistoryHandlerTest, DateRelativeDayWithHistoryPageRefresh) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures(
+      {features::kWebuiRefresh2026, features::kHistoryPageRefresh}, {});
+
+  // Late in the year, so that there are older days of the same year.
+  const base::Time now = PretendNow() + base::Days(300);
+  handler()->test_clock()->SetNow(now);
+  BrowsingHistoryService::HistoryEntry today_entry;
+  today_entry.url = GURL("http://today.com");
+  today_entry.time = now - base::Hours(1);
+  BrowsingHistoryService::HistoryEntry yesterday_entry;
+  yesterday_entry.url = GURL("http://yesterday.com");
+  yesterday_entry.time = now - base::Days(1);
+  BrowsingHistoryService::HistoryEntry same_year_entry;
+  same_year_entry.url = GURL("http://same-year.com");
+  same_year_entry.time = now - base::Days(5);
+  BrowsingHistoryService::HistoryEntry previous_year_entry;
+  previous_year_entry.url = GURL("http://previous-year.com");
+  previous_year_entry.time = now - base::Days(400);
+
+  QueryOptions options;
+  MockHistoryServiceCall(
+      u"", options,
+      {today_entry, yesterday_entry, same_year_entry, previous_year_entry});
+  auto results_mojom = RunQueryHistory("");
+  ASSERT_EQ(4u, results_mojom->value.size());
+
+  // Today and yesterday: the relative day only.
+  EXPECT_EQ(base::UTF16ToUTF8(ui::TimeFormat::RelativeDate(
+                today_entry.time, now.LocalMidnight())),
+            results_mojom->value[0]->date_relative_day);
+  EXPECT_EQ(base::UTF16ToUTF8(ui::TimeFormat::RelativeDate(
+                yesterday_entry.time, now.LocalMidnight())),
+            results_mojom->value[1]->date_relative_day);
+
+  // Older days: the weekday followed by the date, which has the year only for
+  // the days of earlier years.
+  const auto& formatter =
+      base::i18n::IcuBridge::GetInstance().date_time_formatter();
+  EXPECT_EQ(l10n_util::GetStringFUTF8(
+                IDS_HISTORY_WEEKDAY_WITH_DATE,
+                formatter.Format(same_year_entry.time,
+                                 base::i18n::datetime_options::E::Long()),
+                formatter.Format(same_year_entry.time,
+                                 base::i18n::datetime_options::MD::Long())),
+            results_mojom->value[2]->date_relative_day);
+  EXPECT_EQ(l10n_util::GetStringFUTF8(
+                IDS_HISTORY_WEEKDAY_WITH_DATE,
+                formatter.Format(previous_year_entry.time,
+                                 base::i18n::datetime_options::E::Long()),
+                formatter.Format(previous_year_entry.time,
+                                 base::i18n::datetime_options::YMD::Long())),
+            results_mojom->value[3]->date_relative_day);
+}
+
 // Regression test for crbug.com/582436669. Destroying the handler while a
 // QueryHistory reply is still pending on a bound PageHandler pipe must not drop
 // the mojo responder callback while the receiver is still connected.
@@ -572,7 +679,7 @@ TEST_F(BrowsingHistoryHandlerTest, NavigateToUrlDispositions) {
           testing::AllOf(
               testing::Field(&content::OpenURLParams::url, kUrl),
               testing::Field(&content::OpenURLParams::disposition,
-                             WindowOpenDisposition::kCurrentTab),
+                             ui::mojom::WindowOpenDisposition::kCurrentTab),
               testing::Field(&content::OpenURLParams::is_renderer_initiated,
                              false)),
           _))
@@ -587,8 +694,9 @@ TEST_F(BrowsingHistoryHandlerTest, NavigateToUrlDispositions) {
                   web_contents(),
                   testing::AllOf(
                       testing::Field(&content::OpenURLParams::url, kUrl),
-                      testing::Field(&content::OpenURLParams::disposition,
-                                     WindowOpenDisposition::kNewForegroundTab)),
+                      testing::Field(
+                          &content::OpenURLParams::disposition,
+                          ui::mojom::WindowOpenDisposition::kNewForegroundTab)),
                   _))
       .WillOnce(testing::Return(nullptr));
   handler_remote()->NavigateToUrl(kUrl, /*open_in_new_tab=*/true,
@@ -601,8 +709,9 @@ TEST_F(BrowsingHistoryHandlerTest, NavigateToUrlDispositions) {
                   web_contents(),
                   testing::AllOf(
                       testing::Field(&content::OpenURLParams::url, kUrl),
-                      testing::Field(&content::OpenURLParams::disposition,
-                                     WindowOpenDisposition::kNewBackgroundTab)),
+                      testing::Field(
+                          &content::OpenURLParams::disposition,
+                          ui::mojom::WindowOpenDisposition::kNewBackgroundTab)),
                   _))
       .WillOnce(testing::Return(nullptr));
   auto middle_click = ui::mojom::ClickModifiers::New();
@@ -617,8 +726,9 @@ TEST_F(BrowsingHistoryHandlerTest, NavigateToUrlDispositions) {
                   web_contents(),
                   testing::AllOf(
                       testing::Field(&content::OpenURLParams::url, kUrl),
-                      testing::Field(&content::OpenURLParams::disposition,
-                                     WindowOpenDisposition::kNewForegroundTab)),
+                      testing::Field(
+                          &content::OpenURLParams::disposition,
+                          ui::mojom::WindowOpenDisposition::kNewForegroundTab)),
                   _))
       .WillOnce(testing::Return(nullptr));
   auto shift_middle_click = ui::mojom::ClickModifiers::New();
@@ -652,6 +762,61 @@ TEST_F(BrowsingHistoryHandlerTest,
   EXPECT_EQ(bad_message_observer.WaitForBadMessage(),
             "Invalid URL for NavigateToUrl.");
 }
+
+#if BUILDFLAG(IS_ANDROID)
+TEST_F(BrowsingHistoryHandlerTest,
+       NavigateToUrlInterceptsPasswordManagerOnAndroid) {
+  ScopedMockWebContentsDelegate mock_delegate(web_contents());
+
+  EXPECT_CALL(*handler(), ShowPasswordSettings()).Times(2);
+  EXPECT_CALL(mock_delegate, OpenURLFromTab(_, _, _)).Times(0);
+
+  handler_remote()->NavigateToUrl(GURL("chrome://password-manager"),
+                                  /*open_in_new_tab=*/true,
+                                  ui::mojom::ClickModifiers::New());
+  handler_remote()->NavigateToUrl(
+      GURL("chrome://password-manager/passwords/example.com"),
+      /*open_in_new_tab=*/true, ui::mojom::ClickModifiers::New());
+  handler_remote().FlushForTesting();
+  testing::Mock::VerifyAndClearExpectations(handler());
+  testing::Mock::VerifyAndClearExpectations(&mock_delegate);
+
+  // Other hosts/schemes sharing the "password-manager" name must still
+  // navigate normally.
+  const GURL kInternalsUrl("chrome://password-manager-internals/");
+  const GURL kHttpsUrl("https://password-manager/");
+  EXPECT_CALL(*handler(), ShowPasswordSettings()).Times(0);
+  EXPECT_CALL(
+      mock_delegate,
+      OpenURLFromTab(
+          web_contents(),
+          testing::Field(&content::OpenURLParams::url, kInternalsUrl), _))
+      .WillOnce(testing::Return(nullptr));
+  EXPECT_CALL(mock_delegate,
+              OpenURLFromTab(
+                  web_contents(),
+                  testing::Field(&content::OpenURLParams::url, kHttpsUrl), _))
+      .WillOnce(testing::Return(nullptr));
+
+  handler_remote()->NavigateToUrl(kInternalsUrl, /*open_in_new_tab=*/true,
+                                  ui::mojom::ClickModifiers::New());
+  handler_remote()->NavigateToUrl(kHttpsUrl, /*open_in_new_tab=*/true,
+                                  ui::mojom::ClickModifiers::New());
+  handler_remote().FlushForTesting();
+}
+#else
+TEST_F(BrowsingHistoryHandlerTest,
+       OpenHistoryEntryInvalidUrlReportsBadMessage) {
+  ScopedMockWebContentsDelegate mock_delegate(web_contents());
+  EXPECT_CALL(mock_delegate, OpenURLFromTab(_, _, _)).Times(0);
+
+  mojo::test::BadMessageObserver bad_message_observer;
+  handler_remote()->OpenHistoryEntry(GURL("javascript:alert(1)"),
+                                     ui::mojom::ClickModifiers::New());
+  EXPECT_EQ(bad_message_observer.WaitForBadMessage(),
+            "Invalid URL for OpenHistoryEntry.");
+}
+#endif
 
 // TODO(crbug.com/584210521): Remove once kBrowsingHistoryFilterByDomain is
 // launched and legacy "host:" prefix parsing is removed.
@@ -830,6 +995,52 @@ TEST_F(BrowsingHistoryHandlerDomainFilterTest, QueryHistoryIgnoresHostPrefix) {
   }
 }
 
+// chrome://history ignores results from superseded queries, so it relies on the
+// handler always running the superseded callback (with null `info`) when a
+// newer query starts. Then the newest call is the one that resolves with real
+// results, and no Mojo responder is dropped while the pipe is bound.
+TEST_F(BrowsingHistoryHandlerTest, SupersededQueryHistoryResolvesWithNullInfo) {
+  // No action, so the first query is still in flight when the second starts.
+  EXPECT_CALL(*handler()->mock_service(),
+              QueryHistory(std::u16string(u"first"), _))
+      .Times(1);
+  base::test::TestFuture<mojom::QueryResultPtr> first_result;
+  handler()->QueryHistory(
+      "first", /*max_count=*/150, std::nullopt, std::nullopt,
+      /*include_user_visits=*/true,
+      /*include_actor_visits=*/true,
+      /*client_ids=*/{}, /*domain=*/"", first_result.GetCallback());
+  EXPECT_FALSE(first_result.IsReady());
+
+  MockHistoryServiceCall(u"second", QueryOptions());
+  mojom::QueryResultPtr second_result = RunQueryHistory("second");
+
+  ASSERT_TRUE(first_result.IsReady());
+  EXPECT_FALSE(first_result.Get()->info);
+  EXPECT_TRUE(first_result.Get()->value.empty());
+  ASSERT_TRUE(second_result->info);
+  EXPECT_EQ("second", second_result->info->term);
+  EXPECT_EQ(1u, second_result->value.size());
+}
+
+// Same contract for a pending `QueryHistoryContinuation()` call.
+TEST_F(BrowsingHistoryHandlerTest, SupersededContinuationResolvesWithNullInfo) {
+  // No stored continuation, so the call stays pending until the next query.
+  base::test::TestFuture<mojom::QueryResultPtr> continuation_result;
+  handler()->QueryHistoryContinuation(continuation_result.GetCallback());
+  EXPECT_FALSE(continuation_result.IsReady());
+
+  MockHistoryServiceCall(u"second", QueryOptions());
+  mojom::QueryResultPtr second_result = RunQueryHistory("second");
+
+  ASSERT_TRUE(continuation_result.IsReady());
+  EXPECT_FALSE(continuation_result.Get()->info);
+  EXPECT_TRUE(continuation_result.Get()->value.empty());
+  ASSERT_TRUE(second_result->info);
+  EXPECT_EQ("second", second_result->info->term);
+}
+
+#if !BUILDFLAG(IS_ANDROID)
 class BrowsingHistoryHandlerHistorySyncPromoTest
     : public BrowsingHistoryHandlerTest,
       public testing::WithParamInterface<bool> {
@@ -926,6 +1137,7 @@ INSTANTIATE_TEST_SUITE_P(,
                          [](const testing::TestParamInfo<bool>& info) {
                            return info.param ? "SignedIn" : "SignedOut";
                          });
+#endif  // !BUILDFLAG(IS_ANDROID)
 
 class BrowsingHistoryHandlerCriticalActionsTest
     : public BrowsingHistoryHandlerTest {
@@ -1005,6 +1217,22 @@ class BrowsingHistoryHandlerCriticalActionsTest
         GURL("http://actor-example.com"), title, timestamp, std::string(),
         false, std::u16string(), false, GURL(), visit_count, 0, is_actor_visit,
         history::kNoAppIdFilter, visit_id);
+  }
+
+  static std::string TimeOfDay(base::Time time) {
+    return base::UTF16ToUTF8(base::TimeFormatTimeOfDay(time));
+  }
+
+  // Matches a `mojom::CriticalActionPtr` by its ID, its visit's time and
+  // whether it's the first action of its visit.
+  static auto CriticalActionInVisit(const std::string& id,
+                                    base::Time visit_time,
+                                    bool is_first_in_visit) {
+    return testing::Pointee(testing::AllOf(
+        testing::Field(&mojom::CriticalAction::id, id),
+        testing::Field(&mojom::CriticalAction::visit_time, visit_time),
+        testing::Field(&mojom::CriticalAction::is_first_in_visit,
+                       is_first_in_visit)));
   }
 
   void FlushDatabaseTasks() {
@@ -1092,7 +1320,7 @@ TEST_P(BrowsingHistoryHandlerCriticalActionsVisitTypeTest,
   EXPECT_EQ(
       results->value[0]->critical_actions[0]->tooltip,
       l10n_util::GetStringUTF8(IDS_HISTORY_CRITICAL_ACTION_PASSWORD_TOOLTIP));
-  EXPECT_EQ(results->value[0]->critical_actions[0]->linkout_url,
+  EXPECT_EQ(results->value[0]->critical_actions[0]->service_linkout_url,
             "chrome://password-manager/passwords/actor-example.com");
   EXPECT_EQ(
       results->value[0]->critical_actions[0]->action_type,
@@ -1112,6 +1340,30 @@ INSTANTIATE_TEST_SUITE_P(
     [](const testing::TestParamInfo<bool>& info) {
       return info.param ? "ActorVisit" : "NonActorVisit";
     });
+
+TEST_F(BrowsingHistoryHandlerCriticalActionsTest,
+       SettingChangeServiceLinkoutUrlMatchesPlatformRoute) {
+  base::Time visit_time = base::Time::Now();
+  BrowsingHistoryService::HistoryEntry entry =
+      CreateHistoryEntry(visit_time, 42, /*is_actor_visit=*/true);
+  entry.critical_actions.push_back(
+      CreateAction("setting-change-1", visit_time, 42,
+                   critical_actions::ActionType::kSettingChange));
+
+  QueryOptions options;
+  MockHistoryServiceCall(u"actor-example", options, {entry},
+                         /*queried_critical_actions=*/true);
+
+  mojom::QueryResultPtr results = RunQueryHistory("actor-example");
+  ASSERT_TRUE(results);
+  ASSERT_EQ(results->value.size(), 1u);
+  ASSERT_EQ(results->value[0]->critical_actions.size(), 1u);
+  EXPECT_EQ(results->value[0]->critical_actions[0]->service_linkout_url,
+            BUILDFLAG(IS_ANDROID) ? "chrome://settings/siteDetails?"
+                                    "site=http%3A%2F%2Factor-example.com"
+                                  : "chrome://settings/content/siteDetails?"
+                                    "site=http%3A%2F%2Factor-example.com");
+}
 
 TEST_F(BrowsingHistoryHandlerTest,
        QueryPerformanceMetricsEmittedWithoutCriticalActions) {
@@ -1189,7 +1441,7 @@ TEST_F(BrowsingHistoryHandlerCriticalActionsTest,
   ASSERT_EQ(results->value.size(), 1u);
   ASSERT_EQ(results->value[0]->critical_actions.size(), 1u);
   EXPECT_EQ(results->value[0]->critical_actions[0]->id, "e2e-action-id");
-  EXPECT_EQ(results->value[0]->critical_actions[0]->linkout_url,
+  EXPECT_EQ(results->value[0]->critical_actions[0]->service_linkout_url,
             "chrome://password-manager/passwords/actor-example.com");
 
   histogram_tester.ExpectTotalCount("HistoryPage.CriticalActionsQueryTime", 1);
@@ -1201,7 +1453,8 @@ TEST_F(BrowsingHistoryHandlerCriticalActionsTest,
 
 // Tests that critical actions from earlier and current same-day visits to the
 // same URL are shown on the single merged entry in reverse chronological order,
-// using a real `HistoryService` and `BrowsingHistoryService`.
+// each with its own visit's time, using a real `HistoryService` and
+// `BrowsingHistoryService`.
 TEST_F(BrowsingHistoryHandlerCriticalActionsTest,
        CriticalActionsFromEarlierSameDayVisitSameUrlAreShown) {
   HistoryService* local_history = UseRealHistoryServices();
@@ -1229,12 +1482,52 @@ TEST_F(BrowsingHistoryHandlerCriticalActionsTest,
   ASSERT_EQ(results->value.size(), 1u);
   EXPECT_EQ(results->value[0]->time,
             visit_time2.InMillisecondsFSinceUnixEpoch());
-  ASSERT_EQ(results->value[0]->critical_actions.size(), 2u);
-  EXPECT_EQ(results->value[0]->critical_actions[0]->id, "action-later-visit");
-  EXPECT_EQ(results->value[0]->critical_actions[1]->id, "action-earlier-visit");
+  EXPECT_THAT(
+      results->value[0]->critical_actions,
+      testing::ElementsAre(
+          CriticalActionInVisit("action-later-visit", visit_time2, true),
+          CriticalActionInVisit("action-earlier-visit", visit_time1, true)));
   // The merged entry counts the actions of all its same-day visits.
   histogram_tester.ExpectUniqueSample(
       "HistoryPage.CriticalActionsPerVisitCount", 2, 1);
+}
+
+// Verifies that each critical action is marked with its visit, newest first:
+// only a visit's first action has `is_first_in_visit`, and each action shows
+// its visit's time rather than its own. The visits are seconds apart, so both
+// groups show the same time but stay separate.
+TEST_F(BrowsingHistoryHandlerCriticalActionsTest,
+       CriticalActionsMarkedByVisitWithTimeOfDayVisited) {
+  HistoryService* local_history = UseRealHistoryServices();
+  ASSERT_NE(local_history, nullptr);
+
+  const base::Time visit_time1 = PretendNow() - base::Minutes(10);
+  const base::Time visit_time2 = visit_time1 + base::Seconds(20);
+  const std::vector<VisitID> visit_ids =
+      AddActorVisits(local_history, GURL("http://actor-example.com"),
+                     {visit_time1, visit_time2});
+  ASSERT_EQ(visit_ids.size(), 2u);
+  // Each action is logged minutes after its visit started.
+  service()->AddCriticalAction(
+      CreateAction("visit1-action", visit_time1 + base::Minutes(1),
+                   visit_ids[0], critical_actions::ActionType::kDownload));
+  service()->AddCriticalAction(CreateAction(
+      "visit2-action1", visit_time2 + base::Minutes(2), visit_ids[1],
+      critical_actions::ActionType::kFormFillContactInfo));
+  service()->AddCriticalAction(CreateAction(
+      "visit2-action2", visit_time2 + base::Minutes(3), visit_ids[1],
+      critical_actions::ActionType::kFormFillPayments));
+  FlushDatabaseTasks();
+
+  mojom::QueryResultPtr results = RunQueryHistory("");
+  ASSERT_TRUE(results);
+  ASSERT_EQ(results->value.size(), 1u);
+  EXPECT_THAT(results->value[0]->critical_actions,
+              testing::ElementsAre(
+                  CriticalActionInVisit("visit2-action2", visit_time2, true),
+                  CriticalActionInVisit("visit2-action1", visit_time2, false),
+                  CriticalActionInVisit("visit1-action", visit_time1, true)));
+  EXPECT_EQ(TimeOfDay(visit_time1), TimeOfDay(visit_time2));
 }
 
 // Tests that visits to the same URL on different days are not merged, and that
@@ -1388,6 +1681,8 @@ class BrowsingHistoryHandlerChatLinkoutTest
     scoped_glic_bypass_.emplace();
     tabs::TabLookupFromWebContents::CreateForWebContents(web_contents(),
                                                          &mock_tab_);
+    // `GlicLinkoutHandler` refuses tabs of other profiles.
+    ON_CALL(mock_tab_, GetProfile()).WillByDefault(testing::Return(profile()));
     // Records the arguments of every `Invoke()` call in `captured_invokes_`.
     ON_CALL(*mock_glic_service(), Invoke(_))
         .WillByDefault([this](glic::GlicInvokeOptions options) {
@@ -1396,6 +1691,9 @@ class BrowsingHistoryHandlerChatLinkoutTest
           if (const auto* conversation = std::get_if<glic::ConversationId>(
                   &options.target.conversation)) {
             captured.conversation = *conversation;
+          }
+          if (options.on_panel_opened) {
+            std::move(options.on_panel_opened).Run();
           }
           return nullptr;
         });
@@ -1654,6 +1952,7 @@ TEST_F(BrowsingHistoryHandlerTest, RecordSigninPendingOffered) {
                                       1);
 }
 
+#if !BUILDFLAG(IS_ANDROID)
 class BrowsingHistoryHandlerHatsSurveyTest
     : public BrowsingHistoryHandlerTest,
       public testing::WithParamInterface<
@@ -1780,4 +2079,6 @@ INSTANTIATE_TEST_SUITE_P(
             /*hats_trigger_=*/kHatsSurveyTriggerHistoryPageControl,
             /*hats_feature_=*/
             &features::kHappinessTrackingSurveysForDesktopHistoryPageControl)));
+#endif  // !BUILDFLAG(IS_ANDROID)
+
 }  // namespace history

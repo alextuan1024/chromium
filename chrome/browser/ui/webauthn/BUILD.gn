@@ -35,6 +35,7 @@ source_set("webauthn") {
       "//components/password_manager/core/browser:metrics_util",
       "//components/password_manager/core/browser/password_store:password_store_interface",
       "//components/permissions",
+      "//components/webauthn/core/browser:metrics",
       "//content/public/browser",
       "//device/fido",
       "//ui/base",
@@ -109,6 +110,7 @@ source_set("impl") {
       "//components/sync/service",
       "//components/url_formatter",
       "//components/vector_icons",
+      "//components/webauthn/core/browser:metrics",
       "//content/public/browser",
       "//device/fido",
       "//google_apis",
@@ -195,5 +197,28 @@ if (!is_android) {
       "//net:test_support",
       "//testing/gtest",
     ]
+  }
+
+  if (!is_chromeos_device) {
+    source_set("interactive_ui_tests") {
+      testonly = true
+      defines = [ "HAS_OUT_OF_PROC_TEST_RUNNER" ]
+      sources = [ "ambient/ambient_signin_interactive_uitest.cc" ]
+      deps = [
+        "//base",
+        "//base/test:test_support",
+        "//chrome/browser/ui/views/permissions",
+        "//chrome/test:test_support",
+        "//content/public/browser",
+        "//content/public/common",
+        "//content/test:test_support",
+        "//device/fido",
+        "//device/fido:test_support",
+        "//net",
+        "//net:test_support",
+        "//testing/gtest",
+        "//ui/views",
+      ]
+    }
   }
 }

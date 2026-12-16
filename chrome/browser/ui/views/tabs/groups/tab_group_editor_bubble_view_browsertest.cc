@@ -11,7 +11,6 @@
 
 #include "base/containers/span.h"
 #include "base/numerics/safe_conversions.h"
-#include "base/strings/string_util.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/metrics/user_action_tester.h"
 #include "base/test/run_until.h"
@@ -19,13 +18,15 @@
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
 #include "chrome/browser/ui/browser_element_identifiers.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
-#include "chrome/browser/ui/tabs/features.h"
 #include "chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_metrics.h"
+#include "chrome/browser/ui/tabs/saved_tab_groups/tab_group_sync_service_initialized_observer.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
+#include "chrome/browser/ui/tabs/tab_freezing_vote_controller.h"
 #include "chrome/browser/ui/tabs/tab_group_deletion_dialog_controller.h"
 #include "chrome/browser/ui/tabs/tab_group_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
@@ -38,11 +39,11 @@
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
 #include "chrome/browser/ui/views/tabs/common/tab_group_view.h"
-#include "chrome/browser/ui/views/tabs/common/tab_view.h"
 #include "chrome/browser/ui/views/tabs/groups/ephemeral_tab_group_promotion_bubble_view.h"
 #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
 #include "chrome/browser/ui/views/tabs/tab_group_header.h"
 #include "chrome/browser/ui/views/tabs/tab_strip.h"
+#include "chrome/browser/ui/waap/initial_webui_window_metrics_manager.h"
 #include "chrome/grit/generated_resources.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/ui_test_utils.h"
@@ -65,6 +66,7 @@
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/display/screen.h"
 #include "ui/events/event.h"
+#include "ui/events/test/test_event.h"
 #include "ui/gfx/geometry/point_f.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/views/bubble/bubble_border.h"
@@ -444,6 +446,58 @@ IN_PROC_BROWSER_TEST_F(TabGroupEditorBubbleViewDialogBrowserTest,
       1);
 }
 
+// TODO(crbug.com/388544209): Flaky on linux-win-cross-rel.
+#if BUILDFLAG(IS_WIN)
+#define MAYBE_MoveGroupToNewWindowWithTriggerTime \
+  DISABLED_MoveGroupToNewWindowWithTriggerTime
+#else
+#define MAYBE_MoveGroupToNewWindowWithTriggerTime \
+  MoveGroupToNewWindowWithTriggerTime
+#endif
+IN_PROC_BROWSER_TEST_F(TabGroupEditorBubbleViewDialogBrowserTest,
+                       MAYBE_MoveGroupToNewWindowWithTriggerTime) {
+  auto move_group_with_event = [&](const ui::Event& event,
+                                   base::TimeTicks expected_trigger_time) {
+    InProcessBrowserTest::AddBlankTabAndShow(browser());
+    ShowUi("SetUp");
+
+    views::Widget* editor_bubble = WaitForAndGetEditorBubbleWidget();
+    ASSERT_NE(nullptr, editor_bubble);
+
+    views::Button* const move_group_button =
+        views::Button::AsButton(editor_bubble->GetContentsView()->GetViewByID(
+            TabGroupEditorBubbleView::
+                TAB_GROUP_HEADER_CXMENU_MOVE_GROUP_TO_NEW_WINDOW));
+    ASSERT_NE(nullptr, move_group_button);
+
+    views::test::WidgetDestroyedWaiter bubble_destroyed_waiter(editor_bubble);
+    ui_test_utils::BrowserCreatedObserver browser_created_observer;
+    views::test::ButtonTestApi(move_group_button).NotifyClick(event);
+    BrowserWindowInterface* new_browser = browser_created_observer.Wait();
+    ASSERT_TRUE(new_browser);
+    auto* manager = InitialWebUIWindowMetricsManager::From(new_browser);
+    ASSERT_TRUE(manager);
+    EXPECT_EQ(waap::NewWindowCreationSource::kMoveTabsToNewWindow,
+              manager->GetCreationSourceForTesting());
+    EXPECT_EQ(expected_trigger_time, manager->GetTriggerTimeForTesting());
+    bubble_destroyed_waiter.Wait();
+    CloseBrowserSynchronously(new_browser);
+  };
+
+  const base::TimeTicks trigger_time =
+      base::TimeTicks::Now() - base::Milliseconds(25);
+  ui::MouseEvent released_event(ui::EventType::kMouseReleased, gfx::PointF(),
+                                gfx::PointF(), trigger_time, 0, 0);
+  ASSERT_NO_FATAL_FAILURE(move_group_with_event(released_event, trigger_time));
+
+  // A synthetic kUnknown event receives a fallback timestamp from ui::Event and
+  // must not be recorded as a user trigger time.
+  ui::test::TestEvent unknown_event;
+  ASSERT_FALSE(unknown_event.time_stamp().is_null());
+  ASSERT_NO_FATAL_FAILURE(
+      move_group_with_event(unknown_event, base::TimeTicks()));
+}
+
 IN_PROC_BROWSER_TEST_F(TabGroupEditorBubbleViewDialogBrowserTest,
                        MoveGroupToNewWindowDisabledWhenOnlyGroup) {
   TabStripModel* tsm = browser()->GetTabStripModel();
@@ -483,15 +537,9 @@ IN_PROC_BROWSER_TEST_F(TabGroupEditorBubbleViewDialogBrowserTest,
   std::optional<tab_groups::TabGroupId> group = tsm->AddToNewGroup({0, 1});
 
   auto tab_has_freezing_vote = [&](int tab_index, FreezingVoteReason reason) {
-    views::View* tab_anchor = browser_view->tab_strip_view()->GetTabAnchorView(
-        tsm->GetTabAtIndex(tab_index)->GetHandle());
-    if (auto* tab = views::AsViewClass<Tab>(tab_anchor)) {
-      return tab->HasFreezingVote(reason);
-    }
-    if (auto* tab_view = views::AsViewClass<TabView>(tab_anchor)) {
-      return tab_view->HasFreezingVote(reason);
-    }
-    return false;
+    const auto* controller =
+        tabs::TabFreezingVoteController::From(tsm->GetTabAtIndex(tab_index));
+    return controller && controller->HasFreezingVote(reason);
   };
 
   ASSERT_FALSE(tab_has_freezing_vote(0, FreezingVoteReason::kCollapsedGroup));
@@ -519,6 +567,13 @@ class TabGroupEditorBubbleViewDialogBrowserTestWithSavedGroup
     : public TabGroupEditorBubbleViewDialogBrowserTest {
  public:
   TabGroupEditorBubbleViewDialogBrowserTestWithSavedGroup() = default;
+
+  void SetUpOnMainThread() override {
+    TabGroupEditorBubbleViewDialogBrowserTest::SetUpOnMainThread();
+    ASSERT_TRUE(tab_groups::WaitForTabGroupSyncServiceInitialized(
+        tab_groups::TabGroupSyncServiceFactory::GetForProfile(
+            browser()->GetProfile())));
+  }
 
  private:
   base::test::ScopedFeatureList scoped_feature_list_;
@@ -737,59 +792,6 @@ IN_PROC_BROWSER_TEST_F(
   EXPECT_NE(nullptr, focus_button_view);
 }
 #endif
-
-class TabGroupEditorBubbleViewDialogBrowserTestWithTabGroupHome
-    : public TabGroupEditorBubbleViewDialogBrowserTest {
- public:
-  TabGroupEditorBubbleViewDialogBrowserTestWithTabGroupHome() {
-    scoped_feature_list_.InitAndEnableFeature(tabs::kTabGroupHome);
-  }
-
- private:
-  base::test::ScopedFeatureList scoped_feature_list_;
-};
-
-IN_PROC_BROWSER_TEST_F(
-    TabGroupEditorBubbleViewDialogBrowserTestWithTabGroupHome,
-    TabGroupHomeTrigger) {
-  base::HistogramTester histogram_tester;
-  ShowUi("SetUp");
-
-  views::Widget* editor_bubble = WaitForAndGetEditorBubbleWidget();
-  ASSERT_NE(nullptr, editor_bubble);
-
-  views::Button* const home_button =
-      views::Button::AsButton(editor_bubble->GetContentsView()->GetViewByID(
-          TabGroupEditorBubbleView::TAB_GROUP_HEADER_CXMENU_HOME));
-  EXPECT_NE(nullptr, home_button);
-
-  // Store the initial tab count.
-  int initial_tab_count = browser()->GetTabStripModel()->count();
-
-  ui::MouseEvent released_event(ui::EventType::kMouseReleased, gfx::PointF(),
-                                gfx::PointF(), base::TimeTicks(), 0, 0);
-  base::WeakPtr<views::Widget> weak_widget = editor_bubble->GetWeakPtr();
-  views::test::ButtonTestApi(home_button).NotifyClick(released_event);
-
-  // The bubble should close.
-  EXPECT_TRUE(base::test::RunUntil([&]() { return !weak_widget; }));
-
-  // Verify that a new tab was opened.
-  EXPECT_EQ(browser()->GetTabStripModel()->count(), initial_tab_count + 1);
-
-  // Verify it is the active tab.
-  EXPECT_EQ(browser()->GetTabStripModel()->active_index(), initial_tab_count);
-
-  // Verify the URL.
-  content::WebContents* active_contents =
-      browser()->GetTabStripModel()->GetActiveWebContents();
-  ASSERT_NE(nullptr, active_contents);
-  EXPECT_EQ(active_contents->GetVisibleURL(), GURL("chrome://tab-group-home/"));
-  histogram_tester.ExpectUniqueSample(
-      "TabGroups.ContextMenu.EditorBubble.Action",
-      tab_groups::saved_tab_groups::metrics::TabGroupEditorBubbleAction::kHome,
-      1);
-}
 
 IN_PROC_BROWSER_TEST_F(TabGroupEditorBubbleViewDialogBrowserTest,
                        AdjustIfOffscreen) {

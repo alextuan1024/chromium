@@ -5,13 +5,19 @@
 #include "content/browser/preloading/prefetch/prefetch_streaming_url_loader.h"
 
 #include "base/containers/span.h"
+#include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
+#include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "content/browser/preloading/prefetch/prefetch_features.h"
 #include "content/browser/preloading/prefetch/prefetch_response_reader.h"
 #include "content/browser/preloading/prefetch/prefetch_test_util_internal.h"
+#include "content/browser/service_worker/service_worker_context_wrapper.h"
+#include "content/browser/service_worker/service_worker_main_resource_handle.h"
+#include "content/public/test/browser_task_environment.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
+#include "net/cookies/cookie_util.h"
 #include "services/network/public/cpp/resource_request.h"
 #include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
 #include "services/network/public/mojom/url_loader_factory.mojom.h"
@@ -63,11 +69,14 @@ class TestURLLoaderFactory : public network::mojom::URLLoaderFactory {
   TestURLLoaderFactory(const TestURLLoaderFactory&) = delete;
   TestURLLoaderFactory& operator=(const TestURLLoaderFactory&) = delete;
 
-  void SimulateReceiveHead(net::HttpStatusCode http_status,
-                           uint32_t expected_total_body_size) {
+  void SimulateReceiveHead(
+      net::HttpStatusCode http_status,
+      uint32_t expected_total_body_size,
+      net::cookie_util::ParsedRequestCookies request_cookies = {}) {
     ASSERT_TRUE(streaming_client_remote_);
 
     auto head = network::CreateURLResponseHead(http_status);
+    head->request_cookies = std::move(request_cookies);
 
     mojo::ScopedDataPipeConsumerHandle body;
     if (expected_total_body_size > 0) {
@@ -100,14 +109,17 @@ class TestURLLoaderFactory : public network::mojom::URLLoaderFactory {
     streaming_client_remote_->OnComplete(completion_status);
   }
 
-  void SimulateRedirect(const GURL& redirect_url,
-                        net::HttpStatusCode http_status) {
+  void SimulateRedirect(
+      const GURL& redirect_url,
+      net::HttpStatusCode http_status,
+      net::cookie_util::ParsedRequestCookies request_cookies = {}) {
     ASSERT_TRUE(streaming_client_remote_);
 
     net::RedirectInfo redirect_info;
     redirect_info.new_url = redirect_url;
 
     auto head = network::CreateURLResponseHead(http_status);
+    head->request_cookies = std::move(request_cookies);
 
     streaming_client_remote_->OnReceiveRedirect(redirect_info, std::move(head));
   }
@@ -164,9 +176,10 @@ class TestURLLoaderFactory : public network::mojom::URLLoaderFactory {
 class PrefetchStreamingURLLoaderTest
     : public ::testing::Test,
       public WithPrefetchRearchParam,
-      // bool: `ShouldWaitForHeadReceived()`.
+      // 1st bool: `ShouldWaitForHeadReceived()`.
+      // 2nd bool: `IsReusable()`.
       public ::testing::WithParamInterface<
-          std::tuple<PrefetchRearchParam, bool>> {
+          std::tuple<PrefetchRearchParam, bool, bool>> {
  public:
   PrefetchStreamingURLLoaderTest()
       : WithPrefetchRearchParam(std::get<0>(GetParam())) {}
@@ -195,6 +208,26 @@ class PrefetchStreamingURLLoaderTest
   }
 
   bool ShouldWaitForHeadReceived() const { return std::get<1>(GetParam()); }
+  bool IsReusable() const { return std::get<2>(GetParam()); }
+
+  std::tuple<scoped_refptr<PrefetchResponseReader>,
+             base::WeakPtr<PrefetchStreamingURLLoader>>
+  CreateStreamingURLLoaderWithoutPrefetchContainerForTests(
+      scoped_refptr<network::SharedURLLoaderFactory> url_loader_factory,
+      const network::ResourceRequest& prefetch_request,
+      NotReachedTagForTestsOr<base::RunLoop*> on_response_received,
+      NotReachedTagForTestsOr<base::RunLoop*> on_complete,
+      NotReachedTagForTestsOr<OnPrefetchReceiveRedirectTestFuture*>
+          on_receive_redirect,
+      NotReachedTagForTestsOr<base::RunLoop*> on_head_received,
+      std::optional<PrefetchErrorOnResponseReceived>
+          error_on_response_received = std::nullopt,
+      base::TimeDelta timeout_duration = {}) {
+    return content::CreateStreamingURLLoaderWithoutPrefetchContainerForTests(
+        std::move(url_loader_factory), prefetch_request, on_response_received,
+        on_complete, on_receive_redirect, on_head_received,
+        error_on_response_received, timeout_duration, IsReusable());
+  }
 
  private:
   std::unique_ptr<base::test::TaskEnvironment> task_environment_;
@@ -206,6 +239,7 @@ INSTANTIATE_TEST_SUITE_P(
     All,
     PrefetchStreamingURLLoaderTest,
     testing::Combine(testing::ValuesIn(PrefetchRearchParam::Params()),
+                     ::testing::Bool(),
                      ::testing::Bool()));
 
 TEST_P(PrefetchStreamingURLLoaderTest, SuccessfulServedAfterCompletion) {
@@ -255,8 +289,12 @@ TEST_P(PrefetchStreamingURLLoaderTest, SuccessfulServedAfterCompletion) {
   // after this point.
   base::WeakPtr<PrefetchResponseReader> weak_response_reader =
       response_reader->GetWeakPtr();
+  EXPECT_EQ(weak_response_reader->GetBodyTeeForTesting() != nullptr,
+            IsReusable());
   PrefetchRequestHandler request_handler =
       weak_response_reader->CreateRequestHandler().first;
+  EXPECT_EQ(weak_response_reader->Servable(base::TimeDelta::Max()),
+            IsReusable());
   response_reader.reset();
 
   // Set up URLLoaderClient to "serve" the prefetch.
@@ -340,8 +378,12 @@ TEST_P(PrefetchStreamingURLLoaderTest, SuccessfulServedBeforeCompletion) {
   // after this point.
   base::WeakPtr<PrefetchResponseReader> weak_response_reader =
       response_reader->GetWeakPtr();
+  EXPECT_EQ(weak_response_reader->GetBodyTeeForTesting() != nullptr,
+            IsReusable());
   PrefetchRequestHandler request_handler =
       weak_response_reader->CreateRequestHandler().first;
+  EXPECT_EQ(weak_response_reader->Servable(base::TimeDelta::Max()),
+            IsReusable());
   response_reader.reset();
 
   // Set up URLLoaderClient to "serve" the prefetch.
@@ -624,8 +666,12 @@ TEST_P(PrefetchStreamingURLLoaderTest, FailedNetErrorButServed) {
   // after this point.
   base::WeakPtr<PrefetchResponseReader> weak_response_reader =
       response_reader->GetWeakPtr();
+  EXPECT_EQ(weak_response_reader->GetBodyTeeForTesting() != nullptr,
+            IsReusable());
   PrefetchRequestHandler request_handler =
       weak_response_reader->CreateRequestHandler().first;
+  EXPECT_EQ(weak_response_reader->Servable(base::TimeDelta::Max()),
+            IsReusable());
   response_reader.reset();
 
   // Set up URLLoaderClient to "serve" the prefetch.
@@ -736,7 +782,7 @@ TEST_P(PrefetchStreamingURLLoaderTest, EligibleRedirect) {
             on_complete->Quit();
           },
           &on_complete),
-      perfetto::Flow::ProcessScoped(0));
+      perfetto::Flow::ProcessScoped(0), IsReusable());
   ASSERT_TRUE(streaming_loader);
   streaming_loader->SetResponseReader(final_response_reader->GetWeakPtr());
 
@@ -1206,8 +1252,12 @@ TEST_P(PrefetchStreamingURLLoaderTest, StopTimeoutTimerAfterBeingServed) {
   // Simulate serving the prefetch. This should stop the timeout timer.
   base::WeakPtr<PrefetchResponseReader> weak_response_reader =
       response_reader->GetWeakPtr();
+  EXPECT_EQ(weak_response_reader->GetBodyTeeForTesting() != nullptr,
+            IsReusable());
   PrefetchRequestHandler request_handler =
       weak_response_reader->CreateRequestHandler().first;
+  EXPECT_EQ(weak_response_reader->Servable(base::TimeDelta::Max()),
+            IsReusable());
   response_reader.reset();
 
   std::unique_ptr<PrefetchTestURLLoaderClient> serving_url_loader_client =
@@ -1233,7 +1283,8 @@ TEST_P(PrefetchStreamingURLLoaderTest, StopTimeoutTimerAfterBeingServed) {
   on_complete.Run();
   ASSERT_TRUE(weak_response_reader);
   EXPECT_EQ(weak_response_reader->completion_status()->error_code, net::OK);
-  EXPECT_TRUE(weak_response_reader->Servable(base::TimeDelta::Max()));
+  EXPECT_EQ(weak_response_reader->Servable(base::TimeDelta::Max()),
+            IsReusable());
 
   // Wait for the data to be drained from the body pipe.
   // Streaming loader deletes itself asynchronously on prefetch completion.
@@ -1250,7 +1301,8 @@ TEST_P(PrefetchStreamingURLLoaderTest, StopTimeoutTimerAfterBeingServed) {
             net::OK);
 
   ASSERT_TRUE(weak_response_reader);
-  EXPECT_TRUE(weak_response_reader->Servable(base::TimeDelta::Max()));
+  EXPECT_EQ(weak_response_reader->Servable(base::TimeDelta::Max()),
+            IsReusable());
 
   serving_url_loader_client->DisconnectMojoPipes();
 
@@ -1360,8 +1412,12 @@ TEST_P(PrefetchStreamingURLLoaderTest, TransferSizeUpdated) {
   // after this point.
   base::WeakPtr<PrefetchResponseReader> weak_response_reader =
       response_reader->GetWeakPtr();
+  EXPECT_EQ(weak_response_reader->GetBodyTeeForTesting() != nullptr,
+            IsReusable());
   PrefetchRequestHandler request_handler =
       weak_response_reader->CreateRequestHandler().first;
+  EXPECT_EQ(weak_response_reader->Servable(base::TimeDelta::Max()),
+            IsReusable());
   response_reader.reset();
 
   // Set up URLLoaderClient to "serve" the prefetch.
@@ -1448,6 +1504,413 @@ TEST_P(PrefetchStreamingURLLoaderTest, DoesNotTakeDevToolsObserver) {
           /*on_head_received=*/NotReachedTagForTests());
 
   EXPECT_TRUE(request.trusted_params->devtools_observer.is_valid());
+}
+
+TEST_P(PrefetchStreamingURLLoaderTest, StoreRequestCookiesInResponseReader) {
+  const GURL kTestUrl = GURL("https://example.com");
+  const GURL kRedirectUrl = GURL("https://redirect.com");
+  const std::string kBodyContent = "example body";
+
+  auto prefetch_request = std::make_unique<network::ResourceRequest>();
+  prefetch_request->url = kTestUrl;
+  prefetch_request->method = "GET";
+
+  OnPrefetchReceiveRedirectTestFuture on_receive_redirect;
+  base::RunLoop on_follow_redirect_loop;
+  base::RunLoop on_response_received_loop;
+  base::RunLoop on_head_received_loop;
+  base::RunLoop on_complete;
+
+  auto [redirect_response_reader, streaming_loader] =
+      CreateStreamingURLLoaderWithoutPrefetchContainerForTests(
+          shared_test_url_loader_factory(), *prefetch_request,
+          &on_response_received_loop, /*on_complete=*/NotReachedTagForTests(),
+          &on_receive_redirect,
+          /*on_head_received=*/NotReachedTagForTests());
+
+  ASSERT_TRUE(test_url_loader_factory()->test_url_loader());
+  test_url_loader_factory()->test_url_loader()->SetOnFollowRedirectClosure(
+      on_follow_redirect_loop.QuitClosure());
+
+  // Simulate a redirect hop with redirect `request_cookies`.
+  test_url_loader_factory()->SimulateRedirect(
+      kRedirectUrl, net::HTTP_PERMANENT_REDIRECT, {{"redirect_cookie", "1"}});
+  auto [redirect_info, redirect_head] = on_receive_redirect.Take();
+
+  ASSERT_TRUE(streaming_loader);
+  streaming_loader->HandleRedirect(PrefetchRedirectStatus::kFollow,
+                                   redirect_info, std::move(redirect_head),
+                                   /*headers_update_params=*/{});
+  on_follow_redirect_loop.Run();
+
+  // Redirect `PrefetchResponseReader` should not retain `head_` or
+  // `request_cookies`.
+  EXPECT_FALSE(redirect_response_reader->GetHead());
+
+  auto final_response_reader = base::MakeRefCounted<PrefetchResponseReader>(
+      base::BindOnce([](base::RunLoop* on_head_received_loop,
+                        bool is_success) { on_head_received_loop->Quit(); },
+                     &on_head_received_loop),
+      base::BindOnce(
+          [](base::RunLoop* on_complete, bool is_success,
+             const network::URLLoaderCompletionStatus& completion_status) {
+            on_complete->Quit();
+          },
+          &on_complete),
+      perfetto::Flow::ProcessScoped(0), IsReusable());
+  ASSERT_TRUE(streaming_loader);
+  streaming_loader->SetResponseReader(final_response_reader->GetWeakPtr());
+
+  // Simulate receiving the final non-redirect response with final
+  // `request_cookies`.
+  const net::cookie_util::ParsedRequestCookies kExpectedCookies = {
+      {"final_cookie", "2"}};
+  test_url_loader_factory()->SimulateReceiveHead(
+      net::HTTP_OK, kBodyContent.size(), kExpectedCookies);
+  on_response_received_loop.Run();
+  if (ShouldWaitForHeadReceived()) {
+    on_head_received_loop.Run();
+  }
+
+  ASSERT_TRUE(final_response_reader->GetHead());
+  EXPECT_EQ(final_response_reader->GetHead()->request_cookies,
+            kExpectedCookies);
+
+  test_url_loader_factory()->SimulateReceiveData(kBodyContent);
+  test_url_loader_factory()->SimulateResponseComplete(net::OK);
+  on_complete.Run();
+
+  // Serve the redirect response and verify `request_cookies` is empty.
+  base::WeakPtr<PrefetchResponseReader> weak_redirect_response_reader =
+      redirect_response_reader->GetWeakPtr();
+  PrefetchRequestHandler redirect_handler =
+      weak_redirect_response_reader->CreateRequestHandler().first;
+  redirect_response_reader.reset();
+
+  auto redirect_url_loader_client =
+      std::make_unique<PrefetchTestURLLoaderClient>();
+  network::ResourceRequest serving_request;
+  serving_request.url = kTestUrl;
+  serving_request.method = "GET";
+
+  ASSERT_TRUE(redirect_handler);
+  std::move(redirect_handler)
+      .Run(serving_request,
+           redirect_url_loader_client->BindURLloaderAndGetReceiver(),
+           redirect_url_loader_client->BindURLLoaderClientAndGetRemote());
+  ASSERT_TRUE(base::test::RunUntil([&redirect_url_loader_client]() {
+    return redirect_url_loader_client->received_redirects().size() == 1U;
+  }));
+
+  EXPECT_TRUE(redirect_url_loader_client->received_redirects()[0]
+                  .second->request_cookies.empty());
+  redirect_url_loader_client->DisconnectMojoPipes();
+
+  // Serve the final response and verify `serving_url_loader_client` receives
+  // `request_cookies`.
+  base::WeakPtr<PrefetchResponseReader> weak_final_response_reader =
+      final_response_reader->GetWeakPtr();
+  PrefetchRequestHandler final_response_handler =
+      weak_final_response_reader->CreateRequestHandler().first;
+  final_response_reader.reset();
+
+  auto serving_url_loader_client =
+      std::make_unique<PrefetchTestURLLoaderClient>();
+  ASSERT_TRUE(final_response_handler);
+  std::move(final_response_handler)
+      .Run(serving_request,
+           serving_url_loader_client->BindURLloaderAndGetReceiver(),
+           serving_url_loader_client->BindURLLoaderClientAndGetRemote());
+  ASSERT_TRUE(base::test::RunUntil([&serving_url_loader_client]() {
+    return serving_url_loader_client->completion_status().has_value();
+  }));
+
+  ASSERT_TRUE(serving_url_loader_client->head());
+  EXPECT_EQ(serving_url_loader_client->head()->request_cookies,
+            kExpectedCookies);
+  serving_url_loader_client->DisconnectMojoPipes();
+  ASSERT_TRUE(base::test::RunUntil(
+      [&weak_final_response_reader]() { return !weak_final_response_reader; }));
+}
+
+class PrefetchResponseReaderTest : public ::testing::Test {
+ protected:
+  BrowserTaskEnvironment task_environment_;
+};
+
+// Verifies null ServiceWorker client drops cleanly when `!is_reusable`.
+//
+// Scenario:
+//
+// - Construct a `PrefetchResponseReader` with `is_reusable = false` and deliver
+//   headers + body alongside a `ServiceWorkerMainResourceHandle` whose
+//   `service_worker_client()` is `nullptr`.
+// - Call `CreateRequestHandler()` and verify `sw_client` is `nullptr`,
+//   `InvalidBody` UMA has 0 samples, and `Servable()` immediately flips to
+//   `false` so `PrefetchURLLoaderInterceptor` can drop the handler cleanly.
+TEST_F(
+    PrefetchResponseReaderTest,
+    BypassDataPipeTee_InvalidatedServiceWorkerClientBecomesNonServableWithoutInvalidBodyUma) {
+  base::HistogramTester histogram_tester;
+
+  bool head_determined = false;
+  auto reader = base::MakeRefCounted<PrefetchResponseReader>(
+      base::BindLambdaForTesting([&](bool is_successful) {
+        EXPECT_TRUE(is_successful);
+        head_determined = true;
+      }),
+      base::BindOnce([](bool, const network::URLLoaderCompletionStatus&) {}),
+      perfetto::Flow::ProcessScoped(0),
+      /*is_reusable=*/false);
+
+  mojo::ScopedDataPipeProducerHandle producer;
+  mojo::ScopedDataPipeConsumerHandle consumer;
+  ASSERT_EQ(mojo::CreateDataPipe(1024, producer, consumer), MOJO_RESULT_OK);
+
+  auto head = SuccessfulPrefetchResponseHeadForTesting();
+  auto sw_handle_without_client =
+      std::make_unique<ServiceWorkerMainResourceHandle>(
+          /*context_wrapper=*/nullptr, base::DoNothing(),
+          /*fetch_event_client_id=*/"");
+  ASSERT_FALSE(sw_handle_without_client->service_worker_client());
+
+  reader->OnReceiveResponse(/*status=*/std::nullopt, std::move(head),
+                            std::move(consumer),
+                            std::move(sw_handle_without_client));
+  EXPECT_TRUE(head_determined);
+  EXPECT_TRUE(reader->Servable(base::Minutes(5)));
+  histogram_tester.ExpectUniqueSample(
+      "Preloading.Prefetch.PrefetchResponseReaderBypassedDataPipeTee", true, 1);
+
+  auto [request_handler, sw_client] = reader->CreateRequestHandler();
+  EXPECT_TRUE(request_handler);
+  EXPECT_FALSE(sw_client);
+  EXPECT_FALSE(reader->Servable(base::Minutes(5)));
+  histogram_tester.ExpectTotalCount(
+      "Preloading.Prefetch."
+      "PrefetchResponseReaderCreateRequestHandlerInvalidBody",
+      0);
+
+  request_handler.Reset();
+  producer.reset();
+}
+
+// Verifies a `!is_reusable` redirect hop allows overlapping clients.
+//
+// Scenario:
+//
+// - Construct a `PrefetchResponseReader` with `is_reusable = false` and handle
+//   a followed redirect (`LoadState::kRedirectHandled`).
+// - Call `CreateRequestHandler()` twice and bind both clients concurrently
+//   while the first client is still connected in `serving_url_loader_clients_`.
+// - Verify `BindAndStart()` does not crash and both clients receive the
+//   redirect.
+TEST_F(PrefetchResponseReaderTest,
+       BypassDataPipeTee_RedirectHopAllowsOverlappingClients) {
+  auto reader = base::MakeRefCounted<PrefetchResponseReader>(
+      base::BindOnce([](bool) { NOTREACHED(); }),
+      base::BindOnce([](bool, const network::URLLoaderCompletionStatus&) {
+        NOTREACHED();
+      }),
+      perfetto::Flow::ProcessScoped(0),
+      /*is_reusable=*/false);
+
+  const GURL kInitialUrl("https://example.com/start");
+  const GURL kRedirectUrl("https://example.com/final");
+  net::RedirectInfo redirect_info;
+  redirect_info.status_code = net::HTTP_FOUND;
+  redirect_info.new_method = "GET";
+  redirect_info.new_url = kRedirectUrl;
+  auto redirect_head = network::CreateURLResponseHead(net::HTTP_FOUND);
+
+  reader->HandleRedirect(PrefetchRedirectStatus::kFollow, redirect_info,
+                         std::move(redirect_head));
+  ASSERT_TRUE(reader->load_state() ==
+              PrefetchResponseReader::LoadState::kRedirectHandled);
+
+  auto [handler_1, sw_client_1] = reader->CreateRequestHandler();
+  auto [handler_2, sw_client_2] = reader->CreateRequestHandler();
+  ASSERT_TRUE(handler_1);
+  ASSERT_TRUE(handler_2);
+  EXPECT_FALSE(sw_client_1);
+  EXPECT_FALSE(sw_client_2);
+
+  network::ResourceRequest serving_request;
+  serving_request.url = kInitialUrl;
+  serving_request.method = "GET";
+
+  PrefetchTestURLLoaderClient client_1;
+  std::move(handler_1).Run(serving_request,
+                           client_1.BindURLloaderAndGetReceiver(),
+                           client_1.BindURLLoaderClientAndGetRemote());
+
+  // Bind a second client while `client_1` is still connected in
+  // `serving_url_loader_clients_`.
+  PrefetchTestURLLoaderClient client_2;
+  std::move(handler_2).Run(serving_request,
+                           client_2.BindURLloaderAndGetReceiver(),
+                           client_2.BindURLLoaderClientAndGetRemote());
+
+  task_environment_.RunUntilIdle();
+
+  ASSERT_EQ(client_1.received_redirects().size(), 1u);
+  EXPECT_EQ(client_1.received_redirects()[0].first.new_url, kRedirectUrl);
+  ASSERT_EQ(client_2.received_redirects().size(), 1u);
+  EXPECT_EQ(client_2.received_redirects()[0].first.new_url, kRedirectUrl);
+
+  client_1.DisconnectMojoPipes();
+  client_2.DisconnectMojoPipes();
+  task_environment_.RunUntilIdle();
+}
+
+// Verifies a second `CreateRequestHandler()` call returns empty when
+// `!is_reusable`.
+//
+// Scenario:
+//
+// - Construct a `PrefetchResponseReader` with `is_reusable = false` and enter
+//   `LoadState::kResponseReceived`.
+// - Call `CreateRequestHandler()` once (succeeds, `Servable()` flips to
+//   `false`) and a second time while still in `kResponseReceived` (returns
+//   empty, `Servable()` stays `false`, `InvalidBody` UMA increments).
+// - Complete the response (`OnComplete(net::OK)` -> `LoadState::kCompleted`)
+//   and call `CreateRequestHandler()` again (returns empty, `Servable()` stays
+//   `false`, `InvalidBody` UMA increments).
+// - Repeat with a second reader that completes (`LoadState::kCompleted`) before
+//   its first `CreateRequestHandler()` call, verifying the first call succeeds
+//   and the second call returns empty while `Servable()` stays `false`.
+TEST_F(PrefetchResponseReaderTest,
+       BypassDataPipeTee_SecondCreateRequestHandlerReturnsEmpty) {
+  // Case 1: Consumed in `kResponseReceived`, then retried in both
+  // `kResponseReceived` and `kCompleted`.
+  {
+    base::HistogramTester histogram_tester;
+
+    bool head_determined = false;
+    bool completed = false;
+    auto reader = base::MakeRefCounted<PrefetchResponseReader>(
+        base::BindLambdaForTesting([&](bool is_successful) {
+          EXPECT_TRUE(is_successful);
+          head_determined = true;
+        }),
+        base::BindLambdaForTesting(
+            [&](bool is_successful,
+                const network::URLLoaderCompletionStatus& status) {
+              EXPECT_TRUE(is_successful);
+              EXPECT_EQ(status.error_code, net::OK);
+              completed = true;
+            }),
+        perfetto::Flow::ProcessScoped(0),
+        /*is_reusable=*/false);
+
+    mojo::ScopedDataPipeProducerHandle producer;
+    mojo::ScopedDataPipeConsumerHandle consumer;
+    ASSERT_EQ(mojo::CreateDataPipe(1024, producer, consumer), MOJO_RESULT_OK);
+
+    auto head = SuccessfulPrefetchResponseHeadForTesting();
+    reader->OnReceiveResponse(/*status=*/std::nullopt, std::move(head),
+                              std::move(consumer),
+                              /*service_worker_handle=*/nullptr);
+    EXPECT_TRUE(head_determined);
+    ASSERT_TRUE(reader->load_state() ==
+                PrefetchResponseReader::LoadState::kResponseReceived);
+    EXPECT_TRUE(reader->Servable(base::Minutes(5)));
+
+    auto [handler_1, sw_client_1] = reader->CreateRequestHandler();
+    EXPECT_TRUE(handler_1);
+    EXPECT_FALSE(sw_client_1);
+    EXPECT_FALSE(reader->Servable(base::Minutes(5)));
+    histogram_tester.ExpectTotalCount(
+        "Preloading.Prefetch."
+        "PrefetchResponseReaderCreateRequestHandlerInvalidBody",
+        0);
+
+    auto [handler_2, sw_client_2] = reader->CreateRequestHandler();
+    EXPECT_FALSE(handler_2);
+    EXPECT_FALSE(sw_client_2);
+    EXPECT_FALSE(reader->Servable(base::Minutes(5)));
+    histogram_tester.ExpectUniqueSample(
+        "Preloading.Prefetch."
+        "PrefetchResponseReaderCreateRequestHandlerInvalidBody",
+        true, 1);
+
+    reader->OnComplete(network::URLLoaderCompletionStatus(net::OK));
+    EXPECT_TRUE(completed);
+    ASSERT_TRUE(reader->load_state() ==
+                PrefetchResponseReader::LoadState::kCompleted);
+    EXPECT_FALSE(reader->Servable(base::Minutes(5)));
+
+    auto [handler_3, sw_client_3] = reader->CreateRequestHandler();
+    EXPECT_FALSE(handler_3);
+    EXPECT_FALSE(sw_client_3);
+    EXPECT_FALSE(reader->Servable(base::Minutes(5)));
+    histogram_tester.ExpectUniqueSample(
+        "Preloading.Prefetch."
+        "PrefetchResponseReaderCreateRequestHandlerInvalidBody",
+        true, 2);
+
+    handler_1.Reset();
+    producer.reset();
+  }
+
+  // Case 2: Completed (`kCompleted`) before the first `CreateRequestHandler()`,
+  // then retried in `kCompleted`.
+  {
+    base::HistogramTester histogram_tester;
+
+    bool head_determined = false;
+    bool completed = false;
+    auto reader = base::MakeRefCounted<PrefetchResponseReader>(
+        base::BindLambdaForTesting([&](bool is_successful) {
+          EXPECT_TRUE(is_successful);
+          head_determined = true;
+        }),
+        base::BindLambdaForTesting(
+            [&](bool is_successful,
+                const network::URLLoaderCompletionStatus& status) {
+              EXPECT_TRUE(is_successful);
+              EXPECT_EQ(status.error_code, net::OK);
+              completed = true;
+            }),
+        perfetto::Flow::ProcessScoped(0),
+        /*is_reusable=*/false);
+
+    mojo::ScopedDataPipeProducerHandle producer;
+    mojo::ScopedDataPipeConsumerHandle consumer;
+    ASSERT_EQ(mojo::CreateDataPipe(1024, producer, consumer), MOJO_RESULT_OK);
+
+    auto head = SuccessfulPrefetchResponseHeadForTesting();
+    reader->OnReceiveResponse(/*status=*/std::nullopt, std::move(head),
+                              std::move(consumer),
+                              /*service_worker_handle=*/nullptr);
+    reader->OnComplete(network::URLLoaderCompletionStatus(net::OK));
+    EXPECT_TRUE(head_determined);
+    EXPECT_TRUE(completed);
+    ASSERT_TRUE(reader->load_state() ==
+                PrefetchResponseReader::LoadState::kCompleted);
+    EXPECT_TRUE(reader->Servable(base::Minutes(5)));
+
+    auto [handler_1, sw_client_1] = reader->CreateRequestHandler();
+    EXPECT_TRUE(handler_1);
+    EXPECT_FALSE(sw_client_1);
+    EXPECT_FALSE(reader->Servable(base::Minutes(5)));
+    histogram_tester.ExpectTotalCount(
+        "Preloading.Prefetch."
+        "PrefetchResponseReaderCreateRequestHandlerInvalidBody",
+        0);
+
+    auto [handler_2, sw_client_2] = reader->CreateRequestHandler();
+    EXPECT_FALSE(handler_2);
+    EXPECT_FALSE(sw_client_2);
+    EXPECT_FALSE(reader->Servable(base::Minutes(5)));
+    histogram_tester.ExpectUniqueSample(
+        "Preloading.Prefetch."
+        "PrefetchResponseReaderCreateRequestHandlerInvalidBody",
+        true, 1);
+
+    handler_1.Reset();
+    producer.reset();
+  }
 }
 
 }  // namespace

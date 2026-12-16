@@ -43,8 +43,18 @@ class MockRenderWidgetHostDelegate
   }
   void set_widget_host(RenderWidgetHostImpl* rwh) { rwh_ = rwh; }
   void set_is_fullscreen(bool is_fullscreen) { is_fullscreen_ = is_fullscreen; }
+  void set_base_background_color(std::optional<SkColor> color) {
+    base_background_color_ = color;
+  }
+  void set_color_mode(ui::ColorProviderKey::ColorMode mode) {
+    color_mode_ = mode;
+  }
   void set_focused_widget(RenderWidgetHostImpl* focused_widget) {
     focused_widget_ = focused_widget;
+  }
+  void set_primary_main_frame_widget(
+      std::optional<RenderWidgetHostImpl*> primary_main_frame_widget) {
+    primary_main_frame_widget_ = primary_main_frame_widget;
   }
   void set_pre_handle_keyboard_event_result(
       KeyboardEventProcessingResult result) {
@@ -55,6 +65,9 @@ class MockRenderWidgetHostDelegate
   }
   void set_pre_handle_gesture_event_result(bool result) {
     pre_handle_gesture_event_result_ = result;
+  }
+  void set_popup_line_of_death(std::optional<int> line_of_death) {
+    popup_line_of_death_ = line_of_death;
   }
 
   void CreateInputEventRouter();
@@ -84,11 +97,16 @@ class MockRenderWidgetHostDelegate
   RenderWidgetHostImpl* GetRenderWidgetHostWithPageFocus() override;
   void SendScreenRects() override;
   TextInputManager* GetTextInputManager() override;
+  bool IsWidgetForPrimaryMainFrame(
+      RenderWidgetHostImpl* render_widget_host) override;
   bool IsFullscreen() override;
+  std::optional<SkColor> GetBaseBackgroundColor() override;
+  ui::ColorProviderKey::ColorMode GetColorMode() const override;
   RenderViewHostDelegateView* GetDelegateView() override;
   VisibleTimeRequestTrigger& GetVisibleTimeRequestTrigger() override;
   gfx::mojom::DelegatedInkPointRenderer* GetDelegatedInkRenderer(
       ui::Compositor* compositor) override;
+  std::optional<int> GetPopupLineOfDeath() override;
 
   //  RenderWidgetHostInputEventRouter::Delegate
   input::TouchEmulator* GetTouchEmulator(bool create_if_necessary) override;
@@ -104,12 +122,17 @@ class MockRenderWidgetHostDelegate
   mojo::Remote<gfx::mojom::DelegatedInkPointRenderer>
       delegated_ink_point_renderer_;
   bool is_fullscreen_ = false;
+  std::optional<SkColor> base_background_color_;
+  ui::ColorProviderKey::ColorMode color_mode_ =
+      ui::ColorProviderKey::ColorMode::kLight;
   TextInputManager text_input_manager_;
   raw_ptr<RenderWidgetHostImpl, DanglingUntriaged> focused_widget_ = nullptr;
+  std::optional<raw_ptr<RenderWidgetHostImpl>> primary_main_frame_widget_;
   KeyboardEventProcessingResult pre_handle_keyboard_event_result_ =
       KeyboardEventProcessingResult::NOT_HANDLED;
   bool pre_handle_mouse_event_result_ = false;
   bool pre_handle_gesture_event_result_ = false;
+  std::optional<int> popup_line_of_death_;
   StubRenderViewHostDelegateView rvh_delegate_view_;
   VisibleTimeRequestTrigger visible_time_request_trigger_;
 };

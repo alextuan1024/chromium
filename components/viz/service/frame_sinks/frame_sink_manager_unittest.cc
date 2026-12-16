@@ -10,6 +10,7 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/tracing/test_trace_processor.h"
+#include "build/build_config.h"
 #include "components/input/features.h"
 #include "components/viz/common/constants.h"
 #include "components/viz/common/frame_sinks/begin_frame_source.h"
@@ -32,6 +33,11 @@
 #include "mojo/public/cpp/bindings/remote.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/perfetto/include/perfetto/tracing/tracing.h"
+
+#if BUILDFLAG(IS_MAC)
+#include "base/mac/workgroup.h"
+#include "base/test/scoped_command_line.h"
+#endif
 
 namespace viz {
 namespace {
@@ -181,6 +187,16 @@ class FrameSinkManagerTest : public testing::Test {
                       base::FunctionRef<void(const FrameSinkId&)> callback) {
     manager_->RecurseParents(frame_sink_id, callback);
   }
+
+#if BUILDFLAG(IS_MAC)
+  bool HasWorkgroupInterval() const {
+    return manager_->workgroup_interval_ != nullptr;
+  }
+  bool IsWorkgroupIntervalStarted() const {
+    return manager_->workgroup_interval_ &&
+           manager_->workgroup_interval_->is_started();
+  }
+#endif
 
   // testing::Test implementation.
   void SetUp() override {
@@ -625,67 +641,51 @@ TEST_F(FrameSinkManagerTest, FrameSinkParentChildRelationship) {
   manager_->InvalidateFrameSinkId(kFrameSinkIdRoot2, {});
 }
 
-// Verifies that a FrameSinkId can only be used for an unbounded surface if the
-// browser process allocated it and it's in the caller's frame sink hierarchy.
+// Verifies that only the CompositorFrameSink that the browser process reported
+// as the owner of an unbounded surface's FrameSinkId, when registering it, can
+// use it, regardless of the frame sink hierarchy.
 TEST_F(FrameSinkManagerTest, IsValidUnboundedFrameSinkId) {
-  // The renderer frame sink that requests the unbounded surface.
+  // The renderer frame sink that requests the unbounded surface, and a
+  // cross-origin iframe that it embeds.
   constexpr FrameSinkId kRenderer(3, 1);
-  // Other renderer frame sinks in the same window: one in the requesting
-  // renderer's own namespace, one for a cross-origin iframe that it embeds, and
-  // one for a sibling renderer under the same display root.
-  constexpr FrameSinkId kRendererChild(3, 2);
   constexpr FrameSinkId kEmbeddedIframe(4, 1);
-  constexpr FrameSinkId kSiblingRenderer(5, 1);
-  // Browser-allocated frame sinks. Depending on the platform, the browser
-  // registers an unbounded surface under the requesting renderer or under its
-  // display root.
-  const FrameSinkId kUnboundedUnderRenderer(kBrowserClientId, 2);
-  const FrameSinkId kUnboundedUnderRoot(kBrowserClientId, 3);
-  const FrameSinkId kUnboundedInOtherWindow(kBrowserClientId, 4);
+  // FrameSinkIds allocated by the browser process. Only the first one is
+  // registered with an owner.
+  const FrameSinkId kUnbounded(kBrowserClientId, 2);
+  const FrameSinkId kOtherUnbounded(kBrowserClientId, 3);
 
-  RootCompositorFrameSinkData root_data;
-  manager_->CreateRootCompositorFrameSink(
-      root_data.BuildParams(kFrameSinkIdRoot));
-
-  // root  -> renderer -> renderer child
-  //                   -> embedded iframe
-  //                   -> unbounded under renderer
-  //       -> sibling renderer
-  //       -> unbounded under root
-  // root2 -> unbounded in other window
-  manager_->RegisterFrameSinkHierarchy(kFrameSinkIdRoot, kRenderer);
-  manager_->RegisterFrameSinkHierarchy(kRenderer, kRendererChild);
+  manager_->RegisterFrameSinkId(kUnbounded, /*report_activation=*/false,
+                                /*unbounded_owner_frame_sink_id=*/kRenderer);
+  manager_->RegisterFrameSinkId(kOtherUnbounded, /*report_activation=*/false);
   manager_->RegisterFrameSinkHierarchy(kRenderer, kEmbeddedIframe);
-  manager_->RegisterFrameSinkHierarchy(kRenderer, kUnboundedUnderRenderer);
-  manager_->RegisterFrameSinkHierarchy(kFrameSinkIdRoot, kSiblingRenderer);
-  manager_->RegisterFrameSinkHierarchy(kFrameSinkIdRoot, kUnboundedUnderRoot);
-  manager_->RegisterFrameSinkHierarchy(kFrameSinkIdRoot2,
-                                       kUnboundedInOtherWindow);
+  manager_->RegisterFrameSinkHierarchy(kRenderer, kUnbounded);
+  manager_->RegisterFrameSinkHierarchy(kRenderer, kOtherUnbounded);
+  EXPECT_TRUE(manager_->IsValidUnboundedFrameSinkId(kRenderer, kUnbounded));
 
-  EXPECT_TRUE(manager_->IsValidUnboundedFrameSinkId(kRenderer,
-                                                    kUnboundedUnderRenderer));
-  EXPECT_TRUE(
-      manager_->IsValidUnboundedFrameSinkId(kRenderer, kUnboundedUnderRoot));
-  EXPECT_FALSE(manager_->IsValidUnboundedFrameSinkId(kRenderer,
-                                                     kUnboundedInOtherWindow));
-
-  // Renderer frame sinks are never valid, even when they're in the hierarchy.
+  // Being in the owner's frame sink hierarchy isn't enough.
   EXPECT_FALSE(
-      manager_->IsValidUnboundedFrameSinkId(kRenderer, kRendererChild));
+      manager_->IsValidUnboundedFrameSinkId(kEmbeddedIframe, kUnbounded));
+  EXPECT_FALSE(
+      manager_->IsValidUnboundedFrameSinkId(kRenderer, kOtherUnbounded));
   EXPECT_FALSE(
       manager_->IsValidUnboundedFrameSinkId(kRenderer, kEmbeddedIframe));
-  EXPECT_FALSE(
-      manager_->IsValidUnboundedFrameSinkId(kRenderer, kSiblingRenderer));
 
-  manager_->UnregisterFrameSinkHierarchy(kFrameSinkIdRoot2,
-                                         kUnboundedInOtherWindow);
-  manager_->UnregisterFrameSinkHierarchy(kFrameSinkIdRoot, kUnboundedUnderRoot);
-  manager_->UnregisterFrameSinkHierarchy(kFrameSinkIdRoot, kSiblingRenderer);
-  manager_->UnregisterFrameSinkHierarchy(kRenderer, kUnboundedUnderRenderer);
+  // A FrameSinkId without an owner can't be used, even by a caller without a
+  // valid FrameSinkId.
+  EXPECT_FALSE(
+      manager_->IsValidUnboundedFrameSinkId(FrameSinkId(), kOtherUnbounded));
+
+  manager_->UnregisterFrameSinkHierarchy(kRenderer, kOtherUnbounded);
+  manager_->UnregisterFrameSinkHierarchy(kRenderer, kUnbounded);
   manager_->UnregisterFrameSinkHierarchy(kRenderer, kEmbeddedIframe);
-  manager_->UnregisterFrameSinkHierarchy(kRenderer, kRendererChild);
-  manager_->UnregisterFrameSinkHierarchy(kFrameSinkIdRoot, kRenderer);
-  manager_->InvalidateFrameSinkId(kFrameSinkIdRoot, {});
+  manager_->InvalidateFrameSinkId(kOtherUnbounded, {});
+
+  // Invalidating the FrameSinkId forgets its owner, even if the FrameSinkId is
+  // registered again.
+  manager_->InvalidateFrameSinkId(kUnbounded, {});
+  manager_->RegisterFrameSinkId(kUnbounded, /*report_activation=*/false);
+  EXPECT_FALSE(manager_->IsValidUnboundedFrameSinkId(kRenderer, kUnbounded));
+  manager_->InvalidateFrameSinkId(kUnbounded, {});
 }
 
 // This test verifies that a BeginFrameSource path to the root from a
@@ -1083,6 +1083,35 @@ TEST_F(FrameSinkManagerTest, ThrottleUponHierarchyChange) {
                                          client_a->frame_sink_id());
   manager_->UnregisterFrameSinkHierarchy(client_a->frame_sink_id(),
                                          client_b->frame_sink_id());
+}
+
+// A frame sink that joins or leaves a captured hierarchy picks up or drops the
+// capture exemption, even when no throttle is requested.
+TEST_F(FrameSinkManagerTest, CaptureExemptionUponHierarchyChange) {
+  // root -> A, with B on its own.
+  auto root = CreateCompositorFrameSinkSupport(kFrameSinkIdRoot);
+  auto client_a = CreateCompositorFrameSinkSupport(kFrameSinkIdA);
+  auto client_b = CreateCompositorFrameSinkSupport(kFrameSinkIdB);
+  manager_->RegisterFrameSinkHierarchy(kFrameSinkIdRoot, kFrameSinkIdA);
+
+  CapturableFrameSink* capturable_frame_sink =
+      FindCapturableFrameSink(kFrameSinkIdA);
+  capturable_frame_sink->OnClientCaptureStarted();
+  VerifyAllowThrottling(false, {kFrameSinkIdA});
+  VerifyAllowThrottling(true, {kFrameSinkIdRoot, kFrameSinkIdB});
+
+  manager_->RegisterFrameSinkHierarchy(kFrameSinkIdA, kFrameSinkIdB);
+  VerifyAllowThrottling(false, {kFrameSinkIdA, kFrameSinkIdB});
+  VerifyAllowThrottling(true, {kFrameSinkIdRoot});
+
+  manager_->UnregisterFrameSinkHierarchy(kFrameSinkIdA, kFrameSinkIdB);
+  VerifyAllowThrottling(false, {kFrameSinkIdA});
+  VerifyAllowThrottling(true, {kFrameSinkIdRoot, kFrameSinkIdB});
+
+  capturable_frame_sink->OnClientCaptureStopped();
+  VerifyAllowThrottling(true, {kFrameSinkIdRoot, kFrameSinkIdA, kFrameSinkIdB});
+
+  manager_->UnregisterFrameSinkHierarchy(kFrameSinkIdRoot, kFrameSinkIdA);
 }
 
 TEST_F(FrameSinkManagerTest, EvictRootSurfaceId) {
@@ -2789,5 +2818,81 @@ TEST_F(FrameSinkManagerNonEmptyFrameTest, InvalidateClearsRequest) {
   support.reset();
   manager_->InvalidateFrameSinkId(kFrameSinkIdA, {});
 }
+
+#if BUILDFLAG(IS_MAC)
+class MacWorkgroupOnlyFrameSinkManagerTest : public FrameSinkManagerTest {
+ protected:
+  MacWorkgroupOnlyFrameSinkManagerTest() {
+    scoped_feature_list_.InitAndEnableFeature(base::mac::kMacWorkgroupInterval);
+  }
+
+  ~MacWorkgroupOnlyFrameSinkManagerTest() override {
+    base::mac::ResetProcessForegroundWorkgroupForTesting();
+  }
+};
+
+TEST_F(MacWorkgroupOnlyFrameSinkManagerTest,
+       MacWorkgroupOnlyArmSharesPortWithoutReportingIntervals) {
+  if (!HasWorkgroupInterval()) {
+    GTEST_SKIP() << "os_workgroup_interval_create unavailable on this host";
+  }
+
+  // The shared "CrDisplayFrame" port is exported to client processes. No
+  // intervals are reported.
+  EXPECT_TRUE(manager_->DuplicateWorkgroupPort().is_valid_mach_send());
+
+  FakeExternalBeginFrameSource source(0.f, false);
+  MockCompositorFrameSinkClient client;
+  ParentLocalSurfaceIdAllocator allocator;
+
+  manager_->RegisterFrameSinkId(kFrameSinkIdRoot, true);
+  manager_->RegisterFrameSinkId(kFrameSinkIdA, true);
+  RootCompositorFrameSinkData root_data;
+  manager_->CreateRootCompositorFrameSink(
+      root_data.BuildParams(kFrameSinkIdRoot));
+  auto sink = std::make_unique<CompositorFrameSinkSupport>(
+      &client, manager_.get(), kFrameSinkIdA, /*is_root=*/false);
+  manager_->RegisterBeginFrameSource(&source, kFrameSinkIdA);
+
+  sink->SetNeedsBeginFrame(true);
+  EXPECT_FALSE(IsWorkgroupIntervalStarted());
+
+  const base::TimeTicks t0 = base::TimeTicks::Now();
+  const base::TimeDelta k60Hz = base::Milliseconds(16);
+  BeginFrameArgs args =
+      source.CreateBeginFrameArgsWithGenerator(t0, t0 + k60Hz, k60Hz);
+  source.TestOnBeginFrame(args);
+  EXPECT_FALSE(IsWorkgroupIntervalStarted());
+
+  allocator.GenerateId();
+  CompositorFrame frame = CompositorFrameBuilder()
+                              .AddDefaultRenderPass()
+                              .SetBeginFrameAck(BeginFrameAck(args, true))
+                              .Build();
+  sink->SubmitCompositorFrame(allocator.GetCurrentLocalSurfaceId(),
+                              std::move(frame));
+  EXPECT_FALSE(IsWorkgroupIntervalStarted());
+
+  manager_->UnregisterBeginFrameSource(&source);
+  sink.reset();
+  manager_->InvalidateFrameSinkId(kFrameSinkIdA, {});
+  manager_->InvalidateFrameSinkId(kFrameSinkIdRoot, {});
+}
+
+TEST_F(MacWorkgroupOnlyFrameSinkManagerTest, DisabledInSingleProcessMode) {
+  if (!HasWorkgroupInterval()) {
+    GTEST_SKIP() << "os_workgroup_interval_create unavailable on this host";
+  }
+
+  base::test::ScopedCommandLine scoped_command_line;
+  scoped_command_line.GetProcessCommandLine()->AppendSwitch("single-process");
+
+  FrameSinkManagerImpl::InitParams init_params(&output_surface_provider_);
+  FrameSinkManagerImpl single_process_manager(init_params);
+  EXPECT_FALSE(
+      single_process_manager.DuplicateWorkgroupPort().is_valid_mach_send());
+}
+
+#endif  // BUILDFLAG(IS_MAC)
 
 }  // namespace viz

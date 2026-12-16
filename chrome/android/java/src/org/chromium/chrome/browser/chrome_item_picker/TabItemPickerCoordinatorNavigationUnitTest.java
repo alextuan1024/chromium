@@ -13,7 +13,6 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -51,16 +50,15 @@ import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.base.test.util.HistogramWatcher;
-import org.chromium.chrome.browser.actor.background_tabs.OffscreenRenderingManager;
 import org.chromium.chrome.browser.chrome_item_picker.TabItemPickerCoordinator.ItemPickerNavigationProvider;
 import org.chromium.chrome.browser.chrome_item_picker.TabItemPickerCoordinator.ThumbnailCaptureResult;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
+import org.chromium.chrome.browser.offscreen_rendering.OffscreenRenderingManager;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabObserver;
 import org.chromium.chrome.browser.tab.utilities.TabLoadingService;
 import org.chromium.chrome.browser.tab_ui.TabContentManager;
-import org.chromium.chrome.browser.tabmodel.TabModelSelector;
 import org.chromium.chrome.browser.tabmodel.TabModelSelectorImpl;
 import org.chromium.chrome.browser.tasks.tab_management.TabListEditorCoordinator;
 import org.chromium.chrome.browser.tasks.tab_management.TabListEditorCoordinator.TabListEditorController;
@@ -83,7 +81,6 @@ import java.util.Set;
 public class TabItemPickerCoordinatorNavigationUnitTest {
     private static final int WINDOW_ID = 5;
 
-    // cancel_load_on_deselection defaults to false, so tests that exercise cancellation opt in.
     private static final String OPTIMIZATION_CANCEL_ON_DESELECTION =
             ChromeFeatureList.ON_DEMAND_BACKGROUND_TAB_CONTEXT_CAPTURE_OPTIMIZATION
                     + ":cancel_load_on_deselection/true";
@@ -92,12 +89,12 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
 
     @Rule public final MockitoRule mMockitoRule = MockitoJUnit.rule();
     @Mock private TabModelSelectorImpl mTabModelSelector;
-    @Mock private TabListEditorCoordinator mTabListEditorCoordinator;
     @Mock private TabListEditorController mTabListEditorController;
     @Mock private TabContentManager mTabContentManager;
     @Mock private OffscreenRenderingManager mOffscreenRenderingManager;
     @Mock private WebContents mWebContents;
     @Mock private RenderWidgetHostView mRenderWidgetHostView;
+    @Mock private Runnable mNotifyIphNewTabsSelectedRunnable;
     @Captor private ArgumentCaptor<TabObserver> mTabObserverCaptor;
     @Captor private ArgumentCaptor<Callback<Bitmap>> mCallbackCaptor;
 
@@ -111,6 +108,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
     @Before
     public void setUp() {
         TabLoadingService.getInstance().clearForTesting();
+        OffscreenRenderingManager.setInstanceForTesting(mOffscreenRenderingManager);
         OneshotSupplierImpl<Profile> profileSupplierImpl = new OneshotSupplierImpl<>();
         // The activity is only used for finishing with a result, so it is not created.
         mActivity = Robolectric.buildActivity(ChromeItemPickerActivity.class).get();
@@ -129,6 +127,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
                         new ArrayList<Integer>(),
                         TabListEditorCoordinator.UNLIMITED_SELECTION,
                         /* includePdfTabs= */ false,
+                        /* includeNtpTabs= */ false,
                         /* shouldShowSelectTabsIph= */ false);
         mItemPickerCoordinator = Mockito.spy(realCoordinator);
         mCachedTabIds = new HashSet<>();
@@ -176,7 +175,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
                         .getIntegerArrayListExtra(ChromeItemPickerExtras.EXTRA_ATTACHMENT_TAB_IDS));
     }
 
-    private void captureAndSpyNavigationProvider() {
+    private void createNavigationProvider() {
         assumeNonNull(mTabModelSelector);
         mNavigationProvider =
                 new ItemPickerNavigationProvider(
@@ -186,19 +185,14 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
                         mTabContentManager,
                         mCachedTabIds,
                         mInitialSelectedTabIds,
-                        mItemPickerCoordinator::cancelPicker);
+                        mItemPickerCoordinator::cancelPicker,
+                        mNotifyIphNewTabsSelectedRunnable);
         mItemPickerCoordinator.setNavigationProviderForTesting(mNavigationProvider);
-
-        doReturn(mTabListEditorCoordinator)
-                .when(mItemPickerCoordinator)
-                .createTabListEditorCoordinator(any(TabModelSelector.class));
-
-        mItemPickerCoordinator.createTabListEditorCoordinator(mTabModelSelector);
     }
 
     @Test
     public void testGoBackTriggersCancel() {
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
         when(mTabListEditorController.isVisible()).thenReturn(true);
         // The UI must be hidden before the activity finishes.
         doAnswer(assertNotFinishingAnswer()).when(mTabListEditorController).hide();
@@ -217,7 +211,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
 
     @Test
     public void testGoBackRecordsCancelSelectedTabsCountHistogram_NonEmptySelection() {
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
         when(mTabListEditorController.isVisible()).thenReturn(true);
 
         TabListEditorItemSelectionId id1 = TabListEditorItemSelectionId.createTabId(101);
@@ -238,7 +232,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
 
     @Test
     public void testFinishSelectionTriggersSuccessWithData() {
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
         // Prepare mock selection IDs.
         TabListEditorItemSelectionId id1 = TabListEditorItemSelectionId.createTabId(101);
         TabListEditorItemSelectionId id2 = TabListEditorItemSelectionId.createTabId(102);
@@ -260,7 +254,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
         mockTabActiveState(101, true);
         mockTabActiveState(102, false);
 
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
 
         TabListEditorItemSelectionId id1 = TabListEditorItemSelectionId.createTabId(101);
         TabListEditorItemSelectionId id2 = TabListEditorItemSelectionId.createTabId(102);
@@ -284,7 +278,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
         TabListEditorItemSelectionId id1 = TabListEditorItemSelectionId.createTabId(101);
         mInitialSelectedTabIds.add(id1);
 
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
 
         NonNullObservableSupplier<Boolean> supplier =
                 mNavigationProvider.getEnableDoneButtonSupplier();
@@ -316,7 +310,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
         when(tab.loadIfNeeded(anyBoolean())).thenReturn(true);
         when(tab.isLoading()).thenReturn(true);
 
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
 
         TabListEditorItemSelectionId id = TabListEditorItemSelectionId.createTabId(tabId);
         Set<TabListEditorItemSelectionId> selection = new HashSet<>();
@@ -337,7 +331,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
         when(tab.loadIfNeeded(anyBoolean())).thenReturn(true);
         when(tab.isLoading()).thenReturn(true);
 
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
 
         TabListEditorItemSelectionId id = TabListEditorItemSelectionId.createTabId(tabId);
         Set<TabListEditorItemSelectionId> selection = new HashSet<>();
@@ -382,7 +376,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
         when(tab.loadIfNeeded(anyBoolean())).thenReturn(true);
         when(tab.isLoading()).thenReturn(true);
 
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
 
         TabListEditorItemSelectionId id = TabListEditorItemSelectionId.createTabId(tabId);
         Set<TabListEditorItemSelectionId> selection = new HashSet<>();
@@ -415,7 +409,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
         when(tab.loadIfNeeded(anyBoolean())).thenReturn(true);
         when(tab.isLoading()).thenReturn(false);
 
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
 
         TabListEditorItemSelectionId id = TabListEditorItemSelectionId.createTabId(tabId);
         Set<TabListEditorItemSelectionId> selection = new HashSet<>();
@@ -434,7 +428,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
         Tab tab = mockTabActiveState(tabId, true);
         when(tab.getUrl()).thenReturn(JUnitTestGURLs.URL_1);
 
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
 
         TabListEditorItemSelectionId id = TabListEditorItemSelectionId.createTabId(tabId);
         Set<TabListEditorItemSelectionId> selection = new HashSet<>();
@@ -453,7 +447,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
         when(tab.loadIfNeeded(anyBoolean())).thenReturn(true);
         when(tab.isLoading()).thenReturn(true);
 
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
 
         TabListEditorItemSelectionId id = TabListEditorItemSelectionId.createTabId(tabId);
         Set<TabListEditorItemSelectionId> selection = new HashSet<>();
@@ -473,7 +467,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
         when(tab.loadIfNeeded(anyBoolean())).thenReturn(true);
         when(tab.isLoading()).thenReturn(true);
 
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
 
         TabListEditorItemSelectionId id = TabListEditorItemSelectionId.createTabId(tabId);
         Set<TabListEditorItemSelectionId> selection = new HashSet<>();
@@ -493,7 +487,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
         when(tab.loadIfNeeded(anyBoolean())).thenReturn(true);
         when(tab.isLoading()).thenReturn(true);
 
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
 
         TabListEditorItemSelectionId id = TabListEditorItemSelectionId.createTabId(tabId);
         Set<TabListEditorItemSelectionId> selection = new HashSet<>();
@@ -513,7 +507,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
         when(tab.loadIfNeeded(anyBoolean())).thenReturn(true);
         when(tab.isLoading()).thenReturn(true);
 
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
 
         TabListEditorItemSelectionId id = TabListEditorItemSelectionId.createTabId(tabId);
         Set<TabListEditorItemSelectionId> selection = new HashSet<>();
@@ -537,7 +531,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
         Tab tab = mockTabActiveState(tabId, false);
         when(tab.getUrl()).thenReturn(JUnitTestGURLs.URL_1);
 
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
 
         TabListEditorItemSelectionId id = TabListEditorItemSelectionId.createTabId(tabId);
         Set<TabListEditorItemSelectionId> selection = new HashSet<>();
@@ -554,7 +548,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
         Tab tab = mockTabActiveState(tabId, false);
         when(tab.getUrl()).thenReturn(JUnitTestGURLs.CHROME_ABOUT);
 
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
 
         TabListEditorItemSelectionId id = TabListEditorItemSelectionId.createTabId(tabId);
         Set<TabListEditorItemSelectionId> selection = new HashSet<>();
@@ -582,7 +576,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
         when(tab.getWebContents()).thenReturn(webContents);
         when(webContents.isDestroyed()).thenReturn(false);
 
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
 
         TabListEditorItemSelectionId id = TabListEditorItemSelectionId.createTabId(tabId);
         Set<TabListEditorItemSelectionId> selection = new HashSet<>();
@@ -622,7 +616,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
         when(tab.getWebContents()).thenReturn(webContents);
         when(webContents.isDestroyed()).thenReturn(false);
 
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
 
         TabListEditorItemSelectionId id = TabListEditorItemSelectionId.createTabId(tabId);
         Set<TabListEditorItemSelectionId> selection = new HashSet<>();
@@ -659,7 +653,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
         when(tab.getWebContents()).thenReturn(webContents);
         when(webContents.isDestroyed()).thenReturn(false);
 
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
 
         TabListEditorItemSelectionId id = TabListEditorItemSelectionId.createTabId(tabId);
         Set<TabListEditorItemSelectionId> selection = new HashSet<>();
@@ -913,6 +907,29 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
         watcher.assertExpected();
     }
 
+    @Test
+    public void testFinishSelection_withNewTab_notifiesIphNewTabsSelected() {
+        TabListEditorItemSelectionId preselected = TabListEditorItemSelectionId.createTabId(1);
+        TabListEditorItemSelectionId newlyAdded = TabListEditorItemSelectionId.createTabId(2);
+        mInitialSelectedTabIds.add(preselected);
+        createNavigationProvider();
+
+        mNavigationProvider.finishSelection(List.of(preselected, newlyAdded));
+
+        verify(mNotifyIphNewTabsSelectedRunnable).run();
+    }
+
+    @Test
+    public void testFinishSelection_onlyPreselectedTabs_doesNotNotifyIphNewTabsSelected() {
+        TabListEditorItemSelectionId preselected = TabListEditorItemSelectionId.createTabId(1);
+        mInitialSelectedTabIds.add(preselected);
+        createNavigationProvider();
+
+        mNavigationProvider.finishSelection(List.of(preselected));
+
+        verify(mNotifyIphNewTabsSelectedRunnable, never()).run();
+    }
+
     /**
      * Simulates the state a tab is left in after its on-demand load is cancelled: the renderer is
      * still alive, but the content must be reloaded.
@@ -934,8 +951,6 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
 
     /** Mocks a frozen, eligible tab and selects it so that a load is started. */
     private Tab selectLoadableTab(int tabId) {
-        OffscreenRenderingManager.setInstanceForTesting(mOffscreenRenderingManager);
-
         Tab tab = mockTabActiveState(tabId, false);
         when(tab.getUrl()).thenReturn(JUnitTestGURLs.URL_1);
         when(tab.loadIfNeeded(anyBoolean())).thenReturn(true);
@@ -944,7 +959,7 @@ public class TabItemPickerCoordinatorNavigationUnitTest {
         when(tab.getWebContents()).thenReturn(mWebContents);
         when(mWebContents.isDestroyed()).thenReturn(false);
 
-        captureAndSpyNavigationProvider();
+        createNavigationProvider();
 
         mNavigationProvider.onSelectionStateChange(selectionFor(tabId));
         return tab;

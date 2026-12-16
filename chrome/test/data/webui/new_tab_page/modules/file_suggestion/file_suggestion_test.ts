@@ -5,9 +5,10 @@
 import type {FileSuggestionElement} from 'chrome://new-tab-page/lazy_load.js';
 import {FileAction} from 'chrome://new-tab-page/lazy_load.js';
 import type {File} from 'chrome://new-tab-page/new_tab_page.js';
-import {RecommendationType} from 'chrome://new-tab-page/new_tab_page.js';
+import {RecommendationType, TimeBucket} from 'chrome://new-tab-page/new_tab_page.js';
 import type {CrAutoImgElement} from 'chrome://new-tab-page/new_tab_page.js';
-import {assertEquals, assertFalse, assertTrue} from 'chrome://webui-test/chai_assert.js';
+import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
+import {assertEquals, assertFalse, assertNear, assertTrue} from 'chrome://webui-test/chai_assert.js';
 import {fakeMetricsPrivate} from 'chrome://webui-test/metrics_test_support.js';
 import {eventToPromise, isVisible, microtasksFinished} from 'chrome://webui-test/test_util.js';
 
@@ -16,6 +17,14 @@ suite('FileSuggestion', () => {
 
   setup(() => {
     document.body.innerHTML = window.trustedTypes!.emptyHTML;
+    loadTimeData.overrideValues({
+      widgetPlatformEnabled: false,
+      modulesDriveLastWeek: 'Last week',
+      modulesDriveEarlierThisMonth: 'Earlier this month',
+      modulesFilesZeroStateTitle: 'No files yet',
+      modulesFilesZeroStateText:
+          'Files you open or that are shared with you show up here',
+    });
     fileSuggestion = document.createElement('ntp-file-suggestion');
     document.body.appendChild(fileSuggestion);
   });
@@ -31,6 +40,8 @@ suite('FileSuggestion', () => {
         iconUrl: `https://example.com/application/vnd.google-apps.${i}`,
         itemUrl: 'https://${i}.com',
         recommendationType: fileType,
+        timeBucket: TimeBucket.kRecent,
+        hasMention: false,
       });
     }
     return files;
@@ -89,6 +100,8 @@ suite('FileSuggestion', () => {
         assertTrue(!!files[clickIndex]);
         let usagePromise = eventToPromise('usage', fileSuggestion);
 
+        files[clickIndex].addEventListener(
+            'click', e => e.preventDefault(), {once: true});
         files[clickIndex].click();
         let usageEvent: Event = await usagePromise;
         assertTrue(!!usageEvent);
@@ -112,6 +125,8 @@ suite('FileSuggestion', () => {
             fileSuggestion.shadowRoot.querySelectorAll<HTMLElement>('.file');
         assertTrue(!!files[clickIndex]);
         usagePromise = eventToPromise('usage', fileSuggestion);
+        files[clickIndex].addEventListener(
+            'click', e => e.preventDefault(), {once: true});
         files[clickIndex].click();
         usageEvent = await usagePromise;
         assertTrue(!!usageEvent);
@@ -126,6 +141,69 @@ suite('FileSuggestion', () => {
             metrics.count(
                 `NewTabPage.${moduleName}.UserAction`,
                 FileAction.FILE_SUGGESTION_CLICKED));
+      });
+
+  test(
+      'zero state renders non-linking file row when widget platform enabled',
+      async () => {
+        const metrics = fakeMetricsPrivate();
+        fileSuggestion.files = [];
+        await microtasksFinished();
+        assertFalse(!!fileSuggestion.shadowRoot.querySelector('#zeroState'));
+
+        document.body.innerHTML = window.trustedTypes!.emptyHTML;
+        loadTimeData.overrideValues({widgetPlatformEnabled: true});
+        fileSuggestion = document.createElement('ntp-file-suggestion');
+        fileSuggestion.moduleName = 'Drive';
+        fileSuggestion.zeroStateIconUrl =
+            'https://example.com/application/vnd.google-apps.document';
+        fileSuggestion.files = [];
+        document.body.appendChild(fileSuggestion);
+        await microtasksFinished();
+
+        assertFalse(!!fileSuggestion.shadowRoot.querySelector('a.file-row'));
+
+        const row =
+            fileSuggestion.shadowRoot.querySelector<HTMLElement>('#zeroState');
+        assertTrue(!!row);
+        assertTrue(isVisible(row));
+        assertEquals('DIV', row.tagName);
+        assertFalse(!!row.querySelector('a'));
+        assertFalse(!!row.querySelector('.hover-layer'));
+
+        const img = row.querySelector<CrAutoImgElement>('.file-icon');
+        assertTrue(!!img);
+        assertEquals(
+            'https://example.com/application/vnd.google-apps.document',
+            img.autoSrc);
+
+        const title = row.querySelector<HTMLElement>('.empty-title');
+        assertTrue(!!title);
+        assertEquals('No files yet', title.textContent.trim());
+
+        const description =
+            row.querySelector<HTMLElement>('.empty-description');
+        assertTrue(!!description);
+        assertEquals(
+            'Files you open or that are shared with you show up here',
+            description.textContent.trim());
+
+        let usageFired = false;
+        fileSuggestion.addEventListener('usage', () => {
+          usageFired = true;
+        });
+        row.click();
+        await microtasksFinished();
+        assertFalse(usageFired);
+        assertEquals(0, metrics.count('NewTabPage.Drive.FileClick'));
+        assertEquals(0, metrics.count('NewTabPage.Drive.UserAction'));
+
+        // Populating files replaces the zero-state row with file links.
+        fileSuggestion.files = createFiles(1, /*fileType=*/ null);
+        await microtasksFinished();
+        assertFalse(!!fileSuggestion.shadowRoot.querySelector('#zeroState'));
+        assertEquals(
+            1, fileSuggestion.shadowRoot.querySelectorAll('a.file-row').length);
       });
 
   test(
@@ -152,6 +230,7 @@ suite('FileSuggestion', () => {
         assertEquals('https://drive.google.com', link.getAttribute('href'));
 
         const usagePromise = eventToPromise('usage', fileSuggestion);
+        link.addEventListener('click', e => e.preventDefault(), {once: true});
         link.click();
         const usageEvent: Event = await usagePromise;
         assertTrue(!!usageEvent);
@@ -160,4 +239,298 @@ suite('FileSuggestion', () => {
             metrics.count(
                 'NewTabPage.Drive.UserAction', FileAction.SEE_MORE_CLICKED));
       });
+
+  suite('WidgetPlatform', () => {
+    function createWidgetFile(
+        index: number, overrides: Partial<File> = {}): File {
+      return {
+        id: `id-${index}`,
+        title: `File ${index}`,
+        justificationText: `You opened ${index}`,
+        iconUrl: 'https://example.com/application/vnd.google-apps.spreadsheet',
+        itemUrl: `https://example.com/${index}`,
+        recommendationType: null,
+        timeBucket: TimeBucket.kRecent,
+        hasMention: false,
+        ...overrides,
+      };
+    }
+
+    setup(() => {
+      document.body.innerHTML = window.trustedTypes!.emptyHTML;
+      loadTimeData.overrideValues({widgetPlatformEnabled: true});
+      fileSuggestion = document.createElement('ntp-file-suggestion');
+      fileSuggestion.moduleName = 'Drive';
+      document.body.appendChild(fileSuggestion);
+    });
+
+    test(
+        'renders first row as tinted hero card, time-bucket sections, ' +
+            'mention highlight, and footer link',
+        async () => {
+          fileSuggestion.files = [
+            createWidgetFile(0, {
+              title: '2027 Budget',
+              justificationText: 'Pete K. left 2 comments',
+              iconUrl:
+                  'https://example.com/application/vnd.google-apps.spreadsheet',
+              timeBucket: TimeBucket.kRecent,
+            }),
+            createWidgetFile(1, {
+              title: 'Earlier Doc',
+              justificationText: 'Sam commented',
+              iconUrl:
+                  'https://example.com/application/vnd.google-apps.document',
+              timeBucket: TimeBucket.kEarlierThisMonth,
+            }),
+            createWidgetFile(2, {
+              title: 'Leads Demo',
+              justificationText: 'Lynn mentioned you',
+              iconUrl:
+                  'https://example.com/application/vnd.google-apps.presentation',
+              timeBucket: TimeBucket.kRecent,
+              hasMention: true,
+            }),
+            createWidgetFile(3, {
+              title: 'Q4 Planning Notes',
+              justificationText: 'Ana commented',
+              iconUrl:
+                  'https://example.com/application/vnd.google-apps.document',
+              timeBucket: TimeBucket.kLastWeek,
+            }),
+          ];
+          fileSuggestion.seeMoreUrl = 'https://drive.google.com';
+          fileSuggestion.seeMoreText = 'Open Drive';
+          fileSuggestion.seeMoreAriaLabel = 'See more in Google Drive';
+          await microtasksFinished();
+
+          assertTrue(fileSuggestion.hasAttribute('widget-platform-enabled'));
+          const headers = Array.from(
+              fileSuggestion.shadowRoot.querySelectorAll('.section-header'),
+              el => el.textContent.trim());
+          assertEquals(2, headers.length);
+          assertEquals('Last week', headers[0]);
+          assertEquals('Earlier this month', headers[1]);
+
+          const rows = Array.from(
+              fileSuggestion.shadowRoot.querySelectorAll<HTMLElement>(
+                  '.widget-file'));
+          assertEquals(4, rows.length);
+          // First row is styled as the 60px tinted hero card.
+          assertEquals('sheet', rows[0]!.dataset['fileType']);
+          assertNear(60, parseFloat(getComputedStyle(rows[0]!).height), 1);
+          assertEquals(
+              '2027 Budget',
+              rows[0]!.querySelector('.widget-file-title')!.textContent.trim());
+          assertEquals(
+              'Pete K. left 2 comments',
+              rows[0]!.querySelector(
+                          '.widget-file-description')!.textContent.trim());
+          // Recent group preserves ML rank order and keeps mention highlighted.
+          assertEquals('slide', rows[1]!.dataset['fileType']);
+          assertNear(36, parseFloat(getComputedStyle(rows[1]!).height), 1);
+          assertEquals(
+              'Leads Demo',
+              rows[1]!.querySelector('.widget-file-title')!.textContent.trim());
+          assertTrue(
+              rows[1]!.querySelector('.widget-file-description')!.classList
+                  .contains('mention'));
+          // Last week then Earlier this month stay 36px compact rows.
+          assertEquals('doc', rows[2]!.dataset['fileType']);
+          assertNear(36, parseFloat(getComputedStyle(rows[2]!).height), 1);
+          assertEquals(
+              'Q4 Planning Notes',
+              rows[2]!.querySelector('.widget-file-title')!.textContent.trim());
+          assertFalse(
+              rows[2]!.querySelector('.widget-file-description')!.classList
+                  .contains('mention'));
+          assertNear(36, parseFloat(getComputedStyle(rows[3]!).height), 1);
+          assertEquals(
+              'Earlier Doc',
+              rows[3]!.querySelector('.widget-file-title')!.textContent.trim());
+
+          const link = fileSuggestion.shadowRoot.querySelector<HTMLElement>(
+              '#seeMoreButtonContainer a');
+          assertTrue(!!link);
+          assertTrue(isVisible(link));
+          assertEquals('https://drive.google.com', link.getAttribute('href'));
+          assertEquals('Open Drive', link.textContent.trim());
+          assertFalse(!!link.querySelector('#hoverContainer'));
+        });
+
+    test(
+        'limits visible files to what fits at smaller heights without ' +
+            'orphaned section headers',
+        async () => {
+          const container = document.createElement('div');
+          container.style.display = 'flex';
+          container.style.flexDirection = 'column';
+          container.style.width = '576px';
+          // Reserve room for action row (32px) + ~232px list (fits 1 hero + 4
+          // recent = 218px, not enough for "Last week" header + row at 282px).
+          container.style.height = '264px';
+          document.body.innerHTML = window.trustedTypes!.emptyHTML;
+          document.body.appendChild(container);
+
+          fileSuggestion = document.createElement('ntp-file-suggestion');
+          fileSuggestion.moduleName = 'Drive';
+          fileSuggestion.seeMoreUrl = 'https://drive.google.com';
+          fileSuggestion.seeMoreText = 'Open Drive';
+          fileSuggestion.files = [
+            // 5 recent (1 hero = 60px + 8px gap + 4 rows = 150px => 218px)
+            ...Array.from({length: 5}, (_, i) => createWidgetFile(i, {
+                                         timeBucket: TimeBucket.kRecent,
+                                       })),
+            // 8 last week
+            ...Array.from({length: 8}, (_, i) => createWidgetFile(i + 5, {
+                                         timeBucket: TimeBucket.kLastWeek,
+                                       })),
+            // 7 earlier this month (20 total)
+            ...Array.from(
+                {length: 7},
+                (_, i) => createWidgetFile(
+                    i + 13, {timeBucket: TimeBucket.kEarlierThisMonth})),
+          ];
+          container.appendChild(fileSuggestion);
+          await microtasksFinished();
+          await new Promise(resolve => requestAnimationFrame(resolve));
+          await microtasksFinished();
+
+          const oneRowFiles = fileSuggestion.shadowRoot
+                                  .querySelectorAll('.file-row:not([hidden])')
+                                  .length;
+          assertTrue(oneRowFiles >= 1 && oneRowFiles <= 5);
+          assertEquals(
+              0,
+              fileSuggestion.shadowRoot
+                  .querySelectorAll(
+                      '.section-group:not([hidden]) .section-header')
+                  .length);
+
+          // Grow to 3-row height where all 20 files + both headers fit.
+          container.style.height = '1040px';
+          await new Promise(resolve => requestAnimationFrame(resolve));
+          await microtasksFinished();
+
+          assertEquals(
+              20,
+              fileSuggestion.shadowRoot
+                  .querySelectorAll('.file-row:not([hidden])')
+                  .length);
+          assertEquals(
+              2,
+              fileSuggestion.shadowRoot
+                  .querySelectorAll(
+                      '.section-group:not([hidden]) .section-header')
+                  .length);
+
+          // Disconnect and reconnect (e.g., drag-and-drop reorder or Undo) and
+          // verify ResizeObserver is re-attached for subsequent resizes.
+          fileSuggestion.remove();
+          container.appendChild(fileSuggestion);
+          await microtasksFinished();
+
+          container.style.height = '264px';
+          await new Promise(resolve => requestAnimationFrame(resolve));
+          await microtasksFinished();
+
+          const shrunkFiles = fileSuggestion.shadowRoot
+                                  .querySelectorAll('.file-row:not([hidden])')
+                                  .length;
+          assertTrue(shrunkFiles >= 1 && shrunkFiles <= 5);
+          assertEquals(
+              0,
+              fileSuggestion.shadowRoot
+                  .querySelectorAll(
+                      '.section-group:not([hidden]) .section-header')
+                  .length);
+        });
+
+    test('sets file type for pdf and fallback icon urls', async () => {
+      fileSuggestion.files = [
+        createWidgetFile(0, {iconUrl: 'https://example.com/application/pdf'}),
+      ];
+      await microtasksFinished();
+      assertEquals(
+          'pdf',
+          fileSuggestion.shadowRoot.querySelector<HTMLElement>(
+                                       '.widget-file')!.dataset['fileType']);
+
+      fileSuggestion.files = [
+        createWidgetFile(0, {iconUrl: 'https://example.com/unknown.png'}),
+      ];
+      await microtasksFinished();
+      assertEquals(
+          'other',
+          fileSuggestion.shadowRoot.querySelector<HTMLElement>(
+                                       '.widget-file')!.dataset['fileType']);
+    });
+
+    test(
+        'clicking widget row and footer link records metrics and usage',
+        async () => {
+          const metrics = fakeMetricsPrivate();
+          fileSuggestion.files = [
+            createWidgetFile(0, {
+              recommendationType: RecommendationType.kShared,
+              timeBucket: TimeBucket.kRecent,
+            }),
+            createWidgetFile(1, {timeBucket: TimeBucket.kEarlierThisMonth}),
+            createWidgetFile(2, {timeBucket: TimeBucket.kLastWeek}),
+          ];
+          fileSuggestion.seeMoreUrl = 'https://drive.google.com';
+          fileSuggestion.seeMoreText = 'Open Drive';
+          await microtasksFinished();
+
+          const rows = fileSuggestion.shadowRoot.querySelectorAll<HTMLElement>(
+              '.widget-file');
+          assertEquals(3, rows.length);
+          rows[0]!.addEventListener(
+              'click', e => e.preventDefault(), {once: true});
+          let usagePromise = eventToPromise('usage', fileSuggestion);
+          rows[0]!.click();
+          await usagePromise;
+
+          assertEquals(1, metrics.count('NewTabPage.Drive.FileClick'));
+          assertEquals(1, metrics.count('NewTabPage.Drive.FileClick', 0));
+          assertEquals(
+              1,
+              metrics.count(
+                  'NewTabPage.Drive.RecommendationTypeClick',
+                  RecommendationType.kShared));
+          assertEquals(
+              1,
+              metrics.count(
+                  'NewTabPage.Drive.UserAction',
+                  FileAction.FILE_SUGGESTION_CLICKED));
+
+          // Click the Last week row (original index 2).
+          rows[1]!.addEventListener(
+              'click', e => e.preventDefault(), {once: true});
+          usagePromise = eventToPromise('usage', fileSuggestion);
+          rows[1]!.click();
+          await usagePromise;
+
+          assertEquals(2, metrics.count('NewTabPage.Drive.FileClick'));
+          assertEquals(1, metrics.count('NewTabPage.Drive.FileClick', 2));
+          assertEquals(
+              2,
+              metrics.count(
+                  'NewTabPage.Drive.UserAction',
+                  FileAction.FILE_SUGGESTION_CLICKED));
+
+          const link = fileSuggestion.shadowRoot.querySelector<HTMLElement>(
+              '#seeMoreButtonContainer a');
+          assertTrue(!!link);
+          link.addEventListener('click', e => e.preventDefault(), {once: true});
+          usagePromise = eventToPromise('usage', fileSuggestion);
+          link.click();
+          await usagePromise;
+
+          assertEquals(
+              1,
+              metrics.count(
+                  'NewTabPage.Drive.UserAction', FileAction.SEE_MORE_CLICKED));
+        });
+  });
 });

@@ -259,7 +259,10 @@ typedef NS_ENUM(NSInteger, RowIdentifier) {
   NSDictionary* item = @{UTTypePlainText.identifier : self.clearPassword};
   NSDate* expirationDate =
       [NSDate dateWithTimeIntervalSinceNow:kSecurePasteboardExpiration];
-  NSDictionary* options = @{UIPasteboardOptionExpirationDate : expirationDate};
+  NSDictionary* options = @{
+    UIPasteboardOptionExpirationDate : expirationDate,
+    UIPasteboardOptionLocalOnly : @YES,
+  };
   [[UIPasteboard generalPasteboard] setItems:@[ item ] options:options];
 }
 
@@ -273,12 +276,17 @@ typedef NS_ENUM(NSInteger, RowIdentifier) {
   [self.delegate userSelectedCredential:self.credential];
 }
 
+// Alerts the delegate that the user cancelled the request.
+- (void)cancelRequest:(id)sender {
+  [self.delegate navigationCancelButtonWasPressed:sender];
+}
+
 // Creates a cancel button for the navigation item.
 - (UIBarButtonItem*)navigationCancelButton {
   UIBarButtonItem* cancelButton = [[UIBarButtonItem alloc]
       initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
-                           target:self.delegate
-                           action:@selector(navigationCancelButtonWasPressed:)];
+                           target:self
+                           action:@selector(cancelRequest:)];
   cancelButton.tintColor = [UIColor colorNamed:kBlueColor];
   return cancelButton;
 }

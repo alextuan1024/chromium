@@ -195,6 +195,11 @@
 #include "net/cert/key_pinning_state_chrome_test_util.h"
 #endif
 
+#if BUILDFLAG(CHROME_ROOT_STORE_SUPPORTED) || BUILDFLAG(IS_FUCHSIA)
+#include "net/cert/strong_key_requirements_test_util.h"
+#include "net/test/cert_builder.h"
+#endif
+
 using net::test::IsError;
 using net::test::IsOk;
 using net::test_server::RegisterDefaultHandlers;
@@ -7440,28 +7445,42 @@ TEST_F(URLRequestTestHTTP, IsolationInfoUpdatedOnRedirect) {
 
   const struct {
     IsolationInfo info_before_redirect;
+    RedirectInfo::FirstPartyURLPolicy first_party_url_policy;
     IsolationInfo expected_info_after_redirect;
   } kTestCases[] = {
-      {IsolationInfo(), IsolationInfo()},
+      {IsolationInfo(), RedirectInfo::FirstPartyURLPolicy::NEVER_CHANGE_URL,
+       IsolationInfo()},
       {IsolationInfo::Create(IsolationInfo::RequestType::kMainFrame,
                              original_origin, original_origin,
                              SiteForCookies()),
+       RedirectInfo::FirstPartyURLPolicy::UPDATE_URL_ON_REDIRECT,
        IsolationInfo::Create(IsolationInfo::RequestType::kMainFrame,
                              redirect_origin, redirect_origin,
                              SiteForCookies::FromOrigin(redirect_origin))},
+      {IsolationInfo::Create(IsolationInfo::RequestType::kMainFrame,
+                             original_origin, original_origin,
+                             SiteForCookies()),
+       RedirectInfo::FirstPartyURLPolicy::NEVER_CHANGE_URL,
+       IsolationInfo::Create(IsolationInfo::RequestType::kMainFrame,
+                             redirect_origin, redirect_origin,
+                             SiteForCookies())},
       {IsolationInfo::Create(IsolationInfo::RequestType::kSubFrame,
                              original_origin, original_origin,
                              SiteForCookies::FromOrigin(original_origin)),
+       RedirectInfo::FirstPartyURLPolicy::NEVER_CHANGE_URL,
        IsolationInfo::Create(IsolationInfo::RequestType::kSubFrame,
                              original_origin, redirect_origin,
                              SiteForCookies::FromOrigin(original_origin))},
       {IsolationInfo::Create(IsolationInfo::RequestType::kOther,
                              original_origin, original_origin,
                              SiteForCookies()),
+       RedirectInfo::FirstPartyURLPolicy::NEVER_CHANGE_URL,
        IsolationInfo::Create(IsolationInfo::RequestType::kOther,
                              original_origin, original_origin,
                              SiteForCookies())},
-      {transient_isolation_info, transient_isolation_info},
+      {transient_isolation_info,
+       RedirectInfo::FirstPartyURLPolicy::NEVER_CHANGE_URL,
+       transient_isolation_info},
   };
 
   for (const auto& test_case : kTestCases) {
@@ -7488,6 +7507,7 @@ TEST_F(URLRequestTestHTTP, IsolationInfoUpdatedOnRedirect) {
           original_url, DEFAULT_PRIORITY, &d, TRAFFIC_ANNOTATION_FOR_TESTS,
           net::handles::kInvalidNetworkHandle));
       r->set_isolation_info(test_case.info_before_redirect);
+      r->set_first_party_url_policy(test_case.first_party_url_policy);
       r->Start();
       d.RunUntilComplete();
       EXPECT_THAT(d.request_status(), IsOk());
@@ -9597,6 +9617,165 @@ TEST_F(HTTPSRequestTest, HTTPSPreloadedHSTSTest) {
   EXPECT_TRUE(d.have_certificate_errors());
   EXPECT_TRUE(d.certificate_errors_are_fatal());
 }
+
+#if BUILDFLAG(CHROME_ROOT_STORE_SUPPORTED) || BUILDFLAG(IS_FUCHSIA)
+TEST_F(HTTPSRequestTest, HTTPSPreloadedStrongKeyEnforcedForKnownRoot) {
+  AddScopedFeatureList().InitAndEnableFeature(
+      features::kEnforceStrongKeysPreloadList);
+  ScopedPreloadedStrongKeysSource scoped_source;
+
+  auto [leaf, root] = CertBuilder::CreateSimpleChain2();
+  leaf->SetSubjectAltNames({"strong-key-preloaded.example.com", "example.com"},
+                           /*ip_addresses=*/{});
+  ASSERT_TRUE(leaf->UseKeyFromFile(
+      GetTestCertsDirectory().AppendASCII("rsa-2048-1.key")));
+  ASSERT_TRUE(root->UseKeyFromFile(
+      GetTestCertsDirectory().AppendASCII("rsa-2048-2.key")));
+
+  ScopedTestRoot scoped_root(root->GetX509Certificate());
+  ScopedTestKnownRoot scoped_known_root(root->GetX509Certificate().get());
+
+  EmbeddedTestServer test_server(net::EmbeddedTestServer::TYPE_HTTPS);
+  EmbeddedTestServer::ServerCertificateConfig cert_config;
+  cert_config.cert_and_key = EmbeddedTestServer::CertAndKey(
+      leaf->DupCertBuffer(), bssl::UpRef(leaf->GetKey()));
+  test_server.SetSSLConfig(cert_config);
+  RegisterDefaultHandlers(&test_server);
+  ASSERT_TRUE(test_server.Start());
+
+  auto host_resolver = std::make_unique<MockHostResolver>();
+  host_resolver->rules()->AddRule("strong-key-preloaded.example.com",
+                                  test_server.GetIPLiteralString());
+  host_resolver->rules()->AddRule("example.com",
+                                  test_server.GetIPLiteralString());
+  auto context_builder = CreateTestURLRequestContextBuilder();
+  context_builder->set_host_resolver(std::move(host_resolver));
+  auto context = context_builder->Build();
+
+  // A 2048-bit RSA chain marked as a known root is accepted for an unlisted
+  // host.
+  {
+    SSLNetErrorTestDelegate d;
+    std::unique_ptr<URLRequest> r(context->CreateRequest(
+        GURL(base::StringPrintf("https://example.com:%d/defaultresponse",
+                                test_server.host_port_pair().port())),
+        DEFAULT_PRIORITY, &d, TRAFFIC_ANNOTATION_FOR_TESTS,
+        net::handles::kInvalidNetworkHandle));
+    r->Start();
+    d.RunUntilComplete();
+    EXPECT_FALSE(d.on_ssl_certificate_error_called());
+    EXPECT_FALSE(d.have_certificate_errors());
+    EXPECT_THAT(d.request_status(), IsOk());
+  }
+
+  // For a listed host chaining to a known root, the weak test chain fails with
+  // a fatal ERR_CERT_WEAK_KEY.
+  {
+    SSLNetErrorTestDelegate d;
+    std::unique_ptr<URLRequest> r(context->CreateRequest(
+        GURL(base::StringPrintf(
+            "https://strong-key-preloaded.example.com:%d/defaultresponse",
+            test_server.host_port_pair().port())),
+        DEFAULT_PRIORITY, &d, TRAFFIC_ANNOTATION_FOR_TESTS,
+        net::handles::kInvalidNetworkHandle));
+    r->Start();
+    d.RunUntilComplete();
+    EXPECT_TRUE(d.on_ssl_certificate_error_called());
+    EXPECT_EQ(ERR_CERT_WEAK_KEY, d.net_error());
+    EXPECT_TRUE(d.have_certificate_errors());
+    EXPECT_TRUE(d.certificate_errors_are_fatal());
+  }
+}
+
+TEST_F(HTTPSRequestTest, HTTPSPreloadedStrongKeyExemptsLocalRoot) {
+  AddScopedFeatureList().InitAndEnableFeature(
+      features::kEnforceStrongKeysPreloadList);
+  ScopedPreloadedStrongKeysSource scoped_source;
+
+  auto [leaf, root] = CertBuilder::CreateSimpleChain2();
+  leaf->SetSubjectAltName("strong-key-preloaded.example.com");
+  ASSERT_TRUE(leaf->UseKeyFromFile(
+      GetTestCertsDirectory().AppendASCII("rsa-2048-1.key")));
+  ASSERT_TRUE(root->UseKeyFromFile(
+      GetTestCertsDirectory().AppendASCII("rsa-2048-2.key")));
+
+  // Without ScopedTestKnownRoot, the test root acts as a locally installed
+  // (enterprise) root and must not fail strong key enforcement.
+  ScopedTestRoot scoped_root(root->GetX509Certificate());
+
+  EmbeddedTestServer test_server(net::EmbeddedTestServer::TYPE_HTTPS);
+  EmbeddedTestServer::ServerCertificateConfig cert_config;
+  cert_config.cert_and_key = EmbeddedTestServer::CertAndKey(
+      leaf->DupCertBuffer(), bssl::UpRef(leaf->GetKey()));
+  test_server.SetSSLConfig(cert_config);
+  RegisterDefaultHandlers(&test_server);
+  ASSERT_TRUE(test_server.Start());
+
+  auto host_resolver = std::make_unique<MockHostResolver>();
+  host_resolver->rules()->AddRule("strong-key-preloaded.example.com",
+                                  test_server.GetIPLiteralString());
+  auto context_builder = CreateTestURLRequestContextBuilder();
+  context_builder->set_host_resolver(std::move(host_resolver));
+  auto context = context_builder->Build();
+
+  SSLNetErrorTestDelegate d;
+  std::unique_ptr<URLRequest> r(context->CreateRequest(
+      GURL(base::StringPrintf(
+          "https://strong-key-preloaded.example.com:%d/defaultresponse",
+          test_server.host_port_pair().port())),
+      DEFAULT_PRIORITY, &d, TRAFFIC_ANNOTATION_FOR_TESTS,
+      net::handles::kInvalidNetworkHandle));
+  r->Start();
+  d.RunUntilComplete();
+  EXPECT_FALSE(d.on_ssl_certificate_error_called());
+  EXPECT_FALSE(d.have_certificate_errors());
+  EXPECT_THAT(d.request_status(), IsOk());
+}
+
+TEST_F(HTTPSRequestTest, HTTPSPreloadedStrongKeyDisabled) {
+  AddScopedFeatureList().InitAndDisableFeature(
+      features::kEnforceStrongKeysPreloadList);
+  ScopedPreloadedStrongKeysSource scoped_source;
+
+  auto [leaf, root] = CertBuilder::CreateSimpleChain2();
+  leaf->SetSubjectAltName("strong-key-preloaded.example.com");
+  ASSERT_TRUE(leaf->UseKeyFromFile(
+      GetTestCertsDirectory().AppendASCII("rsa-2048-1.key")));
+  ASSERT_TRUE(root->UseKeyFromFile(
+      GetTestCertsDirectory().AppendASCII("rsa-2048-2.key")));
+
+  ScopedTestRoot scoped_root(root->GetX509Certificate());
+  ScopedTestKnownRoot scoped_known_root(root->GetX509Certificate().get());
+
+  EmbeddedTestServer test_server(net::EmbeddedTestServer::TYPE_HTTPS);
+  EmbeddedTestServer::ServerCertificateConfig cert_config;
+  cert_config.cert_and_key = EmbeddedTestServer::CertAndKey(
+      leaf->DupCertBuffer(), bssl::UpRef(leaf->GetKey()));
+  test_server.SetSSLConfig(cert_config);
+  RegisterDefaultHandlers(&test_server);
+  ASSERT_TRUE(test_server.Start());
+
+  auto host_resolver = std::make_unique<MockHostResolver>();
+  host_resolver->rules()->AddRule("strong-key-preloaded.example.com",
+                                  test_server.GetIPLiteralString());
+  auto context_builder = CreateTestURLRequestContextBuilder();
+  context_builder->set_host_resolver(std::move(host_resolver));
+  auto context = context_builder->Build();
+
+  SSLNetErrorTestDelegate d;
+  std::unique_ptr<URLRequest> r(context->CreateRequest(
+      GURL(base::StringPrintf(
+          "https://strong-key-preloaded.example.com:%d/defaultresponse",
+          test_server.host_port_pair().port())),
+      DEFAULT_PRIORITY, &d, TRAFFIC_ANNOTATION_FOR_TESTS,
+      net::handles::kInvalidNetworkHandle));
+  r->Start();
+  d.RunUntilComplete();
+  EXPECT_FALSE(d.on_ssl_certificate_error_called());
+  EXPECT_FALSE(d.have_certificate_errors());
+  EXPECT_THAT(d.request_status(), IsOk());
+}
+#endif  // BUILDFLAG(CHROME_ROOT_STORE_SUPPORTED) || BUILDFLAG(IS_FUCHSIA)
 
 // This tests that cached HTTPS page loads do not cause any updates to the
 // TransportSecurityState.

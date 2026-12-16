@@ -301,9 +301,6 @@ If you update this file, be sure also to update google_chrome_strings.grd. -->
           </message>
         </else>
       </if>
-      <message name="IDS_APP_MENU_YOUR_CHROME_HEADER" desc="Header title for the Your Chromium section in the main App Menu">
-        Your Chromium
-      </message>
       <if expr="is_win">
         <message name="IDS_SXS_SHORTCUT_NAME" desc="Unused in Chromium builds" translateable="false">
         </message>
@@ -1400,6 +1397,32 @@ Chromium is unable to recover your settings.
         <message name="IDS_ACCOUNT_PREVIEW_PROFILE_SEPARATION_SUBTITLE_EXTENSIONS" desc="Body of the web signin interception bubble with account preview, informing the user they can keep accounts separate and access extensions on all their devices.">
           <ph name="EXISTING_USER">$1<ex>Elisa</ex></ph> is already signed in. To keep your browsing separate, sign in to Chromium in your own profile as <ph name="USER_EMAIL_ADDRESS">$2<ex>bob.beckett@gmail.com</ex></ph>. You’ll also get your extensions and more on all your devices.
         </message>
+        <!-- Smart Account Switching Confirmation Bubble Branded Strings -->
+        <message name="IDS_ACCOUNT_SWITCHING_IN_PROFILE_CONFIRMATION_BUBBLE_BODY" desc="Primary body paragraph of the Smart Account Switching confirmation bubble shown after an in-profile account switch.">
+          You can always manage your account in Chromium from this menu.
+        </message>
+        <!-- Smart Account Switching Switch-Back Confirmation Dialog Branded Strings -->
+        <message name="IDS_ACCOUNT_SWITCHING_SWITCH_BACK_CONFIRMATION_DIALOG_TITLE" desc="Title of the Smart Account Switching confirmation modal dialog shown before switching the profile's primary account back to the previous account.">
+          Change your account in Chromium back to <ph name="USER_EMAIL">$1<ex>camille.c.walsh@gmail.com</ex></ph>?
+        </message>
+        <message name="IDS_ACCOUNT_SWITCHING_SWITCH_BACK_CONFIRMATION_DIALOG_BODY_PHONE" desc="Primary body paragraph of the Smart Account Switching confirmation modal dialog explaining what happens when switching away from the current primary account, when the account's most recently used other Chromium device is a phone.">
+          If you stop using <ph name="USER_EMAIL">$1<ex>camille.c.walsh2@gmail.com</ex></ph> as your account in Chromium, you won’t be able to pick up where you left off on your phone.
+        </message>
+        <message name="IDS_ACCOUNT_SWITCHING_SWITCH_BACK_CONFIRMATION_DIALOG_BODY_TABLET" desc="Primary body paragraph of the Smart Account Switching confirmation modal dialog explaining what happens when switching away from the current primary account, when the account's most recently used other Chromium device is a tablet.">
+          If you stop using <ph name="USER_EMAIL">$1<ex>camille.c.walsh2@gmail.com</ex></ph> as your account in Chromium, you won’t be able to pick up where you left off on your tablet.
+        </message>
+        <message name="IDS_ACCOUNT_SWITCHING_SWITCH_BACK_CONFIRMATION_DIALOG_BODY_COMPUTER" desc="Primary body paragraph of the Smart Account Switching confirmation modal dialog explaining what happens when switching away from the current primary account, when the account's most recently used other Chromium device is another computer.">
+          If you stop using <ph name="USER_EMAIL">$1<ex>camille.c.walsh2@gmail.com</ex></ph> as your account in Chromium, you won’t be able to pick up where you left off on your other computer.
+        </message>
+        <message name="IDS_ACCOUNT_SWITCHING_SWITCH_BACK_CONFIRMATION_DIALOG_BODY_OTHER_DEVICE" desc="Primary body paragraph of the Smart Account Switching confirmation modal dialog explaining what happens when switching away from the current primary account, when the account's most recently used other Chromium device has an unspecified or other form factor.">
+          If you stop using <ph name="USER_EMAIL">$1<ex>camille.c.walsh2@gmail.com</ex></ph> as your account in Chromium, you won’t be able to pick up where you left off on your other device.
+        </message>
+        <message name="IDS_ACCOUNT_SWITCHING_SWITCH_BACK_CONFIRMATION_DIALOG_BODY_OTHER_DEVICES" desc="Primary body paragraph of the Smart Account Switching confirmation modal dialog explaining what happens when switching away from the current primary account, used as a fallback when no other signed-in Chromium device is available.">
+          If you stop using <ph name="USER_EMAIL">$1<ex>camille.c.walsh2@gmail.com</ex></ph> as your account in Chromium, you won’t be able to pick up where you left off on your other devices.
+        </message>
+        <message name="IDS_ACCOUNT_SWITCHING_SWITCH_BACK_CONFIRMATION_DIALOG_SECONDARY_BODY" desc="Secondary body paragraph of the Smart Account Switching confirmation modal dialog informing the user that they can create a new profile to use both accounts.">
+          To use both accounts in Chromium, create a new profile.
+        </message>
         <!-- Account Preview Settings Signin Promo Subtitles -->
         <message name="IDS_ACCOUNT_PREVIEW_SETTINGS_PROMO_SUBTITLE_PASSWORDS_WITH_DEVICE" desc="Subtitle of a sign-in promo in Settings informing the user they can access their passwords from their other device.">
           To get your passwords and more from <ph name="DEVICE">$1<ex>your phone</ex></ph>, sign in to Chromium
@@ -1457,9 +1480,6 @@ Chromium is unable to recover your settings.
               =1 {Chromium needs to verify it’s you before some data can be saved in your Google Account and used on all your devices. If you sign out now, this data (1 item) will be deleted.}
               other {Chromium needs to verify it’s you before some data can be saved in your Google Account and used on all your devices. If you sign out now, this data ({count} items) will be deleted.}}
         </message>
-        <message name="IDS_CHROME_SIGNOUT_CONFIRMATION_PROMPT_UNSYNCED_BODY"  desc="This is the subtitle of an error message dialog that appears when the user opens the Chromium Profile Menu and chooses 'Sign out of Chromium'. The error message appears when the user tries to sign out immediately after having saved saved some data (like a password or payment method) to Chromium and Chromium hasn't had time to save that data to the user's Google Account yet. This subtitle is after the 'Some data isn't saved yet' string. The tone should be cautionary, because we want to explain to the user that their data is not saved to their Google Account. This string asks the user to wait a few minutes before trying to sign out again.">
-          Some of your Chromium data hasn't been saved in your Google Account yet. Try waiting a few minutes before signing out. If you sign out now, this data will be deleted.
-        </message>
         <message name="IDS_CHROME_SIGNOUT_CONFIRMATION_PROMPT_UNSYNCED_BODY_WITH_COUNT"  desc="This is the subtitle of an error message dialog that appears when the user opens the Chromium Profile Menu and chooses 'Sign out of Chromium'. The error message appears when the user tries to sign out immediately after having saved saved some data (like a password or payment method) to Chromium and Chromium hasn't had time to save that data to the user's Google Account yet. This subtitle is after the 'Some data isn't saved yet' string. The tone should be cautionary, because we want to explain to the user that their data is not saved to their Google Account. This string asks the user to wait a few minutes before trying to sign out again.">
           {count, plural,
               =1 {Some of your Chromium data hasn't been saved in your Google Account yet. Try waiting a few minutes before signing out. If you sign out now, this data (1 item) will be deleted.}
@@ -1514,7 +1534,7 @@ Chromium is unable to recover your settings.
         <message name="IDS_PROFILE_MENU_SIGN_OUT_WHEN_SIGNIN_PENDING" desc="The text label of the Sign out of Chromium button in the Profile Menu when the user is in sign in pending state.">
           Remove account from Chromium
         </message>
-        <message name="IDS_PROFILE_MENU_PROFILES_LIST_TITLE" desc="Title in the profile menu for the list of 'other Chromium profiles'.">
+        <message name="IDS_PROFILE_MENU_PROFILES_LIST_TITLE" desc="Title in the profile menu for the list of 'other Chromium profiles'." formatter_data="android_java">
           Other Chromium profiles
         </message>
         <message name="IDS_PROFILE_MENU_MANAGE_PROFILES" desc="The text label of the Manage Chromium Profiles item in the Profile Menu.">
@@ -1553,6 +1573,12 @@ Chromium is unable to recover your settings.
       </message>
       <message name="IDS_QR_CODE_BUBBLE_SIGNIN_ON_PHONE_QR_CODE_ALT_TEXT" desc="Accessibility label for the QR code image in the cross-device sign-in promo bubble.">
         QR code to sign in to Chromium as <ph name="USER_NAME">$1<ex>Elisa Beckett</ex></ph>
+      </message>
+      <message name="IDS_QR_CODE_BUBBLE_SIGNIN_ON_PHONE_SUBTITLE_BOOKMARKS" desc="Subtitle of the cross-device sign-in QR Code bubble shown right after saving a bookmark.">
+        To always get back to sites you've bookmarked, scan the QR code with your phone's camera to sign in to Chromium.
+      </message>
+      <message name="IDS_QR_CODE_BUBBLE_SIGNIN_ON_PHONE_SUBTITLE_PASSWORDS" desc="Subtitle of the cross-device sign-in QR Code bubble shown right after saving a password.">
+        To use your saved passwords across devices, scan the QR code with your phone's camera to sign in to Chromium.
       </message>
 
       <message name="IDS_APP_ALSO_DELETE_APPS_DATA" desc="Checkbox text to ask the user during uninstall; Whether they want to remove associated data for the app being uninstalled. Only used when uninstalling an app associated with a particular website.">
@@ -1785,12 +1811,22 @@ Chromium is unable to recover your settings.
           Chromium is out of date
         </message>
       </if>
-      <message name="IDS_UPGRADE_BUBBLE_TITLE" desc="Text for the title of the upgrade bubble view.">
-        Can't update Chromium
-      </message>
-      <message name="IDS_UPGRADE_BUBBLE_TEXT" desc="Text for the upgrade bubble view full description.">
-        Chromium couldn't update to the latest version, so you're missing out on new features and security fixes.
-      </message>
+      <if expr="is_linux">
+        <message name="IDS_UPGRADE_BUBBLE_TITLE" desc="Text for the title of the upgrade bubble view on Linux when Chromium is out of date.">
+          Chromium is out of date
+        </message>
+        <message name="IDS_UPGRADE_BUBBLE_TEXT" desc="Text for the upgrade bubble view full description on Linux instructing the user to update via their system package manager.">
+          You're missing out on new features and security fixes. To update Chromium, use your package manager.
+        </message>
+      </if>
+      <if expr="not is_linux">
+        <message name="IDS_UPGRADE_BUBBLE_TITLE" desc="Text for the title of the upgrade bubble view.">
+          Can't update Chromium
+        </message>
+        <message name="IDS_UPGRADE_BUBBLE_TEXT" desc="Text for the upgrade bubble view full description.">
+          Chromium couldn't update to the latest version, so you're missing out on new features and security fixes.
+        </message>
+      </if>
 
       <!-- User menu errors -->
       <message name="IDS_SYNC_ERROR_USER_MENU_UPGRADE_BUTTON" desc="Button in the header of desktop user menu that prompts the user to update Chrome to fix the out-of-date Chrome client error.">
@@ -2082,6 +2118,11 @@ Chromium is unable to recover your settings.
           is_accessibility_with_no_ui="true">
           Close feedback dialog
         </message>
+        <message name="IDS_LENS_OVERLAY_CLOSE_BUTTON_ACCESSIBILITY_LABEL"
+          desc="Accessibility label for the button that closes the Lens Overlay."
+          is_accessibility_with_no_ui="true">
+          Close Image Search
+        </message>
         <message name="IDS_LENS_OVERLAY_MORE_OPTIONS_BUTTON_LABEL"
           desc="Text that is shown in the tooltip of the more options button in the Lens Overlay.">
           More options
@@ -2221,6 +2262,11 @@ Chromium is unable to recover your settings.
         <message name="IDS_LENS_OVERLAY_SEARCH_SCREENSHOT_ACCESSIBILITY_LABEL"
           desc="Spoken by screen readers when the screenshot gets focus, but not visually rendered. Informs the user that the screenshot will be searched when activated.">
           Search this screenshot
+        </message>
+        <message name="IDS_LENS_OVERLAY_ASK_ABOUT_THIS_PAGE_BUTTON_LABEL"
+          meaning="Button label"
+          desc="Label for a button in the Lens Overlay that, when clicked, lets the user ask a question about the current page.">
+          Ask about this page
         </message>
 
 
@@ -2555,6 +2601,9 @@ Chromium is unable to recover your settings.
         </message>
         <message name="IDS_PROFILE_PICKER_FORCE_SIGN_IN_ERROR_DIALOG_NOT_SUPPORTED_BY_GLIC_FLOW_BODY" desc="Body of the force sign in error dialog, the dialog is shown when the user attempts to reauth a profile while in the Glic version. This flow is not supported in this version of the picker. The overall purpose of the dialog is to redirect the user to the regular picker to finalize the reauth." translateable="false">
           To use this profile with Glic, open Chromium and sign in
+        </message>
+        <message name="IDS_PROFILE_PICKER_FORCE_SIGN_IN_ERROR_DIALOG_NOT_SUPPORTED_BY_OMNIBOX_EVERYWHERE_FLOW_BODY" desc="Body of the force sign in error dialog, shown when the user attempts to reauth a profile while in the Omnibox Everywhere (Search with Chromium) version. This flow is not supported in this version of the picker, so the dialog asks the user to sign in from the regular browser.">
+          To use this profile with Search with Chromium, open Chromium and sign in
         </message>
 
         <!-- First Run Experience -->
@@ -3000,11 +3049,6 @@ Chromium is unable to recover your settings.
       </if>
 
       <!-- Toast Strings-->
-      <if expr="not is_android">
-        <message name="IDS_CLEAR_BROWSING_DATA_TOAST_BODY" desc="Text on a toast notification that is shown when browsing data is successfully cleared.">
-          Cleared Chromium data
-        </message>
-      </if>
       <message name="IDS_SKILL_SAVED_TOAST_BUTTON" desc="Text on the toast action button after a skill is saved">
         Try with Gemini in Chromium
       </message>
@@ -3093,20 +3137,20 @@ Chromium is unable to recover your settings.
       <message name="IDS_SETTINGS_GEIC_SECTION_TITLE" desc="Text of the Gemini Enterprise section header on the AI settings page. Also used as the label of the row button leading to the Gemini Enterprise subpage, and as the title of that subpage.">
         Gemini Enterprise in Chromium
       </message>
-      <message name="IDS_SETTINGS_GEIC_ENABLED_BY_DEVICE_POLICY_TOGGLE" desc="Heading for the setting row in Gemini Enterprise in Chromium settings that allows a user to switch back to their unmanaged consumer Gemini assistant when Gemini Enterprise was enabled by a device-level policy.">
-        Switch back to your unmanaged Gemini assistant
+      <message name="IDS_SETTINGS_GEIC_ENABLED_BY_DEVICE_POLICY_TOGGLE" desc="Heading for a setting row in Gemini Enterprise in Chromium settings that lets a user switch back to their unmanaged consumer Gemini assistant when Gemini Enterprise was enabled by a device-level policy. DOMAIN is the managing organization's domain name (e.g. example.com) or the fallback phrase 'your organization'.">
+        Switch back to Gemini not managed by <ph name="DOMAIN">$1<ex>example.com</ex></ph>
       </message>
-      <message name="IDS_SETTINGS_GEIC_ENABLED_BY_DEVICE_POLICY_TOGGLE_SUBLABEL" desc="Description for the setting row in Gemini Enterprise in Chromium settings that explains switching back to the unmanaged consumer Gemini assistant and relaunching Chromium.">
-        You can switch to the Gemini assistant originally associated with your Google Account and not managed by <ph name="DOMAIN">$1<ex>example.com</ex></ph>. Answers will no longer be grounded in files or services managed by <ph name="DOMAIN">$1<ex>example.com</ex></ph> and your chat history won’t carry over. It may not be suitable to use for work. Switching requires relaunching Chromium.
+      <message name="IDS_SETTINGS_GEIC_ENABLED_BY_DEVICE_POLICY_TOGGLE_SUBLABEL" desc="Description for a setting row in Gemini Enterprise in Chromium settings explaining that the user can switch back to their unmanaged consumer Gemini assistant and that switching requires relaunching Chromium. DOMAIN is the managing organization's domain name (e.g. example.com) or the fallback phrase 'your organization'.">
+        You can switch to Gemini originally associated with your Google Account and not managed by <ph name="DOMAIN">$1<ex>example.com</ex></ph>. Switching requires relaunching Chromium.
       </message>
-      <message name="IDS_SETTINGS_GEIC_ENABLED_BY_DEVICE_POLICY_BUTTON" desc="Label for the button in Gemini settings that switches between Gemini Enterprise and consumer Gemini on this profile and relaunches Chromium.">
-        Relaunch Chromium to switch
+      <message name="IDS_SETTINGS_GEIC_ENABLED_BY_DEVICE_POLICY_BUTTON" desc="Action button label (verb phrase) in Chromium Gemini settings that switches between Gemini Enterprise and consumer Gemini on the current profile and relaunches Chromium.">
+        Relaunch Chromium
       </message>
-      <message name="IDS_SETTINGS_GLIC_SWITCH_TO_GEIC_TOGGLE" desc="Heading for the setting row in Gemini in Chromium settings that allows a user to switch to Gemini Enterprise when Gemini Enterprise was enabled by a device-level policy.">
-        Switch to Gemini Enterprise
+      <message name="IDS_SETTINGS_GLIC_SWITCH_TO_GEIC_TOGGLE" desc="Heading for a setting row in Gemini in Chromium settings that lets a user switch to Gemini Enterprise when it is offered by a device-level policy. DOMAIN is the managing organization's domain name (e.g. example.com) or the fallback phrase 'your organization'.">
+        Switch to Gemini Enterprise managed by <ph name="DOMAIN">$1<ex>example.com</ex></ph>
       </message>
-      <message name="IDS_SETTINGS_GLIC_SWITCH_TO_GEIC_TOGGLE_SUBLABEL" desc="Description for the setting row in Gemini in Chromium settings that explains switching to Gemini Enterprise and relaunching Chromium.">
-        This managed browser can use a Gemini assistant set up for work by <ph name="DOMAIN">$1<ex>example.com</ex></ph>. It can find info and provide answers grounded in the organization’s files and approved services. Using it with a personal profile may not be recommended. Chat history won’t carry over. Switching requires relaunching Chromium.
+      <message name="IDS_SETTINGS_GLIC_SWITCH_TO_GEIC_TOGGLE_SUBLABEL" desc="Description for a setting row in Gemini in Chromium settings explaining that the managed browser can use Gemini Enterprise set up for work by DOMAIN and that switching requires relaunching Chromium. DOMAIN is the managing organization's domain name (e.g. example.com) or the fallback phrase 'your organization'.">
+        This managed browser can use Gemini set up for work by <ph name="DOMAIN">$1<ex>example.com</ex></ph>. It can find info and provide answers grounded in the organization’s files and services. Switching requires relaunching Chromium.
       </message>
       <message name="IDS_SETTINGS_GEIC_DEFAULT_MANAGEMENT_DOMAIN" desc="Fallback noun phrase used in place of a domain name when the device manager domain is not known.">
         your organization
@@ -3124,6 +3168,15 @@ Chromium is unable to recover your settings.
       </if>
       <message name="IDS_OMNIBOX_EVERYWHERE_STATUS_ICON_TOOLTIP" desc="Tooltip text for the Search with Chromium status tray icon.">
         Search with Chromium
+      </message>
+      <message name="IDS_OMNIBOX_EVERYWHERE_STATUS_ICON_TOOLTIP_BETA" desc="Unused; Chromium has no side-by-side channels." translateable="false">
+        Search with Chromium (Beta)
+      </message>
+      <message name="IDS_OMNIBOX_EVERYWHERE_STATUS_ICON_TOOLTIP_DEV" desc="Unused; Chromium has no side-by-side channels." translateable="false">
+        Search with Chromium (Dev)
+      </message>
+      <message name="IDS_OMNIBOX_EVERYWHERE_STATUS_ICON_TOOLTIP_CANARY" desc="Unused; Chromium has no side-by-side channels." translateable="false">
+        Search with Chromium (Canary)
       </message>
       <message name="IDS_OMNIBOX_EVERYWHERE_PROFILE_TOOLTIP" desc="Tooltip header for the profile icon in Omnibox Everywhere.">
         Chromium profile
@@ -3168,6 +3221,12 @@ Chromium is unable to recover your settings.
       </message>
       <message name="IDS_SETTINGS_OMNIBOX_EVERYWHERE_SHOW_SHORTCUTS_TITLE" desc="Label for the toggle to show shortcuts in Omnibox Everywhere.">
         Show Chromium site shortcuts
+      </message>
+      <message name="IDS_OMNIBOX_EVERYWHERE_CONTEXT_MENU_SHOW_SHORTCUTS" desc="In Title Case: Label for the toggle option in the Loomnibox (Omnibox Everywhere) 3-dot settings menu to show Chromium site shortcuts.">
+        Show Chromium Site Shortcuts
+      </message>
+      <message name="IDS_OMNIBOX_EVERYWHERE_OTHER_CHROME_PROFILES" desc="Section header in the Omnibox Everywhere profile menu above the list of other available Chromium profiles.">
+        Other Chromium profiles
       </message>
       <message name="IDS_SETTINGS_OMNIBOX_EVERYWHERE_SHOW_SHORTCUTS_SUBLABEL" desc="Description for the toggle to show shortcuts in Omnibox Everywhere.">
         Easy access to websites below the address bar
@@ -3230,9 +3289,6 @@ Chromium is unable to recover your settings.
       </if>
 
       <!-- UNO Promo strings for bookmarks -->
-      <message name="IDS_BOOKMARK_INSTALLED_PROMO_EXPLICIT_SIGNIN_MESSAGE" desc="Text of the promo displayed at the bottom of the bookmark bubble asking the user to enable UNO.">
-        To get this bookmark and more on all your devices, sign in to Chromium
-      </message>
       <message name="IDS_BOOKMARK_INSTALLED_BUBBLE_PROMO_EXPLICIT_SIGNIN_MESSAGE" desc="Text of the promo displayed after the bookmark bubble asking the user to enable UNO.">
         To get your bookmarks and more on all your devices, sign in to Chromium. This bookmark will be saved in your Google Account after you sign in.
       </message>
@@ -3338,6 +3394,21 @@ Chromium is unable to recover your settings.
         <message name="IDS_IOS_DESKTOP_TAB_GROUPS_REMINDER_CONFIRMATION" desc="Body text of the promo bubble that appears after the user chooses to be reminded of tab groups on their iOS device.">
           Next time you open Chromium on your <ph name="DEVICE_TYPE">$1<ex>iPhone</ex></ph>, you’ll see a prompt to use tab groups.
         </message>
+        <message name="IDS_IOS_DESKTOP_SAFETY_PROMO_BUBBLE_DESCRIPTION_QR" desc="The description for the iOS desktop Safety promo bubble with a QR code.">
+          Scan the QR code with your phone to download Chromium and sign in to your Google Account.
+        </message>
+        <message name="IDS_IOS_DESKTOP_SAFETY_PROMO_BUBBLE_TITLE_QR" desc="The title for the iOS desktop Safety promo bubble with a QR code.">
+          Get Chromium’s best safety features on the go, with the Chromium app on your phone
+        </message>
+        <message name="IDS_IOS_DESKTOP_SAFETY_PROMO_BUBBLE_DESCRIPTION_REMINDER" desc="The description for the iOS desktop Safety promo bubble with a reminder.">
+          Get Chromium’s best safety features on the go with Chromium
+        </message>
+        <message name="IDS_IOS_DESKTOP_SAFETY_PROMO_BUBBLE_TITLE_REMINDER" desc="The title for the iOS desktop Safety promo bubble with a reminder.">
+          Take the safety of Chromium on the go with the Chromium app on your <ph name="DEVICE_TYPE">$1<ex>iPhone</ex></ph>
+        </message>
+        <message name="IDS_IOS_DESKTOP_SAFETY_PROMO_REMINDER_CONFIRMATION" desc="Body text of the promo bubble that appears after the user chooses to be reminded of safety features on their iOS device.">
+          Next time you open Chromium on your <ph name="DEVICE_TYPE">$1<ex>iPhone</ex></ph>, you’ll see a prompt to get Chromium’s best safety features.
+        </message>
       </if>
 
       <!--Default Search Engine Reset Notification-->
@@ -3387,6 +3458,16 @@ If this page isn’t working as expected, try allowing optimization.
       </message>
       <message name="IDS_SEND_TAB_TO_SELF_NO_TARGET_DEVICE_LABEL" desc="Text shown when a user with no available target devices attempts to use send-tab-to-self.">
         To send this tab to another device, sign in to Chromium there
+      </message>
+      <!-- Delight Dino Bookmark IPH -->
+      <message name="IDS_DELIGHT_DINO_BOOKMARK_IPH_BODY" desc="Body text shown on the in-product help bubble after losing the offline Chromium Dino game, encouraging the user to click the bookmark star to save chrome://dino." translateable="false">
+        Click the star to add the Chromium Dino game to your bookmarks bar
+      </message>
+      <message name="IDS_DELIGHT_DINO_BOOKMARK_IPH_SCREENREADER" desc="Screen reader text for the in-product help bubble after losing the offline Chromium Dino game, describing how to bookmark chrome://dino via the address bar." translateable="false">
+        Select the bookmark star in the address bar to add the Chromium Dino game to your bookmarks bar
+      </message>
+      <message name="IDS_DELIGHT_DINO_BOOKMARK_TITLE" desc="Default title for the chrome://dino bookmark created when clicking the bookmark star from the Dino game-over in-product help prompt." translateable="false">
+        Chromium Dino Game
       </message>
       <if expr="not use_titlecase">
         <message name="IDS_CONTEXT_MENU_SEND_TAB_TO_SELF_SIGN_IN" desc="The label for a menu item to sign in to Chromium in the Send Tab to Self context menu when signed out.">
@@ -3442,6 +3523,42 @@ If this page isn’t working as expected, try allowing optimization.
       <message name="IDS_CONTEXTUAL_TASKS_EPHEMERAL_BUTTON_CONTEXT_MENU_DISMISS_ACTIVE_SEARCH_IN_TAB" desc="The label of the context menu item for dismissing the active search in the current tab and removing the contextual tasks ephemeral toolbar button when the side panel is closed.">
         Dismiss active search in this tab
       </message>
+      <if expr="not use_titlecase">
+        <message name="IDS_TAB_CXMENU_GOOGLE_SEARCH_SHARE" desc="The label of the tab context menu submenu for sharing the selected tab or tabs with Search. [ICU Syntax]">
+          {NUM_TABS, plural,
+            =1 {Share tab with Search}
+            other {Share # tabs with Search}}
+        </message>
+        <message name="IDS_TAB_CXMENU_GOOGLE_SEARCH_START_NEW_THREAD" desc="The label of the 'Start new thread with Search' item in the Search tab context submenu.">
+          Start new thread with Search
+        </message>
+        <message name="IDS_TAB_CXMENU_GOOGLE_SEARCH_UNSHARE" desc="The label of the tab context menu item for unsharing the selected tab or tabs with Search. [ICU Syntax]">
+          {NUM_TABS, plural,
+            =1 {Unshare tab with Search}
+            other {Unshare # tabs with Search}}
+        </message>
+      </if>
+      <if expr="use_titlecase">
+        <message name="IDS_TAB_CXMENU_GOOGLE_SEARCH_SHARE" desc="In Title Case: The label of the tab context menu submenu for sharing the selected tab or tabs with Search. [ICU Syntax]">
+          {NUM_TABS, plural,
+            =1 {Share Tab with Search}
+            other {Share # Tabs with Search}}
+        </message>
+        <message name="IDS_TAB_CXMENU_GOOGLE_SEARCH_START_NEW_THREAD" desc="In Title Case: The label of the 'Start New Thread with Search' item in the Search tab context submenu.">
+          Start New Thread with Search
+        </message>
+        <message name="IDS_TAB_CXMENU_GOOGLE_SEARCH_UNSHARE" desc="In Title Case: The label of the tab context menu item for unsharing the selected tab or tabs with Search. [ICU Syntax]">
+          {NUM_TABS, plural,
+            =1 {Unshare Tab with Search}
+            other {Unshare # Tabs with Search}}
+        </message>
+      </if>
+      <message name="IDS_TOOLTIP_TAB_ALERT_STATE_GOOGLE_SEARCH_SHARING" desc="Extra tool tip text, when the tab's context is being shared with Search.">
+        You're sharing this tab with Search
+      </message>
+      <message name="IDS_TAB_AX_LABEL_GOOGLE_SEARCH_SHARING" is_accessibility_with_no_ui="true" desc="Accessibility label text, when the tab is sharing data with Search. Example: 'Wikipedia - You're sharing this tab with Search'">
+        <ph name="WINDOW_TITLE">$1<ex>Wikipedia</ex></ph> - You're sharing this tab with Search
+      </message>
 
       <!-- Enterprise device signals disclaimer -->
       <message name="IDS_ENTERPRISE_DEVICE_SIGNALS_DISCLAIMER_TITLE" desc="Title of an enterprise device signals collection disclaimer modal dialog. The dialog is shown on Chrome startup to managed Chrome users who have not previously acknowledged device signals collection.">
@@ -3450,6 +3567,14 @@ If this page isn’t working as expected, try allowing optimization.
       <message name="IDS_ENTERPRISE_DEVICE_SIGNALS_DISCLAIMER_SUBTITLE" desc="Subtitle of an enterprise device signals collection disclaimer modal dialog. The dialog is shown on Chrome startup to managed Chrome users who have not previously acknowledged device signals collection.">
         To secure your work on Chromium, your organization will be able to view or manage certain information when you’re signed-in to Chromium.
       </message>
+
+      <!-- Agent install dialog strings -->
+      <!-- TODO(crbug.com/593046030): Make this string translatable once final copy is ready. -->
+      <if expr="not is_android">
+        <message name="IDS_AGENTS_INSTALL_DIALOG_TITLE" desc="Placeholder title of the custom install dialog shown when installing an agent extension." translateable="false">
+          Add <ph name="AGENT_NAME">$1<ex>Example Agent</ex></ph> to Chromium
+        </message>
+      </if>
     </messages>
   </release>
 </grit>

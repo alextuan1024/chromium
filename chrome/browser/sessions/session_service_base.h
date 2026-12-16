@@ -166,10 +166,26 @@ class SessionServiceBase : public sessions::CommandStorageManagerDelegate,
       sessions::CommandStorageReadStatus,
       sessions::SessionReplayResult)>;
 
+  // Like LastSessionCallback, but also includes the ID of the command that
+  // caused replay to abort when `SessionReplayResult` is `kCorruptedCommand`
+  // (std::nullopt otherwise). Used by callers such as SessionRestore that need
+  // replay failure details without requiring unrelated callers to accept the
+  // extra parameter.
+  using LastSessionDetailsCallback = base::OnceCallback<void(
+      std::vector<std::unique_ptr<sessions::SessionWindow>>,
+      SessionID,
+      sessions::CommandStorageReadStatus,
+      sessions::SessionReplayResult,
+      std::optional<sessions::SessionCommand::id_type>)>;
+
   // Fetches the contents of the last session, notifying the callback when
   // done. If the callback is supplied an empty vector of SessionWindows
   // it means the session could not be restored.
   void GetLastSession(LastSessionCallback callback);
+
+  // Like GetLastSession(), but invokes `callback` with additional replay
+  // details (see LastSessionDetailsCallback).
+  void GetLastSessionWithDetails(LastSessionDetailsCallback callback);
 
   // Sets the application name of the specified window.
   void SetWindowAppName(SessionID window_id, const std::string& app_name);
@@ -186,10 +202,6 @@ class SessionServiceBase : public sessions::CommandStorageManagerDelegate,
   void OnErrorWritingSessionCommands() override;
 
   // sessions::SessionTabHelperDelegate:
-  void SetTabUserAgentOverride(SessionID window_id,
-                               SessionID tab_id,
-                               const sessions::SerializedUserAgentOverride&
-                                   user_agent_override) override;
   void SetSelectedNavigationIndex(SessionID window_id,
                                   SessionID tab_id,
                                   int index) override;
@@ -264,7 +276,7 @@ class SessionServiceBase : public sessions::CommandStorageManagerDelegate,
 
   // Converts |commands| to SessionWindows and notifies the callback.
   void OnGotSessionCommands(
-      LastSessionCallback callback,
+      LastSessionDetailsCallback callback,
       std::vector<std::unique_ptr<sessions::SessionCommand>> commands,
       sessions::CommandStorageReadStatus status);
 
@@ -309,6 +321,13 @@ class SessionServiceBase : public sessions::CommandStorageManagerDelegate,
 
   // Returns true if changes to tabs in the specified window should be tracked.
   bool ShouldTrackChangesToWindow(SessionID window_id) const;
+
+  // Records a baseline metric when a change is tracked for a window.
+  void RecordTrackedWindowChange(SessionID window_id);
+
+  // Records a metric if a change is dropped for an open browser window that
+  // should be tracked.
+  void RecordUntrackedWindowChange(SessionID window_id);
 
   // Returns true if we track changes to the specified browser.
   bool ShouldTrackBrowser(BrowserWindowInterface* browser) const;
@@ -380,6 +399,14 @@ class SessionServiceBase : public sessions::CommandStorageManagerDelegate,
 
   // Closed windows can't fire: TabInserted ignores untracked windows.
   base::flat_set<SessionID> windows_empty_at_last_rebuild_;
+
+  // Tracked windows that already emitted a baseline metric since the last
+  // rebuild.
+  base::flat_set<SessionID> tracked_windows_recorded_;
+
+  // Trackable windows that were missing from `windows_tracking_` and already
+  // emitted a metric since the last rebuild.
+  base::flat_set<SessionID> untracked_windows_recorded_;
 
   bool is_saving_enabled_ = true;
 

@@ -32,9 +32,11 @@
 #include "android_webview/common/aw_switches.h"
 #include "android_webview/common/url_constants.h"
 #include "base/android/apk_info.h"
+#include "base/check.h"
 #include "base/command_line.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/metrics/histogram_functions.h"
@@ -54,8 +56,10 @@
 #include "content/public/common/content_constants.h"
 #include "content/public/common/url_utils.h"
 #include "mojo/public/cpp/bindings/receiver.h"
+#include "mojo/public/cpp/bindings/remote.h"
 #include "net/base/isolation_info.h"
 #include "net/base/load_flags.h"
+#include "net/base/net_errors.h"
 #include "net/base/network_isolation_key.h"
 #include "net/base/schemeful_site.h"
 #include "net/cookies/canonical_cookie.h"
@@ -163,6 +167,8 @@ class InterceptedRequest : public network::mojom::URLLoader,
       bool is_for_profile_initiated_prefetch,
       std::optional<AwProxyingURLLoaderFactory::SecurityOptions>
           security_options,
+      bool is_for_network_service,
+      bool block_content_urls,
       scoped_refptr<AwProxyingURLLoaderFactory::ProxySharedState>
           proxy_shared_state,
       scoped_refptr<AwBrowserContextIoThreadHandle> browser_context_handle);
@@ -298,6 +304,12 @@ class InterceptedRequest : public network::mojom::URLLoader,
 
   std::optional<AwProxyingURLLoaderFactory::SecurityOptions> security_options_;
 
+  // See AwProxyingURLLoaderFactory::is_for_network_service_.
+  const bool is_for_network_service_;
+
+  // See AwProxyingURLLoaderFactory::block_content_urls_.
+  const bool block_content_urls_;
+
   // If the |target_loader_| called OnComplete with an error this stores it.
   // That way the destructor can send it to OnReceivedError if safe browsing
   // error didn't occur.
@@ -417,6 +429,8 @@ InterceptedRequest::InterceptedRequest(
     bool intercept_only,
     bool is_for_profile_initiated_prefetch,
     std::optional<AwProxyingURLLoaderFactory::SecurityOptions> security_options,
+    bool is_for_network_service,
+    bool block_content_urls,
     scoped_refptr<AwProxyingURLLoaderFactory::ProxySharedState>
         proxy_shared_state,
     scoped_refptr<AwBrowserContextIoThreadHandle> browser_context_handle)
@@ -429,6 +443,8 @@ InterceptedRequest::InterceptedRequest(
       intercept_only_(intercept_only),
       is_for_profile_initiated_prefetch_(is_for_profile_initiated_prefetch),
       security_options_(security_options),
+      is_for_network_service_(is_for_network_service),
+      block_content_urls_(block_content_urls),
       last_url_(request.url),
       request_(std::move(request)),
       traffic_annotation_(traffic_annotation),
@@ -458,7 +474,8 @@ void InterceptedRequest::Restart() {
   std::unique_ptr<AwContentsIoThreadClient> io_thread_client =
       GetIoThreadClient();
 
-  if (ShouldBlockURL(request_.url, io_thread_client.get())) {
+  if (ShouldBlockURL(request_.url, io_thread_client.get(),
+                     block_content_urls_)) {
     SendErrorAndCompleteImmediately(net::ERR_ACCESS_DENIED);
     return;
   }
@@ -618,13 +635,23 @@ void InterceptedRequest::ContinueAfterIntercept() {
 void InterceptedRequest::ContinueAfterInterceptWithOverride(
     std::unique_ptr<embedder_support::WebResourceResponse> response,
     std::unique_ptr<embedder_support::InputStream> input_stream) {
+  // Content sets |is_for_network_service_| to false for per-scheme non-network
+  // factories (such as file:// and filesystem:), which run without the network
+  // service's CORS layer. Intercepting a file:// request skips the underlying
+  // factory's CORS check, so apply |security_options_| here to enforce WebView
+  // file-access settings. Other non-network factories (like filesystem:) allow
+  // CORS requests, so scope this to file://.
+  std::optional<AwProxyingURLLoaderFactory::SecurityOptions> security_options;
+  if (!is_for_network_service_ && request_.url.SchemeIsFile()) {
+    security_options = security_options_;
+  }
   embedder_support::AndroidStreamReaderURLLoader* loader =
       new embedder_support::AndroidStreamReaderURLLoader(
           request_, proxied_client_receiver_.BindNewPipeAndPassRemote(),
           traffic_annotation_,
           std::make_unique<InterceptResponseDelegate>(
               std::move(response), weak_factory_.GetWeakPtr()),
-          std::nullopt, set_cookie_header_);
+          security_options, set_cookie_header_);
   loader->Start(std::move(input_stream));
 }
 
@@ -1105,11 +1132,51 @@ void InterceptedRequest::SendNoIntercept() {
   InterceptResponseReceived(AwContentsIoThreadClient::InterceptResponseData());
 }
 
+void CompleteRequestWithError(
+    mojo::PendingRemote<network::mojom::URLLoaderClient> client,
+    int error_code) {
+  if (client) {
+    mojo::Remote<network::mojom::URLLoaderClient>(std::move(client))
+        ->OnComplete(network::URLLoaderCompletionStatus(error_code));
+  }
+}
+
 }  // namespace
 
 //============================
 // AwProxyingURLLoaderFactory
 //============================
+
+struct AwProxyingURLLoaderFactory::DeferredRequest {
+  DeferredRequest(
+      mojo::PendingReceiver<network::mojom::URLLoader> loader,
+      int32_t request_id,
+      uint32_t options,
+      network::ResourceRequest request,
+      mojo::PendingRemote<network::mojom::URLLoaderClient> client,
+      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation,
+      scoped_refptr<AwContentsIoThreadClient::PendingPopupState>
+          pending_popup_state)
+      : loader(std::move(loader)),
+        request_id(request_id),
+        options(options),
+        request(std::move(request)),
+        client(std::move(client)),
+        traffic_annotation(traffic_annotation),
+        pending_popup_state(std::move(pending_popup_state)) {
+    this->pending_popup_state->ReserveDeferredRequest();
+  }
+  ~DeferredRequest() { pending_popup_state->ReleaseDeferredRequest(); }
+
+  mojo::PendingReceiver<network::mojom::URLLoader> loader;
+  int32_t request_id;
+  uint32_t options;
+  network::ResourceRequest request;
+  mojo::Remote<network::mojom::URLLoaderClient> client;
+  net::MutableNetworkTrafficAnnotationTag traffic_annotation;
+  scoped_refptr<AwContentsIoThreadClient::PendingPopupState>
+      pending_popup_state;
+};
 
 AwProxyingURLLoaderFactory::AwProxyingURLLoaderFactory(
     std::optional<mojo::PendingRemote<network::mojom::CookieManager>>
@@ -1123,11 +1190,15 @@ AwProxyingURLLoaderFactory::AwProxyingURLLoaderFactory(
     bool intercept_only,
     bool is_for_profile_initiated_prefetch,
     std::optional<SecurityOptions> security_options,
+    bool is_for_network_service,
+    bool block_content_urls,
     std::vector<scoped_refptr<AwOriginMatchedHeader>> origin_matched_headers,
     std::vector<InterceptorEntryPtr> profile_header_interceptors,
     std::vector<InterceptorEntryPtr> web_contents_header_interceptors,
     scoped_refptr<AwBrowserContextIoThreadHandle> browser_context_handle,
-    std::optional<int64_t> navigation_id)
+    std::optional<int64_t> navigation_id,
+    scoped_refptr<AwContentsIoThreadClient::PendingPopupState>
+        pending_popup_state)
     : proxy_shared_state_(base::MakeRefCounted<ProxySharedState>(
           std::move(origin_matched_headers),
           std::move(profile_header_interceptors),
@@ -1139,10 +1210,19 @@ AwProxyingURLLoaderFactory::AwProxyingURLLoaderFactory(
       intercept_only_(intercept_only),
       is_for_profile_initiated_prefetch_(is_for_profile_initiated_prefetch),
       security_options_(security_options),
+      is_for_network_service_(is_for_network_service),
+      block_content_urls_(block_content_urls),
       browser_context_handle_(std::move(browser_context_handle)),
-      navigation_id_(navigation_id) {
+      navigation_id_(navigation_id),
+      pending_popup_state_(std::move(pending_popup_state)) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::IO);
   DCHECK(!(intercept_only_ && target_factory_remote));
+  CHECK(!pending_popup_state_ || !frame_tree_node_id_.is_null());
+  if (pending_popup_state_) {
+    pending_popup_subscription_ = pending_popup_state_->AddCallback(
+        base::BindOnce(&AwProxyingURLLoaderFactory::OnPendingPopupResolved,
+                       base::Unretained(this)));
+  }
   if (target_factory_remote) {
     target_factory_.Bind(std::move(target_factory_remote));
     target_factory_.set_disconnect_handler(
@@ -1189,11 +1269,15 @@ void AwProxyingURLLoaderFactory::CreateProxy(
     mojo::PendingRemote<network::mojom::URLLoaderFactory> target_factory_remote,
     bool is_for_profile_initiated_prefetch,
     std::optional<SecurityOptions> security_options,
+    bool is_for_network_service,
+    bool block_content_urls,
     std::vector<scoped_refptr<AwOriginMatchedHeader>> origin_matched_headers,
     std::vector<InterceptorEntryPtr> profile_header_interceptors,
     std::vector<InterceptorEntryPtr> web_contents_header_interceptors,
     scoped_refptr<AwBrowserContextIoThreadHandle> browser_context_handle,
-    std::optional<int64_t> navigation_id) {
+    std::optional<int64_t> navigation_id,
+    scoped_refptr<AwContentsIoThreadClient::PendingPopupState>
+        pending_popup_state) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::IO);
 
   // will manage its own lifetime
@@ -1202,9 +1286,11 @@ void AwProxyingURLLoaderFactory::CreateProxy(
       web_contents_key, frame_tree_node_id, std::move(loader_receiver),
       std::move(target_factory_remote), /*intercept_only=*/false,
       is_for_profile_initiated_prefetch, security_options,
+      is_for_network_service, block_content_urls,
       std::move(origin_matched_headers), std::move(profile_header_interceptors),
       std::move(web_contents_header_interceptors),
-      std::move(browser_context_handle), navigation_id);
+      std::move(browser_context_handle), navigation_id,
+      std::move(pending_popup_state));
 }
 
 // static
@@ -1252,6 +1338,37 @@ void AwProxyingURLLoaderFactory::CreateLoaderAndStart(
   // TODO(timvolodine): handle interception, modification (headers for
   // webview), blocking, callbacks etc..
 
+  if (pending_popup_subscription_) {
+    if (!client) {
+      return;
+    }
+    if (!pending_popup_state_->CanDeferRequest()) {
+      CompleteRequestWithError(std::move(client),
+                               net::ERR_INSUFFICIENT_RESOURCES);
+      return;
+    }
+    auto deferred = std::make_unique<DeferredRequest>(
+        std::move(loader), request_id, options, std::move(request),
+        std::move(client), traffic_annotation, pending_popup_state_);
+    deferred->client.set_disconnect_handler(base::BindOnce(
+        &AwProxyingURLLoaderFactory::OnDeferredClientDisconnected,
+        weak_factory_.GetWeakPtr()));
+    deferred_requests_.push_back(std::move(deferred));
+    return;
+  }
+
+  std::unique_ptr<AwContentsIoThreadClient> io_thread_client =
+      GetIoThreadClient(web_contents_key_, frame_tree_node_id_,
+                        browser_context_handle_.get());
+
+  if (pending_popup_state_) {
+    if (!io_thread_client) {
+      CompleteRequestWithError(std::move(client), net::ERR_ABORTED);
+      return;
+    }
+    pending_popup_state_.reset();
+  }
+
   mojo::PendingRemote<network::mojom::URLLoaderFactory> target_factory_clone;
   if (target_factory_) {
     target_factory_->Clone(
@@ -1277,10 +1394,6 @@ void AwProxyingURLLoaderFactory::CreateLoaderAndStart(
       }
     }
   }
-
-  std::unique_ptr<AwContentsIoThreadClient> io_thread_client =
-      GetIoThreadClient(web_contents_key_, frame_tree_node_id_,
-                        browser_context_handle_.get());
 
   // It is possible for us to receive a nullptr for the io_thread_client
   // from AwContentBrowserClient::HandleExternalProtocol.
@@ -1331,16 +1444,56 @@ void AwProxyingURLLoaderFactory::CreateLoaderAndStart(
       std::move(request), traffic_annotation, std::move(loader),
       std::move(client), std::move(target_factory_clone), intercept_only_,
       is_for_profile_initiated_prefetch_, security_options_,
-      proxy_shared_state_, browser_context_handle_);
+      is_for_network_service_, block_content_urls_, proxy_shared_state_,
+      browser_context_handle_);
   req->Restart();
 }
 
 void AwProxyingURLLoaderFactory::OnTargetFactoryError() {
+  for (std::unique_ptr<DeferredRequest>& deferred : deferred_requests_) {
+    if (deferred->client.is_connected()) {
+      deferred->client->OnComplete(
+          network::URLLoaderCompletionStatus(net::ERR_ABORTED));
+    }
+  }
+  deferred_requests_.clear();
   delete this;
 }
 
 void AwProxyingURLLoaderFactory::OnProxyBindingError() {
-  if (proxy_receivers_.empty()) {
+  if (proxy_receivers_.empty() && deferred_requests_.empty()) {
+    delete this;
+  }
+}
+
+void AwProxyingURLLoaderFactory::OnDeferredClientDisconnected() {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::IO);
+  std::erase_if(deferred_requests_,
+                [](const std::unique_ptr<DeferredRequest>& deferred) {
+                  return !deferred->client.is_connected();
+                });
+  if (proxy_receivers_.empty() && deferred_requests_.empty()) {
+    delete this;
+  }
+}
+
+void AwProxyingURLLoaderFactory::OnPendingPopupResolved() {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::IO);
+  pending_popup_subscription_ = {};
+  {
+    std::vector<std::unique_ptr<DeferredRequest>> pending;
+    pending.swap(deferred_requests_);
+    for (std::unique_ptr<DeferredRequest>& deferred : pending) {
+      if (!deferred->client.is_connected()) {
+        continue;
+      }
+      CreateLoaderAndStart(std::move(deferred->loader), deferred->request_id,
+                           deferred->options, deferred->request,
+                           deferred->client.Unbind(),
+                           deferred->traffic_annotation);
+    }
+  }
+  if (proxy_receivers_.empty() && deferred_requests_.empty()) {
     delete this;
   }
 }
@@ -1450,6 +1603,9 @@ void AwProxyingURLLoaderFactory::SetCookieHeader(
       request.url, cookie_string, base::Time::Now(), server_time,
       GetPartitionKey(isolation_info, request), net::CookieSourceType::kHTTP,
       &returned_status);
+  if (!cookie || !returned_status.IsInclude()) {
+    return;
+  }
 
   cookie_manager_->SetCanonicalCookie(*cookie, request.url,
                                       net::CookieOptions::MakeAllInclusive(),

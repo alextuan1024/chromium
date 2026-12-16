@@ -36,7 +36,7 @@ public class IncognitoWebPageAppMenuFacility extends PageAppMenuFacility<WebPage
             declarePossibleMenuItem(items, HELP_PARENT_ID);
             declarePossibleMenuItem(items, SAVE_AND_SHARE_PARENT_ID);
             declarePossibleMenuItem(items, DOWNLOADS_ID);
-            declarePossibleMenuItem(items, FIND_IN_PAGE_ID);
+            mFindInPage = declarePossibleMenuItem(items, FIND_IN_PAGE_ID);
         } else {
             if (IncognitoUtils.shouldOpenIncognitoAsWindow()) {
                 declareAbsentMenuItem(items, HISTORY_ID);
@@ -46,7 +46,7 @@ public class IncognitoWebPageAppMenuFacility extends PageAppMenuFacility<WebPage
             mBookmarks = declareMenuItem(items, BOOKMARKS_ID);
             declareMenuItem(items, DOWNLOADS_ID);
             declareMenuItem(items, SHARE_ID);
-            declareMenuItem(items, FIND_IN_PAGE_ID);
+            mFindInPage = declareMenuItem(items, FIND_IN_PAGE_ID);
             declareMenuItem(items, HELP_AND_FEEDBACK_ID);
         }
 
@@ -55,9 +55,7 @@ public class IncognitoWebPageAppMenuFacility extends PageAppMenuFacility<WebPage
         declarePossibleStubMenuItem(items, TRANSLATE_ID);
         mReaderMode = declarePossibleMenuItem(items, READER_MODE_ID);
 
-        // None of these should exist.
         declareAbsentMenuItem(items, ADD_TO_HOME_SCREEN_UNIVERSAL_INSTALL_ID);
-        declareAbsentMenuItem(items, OPEN_WEBAPK_ID);
 
         declarePossibleStubMenuItem(items, DESKTOP_SITE_ID);
 

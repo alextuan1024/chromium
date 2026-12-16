@@ -71,14 +71,18 @@ using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Not;
 using ::testing::Pointee;
+using ::testing::Property;
 using ::testing::ResultOf;
 using ::testing::Truly;
 using ::testing::UnorderedElementsAre;
 
 size_t AutofillCount(const FormStructure& form) {
-  return std::ranges::count_if(form.fields(), [](const auto& field) {
-    return field->IsFieldFillable();
-  });
+  return std::ranges::count_if(form.fields(), &AutofillField::IsFieldFillable);
+}
+
+auto HasInitialValue(std::u16string value) {
+  return Pointee(Property("initial_value", &AutofillField::initial_value,
+                          std::move(value)));
 }
 
 class FormStructureTestImpl : public test::FormStructureTest {
@@ -533,20 +537,18 @@ TEST_F(FormStructureTestImpl,
   field.set_renderer_id(test::MakeFieldRendererId());
   test_api(form).Append(field);
 
-  EXPECT_FALSE(GetFormParsingPermissions(FormStructure(form),
-                                         /*ignore_small_forms=*/true)
+  EXPECT_FALSE(GetFormParsingPermissions(FormStructure(form))
                    .contains(FormParsingPermission::kHeuristics));
 
-  EXPECT_TRUE(GetFormParsingPermissions(FormStructure(form),
-                                        /*ignore_small_forms=*/true)
+  EXPECT_TRUE(GetFormParsingPermissions(FormStructure(form))
                   .contains(FormParsingPermission::kServerQuery));
 
   // Default configuration.
   {
     FormStructure form_structure(form);
-    const RegexPredictions regex_predictions = DetermineRegexTypes(
-        GeoIpCountryCode(""), LanguageCode(""), form_structure.ToFormData(),
-        nullptr, /*ignore_small_forms=*/true);
+    const RegexPredictions regex_predictions =
+        DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                            form_structure.ToFormData(), nullptr);
     regex_predictions.ApplyTo(form_structure.fields());
     form_structure.RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                 LanguageCode(""), nullptr);
@@ -558,36 +560,6 @@ TEST_F(FormStructureTestImpl,
     EXPECT_EQ(form_structure.field(1)->server_type(), NO_SERVER_DATA);
     EXPECT_FALSE(IsAutofillable(form_structure));
   }
-}
-
-// Tests whether the heuristics predict address types for small forms if they
-// aren't ignored.
-TEST_F(FormStructureTestImpl,
-       HeuristicsAndServerPredictions_SmallFormParsingEnabled) {
-  FormData form = test::GetFormData(
-      {.fields = {{.role = NAME_FULL}, {.role = EMAIL_ADDRESS}}});
-
-  EXPECT_TRUE(GetFormParsingPermissions(FormStructure(form),
-                                        /*ignore_small_forms=*/false)
-                  .contains(FormParsingPermission::kHeuristics));
-  EXPECT_TRUE(GetFormParsingPermissions(FormStructure(form),
-                                        /*ignore_small_forms=*/false)
-                  .contains(FormParsingPermission::kServerQuery));
-
-  FormStructure form_structure(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure.ToFormData(),
-      nullptr, /*ignore_small_forms=*/false);
-  regex_predictions.ApplyTo(form_structure.fields());
-  form_structure.RationalizeAndAssignSections(GeoIpCountryCode(""),
-                                              LanguageCode(""), nullptr);
-
-  // The predictions should stay since small forms were not ignored.
-  ASSERT_EQ(form_structure.field_count(), 2U);
-  ASSERT_EQ(AutofillCount(form_structure), 2U);
-  EXPECT_EQ(form_structure.field(0)->heuristic_type(), NAME_FULL);
-  EXPECT_EQ(form_structure.field(1)->heuristic_type(), EMAIL_ADDRESS);
-  EXPECT_TRUE(IsAutofillable(form_structure));
 }
 
 // Tests the heuristics and server predictions are not run for forms with less
@@ -603,11 +575,9 @@ TEST_F(FormStructureTestImpl,
                            FormControlType::kInputText, "given-name"),
        CreateTestFormField("Last Name", "lastname", "",
                            FormControlType::kInputText, "")});
-  EXPECT_FALSE(GetFormParsingPermissions(FormStructure(form),
-                                         /*ignore_small_forms=*/true)
+  EXPECT_FALSE(GetFormParsingPermissions(FormStructure(form))
                    .contains(FormParsingPermission::kHeuristics));
-  EXPECT_TRUE(GetFormParsingPermissions(FormStructure(form),
-                                        /*ignore_small_forms=*/true)
+  EXPECT_TRUE(GetFormParsingPermissions(FormStructure(form))
                   .contains(FormParsingPermission::kServerQuery));
 
   // As a side effect of parsing small forms, if any of the heuristics, query,
@@ -617,9 +587,9 @@ TEST_F(FormStructureTestImpl,
     FormData form_copy = form;
     test_api(form_copy).Remove(-1);
     FormStructure form_structure(form_copy);
-    const RegexPredictions regex_predictions = DetermineRegexTypes(
-        GeoIpCountryCode(""), LanguageCode(""), form_structure.ToFormData(),
-        nullptr, /*ignore_small_forms=*/true);
+    const RegexPredictions regex_predictions =
+        DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                            form_structure.ToFormData(), nullptr);
     regex_predictions.ApplyTo(form_structure.fields());
     form_structure.RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                 LanguageCode(""), nullptr);
@@ -647,18 +617,17 @@ TEST_F(FormStructureTestImpl, PromoCodeHeuristics_SmallForm) {
   field.set_renderer_id(test::MakeFieldRendererId());
   test_api(form).Append(field);
 
-  EXPECT_TRUE(GetFormParsingPermissions(FormStructure(form),
-                                        /*ignore_small_forms=*/true)
+  EXPECT_TRUE(GetFormParsingPermissions(FormStructure(form))
                   .contains(FormParsingPermission::kSingleFieldHeuristics));
-  EXPECT_TRUE(GetFormParsingPermissions(form, /*ignore_small_forms=*/true)
-                  .contains(FormParsingPermission::kSingleFieldHeuristics));
+  EXPECT_TRUE(GetFormParsingPermissions(form).contains(
+      FormParsingPermission::kSingleFieldHeuristics));
 
   // Default configuration.
   {
     FormStructure form_structure(form);
-    const RegexPredictions regex_predictions = DetermineRegexTypes(
-        GeoIpCountryCode(""), LanguageCode(""), form_structure.ToFormData(),
-        nullptr, /*ignore_small_forms=*/true);
+    const RegexPredictions regex_predictions =
+        DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                            form_structure.ToFormData(), nullptr);
     regex_predictions.ApplyTo(form_structure.fields());
     form_structure.RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                 LanguageCode(""), nullptr);
@@ -686,21 +655,18 @@ TEST_F(FormStructureTestImpl, PasswordFormShouldBeQueried) {
                    CreateTestFormField("Password", "Password", "",
                                        FormControlType::kInputPassword)});
   FormStructure form_structure(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure.ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure.ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure.fields());
   form_structure.RationalizeAndAssignSections(GeoIpCountryCode(""),
                                               LanguageCode(""), nullptr);
-  EXPECT_TRUE(
-      std::ranges::any_of(form_structure.fields(), [](const auto& field) {
-        return field->form_control_type() == FormControlType::kInputPassword;
-      }));
-  EXPECT_TRUE(GetFormParsingPermissions(form_structure,
-                                        /*ignore_small_forms=*/true)
+  EXPECT_TRUE(std::ranges::contains(form_structure.fields(),
+                                    FormControlType::kInputPassword,
+                                    &AutofillField::form_control_type));
+  EXPECT_TRUE(GetFormParsingPermissions(form_structure)
                   .contains(FormParsingPermission::kServerQuery));
-  EXPECT_TRUE(GetFormParsingPermissions(form_structure,
-                                        /*ignore_small_forms=*/true)
+  EXPECT_TRUE(GetFormParsingPermissions(form_structure)
                   .contains(FormParsingPermission::kServerUpload));
 }
 
@@ -727,9 +693,9 @@ TEST_F(FormStructureTestImpl,
        CreateTestFormField("", "", "", FormControlType::kInputText,
                            "garbage billing email")});
   FormStructure form_structure(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure.ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure.ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure.fields());
   form_structure.RationalizeAndAssignSections(GeoIpCountryCode(""),
                                               LanguageCode(""), nullptr);
@@ -758,9 +724,9 @@ TEST_F(FormStructureTestImpl,
                    CreateTestFormField("", "", "", FormControlType::kInputText,
                                        "section-foo address-line1")});
   FormStructure form_structure(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure.ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure.ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure.fields());
   form_structure.RationalizeAndAssignSections(GeoIpCountryCode(""),
                                               LanguageCode(""), nullptr);
@@ -838,9 +804,9 @@ TEST_F(FormStructureTestImpl, HeuristicsSample8) {
   test_api(form).Append(field);
 
   form_structure = std::make_unique<FormStructure>(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -917,9 +883,9 @@ TEST_F(FormStructureTestImpl, HeuristicsSample6) {
   test_api(form).Append(field);
 
   form_structure = std::make_unique<FormStructure>(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -996,9 +962,9 @@ TEST_F(FormStructureTestImpl, HeuristicsLabelsOnly) {
   test_api(form).Append(field);
 
   form_structure = std::make_unique<FormStructure>(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -1065,9 +1031,9 @@ TEST_F(FormStructureTestImpl, HeuristicsCreditCardInfo) {
   test_api(form).Append(field);
 
   form_structure = std::make_unique<FormStructure>(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -1138,9 +1104,9 @@ TEST_F(FormStructureTestImpl, HeuristicsCreditCardInfoWithUnknownCardField) {
   test_api(form).Append(field);
 
   form_structure = std::make_unique<FormStructure>(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -1195,9 +1161,9 @@ TEST_F(FormStructureTestImpl, ThreeAddressLines) {
   test_api(form).Append(field);
 
   form_structure = std::make_unique<FormStructure>(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -1245,9 +1211,9 @@ TEST_F(FormStructureTestImpl, SurplusAddressLinesIgnored) {
   test_api(form).Append(field);
 
   form_structure = std::make_unique<FormStructure>(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -1298,9 +1264,9 @@ TEST_F(FormStructureTestImpl, ThreeAddressLinesExpedia) {
   test_api(form).Append(field);
 
   form_structure = std::make_unique<FormStructure>(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -1345,9 +1311,9 @@ TEST_F(FormStructureTestImpl, TwoAddressLinesEbay) {
   test_api(form).Append(field);
 
   form_structure = std::make_unique<FormStructure>(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -1387,9 +1353,9 @@ TEST_F(FormStructureTestImpl, HeuristicsStateWithProvince) {
   test_api(form).Append(field);
 
   form_structure = std::make_unique<FormStructure>(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -1470,9 +1436,9 @@ TEST_F(FormStructureTestImpl, HeuristicsWithBilling) {
   test_api(form).Append(field);
 
   form_structure = std::make_unique<FormStructure>(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -1529,9 +1495,9 @@ TEST_F(FormStructureTestImpl, ThreePartPhoneNumber) {
   test_api(form).Append(field);
 
   form_structure = std::make_unique<FormStructure>(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -1581,9 +1547,9 @@ TEST_F(FormStructureTestImpl, HeuristicsInfernoCC) {
   test_api(form).Append(field);
 
   form_structure = std::make_unique<FormStructure>(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -1647,9 +1613,9 @@ TEST_F(FormStructureTestImpl, HeuristicsInferCCNames_NamesNotFirst) {
   test_api(form).Append(field);
 
   form_structure = std::make_unique<FormStructure>(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -1717,9 +1683,9 @@ TEST_F(FormStructureTestImpl, HeuristicsInferCCNames_NamesFirst) {
   test_api(form).Append(field);
 
   form_structure = std::make_unique<FormStructure>(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -1984,8 +1950,7 @@ TEST_F(FormStructureTestImpl, OneFieldPasswordFormShouldNotBeUpload) {
   field.set_renderer_id(test::MakeFieldRendererId());
   test_api(form).Append(field);
 
-  EXPECT_FALSE(GetFormParsingPermissions(FormStructure(form),
-                                         /*ignore_small_forms=*/true)
+  EXPECT_FALSE(GetFormParsingPermissions(FormStructure(form))
                    .contains(FormParsingPermission::kServerUpload));
 }
 
@@ -2118,7 +2083,7 @@ TEST_F(FormStructureTestImpl, FindFieldsEligibleForManualFilling) {
       .SetFieldTypes(
           {CREDIT_CARD_NAME_FULL, ADDRESS_HOME_COUNTRY, UNKNOWN_TYPE});
 
-  std::vector<raw_ptr<FormStructure, VectorExperimental>> forms;
+  std::vector<raw_ptr<FormStructure>> forms;
   forms.push_back(&form_structure);
 
   test_api(form_structure).AssignSections();
@@ -2185,8 +2150,7 @@ TEST_F(FormStructureTestImpl, GetFormTypes_AutocompleteUnrecognized) {
         AutocompleteParsingResult{.field_type = HtmlFieldType::kUnrecognized});
   }
   FormStructure form_structure(form);
-  EXPECT_THAT(form_structure.GetFormTypes(
-                  AutocompleteUnrecognizedBehavior::kSuggestionsSuppressed),
+  EXPECT_THAT(form_structure.GetFormTypes(),
               UnorderedElementsAre(FormType::kUnknownFormType));
 }
 
@@ -2197,22 +2161,20 @@ TEST_F(FormStructureTestImpl, SingleFieldEmailHeuristicsBehavior) {
 
   // The form has too few fields; it should not run heuristics, falling back to
   // the single field parsing.
-  EXPECT_FALSE(GetFormParsingPermissions(FormStructure(form),
-                                         /*ignore_small_forms=*/true)
+  EXPECT_FALSE(GetFormParsingPermissions(FormStructure(form))
                    .contains(FormParsingPermission::kHeuristics));
-  EXPECT_FALSE(GetFormParsingPermissions(form, /*ignore_small_forms=*/true)
-                   .contains(FormParsingPermission::kHeuristics));
-  EXPECT_TRUE(GetFormParsingPermissions(FormStructure(form),
-                                        /*ignore_small_forms=*/true)
+  EXPECT_FALSE(GetFormParsingPermissions(form).contains(
+      FormParsingPermission::kHeuristics));
+  EXPECT_TRUE(GetFormParsingPermissions(FormStructure(form))
                   .contains(FormParsingPermission::kSingleFieldHeuristics));
-  EXPECT_TRUE(GetFormParsingPermissions(form, /*ignore_small_forms=*/true)
-                  .contains(FormParsingPermission::kSingleFieldHeuristics));
+  EXPECT_TRUE(GetFormParsingPermissions(form).contains(
+      FormParsingPermission::kSingleFieldHeuristics));
 
   {
     FormStructure form_structure(form);
-    const RegexPredictions regex_predictions = DetermineRegexTypes(
-        GeoIpCountryCode(""), LanguageCode(""), form_structure.ToFormData(),
-        nullptr, /*ignore_small_forms=*/true);
+    const RegexPredictions regex_predictions =
+        DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                            form_structure.ToFormData(), nullptr);
     regex_predictions.ApplyTo(form_structure.fields());
     form_structure.RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                 LanguageCode(""), nullptr);
@@ -2232,22 +2194,20 @@ TEST_F(FormStructureTestImpl, TwoFieldFormEmailHeuristicsBehavior) {
 
   // The form has too few fields; it should not run heuristics, falling back to
   // the single field parsing.
-  EXPECT_FALSE(GetFormParsingPermissions(FormStructure(form),
-                                         /*ignore_small_forms=*/true)
+  EXPECT_FALSE(GetFormParsingPermissions(FormStructure(form))
                    .contains(FormParsingPermission::kHeuristics));
-  EXPECT_FALSE(GetFormParsingPermissions(form, /*ignore_small_forms=*/true)
-                   .contains(FormParsingPermission::kHeuristics));
-  EXPECT_TRUE(GetFormParsingPermissions(FormStructure(form),
-                                        /*ignore_small_forms=*/true)
+  EXPECT_FALSE(GetFormParsingPermissions(form).contains(
+      FormParsingPermission::kHeuristics));
+  EXPECT_TRUE(GetFormParsingPermissions(FormStructure(form))
                   .contains(FormParsingPermission::kSingleFieldHeuristics));
-  EXPECT_TRUE(GetFormParsingPermissions(form, /*ignore_small_forms=*/true)
-                  .contains(FormParsingPermission::kSingleFieldHeuristics));
+  EXPECT_TRUE(GetFormParsingPermissions(form).contains(
+      FormParsingPermission::kSingleFieldHeuristics));
 
   {
     FormStructure form_structure(form);
-    const RegexPredictions regex_predictions = DetermineRegexTypes(
-        GeoIpCountryCode(""), LanguageCode(""), form_structure.ToFormData(),
-        nullptr, /*ignore_small_forms=*/true);
+    const RegexPredictions regex_predictions =
+        DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                            form_structure.ToFormData(), nullptr);
     regex_predictions.ApplyTo(form_structure.fields());
     form_structure.RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                 LanguageCode(""), nullptr);
@@ -2268,22 +2228,20 @@ TEST_F(FormStructureTestImpl,
 
   // The form has too few fields; it should not run heuristics, falling back to
   // the single field parsing.
-  EXPECT_FALSE(GetFormParsingPermissions(FormStructure(form),
-                                         /*ignore_small_forms=*/true)
+  EXPECT_FALSE(GetFormParsingPermissions(FormStructure(form))
                    .contains(FormParsingPermission::kHeuristics));
-  EXPECT_FALSE(GetFormParsingPermissions(form, /*ignore_small_forms=*/true)
-                   .contains(FormParsingPermission::kHeuristics));
-  EXPECT_TRUE(GetFormParsingPermissions(FormStructure(form),
-                                        /*ignore_small_forms=*/true)
+  EXPECT_FALSE(GetFormParsingPermissions(form).contains(
+      FormParsingPermission::kHeuristics));
+  EXPECT_TRUE(GetFormParsingPermissions(FormStructure(form))
                   .contains(FormParsingPermission::kSingleFieldHeuristics));
-  EXPECT_TRUE(GetFormParsingPermissions(form, /*ignore_small_forms=*/true)
-                  .contains(FormParsingPermission::kSingleFieldHeuristics));
+  EXPECT_TRUE(GetFormParsingPermissions(form).contains(
+      FormParsingPermission::kSingleFieldHeuristics));
 
   {
     FormStructure form_structure(form);
-    const RegexPredictions regex_predictions = DetermineRegexTypes(
-        GeoIpCountryCode(""), LanguageCode(""), form_structure.ToFormData(),
-        nullptr, /*ignore_small_forms=*/true);
+    const RegexPredictions regex_predictions =
+        DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                            form_structure.ToFormData(), nullptr);
     regex_predictions.ApplyTo(form_structure.fields());
     form_structure.RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                 LanguageCode(""), nullptr);
@@ -2304,21 +2262,19 @@ TEST_F(FormStructureTestImpl,
 
   // The form has too few fields; it should not run heuristics, falling back to
   // the single field parsing.
-  EXPECT_FALSE(GetFormParsingPermissions(FormStructure(form),
-                                         /*ignore_small_forms=*/true)
+  EXPECT_FALSE(GetFormParsingPermissions(FormStructure(form))
                    .contains(FormParsingPermission::kHeuristics));
-  EXPECT_FALSE(GetFormParsingPermissions(form, /*ignore_small_forms=*/true)
-                   .contains(FormParsingPermission::kHeuristics));
-  EXPECT_TRUE(GetFormParsingPermissions(FormStructure(form),
-                                        /*ignore_small_forms=*/true)
+  EXPECT_FALSE(GetFormParsingPermissions(form).contains(
+      FormParsingPermission::kHeuristics));
+  EXPECT_TRUE(GetFormParsingPermissions(FormStructure(form))
                   .contains(FormParsingPermission::kSingleFieldHeuristics));
-  EXPECT_TRUE(GetFormParsingPermissions(form, /*ignore_small_forms=*/true)
-                  .contains(FormParsingPermission::kSingleFieldHeuristics));
+  EXPECT_TRUE(GetFormParsingPermissions(form).contains(
+      FormParsingPermission::kSingleFieldHeuristics));
   {
     FormStructure form_structure(form);
-    const RegexPredictions regex_predictions = DetermineRegexTypes(
-        GeoIpCountryCode(""), LanguageCode(""), form_structure.ToFormData(),
-        nullptr, /*ignore_small_forms=*/true);
+    const RegexPredictions regex_predictions =
+        DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                            form_structure.ToFormData(), nullptr);
     regex_predictions.ApplyTo(form_structure.fields());
     form_structure.RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                 LanguageCode(""), nullptr);
@@ -2374,9 +2330,9 @@ TEST_F(FormStructureTestImpl, LoyaltyCardsHeuristics_BigForms) {
                            FormControlType::kInputText, "phone")});
 
   form_structure = std::make_unique<FormStructure>(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -2541,9 +2497,9 @@ TEST_F(FormStructureTestImpl, FieldsMatchedOnDifferentAttributes) {
             .placeholder = u"Full Name",
             .label_source = FormFieldData::LabelSource::kLabelTag}},
   }));
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure.ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure.ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure.fields());
 
   EXPECT_EQ(NAME_FULL, form_structure.field(0)->heuristic_type());
@@ -2560,6 +2516,76 @@ TEST_F(FormStructureTestImpl, FieldsMatchedOnDifferentAttributes) {
   ASSERT_TRUE(form_structure.field(2)->regex_match_info());
   EXPECT_EQ(MatchInfo::MatchAttribute::kHighQualityLabel,
             form_structure.field(2)->regex_match_info()->matched_attribute);
+}
+
+// Tests that `FormStructure::UpdateFormData()` does not transfer cached
+// `AutofillField` state across frame boundaries via `FieldSignature` fallback.
+TEST_F(FormStructureTestImpl, UpdateFormData_ScopesFieldSignatureMatchToFrame) {
+  FormData form = test::GetFormData({.fields = {{.value = u"foo"}}});
+  FormFieldData main_field = form.fields()[0];
+  FormFieldData subframe_field = test::GetFormFieldData(
+      {.host_frame = test::MakeLocalFrameToken(), .value = u"bar"});
+  ASSERT_EQ(CalculateFieldSignatureForField(subframe_field),
+            CalculateFieldSignatureForField(main_field));
+
+  FormStructure form_structure(form);
+  FormStructure form_structure_without_main(form);
+
+  // Prepending a same-signature field in another frame does not claim
+  // `main_field`'s cached state.
+  main_field.set_value(u"baz");
+  form.set_fields({subframe_field, main_field});
+  test_api(form_structure).UpdateFormData(form);
+  EXPECT_THAT(form_structure.fields(),
+              ElementsAre(HasInitialValue(u"bar"), HasInitialValue(u"foo")));
+
+  // Even if `main_field` is removed, `subframe_field` does not inherit it.
+  form.set_fields({subframe_field});
+  test_api(form_structure_without_main).UpdateFormData(form);
+  EXPECT_THAT(form_structure_without_main.fields(),
+              ElementsAre(HasInitialValue(u"bar")));
+}
+
+// Tests that `FormStructure::UpdateFormData()` matches `FieldSignature`
+// independently per frame when `FieldRendererId` changes.
+TEST_F(FormStructureTestImpl,
+       UpdateFormData_PreservesSameFrameFieldSignatureMatch) {
+  FormData form =
+      test::GetFormData({.fields = {{.value = u"foo"}, {.value = u"bar"}}});
+  std::vector<FormFieldData> fields = form.ExtractFields();
+  fields[1].set_host_frame(test::MakeLocalFrameToken());
+  form.set_fields(fields);
+  FormStructure form_structure(form);
+
+  for (FormFieldData& field : fields) {
+    field.set_renderer_id(test::MakeFieldRendererId());
+    field.set_value(u"baz");
+  }
+  form.set_fields(std::move(fields));
+  test_api(form_structure).UpdateFormData(form);
+
+  EXPECT_THAT(form_structure.fields(),
+              ElementsAre(HasInitialValue(u"foo"), HasInitialValue(u"bar")));
+}
+
+// Tests that `FormStructure::UpdateFormData()` does not match via
+// `FieldSignature` when multiple fields in the same frame share a signature.
+TEST_F(FormStructureTestImpl,
+       UpdateFormData_IgnoresAmbiguousFieldSignatureMatch) {
+  FormData form =
+      test::GetFormData({.fields = {{.value = u"foo"}, {.value = u"bar"}}});
+  FormStructure form_structure(form);
+
+  std::vector<FormFieldData> fields = form.ExtractFields();
+  for (FormFieldData& field : fields) {
+    field.set_renderer_id(test::MakeFieldRendererId());
+    field.set_value(u"baz");
+  }
+  form.set_fields(std::move(fields));
+  test_api(form_structure).UpdateFormData(form);
+
+  EXPECT_THAT(form_structure.fields(),
+              ElementsAre(HasInitialValue(u"baz"), HasInitialValue(u"baz")));
 }
 
 }  // namespace

@@ -69,13 +69,27 @@ class CORE_EXPORT HTMLFormControlElementWithState
   void DispatchChangeEvent();
   void DispatchCancelEvent();
 
+  // Element:
+  bool ClearSensitiveStateForCanvas() override;
+
  protected:
   HTMLFormControlElementWithState(const QualifiedName& tag_name, Document&);
 
   void FinishParsingChildren() override;
   bool IsFormControlElementWithState() const final;
 
+  void DidRecalcStyle(const StyleRecalcChange) override;
+
   void ResetImpl() override;
+
+  // Returns true if this control has a suggested value that needs clearing in a
+  // canvas subtree.
+  virtual bool HasSuggestedValueForCanvas() const { return false; }
+  // Clears the suggested value. Clearing can rebuild the control's user-agent
+  // shadow tree, mutate the DOM, move focus, and run script, so it is deferred
+  // from DidRecalcStyle() to the document lifecycle before paint via
+  // Document::ScheduleClearSensitiveStateForCanvas().
+  virtual void ClearSuggestedValueForCanvas() {}
 
   // State machine that denotes whether the user made some manual modifications
   // to the field since page load or form reset. Used for autofill and for

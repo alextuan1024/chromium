@@ -129,18 +129,14 @@ void TranslationViewWrapperBase::Init(views::View* translate_container,
                                       Delegate* delegate) {
   caption_bubble_settings()->SetObserver(weak_ptr_factory_.GetWeakPtr());
   delegate_ = delegate;
-  std::vector<std::string> language_codes;
-  translate::TranslateDownloadManager::GetSupportedLanguages(true,
-                                                             &language_codes);
+  std::vector<LanguageTag> language_tags =
+      translate::TranslateDownloadManager::GetSupportedLanguages(true);
   std::string source_language_code =
       caption_bubble_settings()->GetLiveCaptionLanguageCode();
-  std::string target_language_code =
-      std::string(caption_bubble_settings()
-                      ->GetLiveTranslateTargetLanguageCode()
-                      .tag_string());
   translate_ui_languages_manager_ =
       std::make_unique<translate::TranslateUILanguagesManager>(
-          language_codes, source_language_code, target_language_code);
+          language_tags, GetLanguageTagFromString(source_language_code),
+          caption_bubble_settings()->GetLiveTranslateTargetLanguageCode());
 
   auto translation_text = std::make_unique<views::Label>();
   translation_text->SetBackgroundColor(SK_ColorTRANSPARENT);
@@ -254,12 +250,17 @@ void TranslationViewWrapperBase::UpdateLanguageLabel() {
 
 void TranslationViewWrapperBase::OnAutoDetectedLanguageChanged(
     std::string auto_detected_language_code) {
+  std::string live_caption_language_code =
+      caption_bubble_settings()->GetLiveCaptionLanguageCode();
+  // An empty code means that the language was not automatically switched, so
+  // the source language is the Live Caption language.
+  if (auto_detected_language_code.empty()) {
+    auto_detected_language_code = live_caption_language_code;
+  }
   translate_ui_languages_manager_->UpdateSourceLanguage(
       auto_detected_language_code);
   source_language_text_ = GetSourceLanguageName();
 
-  std::string live_caption_language_code =
-      caption_bubble_settings()->GetLiveCaptionLanguageCode();
   auto_detected_source_language_ =
       GetCanonicalLanguageTag(live_caption_language_code) !=
       GetCanonicalLanguageTag(auto_detected_language_code);
@@ -311,8 +312,7 @@ void TranslationViewWrapperBase::SetTargetLanguageForTesting(
           .value_or(base::i18n::GetKnownLanguageTag("und"));
   for (size_t i = 0;
        i < translate_ui_languages_manager_->GetNumberOfLanguages(); ++i) {
-    if (language_tag.tag_string() ==
-        translate_ui_languages_manager_->GetLanguageCodeAt(i)) {
+    if (language_tag == translate_ui_languages_manager_->GetLanguageTagAt(i)) {
       ExecuteCommand(/*target_language_code_index=*/i, /*event_flags=*/0);
     }
   }
@@ -409,12 +409,8 @@ void TranslationViewWrapperBase::ExecuteCommand(int target_language_code_index,
       translate_ui_languages_manager_->UpdateTargetLanguageIndex(
           target_language_code_index);
   if (updated) {
-    std::optional<LanguageTag> parsed_tag =
-        GetLanguageTagFromString(GetTargetLanguageCode());
-    if (parsed_tag) {
-      caption_bubble_settings()->SetLiveTranslateTargetLanguageCode(
-          *parsed_tag);
-    }
+    caption_bubble_settings()->SetLiveTranslateTargetLanguageCode(
+        translate_ui_languages_manager_->GetTargetLanguageTag());
   }
 }
 
@@ -430,21 +426,14 @@ void TranslationViewWrapperBase::OnLiveTranslateEnabledChanged() {
 }
 
 void TranslationViewWrapperBase::OnLiveCaptionLanguageChanged() {
-  auto_detected_source_language_ = false;
-  std::string source_language_code =
-      caption_bubble_settings()->GetLiveCaptionLanguageCode();
-  translate_ui_languages_manager_->UpdateSourceLanguage(source_language_code);
-  source_language_text_ = GetSourceLanguageName();
-  UpdateLanguageLabel();
-  delegate_->OnLanguageChanged(GetDisplayLanguage());
+  delegate_->OnLiveCaptionLanguageChanged();
+  // An empty code resets the source language to the Live Caption language.
+  OnAutoDetectedLanguageChanged(std::string());
 }
 
 void TranslationViewWrapperBase::OnLiveTranslateTargetLanguageChanged() {
-  std::string target_language_code =
-      std::string(caption_bubble_settings()
-                      ->GetLiveTranslateTargetLanguageCode()
-                      .tag_string());
-  translate_ui_languages_manager_->UpdateTargetLanguage(target_language_code);
+  translate_ui_languages_manager_->UpdateTargetLanguage(
+      caption_bubble_settings()->GetLiveTranslateTargetLanguageCode());
   target_language_text_ = GetTargetLanguageName();
   UpdateLanguageLabel();
   delegate_->OnLanguageChanged(GetDisplayLanguage());

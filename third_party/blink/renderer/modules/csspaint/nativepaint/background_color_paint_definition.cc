@@ -126,23 +126,24 @@ Animation* BackgroundColorPaintDefinition::GetAnimationIfCompositable(
     return nullptr;
   }
 
-  NativePaintWorkletData* npw_data =
-      element_animations->GetBackgroundColorNpwData();
-  if (!npw_data) {
+  DeferredCompositingData* deferred_compositing_data =
+      element_animations->GetBackgroundColorDeferredCompositingData();
+  if (!deferred_compositing_data) {
     return nullptr;
   }
 
   // Once downgraded, the animation is not compositable. Setting the animation
   // as compositor pending will trigger updating the status to kNeedsRepaint,
   // which in turn triggers a new decision.
-  NativePaintWorkletData::CompositedPaintStatus status =
-      npw_data->GetCompositedPaintStatus();
-  if (status == NativePaintWorkletData::CompositedPaintStatus::kNotComposited ||
-      status == NativePaintWorkletData::CompositedPaintStatus::kNoAnimation) {
+  DeferredCompositingData::CompositedPaintStatus status =
+      deferred_compositing_data->GetCompositedPaintStatus();
+  if (status ==
+          DeferredCompositingData::CompositedPaintStatus::kNotComposited ||
+      status == DeferredCompositingData::CompositedPaintStatus::kNoAnimation) {
     return nullptr;
   }
 
-  Animation* candidate = npw_data->GetAnimation();
+  Animation* candidate = deferred_compositing_data->GetAnimation();
   if (!candidate) {
     return nullptr;
   }
@@ -151,19 +152,23 @@ Animation* BackgroundColorPaintDefinition::GetAnimationIfCompositable(
     return nullptr;
   }
 
-  if (npw_data->GetAnimationCurve() != nullptr) {
-    // The keyframes have already been validated.
-    return candidate;
-  }
-  if (npw_data->GetAnimation() != candidate) {
+  if (element->GetDocument().NeedsLayoutTreeUpdate()) {
+    deferred_compositing_data->DeferCompositingDecision();
     return nullptr;
+  }
+
+  if (deferred_compositing_data->GetAnimationCurve() != nullptr) {
+    // The keyframes have already been validated.
+    DCHECK_EQ(deferred_compositing_data->GetAnimation(), candidate);
+    return candidate;
   }
 
   scoped_refptr<CompositorAnimationColorCurve> color_curve =
       CompositorAnimationColorCurve::Create(
           candidate, CSSPropertyName(CSSPropertyID::kBackgroundColor));
-  if (color_curve && npw_data->GetAnimation() == candidate) {
-    npw_data->SetAnimationCurve(std::move(color_curve));
+  DCHECK_EQ(deferred_compositing_data->GetAnimation(), candidate);
+  if (color_curve) {
+    deferred_compositing_data->SetAnimationCurve(std::move(color_curve));
     return candidate;
   }
 
@@ -230,11 +235,11 @@ scoped_refptr<Image> BackgroundColorPaintDefinition::Paint(
   element->GetLayoutObject()->GetMutableForPainting().EnsureId();
 
   ElementAnimations* element_animations = element->GetElementAnimations();
-  NativePaintWorkletData* npw_data =
-      element_animations->GetBackgroundColorNpwData();
+  DeferredCompositingData* deferred_compositing_data =
+      element_animations->GetBackgroundColorDeferredCompositingData();
   scoped_refptr<CompositorAnimationColorCurve> color_curve =
       base::WrapRefCounted(static_cast<CompositorAnimationColorCurve*>(
-          npw_data->GetAnimationCurve().get()));
+          deferred_compositing_data->GetAnimationCurve().get()));
   CompositorElementId element_id = CompositorElementIdFromUniqueObjectId(
       node->GetLayoutObject()->UniqueId(),
       CompositorAnimations::CompositorElementNamespaceForProperty(

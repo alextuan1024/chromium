@@ -23,6 +23,7 @@
 #include "third_party/blink/renderer/core/editing/spellcheck/cold_mode_spell_check_requester.h"
 #include "third_party/blink/renderer/core/editing/spellcheck/hot_mode_spell_check_requester.h"
 #include "third_party/blink/renderer/core/editing/spellcheck/spell_check_requester.h"
+#include "third_party/blink/renderer/core/editing/spellcheck/spell_check_requester_helper.h"
 #include "third_party/blink/renderer/core/editing/spellcheck/spell_checker.h"
 #include "third_party/blink/renderer/core/editing/visible_selection.h"
 #include "third_party/blink/renderer/core/editing/visible_units.h"
@@ -157,6 +158,44 @@ void IdleSpellCheckController::RespondToChangedSelection() {
   SetNeedsInvocation();
 }
 
+void IdleSpellCheckController::RespondToChangedFocus() {
+  if (!IsSpellCheckingEnabled()) {
+    Deactivate();
+    return;
+  }
+  // Idle spell checking only checks the focused editable, and is otherwise
+  // started by selection and content changes. Focusing an editable doesn't
+  // always change the selection, e.g. when a click puts the caret back where it
+  // was before the editable lost focus. Without this, a check skipped while the
+  // editable wasn't focused, such as the one requested when a word is removed
+  // from the document's custom dictionary, would wait for the next selection
+  // change. A check runs only if the editable hasn't been fully checked since,
+  // so this costs little when nothing is pending.
+
+  // A check is already pending, e.g. because focusing moved the selection.
+  if (state_ == State::kHotModeRequested) {
+    return;
+  }
+  // Only user focus counts. Focus from script authorizes no checking, and
+  // must not cancel a check that is already pending either, which
+  // RespondToChangedSelection() would do.
+  const Element* focused_element = GetDocument().FocusedElement();
+  if (!focused_element || !focused_element->WasLastFocusFromUserGesture()) {
+    return;
+  }
+  // Respond only if the selection is in the editable that gained focus. This
+  // leaves out non-editable controls, focusable elements inside an editable
+  // and read-only text controls. When focus moves to another editable, the
+  // selection follows later and responds itself.
+  const Position& position =
+      GetWindow().GetFrame()->Selection().GetSelectionInDomTree().Focus();
+  const Element* root_editable = RootEditableElementOf(position);
+  if (!root_editable || !IsFocusedEditingRoot(*root_editable)) {
+    return;
+  }
+  RespondToChangedSelection();
+}
+
 void IdleSpellCheckController::RespondToChangedContents() {
   if (!IsSpellCheckingEnabled()) {
     Deactivate();
@@ -271,6 +310,18 @@ void IdleSpellCheckController::ColdModeTimerFired() {
 
 bool IdleSpellCheckController::NeedsHotModeCheckingUnderCurrentSelection()
     const {
+  const Position& position =
+      GetWindow().GetFrame()->Selection().GetSelectionInDomTree().Focus();
+  const Element* root_editable = RootEditableElementOf(position);
+  if (!root_editable || !root_editable->isConnected()) {
+    return false;
+  }
+  if (!base::FeatureList::IsEnabled(
+          features::kUnrestrictSpellingAndGrammarForTesting) &&
+      !IsFocusedEditingRoot(*root_editable)) {
+    return false;
+  }
+
   if (needs_invocation_for_changed_contents_ ||
       needs_invocation_for_changed_enablement_) {
     return true;
@@ -279,11 +330,19 @@ bool IdleSpellCheckController::NeedsHotModeCheckingUnderCurrentSelection()
   // If there's only selection movement, we skip hot mode if cold mode has
   // already fully checked the current element.
   DCHECK(needs_invocation_for_changed_selection_);
-  const Position& position =
-      GetWindow().GetFrame()->Selection().GetSelectionInDomTree().Focus();
+  // Focus can change after the selection notification without a new
+  // notification, so re-check the user gesture here.
+  if (!base::FeatureList::IsEnabled(
+          features::kUnrestrictSpellingAndGrammarForTesting)) {
+    const Element* focused_element = GetDocument().FocusedElement();
+    if (!focused_element || !focused_element->WasLastFocusFromUserGesture()) {
+      return false;
+    }
+  }
   const auto* element = DynamicTo<Element>(HighestEditableRoot(position));
-  if (!element || !element->isConnected())
+  if (!element) {
     return false;
+  }
   return !cold_mode_requester_->HasFullyChecked(*element);
 }
 
@@ -314,7 +373,12 @@ void IdleSpellCheckController::HotModeInvocation(IdleDeadline* deadline) {
     // before using it.
     if (!step->EndingSelection().IsValidFor(GetDocument()))
       continue;
-    requester.CheckSpellingAt(step->EndingSelection().Focus());
+    const Position& focus = step->EndingSelection().Focus();
+    const Element* root_editable = RootEditableElementOf(focus);
+    if (!root_editable || root_editable != step->EndingRootEditableElement()) {
+      continue;
+    }
+    requester.CheckSpellingAt(focus);
   }
 
   needs_invocation_for_changed_selection_ = false;

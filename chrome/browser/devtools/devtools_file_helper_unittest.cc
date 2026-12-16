@@ -4,6 +4,7 @@
 
 #include "chrome/browser/devtools/devtools_file_helper.h"
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,8 @@
 #include "chrome/test/base/testing_profile.h"
 #include "components/prefs/pref_service.h"
 #include "components/prefs/scoped_user_pref_update.h"
+#include "content/public/browser/browser_task_traits.h"
+#include "content/public/browser/browser_thread.h"
 #include "content/public/test/browser_task_environment.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -86,6 +89,16 @@ class MockStorage : public DevToolsFileHelper::Storage {
               (const GURL&),
               (override));
 };
+
+std::string ReadFile(const base::FilePath& path) {
+  std::string contents;
+  EXPECT_TRUE(base::ReadFileToString(path, &contents));
+  return contents;
+}
+
+DevToolsFileHelper::CanConnectCallback AlwaysAllowConnect() {
+  return base::BindRepeating([] { return true; });
+}
 
 }  // namespace
 
@@ -180,7 +193,8 @@ class DevToolsFileHelperTest : public Test {
 
     file_helper()->ConnectAutomaticFileSystem(
         path.AsUTF8Unsafe(), uuid, /* add_if_missing */ !already_known,
-        handle_permissions_callback.Get(), connect_cb.Get());
+        handle_permissions_callback.Get(), AlwaysAllowConnect(),
+        connect_cb.Get());
     run_loop.Run();
   }
 
@@ -294,6 +308,173 @@ TEST_F(DevToolsFileHelperTest, Append) {
   EXPECT_TRUE(future2.Wait());
 
   EXPECT_EQ(base::ReadFileToBytes(tf.path()), data);
+}
+
+TEST_F(DevToolsFileHelperTest, SaveWithoutSaveAsReusesKnownFile) {
+  base::ScopedTempFile tf;
+  ASSERT_TRUE(tf.Create());
+  const std::string url = "https://example.com/test.txt";
+
+  base::test::TestFuture<const std::string&> first_save;
+  file_helper()->Save(url, "first", /* save_as */ true,
+                      /* is_base64 */ false,
+                      FakeSelectFileCallback(ui::SelectedFileInfo(tf.path())),
+                      first_save.GetCallback(), base::DoNothing());
+  EXPECT_TRUE(first_save.Wait());
+
+  base::MockCallback<DevToolsFileHelper::SelectFileCallback> select_file;
+  EXPECT_CALL(select_file, Run).Times(0);
+  base::test::TestFuture<const std::string&> second_save;
+  file_helper()->Save(url, "second", /* save_as */ false,
+                      /* is_base64 */ false, select_file.Get(),
+                      second_save.GetCallback(), base::DoNothing());
+  EXPECT_TRUE(second_save.Wait());
+
+  EXPECT_EQ(ReadFile(tf.path()), "second");
+}
+
+TEST_F(DevToolsFileHelperTest, RestrictedSaveAlwaysShowsSaveAsDialog) {
+  base::ScopedTempFile tf;
+  ASSERT_TRUE(tf.Create());
+  const std::string url = "https://example.com/test.txt";
+  file_helper()->RestrictToUserMediatedSaves();
+
+  base::test::TestFuture<const std::string&> first_save;
+  file_helper()->Save(url, "first", /* save_as */ false,
+                      /* is_base64 */ false,
+                      FakeSelectFileCallback(ui::SelectedFileInfo(tf.path())),
+                      first_save.GetCallback(), base::DoNothing());
+  EXPECT_TRUE(first_save.Wait());
+
+  // Saving the same URL again without `save_as` must still ask the user.
+  base::MockCallback<DevToolsFileHelper::SelectFileCallback> select_file;
+  EXPECT_CALL(select_file, Run)
+      .WillOnce(
+          [](DevToolsFileHelper::SelectedCallback,
+             DevToolsFileHelper::CanceledCallback canceled_callback,
+             const base::FilePath&) { std::move(canceled_callback).Run(); });
+  base::test::TestFuture<void> canceled;
+  file_helper()->Save(url, "second", /* save_as */ false,
+                      /* is_base64 */ false, select_file.Get(),
+                      base::DoNothing(), canceled.GetCallback());
+  EXPECT_TRUE(canceled.Wait());
+
+  EXPECT_EQ(ReadFile(tf.path()), "first");
+}
+
+TEST_F(DevToolsFileHelperTest, RestrictedSaveDoesNotUseOrStoreEditedFiles) {
+  base::ScopedTempFile tf;
+  ASSERT_TRUE(tf.Create());
+  const std::string url = "https://example.com/export.txt";
+
+  // A local save remembers the chosen file in prefs and pre-fills it. (On
+  // Android only the display name is remembered.)
+  base::test::TestFuture<const std::string&> local_save;
+  file_helper()->Save(url, "local", /* save_as */ true,
+                      /* is_base64 */ false,
+                      FakeSelectFileCallback(ui::SelectedFileInfo(tf.path())),
+                      local_save.GetCallback(), base::DoNothing());
+  EXPECT_TRUE(local_save.Wait());
+  EXPECT_THAT(profile()->GetPrefs()->GetDict(prefs::kDevToolsEditedFiles),
+              SizeIs(1));
+  const base::FilePath remembered_path = GetSuggestedSavePath(url);
+  EXPECT_EQ(remembered_path.BaseName(), tf.path().BaseName());
+
+  file_helper()->RestrictToUserMediatedSaves();
+
+  // The remembered path is no longer suggested...
+  const base::FilePath suggested_path = GetSuggestedSavePath(url);
+  EXPECT_NE(suggested_path, remembered_path);
+  EXPECT_EQ(suggested_path,
+            tf.path().DirName().Append(FILE_PATH_LITERAL("export.txt")));
+
+  // ...and new saves are not remembered.
+  base::ScopedTempFile other_tf;
+  ASSERT_TRUE(other_tf.Create());
+  base::test::TestFuture<const std::string&> restricted_save;
+  file_helper()->Save(
+      "https://example.com/other.txt", "remote", /* save_as */ true,
+      /* is_base64 */ false,
+      FakeSelectFileCallback(ui::SelectedFileInfo(other_tf.path())),
+      restricted_save.GetCallback(), base::DoNothing());
+  EXPECT_TRUE(restricted_save.Wait());
+  EXPECT_THAT(profile()->GetPrefs()->GetDict(prefs::kDevToolsEditedFiles),
+              SizeIs(1));
+}
+
+TEST_F(DevToolsFileHelperTest, RestrictedAppendOnlyWritesToUserPickedFiles) {
+  base::ScopedTempFile local_tf;
+  ASSERT_TRUE(local_tf.Create());
+  base::ScopedTempFile remote_tf;
+  ASSERT_TRUE(remote_tf.Create());
+  const std::string local_url = "https://example.com/local.txt";
+  const std::string remote_url = "https://example.com/remote.txt";
+
+  base::test::TestFuture<const std::string&> local_save;
+  file_helper()->Save(
+      local_url, "local", /* save_as */ true,
+      /* is_base64 */ false,
+      FakeSelectFileCallback(ui::SelectedFileInfo(local_tf.path())),
+      local_save.GetCallback(), base::DoNothing());
+  EXPECT_TRUE(local_save.Wait());
+
+  file_helper()->RestrictToUserMediatedSaves();
+
+  // Files saved before the restriction are forgotten. Append returns without
+  // posting any file task for unknown URLs, so the file can be checked
+  // synchronously.
+  base::MockCallback<base::OnceClosure> unexpected_append;
+  EXPECT_CALL(unexpected_append, Run).Times(0);
+  file_helper()->Append(local_url, " more", unexpected_append.Get());
+  file_helper()->Append(remote_url, " more", unexpected_append.Get());
+  EXPECT_EQ(ReadFile(local_tf.path()), "local");
+
+  base::test::TestFuture<const std::string&> remote_save;
+  file_helper()->Save(
+      remote_url, "remote", /* save_as */ true,
+      /* is_base64 */ false,
+      FakeSelectFileCallback(ui::SelectedFileInfo(remote_tf.path())),
+      remote_save.GetCallback(), base::DoNothing());
+  EXPECT_TRUE(remote_save.Wait());
+
+  base::test::TestFuture<void> appended;
+  file_helper()->Append(remote_url, " more", appended.GetCallback());
+  EXPECT_TRUE(appended.Wait());
+  EXPECT_EQ(ReadFile(remote_tf.path()), "remote more");
+}
+
+TEST_F(DevToolsFileHelperTest, RestrictDuringPendingSaveCancelsSave) {
+  base::ScopedTempFile tf;
+  ASSERT_TRUE(tf.Create());
+  const std::string url = "https://example.com/pending.txt";
+
+  DevToolsFileHelper::SelectedCallback pending_selected;
+  base::MockCallback<DevToolsFileHelper::SaveCallback> saved;
+  EXPECT_CALL(saved, Run).Times(0);
+  base::test::TestFuture<void> canceled;
+
+  file_helper()->Save(
+      url, "pending", /* save_as */ true, /* is_base64 */ false,
+      base::BindLambdaForTesting(
+          [&](DevToolsFileHelper::SelectedCallback selected_callback,
+              DevToolsFileHelper::CanceledCallback, const base::FilePath&) {
+            pending_selected = std::move(selected_callback);
+          }),
+      saved.Get(), canceled.GetCallback());
+  ASSERT_TRUE(pending_selected);
+
+  // Switching to remote while the local dialog is open invalidates the pending
+  // selection.
+  file_helper()->RestrictToUserMediatedSaves();
+
+  std::move(pending_selected).Run(ui::SelectedFileInfo(tf.path()));
+  EXPECT_TRUE(canceled.Wait());
+  EXPECT_EQ(ReadFile(tf.path()), "");
+
+  base::MockCallback<base::OnceClosure> unexpected_append;
+  EXPECT_CALL(unexpected_append, Run).Times(0);
+  file_helper()->Append(url, " more", unexpected_append.Get());
+  EXPECT_EQ(ReadFile(tf.path()), "");
 }
 
 TEST_F(DevToolsFileHelperTest, SuggestedSavePathUsesLastSaveDirectory) {
@@ -476,7 +657,8 @@ TEST_F(DevToolsFileHelperTest, ConnectAutomaticFileSystemWithRelativePath) {
 
   file_helper()->ConnectAutomaticFileSystem(
       "path/to/folder", base::Uuid::GenerateRandomV4(),
-      /* add_if_missing */ false, base::DoNothing(), connect_cb.Get());
+      /* add_if_missing */ false, base::DoNothing(), AlwaysAllowConnect(),
+      connect_cb.Get());
 
   EXPECT_THAT(profile()->GetPrefs()->GetDict(prefs::kDevToolsFileSystemPaths),
               IsEmpty());
@@ -495,7 +677,8 @@ TEST_F(DevToolsFileHelperTest, ConnectAutomaticFileSystemWithNetworkPath) {
 
     file_helper()->ConnectAutomaticFileSystem(
         path_str, base::Uuid::GenerateRandomV4(),
-        /* add_if_missing */ false, base::DoNothing(), connect_cb.Get());
+        /* add_if_missing */ false, base::DoNothing(), AlwaysAllowConnect(),
+        connect_cb.Get());
 
     EXPECT_THAT(profile()->GetPrefs()->GetDict(prefs::kDevToolsFileSystemPaths),
                 IsEmpty());
@@ -515,7 +698,8 @@ TEST_F(DevToolsFileHelperTest, ConnectAutomaticFileSystemWithParentReferences) {
 
   file_helper()->ConnectAutomaticFileSystem(
       traversal_path, base::Uuid::GenerateRandomV4(),
-      /* add_if_missing */ false, base::DoNothing(), connect_cb.Get());
+      /* add_if_missing */ false, base::DoNothing(), AlwaysAllowConnect(),
+      connect_cb.Get());
 
   EXPECT_THAT(profile()->GetPrefs()->GetDict(prefs::kDevToolsFileSystemPaths),
               IsEmpty());
@@ -533,7 +717,8 @@ TEST_F(DevToolsFileHelperTest, ConnectAutomaticFileSystemWithNonExistentPath) {
   ON_CALL(delegate(), FileSystemAdded).WillByDefault([&] { run_loop.Quit(); });
   file_helper()->ConnectAutomaticFileSystem(
       path.AsUTF8Unsafe(), base::Uuid::GenerateRandomV4(),
-      /* add_if_missing */ true, base::DoNothing(), connect_cb.Get());
+      /* add_if_missing */ true, base::DoNothing(), AlwaysAllowConnect(),
+      connect_cb.Get());
   run_loop.Run();
 
   EXPECT_THAT(profile()->GetPrefs()->GetDict(prefs::kDevToolsFileSystemPaths),
@@ -550,7 +735,8 @@ TEST_F(DevToolsFileHelperTest, ConnectAutomaticFileSystemButNotAddingMissing) {
 
   file_helper()->ConnectAutomaticFileSystem(
       path.AsUTF8Unsafe(), base::Uuid::GenerateRandomV4(),
-      /* add_if_missing */ false, base::DoNothing(), connect_cb.Get());
+      /* add_if_missing */ false, base::DoNothing(), AlwaysAllowConnect(),
+      connect_cb.Get());
 
   run_loop.Run();
 
@@ -572,7 +758,8 @@ TEST_F(DevToolsFileHelperTest, ConnectAutomaticFileSystemWithSensitivePath) {
 
   file_helper()->ConnectAutomaticFileSystem(
       sensitive_path.AsUTF8Unsafe(), base::Uuid::GenerateRandomV4(),
-      /* add_if_missing */ true, base::DoNothing(), connect_cb.Get());
+      /* add_if_missing */ true, base::DoNothing(), AlwaysAllowConnect(),
+      connect_cb.Get());
 
   run_loop.Run();
 
@@ -594,7 +781,8 @@ TEST_F(DevToolsFileHelperTest, ConnectAutomaticFileSystemWithRootPath) {
 
     file_helper()->ConnectAutomaticFileSystem(
         path_str, base::Uuid::GenerateRandomV4(),
-        /* add_if_missing */ true, base::DoNothing(), connect_cb.Get());
+        /* add_if_missing */ true, base::DoNothing(), AlwaysAllowConnect(),
+        connect_cb.Get());
 
     EXPECT_THAT(profile()->GetPrefs()->GetDict(prefs::kDevToolsFileSystemPaths),
                 IsEmpty());
@@ -645,7 +833,8 @@ TEST_F(DevToolsFileHelperTest,
 
     file_helper()->ConnectAutomaticFileSystem(
         path_str, base::Uuid::GenerateRandomV4(),
-        /* add_if_missing */ true, base::DoNothing(), connect_cb.Get());
+        /* add_if_missing */ true, base::DoNothing(), AlwaysAllowConnect(),
+        connect_cb.Get());
 
     EXPECT_THAT(profile()->GetPrefs()->GetDict(prefs::kDevToolsFileSystemPaths),
                 IsEmpty());
@@ -710,14 +899,12 @@ TEST_F(DevToolsFileHelperTest,
   const base::FilePath git_objects_info_dir =
       git_dir.AppendASCII("objects").AppendASCII("info");
   const base::FilePath git_refs_dir = git_dir.AppendASCII("refs");
-  const base::FilePath mvn_dir = repo_dir.GetPath().AppendASCII(".mvn");
   ASSERT_TRUE(base::CreateDirectory(git_hooks_dir));
   ASSERT_TRUE(base::CreateDirectory(git_objects_info_dir));
   ASSERT_TRUE(base::CreateDirectory(git_refs_dir));
-  ASSERT_TRUE(base::CreateDirectory(mvn_dir));
 
   for (const base::FilePath& blocked_path :
-       {git_dir, git_hooks_dir, git_objects_info_dir, mvn_dir}) {
+       {git_dir, git_hooks_dir, git_objects_info_dir}) {
     SCOPED_TRACE(blocked_path);
     base::MockCallback<DevToolsFileHelper::ConnectCallback> connect_cb;
     EXPECT_CALL(connect_cb, Run(false));
@@ -738,7 +925,7 @@ TEST_F(DevToolsFileHelperTest,
                         << blocked_path;
           run_loop.Quit();
         }),
-        connect_cb.Get());
+        AlwaysAllowConnect(), connect_cb.Get());
 
     run_loop.Run();
 
@@ -808,6 +995,154 @@ TEST_F(DevToolsFileHelperTest, ConnectAutomaticFileSystemNewlyAdded) {
   EXPECT_THAT(file_system_paths_value, SizeIs(1));
   EXPECT_THAT(file_system_paths_value.FindString(path.AsUTF8Unsafe()),
               Pointee(uuid.AsLowercaseString()));
+}
+
+TEST_F(DevToolsFileHelperTest,
+       ConnectAutomaticFileSystemRejectedWhenDisallowedAtStart) {
+  base::ScopedTempDir td;
+  ASSERT_TRUE(td.CreateUniqueTempDirUnderPath(base::GetTempDirForTesting()));
+  const base::FilePath path = td.GetPath();
+  const base::Uuid uuid = base::Uuid::GenerateRandomV4();
+  {
+    ScopedDictPrefUpdate update(profile()->GetPrefs(),
+                                prefs::kDevToolsFileSystemPaths);
+    update.Get().Set(path.AsUTF8Unsafe(), uuid.AsLowercaseString());
+  }
+  EXPECT_THAT(file_helper()->GetFileSystems(), IsEmpty());
+
+  base::MockCallback<DevToolsFileHelper::ConnectCallback> connect_cb;
+  EXPECT_CALL(connect_cb, Run(false));
+
+  file_helper()->ConnectAutomaticFileSystem(
+      path.AsUTF8Unsafe(), uuid, /*add_if_missing=*/false, base::DoNothing(),
+      base::BindRepeating([] { return false; }), connect_cb.Get());
+
+  EXPECT_FALSE(file_helper()->IsFileSystemAdded(path.AsUTF8Unsafe()));
+}
+
+TEST_F(DevToolsFileHelperTest,
+       ConnectAutomaticFileSystemRejectedWhenDisallowedAfterBlocklistCheck) {
+  base::ScopedTempDir td;
+  ASSERT_TRUE(td.CreateUniqueTempDirUnderPath(base::GetTempDirForTesting()));
+  const base::FilePath path = td.GetPath();
+  const base::Uuid uuid = base::Uuid::GenerateRandomV4();
+  {
+    ScopedDictPrefUpdate update(profile()->GetPrefs(),
+                                prefs::kDevToolsFileSystemPaths);
+    update.Get().Set(path.AsUTF8Unsafe(), uuid.AsLowercaseString());
+  }
+  EXPECT_THAT(file_helper()->GetFileSystems(), IsEmpty());
+
+  base::MockCallback<DevToolsFileHelper::CanConnectCallback> can_connect;
+  EXPECT_CALL(can_connect, Run())
+      .WillOnce(Return(true))
+      .WillOnce(Return(false));
+
+  base::test::TestFuture<bool> connected;
+  file_helper()->ConnectAutomaticFileSystem(
+      path.AsUTF8Unsafe(), uuid, /*add_if_missing=*/false, base::DoNothing(),
+      can_connect.Get(), connected.GetCallback());
+
+  EXPECT_FALSE(connected.Get());
+  EXPECT_FALSE(file_helper()->IsFileSystemAdded(path.AsUTF8Unsafe()));
+}
+
+TEST_F(DevToolsFileHelperTest,
+       ConnectAutomaticFileSystemRejectedWhenDisallowedAfterDirectoryCheck) {
+  base::ScopedTempDir td;
+  ASSERT_TRUE(td.CreateUniqueTempDirUnderPath(base::GetTempDirForTesting()));
+  const base::FilePath path = td.GetPath();
+  const base::Uuid uuid = base::Uuid::GenerateRandomV4();
+  EXPECT_THAT(file_helper()->GetFileSystems(), IsEmpty());
+
+  base::MockCallback<DevToolsFileHelper::CanConnectCallback> can_connect;
+  EXPECT_CALL(can_connect, Run())
+      .WillOnce(Return(true))
+      .WillOnce(Return(true))
+      .WillOnce(Return(false));
+
+  base::MockCallback<DevToolsFileHelper::HandlePermissionsCallback>
+      handle_permissions_callback;
+  EXPECT_CALL(handle_permissions_callback, Run).Times(0);
+
+  base::test::TestFuture<bool> connected;
+  file_helper()->ConnectAutomaticFileSystem(
+      path.AsUTF8Unsafe(), uuid, /*add_if_missing=*/true,
+      handle_permissions_callback.Get(), can_connect.Get(),
+      connected.GetCallback());
+
+  EXPECT_FALSE(connected.Get());
+  EXPECT_THAT(profile()->GetPrefs()->GetDict(prefs::kDevToolsFileSystemPaths),
+              IsEmpty());
+}
+
+TEST_F(DevToolsFileHelperTest,
+       ConnectAutomaticFileSystemRejectedWhenDisallowedDuringPermissionPrompt) {
+  base::ScopedTempDir td;
+  ASSERT_TRUE(td.CreateUniqueTempDirUnderPath(base::GetTempDirForTesting()));
+  const base::FilePath path = td.GetPath();
+  const base::Uuid uuid = base::Uuid::GenerateRandomV4();
+  EXPECT_THAT(file_helper()->GetFileSystems(), IsEmpty());
+
+  bool can_connect = true;
+  base::RunLoop prompt_shown;
+  base::OnceCallback<void(bool)> pending_permission_callback;
+  base::test::TestFuture<bool> connected;
+  file_helper()->ConnectAutomaticFileSystem(
+      path.AsUTF8Unsafe(), uuid, /*add_if_missing=*/true,
+      base::BindLambdaForTesting([&](const std::string&, const std::u16string&,
+                                     base::OnceCallback<void(bool)> callback) {
+        pending_permission_callback = std::move(callback);
+        prompt_shown.Quit();
+      }),
+      base::BindLambdaForTesting([&] { return can_connect; }),
+      connected.GetCallback());
+  prompt_shown.Run();
+
+  can_connect = false;
+  std::move(pending_permission_callback).Run(/*allowed=*/true);
+
+  EXPECT_FALSE(connected.Get());
+  EXPECT_THAT(profile()->GetPrefs()->GetDict(prefs::kDevToolsFileSystemPaths),
+              IsEmpty());
+  EXPECT_FALSE(file_helper()->IsFileSystemAdded(path.AsUTF8Unsafe()));
+}
+
+TEST_F(DevToolsFileHelperTest,
+       ConnectAutomaticFileSystemNewlyAddedRegistersBeforeConnectCallback) {
+  EXPECT_THAT(file_helper()->GetFileSystems(), IsEmpty());
+  base::ScopedTempDir td;
+  ASSERT_TRUE(td.CreateUniqueTempDirUnderPath(base::GetTempDirForTesting()));
+  const base::FilePath path = td.GetPath();
+  const base::Uuid uuid = base::Uuid::GenerateRandomV4();
+  const DevToolsFileHelper::FileSystem file_system{
+      "automatic", "test", "filesystem:test", path.AsUTF8Unsafe()};
+
+  EXPECT_CALL(storage(), RegisterFileSystem(path, "automatic"))
+      .WillOnce(Return(file_system));
+  EXPECT_CALL(delegate(), FileSystemAdded(IsEmpty(), Pointee(file_system)));
+
+  bool added_when_connected = false;
+  base::test::TestFuture<bool> connected;
+  file_helper()->ConnectAutomaticFileSystem(
+      path.AsUTF8Unsafe(), uuid, /*add_if_missing=*/true,
+      base::BindLambdaForTesting([](const std::string&, const std::u16string&,
+                                    base::OnceCallback<void(bool)> callback) {
+        std::move(callback).Run(/*allowed=*/true);
+      }),
+      AlwaysAllowConnect(), base::BindLambdaForTesting([&](bool success) {
+        added_when_connected =
+            file_helper()->IsFileSystemAdded(path.AsUTF8Unsafe());
+        connected.SetValue(success);
+      }));
+
+  EXPECT_TRUE(connected.Get());
+  EXPECT_TRUE(added_when_connected);
+  // Flush the posted pref-change task to ensure it does not register twice.
+  base::RunLoop run_loop;
+  content::GetUIThreadTaskRunner({})->PostTask(FROM_HERE,
+                                               run_loop.QuitClosure());
+  run_loop.Run();
 }
 
 TEST_F(DevToolsFileHelperTest, ConnectAndDisconnectKnownAutomaticFileSystem) {
@@ -881,8 +1216,10 @@ TEST_F(DevToolsFileHelperTest, IsFileInFileSystem) {
   ConnectAutomaticFileSystem(fs_path, uuid, /* already_known */ true);
 
   // 3. Now verify IsFileInFileSystem behaviors.
-  // - Exact match should be true.
+  // - Exact match (with or without trailing separator) should be true.
   EXPECT_TRUE(file_helper()->IsFileInFileSystem(fs_path.AsUTF8Unsafe()));
+  EXPECT_TRUE(file_helper()->IsFileInFileSystem(
+      fs_path.AsEndingWithSeparator().AsUTF8Unsafe()));
   // - Subpath should be true.
   EXPECT_TRUE(file_helper()->IsFileInFileSystem(file_path.AsUTF8Unsafe()));
   // - Siblings/outside paths should be false.
@@ -920,4 +1257,96 @@ TEST_F(DevToolsFileHelperTest, IsFileInFileSystem) {
 
   EXPECT_FALSE(file_helper()->IsFileInFileSystem(fs_path.AsUTF8Unsafe()));
   EXPECT_FALSE(file_helper()->IsFileInFileSystem(file_path.AsUTF8Unsafe()));
+
+  // 5. Verify matching when the registered workspace root itself ends with a
+  // trailing separator.
+  base::FilePath fs_path_with_sep = fs_path.AsEndingWithSeparator();
+  ConnectAutomaticFileSystem(fs_path_with_sep, uuid, /* already_known */ true);
+  EXPECT_TRUE(file_helper()->IsFileInFileSystem(fs_path.AsUTF8Unsafe()));
+  EXPECT_TRUE(
+      file_helper()->IsFileInFileSystem(fs_path_with_sep.AsUTF8Unsafe()));
+  EXPECT_TRUE(file_helper()->IsFileInFileSystem(file_path.AsUTF8Unsafe()));
+
+  EXPECT_CALL(storage(), UnregisterFileSystem(fs_path_with_sep));
+  EXPECT_CALL(delegate(), FileSystemRemoved(fs_path_with_sep.AsUTF8Unsafe()));
+  {
+    base::RunLoop run_loop_disconnect;
+    ON_CALL(delegate(), FileSystemRemoved).WillByDefault([&] {
+      run_loop_disconnect.Quit();
+    });
+    file_helper()->DisconnectAutomaticFileSystem(
+        fs_path_with_sep.AsUTF8Unsafe());
+    run_loop_disconnect.Run();
+  }
+
+#if BUILDFLAG(IS_WIN)
+  // 6. On Windows, verify a forward-slash registered root matches backslash
+  // queries.
+  base::FilePath forward_slash_fs_path =
+      fs_path.NormalizePathSeparatorsTo(FILE_PATH_LITERAL('/'));
+  base::FilePath backslash_fs_path = fs_path.NormalizePathSeparators();
+  ASSERT_NE(forward_slash_fs_path.value(), backslash_fs_path.value());
+  ConnectAutomaticFileSystem(forward_slash_fs_path, uuid,
+                             /* already_known */ true);
+  EXPECT_TRUE(
+      file_helper()->IsFileInFileSystem(backslash_fs_path.AsUTF8Unsafe()));
+  EXPECT_TRUE(file_helper()->IsFileInFileSystem(
+      backslash_fs_path.AsEndingWithSeparator().AsUTF8Unsafe()));
+  EXPECT_TRUE(file_helper()->IsFileInFileSystem(
+      file_path.NormalizePathSeparators().AsUTF8Unsafe()));
+
+  EXPECT_CALL(storage(), UnregisterFileSystem(forward_slash_fs_path));
+  EXPECT_CALL(delegate(),
+              FileSystemRemoved(forward_slash_fs_path.AsUTF8Unsafe()));
+  {
+    base::RunLoop run_loop_disconnect;
+    ON_CALL(delegate(), FileSystemRemoved).WillByDefault([&] {
+      run_loop_disconnect.Quit();
+    });
+    file_helper()->DisconnectAutomaticFileSystem(
+        forward_slash_fs_path.AsUTF8Unsafe());
+    run_loop_disconnect.Run();
+  }
+#endif  // BUILDFLAG(IS_WIN)
 }
+
+#if BUILDFLAG(IS_ANDROID)
+TEST_F(DevToolsFileHelperTest, IsFileInFileSystemVirtualDocumentPath) {
+  base::FilePath cache_dir;
+  ASSERT_TRUE(base::PathService::Get(base::DIR_CACHE, &cache_dir));
+  base::ScopedTempDir td;
+  ASSERT_TRUE(td.CreateUniqueTempDirUnderPath(cache_dir));
+  std::optional<base::FilePath> saf_dir =
+      base::test::android::GetVirtualDocumentPathFromCacheDirDirectory(
+          td.GetPath());
+  ASSERT_TRUE(saf_dir.has_value());
+  base::FilePath saf_path = *saf_dir;
+
+  DevToolsFileHelper::FileSystem file_system{"", "test", "filesystem:test",
+                                             saf_path.AsUTF8Unsafe()};
+  EXPECT_CALL(storage(), RegisterFileSystem(saf_path, ""))
+      .WillOnce(Return(file_system));
+  EXPECT_CALL(delegate(), FileSystemAdded(IsEmpty(), Pointee(file_system)));
+
+  ASSERT_THAT(file_helper()->GetFileSystems(), IsEmpty());
+
+  base::RunLoop run_loop;
+  ON_CALL(delegate(), FileSystemAdded).WillByDefault([&] { run_loop.Quit(); });
+  file_helper()->AddFileSystem(
+      "", FakeSelectFileCallback(ui::SelectedFileInfo(saf_path)),
+      base::BindRepeating([](const std::string&, const std::u16string&,
+                             base::OnceCallback<void(bool)> callback) {
+        std::move(callback).Run(true);
+      }));
+  run_loop.Run();
+
+  // NavigatorView passes a trailing '/' when opening the root workspace folder.
+  EXPECT_TRUE(file_helper()->IsFileInFileSystem(saf_path.AsUTF8Unsafe()));
+  EXPECT_TRUE(file_helper()->IsFileInFileSystem(
+      saf_path.AsEndingWithSeparator().AsUTF8Unsafe()));
+  EXPECT_TRUE(file_helper()->IsFileInFileSystem(
+      saf_path.AppendASCII("sub").AsUTF8Unsafe()));
+  EXPECT_TRUE(file_helper()->IsFileInFileSystem(
+      saf_path.AppendASCII("hello.js").AsUTF8Unsafe()));
+}
+#endif  // BUILDFLAG(IS_ANDROID)

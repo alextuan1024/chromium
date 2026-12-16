@@ -8,6 +8,7 @@
 
 #import "base/check.h"
 #import "base/check_deref.h"
+#import "base/check_op.h"
 #import "base/feature_list.h"
 #import "base/memory/raw_ptr.h"
 #import "base/metrics/histogram_functions.h"
@@ -17,6 +18,7 @@
 #import "components/collaboration/public/collaboration_service.h"
 #import "components/feature_engagement/public/event_constants.h"
 #import "components/feature_engagement/public/tracker.h"
+#import "components/profile_metrics/browser_profile_type.h"
 #import "components/segmentation_platform/embedder/home_modules/tips_manager/constants.h"
 #import "components/send_tab_to_self/features.h"
 #import "components/supervised_user/core/common/features.h"
@@ -24,11 +26,12 @@
 #import "components/trusted_vault/trusted_vault_server_constants.h"
 #import "components/webauthn/ios/ios_passkey_client_commands.h"
 #import "ios/chrome/browser/app_store_rating/model/features.h"
+#import "ios/chrome/browser/authentication/account_switching_promo/model/account_switching_promo_profile_agent.h"
 #import "ios/chrome/browser/authentication/signin/non_modal_promo/coordinator/non_modal_signin_promo_coordinator.h"
 #import "ios/chrome/browser/authentication/trusted_vault_reauthentication/coordinator/trusted_vault_reauthentication_coordinator.h"
 #import "ios/chrome/browser/authentication/trusted_vault_reauthentication/coordinator/trusted_vault_reauthentication_coordinator_delegate.h"
 #import "ios/chrome/browser/authentication/ui_bundled/enterprise/enterprise_prompt/enterprise_prompt_coordinator.h"
-#import "ios/chrome/browser/authentication/ui_bundled/signin/signin_utils.h"
+#import "ios/chrome/browser/authentication/ui_bundled/signin/signin_constants.h"
 #import "ios/chrome/browser/autofill/authentication/coordinator/card_unmask_authentication_coordinator.h"
 #import "ios/chrome/browser/autofill/autofill_ai/coordinator/ambient_autofill_notice_coordinator.h"
 #import "ios/chrome/browser/autofill/autofill_ai/coordinator/autofill_ai_private_inference_notice_coordinator.h"
@@ -63,11 +66,13 @@
 #import "ios/chrome/browser/docking_promo/coordinator/docking_promo_coordinator.h"
 #import "ios/chrome/browser/download/coordinator/download_list_coordinator.h"
 #import "ios/chrome/browser/download/coordinator/pass_kit_coordinator.h"
+#import "ios/chrome/browser/download/model/external_app_util.h"
 #import "ios/chrome/browser/drive_file_picker/coordinator/root_drive_file_picker_coordinator.h"
 #import "ios/chrome/browser/enterprise/enterprise_dialog/coordinator/enterprise_dialog_coordinator.h"
 #import "ios/chrome/browser/feature_engagement/model/tracker_factory.h"
 #import "ios/chrome/browser/file_upload_panel/coordinator/file_upload_panel_coordinator.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
+#import "ios/chrome/browser/first_run/coordinator/deferred_first_run_coordinator.h"
+#import "ios/chrome/browser/fullscreen/public/fullscreen_metrics.h"
 #import "ios/chrome/browser/google_one/coordinator/google_one_coordinator.h"
 #import "ios/chrome/browser/intelligence/actor/coordinator/actor_overlay_coordinator.h"
 #import "ios/chrome/browser/intelligence/enhanced_calendar/coordinator/enhanced_calendar_coordinator.h"
@@ -89,15 +94,22 @@
 #import "ios/chrome/browser/price_notifications/ui_bundled/price_notifications_view_coordinator.h"
 #import "ios/chrome/browser/promos_manager/coordinator/promos_manager_coordinator.h"
 #import "ios/chrome/browser/promos_manager/model/app_store_review_swift.h"
+#import "ios/chrome/browser/promos_manager/model/constants.h"
+#import "ios/chrome/browser/promos_manager/model/promos_manager.h"
+#import "ios/chrome/browser/promos_manager/model/promos_manager_factory.h"
+#import "ios/chrome/browser/push_notification/coordinator/notifications_opt_in_coordinator.h"
 #import "ios/chrome/browser/reader_mode/model/reader_mode_web_state_utils.h"
 #import "ios/chrome/browser/reminder_notifications/coordinator/reminder_notifications_coordinator.h"
 #import "ios/chrome/browser/save_to_drive/ui_bundled/save_to_drive_coordinator.h"
 #import "ios/chrome/browser/save_to_photos/ui_bundled/save_to_photos_coordinator.h"
 #import "ios/chrome/browser/saved_tab_groups/model/tab_group_service.h"
 #import "ios/chrome/browser/saved_tab_groups/model/tab_group_service_factory.h"
+#import "ios/chrome/browser/saved_tab_groups/ui/last_tab_in_shared_group_alerts.h"
 #import "ios/chrome/browser/search_engine_choice/coordinator/search_engine_choice_coordinator.h"
 #import "ios/chrome/browser/send_tab_to_self/coordinator/send_tab_to_self_coordinator.h"
 #import "ios/chrome/browser/send_tab_to_self/coordinator/send_tab_to_self_coordinator_delegate.h"
+#import "ios/chrome/browser/settings/autofill/payments/coordinator/autofill_add_credit_card_coordinator.h"
+#import "ios/chrome/browser/settings/autofill/payments/coordinator/autofill_add_credit_card_coordinator_delegate.h"
 #import "ios/chrome/browser/settings/clear_browsing_data/coordinator/quick_delete_coordinator.h"
 #import "ios/chrome/browser/shared/coordinator/layout_guide/layout_guide_util.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_controller.h"
@@ -112,6 +124,7 @@
 #import "ios/chrome/browser/shared/public/commands/activity_service_commands.h"
 #import "ios/chrome/browser/shared/public/commands/activity_service_share_url_command.h"
 #import "ios/chrome/browser/shared/public/commands/actor_overlay_commands.h"
+#import "ios/chrome/browser/shared/public/commands/actuation_form_suggestions_commands.h"
 #import "ios/chrome/browser/shared/public/commands/add_contacts_commands.h"
 #import "ios/chrome/browser/shared/public/commands/autofill_commands.h"
 #import "ios/chrome/browser/shared/public/commands/browser_coordinator_commands.h"
@@ -123,6 +136,7 @@
 #import "ios/chrome/browser/shared/public/commands/contextual_panel_entrypoint_iph_commands.h"
 #import "ios/chrome/browser/shared/public/commands/contextual_sheet_commands.h"
 #import "ios/chrome/browser/shared/public/commands/country_code_picker_commands.h"
+#import "ios/chrome/browser/shared/public/commands/credential_bottom_sheet_commands.h"
 #import "ios/chrome/browser/shared/public/commands/credential_provider_promo_commands.h"
 #import "ios/chrome/browser/shared/public/commands/docking_promo_commands.h"
 #import "ios/chrome/browser/shared/public/commands/download_list_commands.h"
@@ -135,8 +149,8 @@
 #import "ios/chrome/browser/shared/public/commands/help_commands.h"
 #import "ios/chrome/browser/shared/public/commands/level_up_commands.h"
 #import "ios/chrome/browser/shared/public/commands/mini_map_commands.h"
-#import "ios/chrome/browser/shared/public/commands/new_tab_page_commands.h"
 #import "ios/chrome/browser/shared/public/commands/non_modal_signin_promo_commands.h"
+#import "ios/chrome/browser/shared/public/commands/notifications_opt_in_commands.h"
 #import "ios/chrome/browser/shared/public/commands/open_new_tab_command.h"
 #import "ios/chrome/browser/shared/public/commands/page_action_menu_commands.h"
 #import "ios/chrome/browser/shared/public/commands/page_info_commands.h"
@@ -174,9 +188,11 @@
 #import "ios/chrome/browser/shared/ui/util/top_view_controller.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
 #import "ios/chrome/browser/sharing/ui_bundled/sharing_coordinator.h"
+#import "ios/chrome/browser/sharing/ui_bundled/sharing_coordinator_delegate.h"
 #import "ios/chrome/browser/sharing/ui_bundled/sharing_params.h"
 #import "ios/chrome/browser/signin/model/authentication_service.h"
 #import "ios/chrome/browser/signin/model/authentication_service_factory.h"
+#import "ios/chrome/browser/signin/model/system_identity.h"
 #import "ios/chrome/browser/store_kit/model/store_kit_coordinator.h"
 #import "ios/chrome/browser/store_kit/model/store_kit_coordinator_delegate.h"
 #import "ios/chrome/browser/supervised_user/coordinator/parent_access_coordinator.h"
@@ -185,8 +201,6 @@
 #import "ios/chrome/browser/synced_set_up/coordinator/synced_set_up_coordinator_delegate.h"
 #import "ios/chrome/browser/synced_set_up/public/synced_set_up_utils.h"
 #import "ios/chrome/browser/tab_picker/coordinator/tab_picker_coordinator.h"
-#import "ios/chrome/browser/tab_switcher/ui_bundled/tab_group_action_type.h"
-#import "ios/chrome/browser/tab_switcher/ui_bundled/tab_group_confirmation_coordinator.h"
 #import "ios/chrome/browser/unit_conversion/ui_bundled/unit_conversion_coordinator.h"
 #import "ios/chrome/browser/web/model/choose_file/choose_file_tab_helper.h"
 #import "ios/chrome/browser/webauthn/coordinator/passkey_embedded_reauth_coordinator.h"
@@ -207,11 +221,17 @@ const char kChromeAppStoreUrl[] =
 const char kContextPanelDismissedHistogram[] =
     "IOS.ContextualPanel.IPH.DismissedReason";
 
+// Histogram name for opening the downloads folder in the Files app.
+const char kOpenDownloadsPerProfileTypeHistogram[] =
+    "Download.OpenDownloads.PerProfileType";
+
 }  // namespace
 
 @interface BrowserModalHost () <ActivityServiceCommands,
                                 ActorOverlayCommands,
+                                ActuationFormSuggestionsCommands,
                                 AddContactsCommands,
+                                AutofillAddCreditCardCoordinatorDelegate,
                                 AutofillCommands,
                                 CobaltCommands,
                                 CollaborationGroupCommands,
@@ -220,6 +240,7 @@ const char kContextPanelDismissedHistogram[] =
                                 ContextualDefaultBrowserPromoCommands,
                                 DefaultBrowserGenericPromoCommands,
                                 CountryCodePickerCommands,
+                                CredentialBottomSheetCommands,
                                 DockingPromoCommands,
                                 DownloadListCommands,
                                 DriveFilePickerCommands,
@@ -232,6 +253,7 @@ const char kContextPanelDismissedHistogram[] =
                                 MiniMapCommands,
                                 NonModalSignInPromoCommands,
                                 NonModalSignInPromoCoordinatorDelegate,
+                                NotificationsOptInCommands,
                                 PageActionMenuCommands,
                                 PageInfoCommands,
                                 ParentAccessCommands,
@@ -253,6 +275,7 @@ const char kContextPanelDismissedHistogram[] =
                                 SendTabToSelfCommands,
                                 SendTabToSelfCoordinatorDelegate,
                                 SharedTabGroupLastTabAlertCommands,
+                                SharingCoordinatorDelegate,
                                 StoreKitCoordinatorDelegate,
                                 SyncPresenterCommands,
                                 SyncedSetUpCommands,
@@ -280,6 +303,7 @@ const char kContextPanelDismissedHistogram[] =
   ActorOverlayCoordinator* _actorOverlayCoordinator;
   AddContactsCoordinator* _addContactsCoordinator;
   AmbientAutofillNoticeCoordinator* _ambientAutofillNoticeCoordinator;
+  AutofillAddCreditCardCoordinator* _addCreditCardCoordinator;
   AutofillAIPrivateInferenceNoticeCoordinator*
       _autofillAIPrivateInferenceNoticeCoordinator;
   AutofillAiErrorDialogCoordinator* _autofillAiErrorDialogCoordinator;
@@ -299,6 +323,7 @@ const char kContextPanelDismissedHistogram[] =
   CredentialSuggestionBottomSheetCoordinator*
       _credentialSuggestionBottomSheetCoordinator;
   DefaultBrowserGenericPromoCoordinator* _defaultBrowserGenericPromoCoordinator;
+  DeferredFirstRunCoordinator* _deferredFirstRunCoordinator;
   DockingPromoCoordinator* _dockingPromoCoordinator;
   DownloadListCoordinator* _downloadListCoordinator;
   RootDriveFilePickerCoordinator* _driveFilePickerCoordinator;
@@ -309,10 +334,11 @@ const char kContextPanelDismissedHistogram[] =
   API_AVAILABLE(ios(18.4))
   FileUploadPanelCoordinator* _fileUploadPanelCoordinator;
   GoogleOneCoordinator* _googleOneCoordinator;
-  TabGroupConfirmationCoordinator* _lastTabClosingAlert;
+  __weak UIAlertController* _lastTabClosingAlert;
   LevelUpCoordinator* _levelUpCoordinator;
   MiniMapCoordinator* _miniMapCoordinator;
   NonModalSignInPromoCoordinator* _nonModalSignInPromoCoordinator;
+  NotificationsOptInCoordinator* _notificationsOptInCoordinator;
   PageActionMenuCoordinator* _pageActionMenuCoordinator;
   PageInfoCoordinator* _pageInfoCoordinator;
   ParentAccessCoordinator* _parentAccessCoordinator;
@@ -383,6 +409,7 @@ const char kContextPanelDismissedHistogram[] =
 - (void)clearPresentedState {
   [self hideActorOverlay];
   [self hideAddContacts];
+  [self stopAutofillAddCreditCardCoordinator];
   [self hideContextualDefaultBrowserPromo];
   [self dismissSaveCardBottomSheet];
   [self dismissEditAddressBottomSheet];
@@ -405,6 +432,7 @@ const char kContextPanelDismissedHistogram[] =
   [self dismissContextualPanelEntrypointIPH:NO];
   [self hideCountryCodePicker];
   [self hidePromo];
+  [self hideDeferredFirstRunPromo];
   [self dismissDockingPromo];
   if (IsDownloadListEnabled()) {
     [self hideDownloadList];
@@ -417,12 +445,11 @@ const char kContextPanelDismissedHistogram[] =
     [self hideFileUploadPanel];
   }
   [self hideGoogleOne];
-  [_lastTabClosingAlert stop];
-  _lastTabClosingAlert = nil;
+  [self dismissLastTabClosingAlert];
   [self dismissLevelUp];
   [self stopPassKitCoordinator];
   [self dismissPasskeyCreation];
-  [self dismissPasskeySuggestions];
+  [self dismissCredentialBottomSheet];
   [self stopPasskeyWelcomeScreenCoordinator];
   [self dismissPasskeyIncognitoInterstitial];
   [self dismissPasskeyEmbeddedReAuth];
@@ -432,6 +459,7 @@ const char kContextPanelDismissedHistogram[] =
   [self dismissPictureInPicture];
   [self hideMiniMap];
   [self stopNonModalSignInPromoCoordinator];
+  [self hideNotificationsOptIn];
   [self hidePageInfo];
   [self dismissPageActionMenuWithCompletion:nil];
   [self hideParentAccessBottomSheet];
@@ -483,8 +511,32 @@ const char kContextPanelDismissedHistogram[] =
 
 // Stops the sharing sheet.
 - (void)stopSharingSheet {
+  _sharingCoordinator.delegate = nil;
   [_sharingCoordinator stop];
   _sharingCoordinator = nil;
+}
+
+// Opens the downloads folder in the Files app.
+- (void)openDownloadsFolderInFilesApp {
+  NSURL* URL = GetFilesAppUrl();
+  if (!URL) {
+    return;
+  }
+
+  [[UIApplication sharedApplication] openURL:URL
+                                     options:@{}
+                           completionHandler:nil];
+
+  base::UmaHistogramEnumeration(
+      kOpenDownloadsPerProfileTypeHistogram,
+      profile_metrics::GetBrowserProfileType(_browser->GetProfile()));
+}
+
+// Stops the add credit card coordinator.
+- (void)stopAutofillAddCreditCardCoordinator {
+  [_addCreditCardCoordinator stop];
+  _addCreditCardCoordinator.delegate = nil;
+  _addCreditCardCoordinator = nil;
 }
 
 // Stops the passkey welcome screen coordinator.
@@ -517,14 +569,9 @@ const char kContextPanelDismissedHistogram[] =
 
 // Exits fullscreen mode.
 - (void)exitFullscreen {
-  if (IsFullscreenRefactoringEnabled()) {
-    [HandlerForProtocol(self.dispatcher, FullscreenCommands)
-        exitFullscreenWithTrigger:FullscreenModeTransitionTrigger::kForcedByCode
-                         animated:YES];
-  } else {
-    FullscreenController::FromBrowser(_browser)->ExitFullscreen(
-        FullscreenModeTransitionTrigger::kForcedByCode);
-  }
+  [HandlerForProtocol(self.dispatcher, FullscreenCommands)
+      exitFullscreenWithTrigger:FullscreenModeTransitionTrigger::kForcedByCode
+                       animated:YES];
 }
 
 // Stops the Synced Set Up coordinator.
@@ -544,6 +591,20 @@ const char kContextPanelDismissedHistogram[] =
 - (void)stopTabPickerCoordinator {
   [_tabPickerCoordinator stop];
   _tabPickerCoordinator = nil;
+}
+
+// Shows or updates the actor overlay coordinator with `scrimVisible`.
+- (void)showActorOverlayWithScrimVisible:(BOOL)scrimVisible {
+  if (!_actorOverlayCoordinator) {
+    _actorOverlayCoordinator = [[ActorOverlayCoordinator alloc]
+        initWithBaseViewController:_baseViewController
+                           browser:_browser];
+    _actorOverlayCoordinator.scrimVisible = scrimVisible;
+    [_actorOverlayCoordinator start];
+    return;
+  }
+  // Updating `scrimVisible` in place avoids restarting the glow view.
+  _actorOverlayCoordinator.scrimVisible = scrimVisible;
 }
 
 // Stops the Trusted Vault reauthentication coordinator and runs its pending
@@ -590,6 +651,71 @@ const char kContextPanelDismissedHistogram[] =
   [_storeKitCoordinator stop];
   _storeKitCoordinator.delegate = nil;
   _storeKitCoordinator = nil;
+}
+
+// Starts `coordinator` if it is still the active Picture-in-Picture
+// coordinator.
+- (void)startPictureInPictureCoordinatorIfCurrent:
+    (PictureInPictureCoordinator*)coordinator {
+  if (coordinator && _pictureInPictureCoordinator == coordinator) {
+    [_pictureInPictureCoordinator start];
+  }
+}
+
+// Presents the enterprise prompt for `promptType`, stopping any existing
+// enterprise prompt coordinator first.
+- (void)showEnterprisePromptWithType:(EnterprisePromptType)promptType {
+  [self hideEnterprisePrompt];
+
+  if (!_baseViewController) {
+    return;
+  }
+
+  _enterprisePromptCoordinator = [[EnterprisePromptCoordinator alloc]
+      initWithBaseViewController:_baseViewController
+                         browser:_browser
+                      promptType:promptType];
+  __weak __typeof(self) weakSelf = self;
+  __weak EnterprisePromptCoordinator* weakCoordinator =
+      _enterprisePromptCoordinator;
+  ExecuteWhenTransitionsComplete(
+      ^{
+        [weakSelf startEnterprisePromptCoordinatorIfCurrent:weakCoordinator];
+      },
+      _baseViewController);
+}
+
+// Starts `coordinator` if it is still the active enterprise prompt coordinator.
+- (void)startEnterprisePromptCoordinatorIfCurrent:
+    (EnterprisePromptCoordinator*)coordinator {
+  if (coordinator && _enterprisePromptCoordinator == coordinator) {
+    [_enterprisePromptCoordinator start];
+  }
+}
+
+// Shows What's New, stopping any existing What's New coordinator first.
+// `displayedAsPromo` is whether it is displayed as a promo by the Promos
+// Manager.
+- (void)showWhatsNewDisplayedAsPromo:(BOOL)displayedAsPromo {
+  [_whatsNewCoordinator stop];
+  _whatsNewCoordinator = [[WhatsNewCoordinator alloc]
+      initWithBaseViewController:_baseViewController
+                         browser:_browser];
+  _whatsNewCoordinator.displayedAsPromo = displayedAsPromo;
+  [_whatsNewCoordinator start];
+}
+
+// Reports to the Promos Manager that `promo` was dismissed, if it is still the
+// promo currently displayed.
+- (void)reportPromoDismissed:(promos_manager::Promo)promo {
+  if (!_browser) {
+    return;
+  }
+  PromosManager* promosManager =
+      PromosManagerFactory::GetForProfile(_browser->GetProfile());
+  if (promosManager->CurrentPromo() == promo) {
+    promosManager->PromoWasDismissed();
+  }
 }
 
 // Handles cleanup and metric logging when the Contextual Panel Entrypoint IPH
@@ -656,6 +782,7 @@ const char kContextPanelDismissedHistogram[] =
   NSArray<Protocol*>* protocols = @[
     @protocol(ActivityServiceCommands),
     @protocol(ActorOverlayCommands),
+    @protocol(ActuationFormSuggestionsCommands),
     @protocol(AddContactsCommands),
     @protocol(AutofillCommands),
     @protocol(CobaltCommands),
@@ -665,6 +792,7 @@ const char kContextPanelDismissedHistogram[] =
     @protocol(ContextualDefaultBrowserPromoCommands),
     @protocol(DefaultBrowserGenericPromoCommands),
     @protocol(CountryCodePickerCommands),
+    @protocol(CredentialBottomSheetCommands),
     @protocol(DockingPromoCommands),
     @protocol(DownloadListCommands),
     @protocol(DriveFilePickerCommands),
@@ -676,6 +804,7 @@ const char kContextPanelDismissedHistogram[] =
     @protocol(LevelUpCommands),
     @protocol(MiniMapCommands),
     @protocol(NonModalSignInPromoCommands),
+    @protocol(NotificationsOptInCommands),
     @protocol(PageActionMenuCommands),
     @protocol(PageInfoCommands),
     @protocol(ParentAccessCommands),
@@ -723,12 +852,13 @@ const char kContextPanelDismissedHistogram[] =
         referencedViewUnderName:kShareButtonGuide];
   }
 
-  [_sharingCoordinator stop];
+  [self stopSharingSheet];
   _sharingCoordinator =
       [[SharingCoordinator alloc] initWithBaseViewController:_baseViewController
                                                      browser:_browser
                                                       params:params
                                                   sourceItem:shareButton];
+  _sharingCoordinator.delegate = self;
   [_sharingCoordinator start];
 }
 
@@ -761,12 +891,13 @@ const char kContextPanelDismissedHistogram[] =
 
   UIView* originView = [LayoutGuideCenterForBrowser(_browser)
       referencedViewUnderName:kToolsMenuGuide];
-  [_sharingCoordinator stop];
+  [self stopSharingSheet];
   _sharingCoordinator =
       [[SharingCoordinator alloc] initWithBaseViewController:_baseViewController
                                                      browser:_browser
                                                       params:params
                                                   sourceItem:originView];
+  _sharingCoordinator.delegate = self;
   [_sharingCoordinator start];
 }
 
@@ -778,13 +909,14 @@ const char kContextPanelDismissedHistogram[] =
                           additionalText:command.selectedText
                                 scenario:SharingScenario::SharedHighlight];
 
-  [_sharingCoordinator stop];
+  [self stopSharingSheet];
   _sharingCoordinator = [[SharingCoordinator alloc]
       initWithBaseViewController:_baseViewController
                          browser:_browser
                           params:params
                       sourceView:command.sourceView
                       sourceRect:command.sourceRect];
+  _sharingCoordinator.delegate = self;
   [_sharingCoordinator start];
 }
 
@@ -794,37 +926,66 @@ const char kContextPanelDismissedHistogram[] =
             title:command.title
          scenario:SharingScenario::ShareInWebContextMenu];
 
-  [_sharingCoordinator stop];
+  [self stopSharingSheet];
   _sharingCoordinator = [[SharingCoordinator alloc]
       initWithBaseViewController:_baseViewController
                          browser:_browser
                           params:params
                       sourceView:command.sourceView
                       sourceRect:command.sourceRect];
+  _sharingCoordinator.delegate = self;
   [_sharingCoordinator start];
+}
+
+#pragma mark - SharingCoordinatorDelegate
+
+- (void)sharingCoordinatorShouldStop:(SharingCoordinator*)coordinator {
+  CHECK_EQ(_sharingCoordinator, coordinator);
+  [self stopSharingSheet];
 }
 
 #pragma mark - ActorOverlayCommands
 
-- (void)showActorOverlayForWebState:(web::WebState*)webState
-                          showScrim:(BOOL)showScrim {
-  if (!_actorOverlayCoordinator) {
-    _actorOverlayCoordinator = [[ActorOverlayCoordinator alloc]
-        initWithBaseViewController:_baseViewController
-                           browser:_browser
-                          webState:webState];
-    _actorOverlayCoordinator.scrimVisible = showScrim;
-    [_actorOverlayCoordinator start];
-    return;
-  }
-  // `ActorOverlayCoordinator` does not retain `webState` (crbug.com/548051839),
-  // so updating `scrimVisible` in place avoids restarting the glow view.
-  _actorOverlayCoordinator.scrimVisible = showScrim;
+- (void)showActorOverlayWithScrim {
+  [self showActorOverlayWithScrimVisible:YES];
+}
+
+- (void)showActorOverlayWithoutScrim {
+  [self showActorOverlayWithScrimVisible:NO];
 }
 
 - (void)hideActorOverlay {
   [_actorOverlayCoordinator stop];
   _actorOverlayCoordinator = nil;
+}
+
+- (void)showActorInteractionLimitedSnackbar {
+  [_actorOverlayCoordinator showInteractionLimitedSnackbar];
+}
+
+#pragma mark - ActuationFormSuggestionsCommands
+
+- (void)
+    presentCredentialBottomSheetWithSuggestions:
+        (NSArray<FormSuggestion*>*)suggestions
+                                    activeIndex:(NSInteger)activeIndex
+                                     completion:
+                                         (ActuationSuggestionSelectionCompletion)
+                                             completion {
+  CHECK(completion);
+  [self dismissCredentialBottomSheet];
+  _credentialSuggestionBottomSheetCoordinator =
+      [[CredentialSuggestionBottomSheetCoordinator alloc]
+          initWithBaseViewController:_baseViewController
+                             browser:_browser
+                         suggestions:suggestions
+                         activeIndex:activeIndex
+                          completion:completion];
+  [_credentialSuggestionBottomSheetCoordinator start];
+}
+
+- (void)dismissActuationFormSuggestions {
+  [self dismissCredentialBottomSheet];
 }
 
 #pragma mark - AddContactsCommands
@@ -1149,6 +1310,22 @@ const char kContextPanelDismissedHistogram[] =
   _autofillAIPrivateInferenceNoticeCoordinator = nil;
 }
 
+- (void)showAddCreditCard {
+  _addCreditCardCoordinator = [[AutofillAddCreditCardCoordinator alloc]
+      initWithBaseViewController:_baseViewController
+                         browser:_browser];
+  _addCreditCardCoordinator.delegate = self;
+  [_addCreditCardCoordinator start];
+}
+
+#pragma mark - AutofillAddCreditCardCoordinatorDelegate
+
+- (void)autofillAddCreditCardCoordinatorWantsToBeStopped:
+    (AutofillAddCreditCardCoordinator*)coordinator {
+  CHECK_EQ(coordinator, _addCreditCardCoordinator);
+  [self stopAutofillAddCreditCardCoordinator];
+}
+
 #pragma mark - CobaltCommands
 
 - (void)showCobalt {
@@ -1371,8 +1548,28 @@ const char kContextPanelDismissedHistogram[] =
 
 #pragma mark - ContextualDefaultBrowserPromoCommands
 
+- (void)maybeShowContextualDefaultBrowserPromo {
+  ProfileIOS* profile = _browser->GetProfile();
+  // Contextual default browser promos are restricted to regular browsers
+  // because their Feature Engagement Tracker redirects in Incognito and their
+  // primary action uses regular-only Picture-in-Picture commands.
+  CHECK(!profile->IsOffTheRecord());
+  // Check presentation readiness before
+  // `MaybeShowContextualDefaultBrowserPromo()` to avoid consuming a Feature
+  // Engagement impression for a presentation UIKit would drop (e.g. when the
+  // Tab Grid is visible or a transition is in progress).
+  if (!_baseViewController.viewIfLoaded.window ||
+      _baseViewController.presentedViewController ||
+      _baseViewController.transitionCoordinator) {
+    return;
+  }
+  MaybeShowContextualDefaultBrowserPromo(
+      feature_engagement::TrackerFactory::GetForProfile(profile), self);
+}
+
 - (void)showContextualDefaultBrowserPromoWithType:
     (ContextualDefaultBrowserPromoType)promoType {
+  CHECK(!_browser->GetProfile()->IsOffTheRecord());
   [_contextualDefaultBrowserPromoCoordinator stop];
   _contextualDefaultBrowserPromoCoordinator =
       [[ContextualDefaultBrowserPromoCoordinator alloc]
@@ -1387,6 +1584,16 @@ const char kContextPanelDismissedHistogram[] =
   _contextualDefaultBrowserPromoCoordinator = nil;
 }
 
+#pragma mark - CredentialBottomSheetCommands
+
+- (void)dismissCredentialBottomSheet {
+  // Clear reference before calling `-stop` to prevent re-entrancy.
+  CredentialSuggestionBottomSheetCoordinator* coordinator =
+      _credentialSuggestionBottomSheetCoordinator;
+  _credentialSuggestionBottomSheetCoordinator = nil;
+  [coordinator stop];
+}
+
 #pragma mark - DefaultBrowserGenericPromoCommands
 
 - (void)hidePromo {
@@ -1398,13 +1605,11 @@ const char kContextPanelDismissedHistogram[] =
 
 #pragma mark - DockingPromoCommands
 
-- (void)showDockingPromoWithPromosUIHandler:
-    (id<PromosManagerUIHandler>)promosUIHandler {
+- (void)showDockingPromo {
   [_dockingPromoCoordinator stop];
   _dockingPromoCoordinator = [[DockingPromoCoordinator alloc]
       initWithBaseViewController:_baseViewController
                          browser:_browser];
-  _dockingPromoCoordinator.promosUIHandler = promosUIHandler;
   [_dockingPromoCoordinator start];
 }
 
@@ -1421,6 +1626,11 @@ const char kContextPanelDismissedHistogram[] =
 }
 
 - (void)showDownloadList {
+  if (!IsDownloadListEnabled()) {
+    // Without the download list UI, downloads are shown in the Files app.
+    [self openDownloadsFolderInFilesApp];
+    return;
+  }
   if (_downloadListCoordinator) {
     [self hideDownloadList];
   }
@@ -1446,19 +1656,22 @@ const char kContextPanelDismissedHistogram[] =
   if (!tab_helper || !tab_helper->IsChoosingFiles()) {
     return;
   }
-  if (!(base::FeatureList::IsEnabled(kIOSChooseFromDriveSignedOut) ||
-        AuthenticationServiceFactory::GetForProfile(_browser->GetProfile())
-            ->HasPrimaryIdentity())) {
-    // Drive can be accessed if either:
-    //   - The user has a primary identity, or
-    //   - The kIOSChooseFromDriveSignedOut flag is enabled.
-    // Since neither of these are true, the file picker is not presented.
-    tab_helper->SetIsPresentingFilePicker(false);
-    return;
-  }
   // The user should not have been offered to use the drive if they are in
   // incognito.
   CHECK_EQ(_browser->type(), Browser::Type::kRegular);
+  AuthenticationService* authenticationService =
+      AuthenticationServiceFactory::GetForProfile(_browser->GetProfile());
+  // Drive can be accessed if sign-in is enabled and either the user has a
+  // primary identity or `kIOSChooseFromDriveSignedOut` is enabled.
+  const bool signedIn = authenticationService->HasPrimaryIdentity();
+  const bool signedOutEnabled =
+      base::FeatureList::IsEnabled(kIOSChooseFromDriveSignedOut);
+  const bool canAccessDrive =
+      authenticationService->SigninEnabled() && (signedIn || signedOutEnabled);
+  if (!canAccessDrive) {
+    tab_helper->SetIsPresentingFilePicker(false);
+    return;
+  }
   _driveFilePickerCoordinator = [[RootDriveFilePickerCoordinator alloc]
       initWithBaseViewController:_baseViewController
                          browser:_browser
@@ -1485,16 +1698,23 @@ const char kContextPanelDismissedHistogram[] =
                         maxAttachmentCount:(NSUInteger)maxAttachmentCount
                          snackbarPresenter:
                              (ComposeboxSnackbarPresenter*)snackbarPresenter {
-  // In the context of the compose box the user should not have been offered to
-  // use the drive if they are not signed-in.
-  CHECK(AuthenticationServiceFactory::GetForProfile(_browser->GetProfile())
-            ->HasPrimaryIdentity());
   // The user should not have been offered to use the drive if they are in
   // incognito.
   CHECK_EQ(_browser->type(), Browser::Type::kRegular);
+  AuthenticationService* authenticationService =
+      AuthenticationServiceFactory::GetForProfile(_browser->GetProfile());
+  // In the context of the compose box the user should not have been offered to
+  // use the drive if they are not signed-in.
+  CHECK(authenticationService->HasPrimaryIdentity());
 
   // If there is a coordinator, stop it before showing it again.
   [self hideDriveFilePicker];
+  // Sign-in can be disabled by policy/settings before the asynchronous sign-out
+  // completes while UI is presented, so `HasPrimaryIdentity()` may still be
+  // true even though `SigninEnabled()` is already false.
+  if (!authenticationService->SigninEnabled()) {
+    return;
+  }
   web::WebState* activeWebState = self.activeWebState;
   if (!activeWebState || activeWebState->IsBeingDestroyed()) {
     return;
@@ -1619,18 +1839,13 @@ const char kContextPanelDismissedHistogram[] =
 
 - (void)showPasskeySuggestionBottomSheet:
     (webauthn::IOSPasskeyClient::RequestInfo)requestInfo {
-  [_credentialSuggestionBottomSheetCoordinator stop];
+  [self dismissCredentialBottomSheet];
   _credentialSuggestionBottomSheetCoordinator =
       [[CredentialSuggestionBottomSheetCoordinator alloc]
           initWithBaseViewController:_baseViewController
                              browser:_browser
                          requestInfo:std::move(requestInfo)];
   [_credentialSuggestionBottomSheetCoordinator start];
-}
-
-- (void)dismissPasskeySuggestions {
-  [_credentialSuggestionBottomSheetCoordinator stop];
-  _credentialSuggestionBottomSheetCoordinator = nil;
 }
 
 - (void)showPasskeyWelcomeScreenForPurpose:
@@ -1702,7 +1917,7 @@ const char kContextPanelDismissedHistogram[] =
 
   if ([_credentialSuggestionBottomSheetCoordinator
           hasPendingRequest:requestInfo]) {
-    [self dismissPasskeySuggestions];
+    [self dismissCredentialBottomSheet];
     return;
   }
 
@@ -1717,9 +1932,9 @@ const char kContextPanelDismissedHistogram[] =
 }
 
 - (void)showCredentialProviderPromoOnPasskeyCreated {
-  id<PromosManagerCommands> promosManagerHandler =
-      HandlerForProtocol(self.dispatcher, PromosManagerCommands);
-  [promosManagerHandler
+  id<CredentialProviderPromoCommands> credentialProviderPromoHandler =
+      HandlerForProtocol(self.dispatcher, CredentialProviderPromoCommands);
+  [credentialProviderPromoHandler
       showCredentialProviderPromoWithTrigger:CredentialProviderPromoTrigger::
                                                  SuccessfulPasskeyCreation];
 }
@@ -1752,33 +1967,25 @@ const char kContextPanelDismissedHistogram[] =
 
 - (void)presentMiniMapWithIPHForText:(NSString*)text {
   [_miniMapCoordinator stop];
-  // TODO(crbug.com/544607135): Do the check inside the coordinator.
-  MiniMapMode mode = base::FeatureList::IsEnabled(kIOSMiniMapLinkifiedAddress)
-                         ? MiniMapMode::kMapNativePreviewURL
-                         : MiniMapMode::kMap;
   _miniMapCoordinator =
       [[MiniMapCoordinator alloc] initWithBaseViewController:_baseViewController
                                                      browser:_browser
                                                         text:text
                                                          URL:nil
                                                      withIPH:YES
-                                                        mode:mode];
+                                                        mode:MiniMapMode::kMap];
   [_miniMapCoordinator start];
 }
 
 - (void)presentMiniMapForText:(NSString*)text {
   [_miniMapCoordinator stop];
-  // TODO(crbug.com/544607135): Do the check inside the coordinator.
-  MiniMapMode mode = base::FeatureList::IsEnabled(kIOSMiniMapLinkifiedAddress)
-                         ? MiniMapMode::kMapNativePreviewURL
-                         : MiniMapMode::kMap;
   _miniMapCoordinator =
       [[MiniMapCoordinator alloc] initWithBaseViewController:_baseViewController
                                                      browser:_browser
                                                         text:text
                                                          URL:nil
                                                      withIPH:NO
-                                                        mode:mode];
+                                                        mode:MiniMapMode::kMap];
   [_miniMapCoordinator start];
 }
 
@@ -1796,13 +2003,13 @@ const char kContextPanelDismissedHistogram[] =
 
 - (void)presentMiniMapNativePreviewForURL:(NSURL*)URL {
   [_miniMapCoordinator stop];
-  _miniMapCoordinator = [[MiniMapCoordinator alloc]
-      initWithBaseViewController:_baseViewController
-                         browser:_browser
-                            text:nil
-                             URL:URL
-                         withIPH:NO
-                            mode:MiniMapMode::kMapNativePreviewURL];
+  _miniMapCoordinator =
+      [[MiniMapCoordinator alloc] initWithBaseViewController:_baseViewController
+                                                     browser:_browser
+                                                        text:nil
+                                                         URL:URL
+                                                     withIPH:NO
+                                                        mode:MiniMapMode::kMap];
   [_miniMapCoordinator start];
 }
 
@@ -1819,7 +2026,7 @@ const char kContextPanelDismissedHistogram[] =
   }
   _nonModalSignInPromoCoordinator = [[NonModalSignInPromoCoordinator alloc]
       initWithBaseViewController:_baseViewController
-                         browser:signin::GetRegularBrowser(_browser)
+                         browser:_browser
                        promoType:promoType];
   _nonModalSignInPromoCoordinator.delegate = self;
   [_nonModalSignInPromoCoordinator start];
@@ -1832,6 +2039,27 @@ const char kContextPanelDismissedHistogram[] =
   // TODO(crbug.com/555077798): Replace this by command protocol.
   CHECK_EQ(_nonModalSignInPromoCoordinator, coordinator);
   [self stopNonModalSignInPromoCoordinator];
+}
+
+#pragma mark - NotificationsOptInCommands
+
+- (void)showNotificationsOptInFromAccessPoint:
+            (NotificationOptInAccessPoint)accessPoint
+                           baseViewController:
+                               (UIViewController*)baseViewController {
+  [_notificationsOptInCoordinator stop];
+
+  _notificationsOptInCoordinator = [[NotificationsOptInCoordinator alloc]
+      initWithBaseViewController:baseViewController
+                         browser:_browser];
+  _notificationsOptInCoordinator.accessPoint = accessPoint;
+
+  [_notificationsOptInCoordinator start];
+}
+
+- (void)hideNotificationsOptIn {
+  [_notificationsOptInCoordinator stop];
+  _notificationsOptInCoordinator = nil;
 }
 
 #pragma mark - PageActionMenuCommands
@@ -1925,13 +2153,15 @@ const char kContextPanelDismissedHistogram[] =
 #pragma mark - PasswordProtectionCommands
 
 - (void)showPasswordProtectionWarning:(NSString*)warningText
+                    changePasswordURL:(const GURL&)changePasswordURL
                            completion:(void (^)(safe_browsing::WarningAction))
                                           completion {
   [self dismissPasswordProtectionWarning];
   _passwordProtectionCoordinator = [[PasswordProtectionCoordinator alloc]
       initWithBaseViewController:_baseViewController
                          browser:_browser
-                     warningText:warningText];
+                     warningText:warningText
+               changePasswordURL:changePasswordURL];
   [_passwordProtectionCoordinator startWithCompletion:completion];
 }
 
@@ -1980,14 +2210,25 @@ const char kContextPanelDismissedHistogram[] =
 - (void)showPictureInPictureWithConfig:(PictureInPictureConfiguration*)config {
   CHECK(!_browser->GetProfile()->IsOffTheRecord());
 
-  [_pictureInPictureCoordinator stop];
+  [self dismissPictureInPicture];
 
   UIViewController* baseViewController = [self activeBaseViewController];
+  if (!baseViewController) {
+    return;
+  }
   _pictureInPictureCoordinator = [[PictureInPictureCoordinator alloc]
       initWithConfiguration:config
          baseViewController:baseViewController
                     browser:_browser];
-  [_pictureInPictureCoordinator start];
+  __weak __typeof(self) weakSelf = self;
+  __weak PictureInPictureCoordinator* weakPictureInPictureCoordinator =
+      _pictureInPictureCoordinator;
+  ExecuteWhenTransitionsComplete(
+      ^{
+        [weakSelf startPictureInPictureCoordinatorIfCurrent:
+                      weakPictureInPictureCoordinator];
+      },
+      baseViewController);
 }
 
 - (void)dismissPictureInPicture {
@@ -2002,42 +2243,21 @@ const char kContextPanelDismissedHistogram[] =
 #pragma mark - PolicyChangeCommands
 
 - (void)showForceSignedOutPrompt {
-  // TODO(crbug.com/545540830): Check if it should have an early return or if
-  // the coordinator should be stopped instead.
-  if (!_enterprisePromptCoordinator) {
-    _enterprisePromptCoordinator = [[EnterprisePromptCoordinator alloc]
-        initWithBaseViewController:_baseViewController
-                           browser:_browser
-                        promptType:EnterprisePromptTypeForceSignOut];
-  }
-  [_enterprisePromptCoordinator start];
+  [self showEnterprisePromptWithType:EnterprisePromptTypeForceSignOut];
 }
 
 - (void)showSyncDisabledPrompt {
-  // TODO(crbug.com/545540830): Check if it should have an early return or if
-  // the coordinator should be stopped instead.
-  if (!_enterprisePromptCoordinator) {
-    _enterprisePromptCoordinator = [[EnterprisePromptCoordinator alloc]
-        initWithBaseViewController:_baseViewController
-                           browser:_browser
-                        promptType:EnterprisePromptTypeSyncDisabled];
-  }
-  [_enterprisePromptCoordinator start];
+  [self showEnterprisePromptWithType:EnterprisePromptTypeSyncDisabled];
 }
 
 - (void)showRestrictAccountSignedOutPrompt {
+  if (!_browser) {
+    return;
+  }
   SceneState* sceneState = _browser->GetSceneState();
   if (sceneState.activationLevel >= SceneActivationLevelForegroundActive) {
-    // TODO(crbug.com/545540830): Check if it should have an early return or if
-    // the coordinator should be stopped instead.
-    if (!_enterprisePromptCoordinator) {
-      _enterprisePromptCoordinator = [[EnterprisePromptCoordinator alloc]
-          initWithBaseViewController:_baseViewController
-                             browser:_browser
-                          promptType:
-                              EnterprisePromptTypeRestrictAccountSignedOut];
-    }
-    [_enterprisePromptCoordinator start];
+    [self showEnterprisePromptWithType:
+              EnterprisePromptTypeRestrictAccountSignedOut];
   } else {
     __weak BrowserModalHost* weakSelf = self;
     // TODO(crbug.com/545541991): Don't dispatch_after here, this should be
@@ -2111,23 +2331,15 @@ const char kContextPanelDismissedHistogram[] =
         requestReviewInScene:_browser->GetSceneState().scene];
 
     // Apple doesn't tell whether the app store review window will show or
-    // provide a callback for when it is dismissed, so alert the coordinator
-    // here so it can do any necessary cleanup.
-    [_promosManagerCoordinator promoWasDismissed];
+    // provide a callback for when it is dismissed, so report the dismissal
+    // here so the Promos Manager can do any necessary cleanup.
+    [self reportPromoDismissed:promos_manager::Promo::AppStoreRating];
   }
 }
 
 - (void)dismissCurrentPromo {
   [_promosManagerCoordinator stop];
   _promosManagerCoordinator = nil;
-}
-
-- (void)showWhatsNewPromo {
-  id<WhatsNewCommands> whatsNewHandler =
-      HandlerForProtocol(_browser->GetCommandDispatcher(), WhatsNewCommands);
-  // TODO(crbug.com/557066085): Do not pass the promosUIHandler and directly
-  // call the command.
-  [whatsNewHandler showWhatsNewWithPromosUIHandler:_promosManagerCoordinator];
 }
 
 - (void)showDefaultBrowserPromo {
@@ -2142,8 +2354,6 @@ const char kContextPanelDismissedHistogram[] =
       [[DefaultBrowserGenericPromoCoordinator alloc]
           initWithBaseViewController:_baseViewController
                              browser:_browser];
-  _defaultBrowserGenericPromoCoordinator.promosUIHandler =
-      _promosManagerCoordinator;
   // TODO(crbug.com/557067296): Do not pass self as handler here.
   _defaultBrowserGenericPromoCoordinator.handler = self;
 
@@ -2166,8 +2376,6 @@ const char kContextPanelDismissedHistogram[] =
       [[DefaultBrowserGenericPromoCoordinator alloc]
           initWithBaseViewController:_baseViewController
                              browser:_browser];
-  _defaultBrowserGenericPromoCoordinator.promosUIHandler =
-      _promosManagerCoordinator;
   // TODO(crbug.com/557067296): Do not pass self as handler here.
   _defaultBrowserGenericPromoCoordinator.handler = self;
   _defaultBrowserGenericPromoCoordinator.promoWasFromRemindMeLater = YES;
@@ -2175,41 +2383,51 @@ const char kContextPanelDismissedHistogram[] =
 }
 
 - (void)showFullscreenSigninPromo {
-  __weak __typeof(_promosManagerCoordinator) weakPromosManagerCoordinator =
-      _promosManagerCoordinator;
+  __weak __typeof(self) weakSelf = self;
   [HandlerForProtocol(self.dispatcher, SceneSignInCommands)
       showFullscreenSigninPromoWithCompletion:^(
           SigninCoordinator* coordinator,
           SigninCoordinatorResultOrIdentity result) {
-        [weakPromosManagerCoordinator promoWasDismissed];
+        [weakSelf reportPromoDismissed:promos_manager::Promo::FullscreenSignin];
       }];
 }
 
-- (void)showHomeBackgroundCustomizationPromo {
-  // TODO(crbug.com/557066085): Do not pass the promosUIHandler and directly
-  // call the command.
-  [HandlerForProtocol(self.dispatcher, NewTabPageCommands)
-      showHomeBackgroundCustomizationPromoWithUIHandler:
-          _promosManagerCoordinator
-                              shouldAlertFETOfDismissal:YES];
+- (void)showAccountSwitchingPromo {
+  id<SystemIdentity> targetIdentity =
+      [AccountSwitchingPromoProfileAgent
+          agentFromProfile:_browser->GetSceneState().profileState]
+          .targetIdentity;
+  if (!targetIdentity) {
+    [self reportPromoDismissed:promos_manager::Promo::AccountSwitching];
+    return;
+  }
+
+  __weak __typeof(self) weakSelf = self;
+  [HandlerForProtocol(self.dispatcher, SceneSignInCommands)
+      showAccountSwitchingPromoWithIdentity:targetIdentity
+                                 completion:^(
+                                     SigninCoordinator* coordinator,
+                                     SigninCoordinatorResultOrIdentity result) {
+                                   [weakSelf reportPromoDismissed:
+                                                 promos_manager::Promo::
+                                                     AccountSwitching];
+                                 }];
 }
 
-- (void)showDockingPromo {
-  // TODO(crbug.com/557066085): Do not pass the promosUIHandler and directly
-  // call the command.
-  [HandlerForProtocol(self.dispatcher, DockingPromoCommands)
-      showDockingPromoWithPromosUIHandler:_promosManagerCoordinator];
+- (void)showDeferredFirstRunPromo {
+  CHECK(!_browser->GetProfile()->IsOffTheRecord());
+  if (_deferredFirstRunCoordinator) {
+    return;
+  }
+  _deferredFirstRunCoordinator = [[DeferredFirstRunCoordinator alloc]
+      initWithBaseViewController:_baseViewController
+                         browser:_browser];
+  [_deferredFirstRunCoordinator start];
 }
 
-- (void)showCredentialProviderPromoWithTrigger:
-    (CredentialProviderPromoTrigger)trigger {
-  id<CredentialProviderPromoCommands> credentialProviderPromoHandler =
-      HandlerForProtocol(self.dispatcher, CredentialProviderPromoCommands);
-  // TODO(crbug.com/557066085): Do not pass the promosUIHandler and directly
-  // call the command.
-  [credentialProviderPromoHandler
-      showCredentialProviderPromoWithTrigger:trigger
-                             promosUIHandler:_promosManagerCoordinator];
+- (void)hideDeferredFirstRunPromo {
+  [_deferredFirstRunCoordinator stop];
+  _deferredFirstRunCoordinator = nil;
 }
 
 #pragma mark - QuickDeleteCommands
@@ -2447,50 +2665,60 @@ const char kContextPanelDismissedHistogram[] =
   UIViewController* viewController = command.baseViewController
                                          ? command.baseViewController
                                          : _baseViewController;
-  UIView* sourceView =
-      command.sourceView ? command.sourceView : _baseViewController.view;
 
-  _lastTabClosingAlert = [[TabGroupConfirmationCoordinator alloc]
-      initWithBaseViewController:viewController
-                         browser:_browser
-                      actionType:command.actionType
-                      sourceView:sourceView];
-
-  // TODO(crbug.com/545566706): This should be done in
-  // TabGroupConfirmationCoordinator if possible.
+  [self dismissLastTabClosingAlert];
   __weak BrowserModalHost* weakSelf = self;
-  _lastTabClosingAlert.primaryAction = ^{
-    [weakSelf runLeaveOrDeleteCompletion:command.group
-                          viewController:viewController];
+  ProceduralBlock keepGroup = ^{
+    [weakSelf runKeepGroup:command.group lastTabID:command.tabID];
   };
-  if (command.actionType == TabGroupActionType::kCloseLastTabUnknownRole) {
-    // If the user's member role is unknown (i.e. sync not complete yet),
-    // cannot show option to leave/keep group when attempting to close last
-    // tab. Instead, close last tab and replace with new tab after an error
-    // alert is shown.
-    _lastTabClosingAlert.primaryAction = ^{
-      [weakSelf runKeepGroup:command.group lastTabID:command.tabID];
-    };
-  }
-  _lastTabClosingAlert.secondaryAction = ^{
-    if (command.closing) {
-      [weakSelf runKeepGroup:command.group lastTabID:command.tabID];
+  UIAlertController* alert;
+  switch (command.userRole) {
+    case SharedTabGroupLastTabUserRole::kUnknown:
+      // The user's role is not known yet (i.e. sync is not complete), so
+      // leaving or deleting the group cannot be offered. Instead, the last tab
+      // is replaced with a new tab once the error alert is acknowledged.
+      alert = CreateSharedTabGroupUnknownRoleAlert(keepGroup);
+      break;
+    case SharedTabGroupLastTabUserRole::kOwner:
+    case SharedTabGroupLastTabUserRole::kMember: {
+      ProceduralBlock leaveOrDeleteGroup = ^{
+        [weakSelf runLeaveOrDeleteCompletion:command.group
+                              viewController:viewController];
+      };
+      // When the last tab is moved instead of closed, the group already
+      // received a replacement NTP, so there is no tab to replace.
+      ProceduralBlock maybeKeepGroup =
+          command.closing ? keepGroup : ProceduralBlock(nil);
+      alert = CreateLastTabInSharedGroupAlert(
+          command.userRole == SharedTabGroupLastTabUserRole::kOwner,
+          command.groupTitle, command.sourceView, command.canCancel,
+          leaveOrDeleteGroup, maybeKeepGroup);
+      break;
     }
-  };
-
-  _lastTabClosingAlert.tabGroupName = command.groupTitle;
-  _lastTabClosingAlert.showAsAlert = command.displayAsAlert;
-  _lastTabClosingAlert.canCancel = command.canCancel;
-  [_lastTabClosingAlert start];
+  }
+  _lastTabClosingAlert = alert;
+  [viewController presentViewController:alert animated:YES completion:nil];
 }
 
 #pragma mark - SharedTabGroupLastTabAlertCommands helpers
 
-// Runs `leaveOrDeleteCompletion`. If not nil, calls it with `kSuccess`.
-// TODO(crbug.com/545566706): This should be done in
-// TabGroupConfirmationCoordinator if possible.
+// Dismisses `_lastTabClosingAlert`, without running any of its actions.
+- (void)dismissLastTabClosingAlert {
+  [_lastTabClosingAlert.presentingViewController
+      dismissViewControllerAnimated:NO
+                         completion:nil];
+  _lastTabClosingAlert = nil;
+}
+
+// Starts the `CollaborationService` leave-or-delete flow for `group`,
+// confirming it right away as the user already confirmed through the alert.
+// No-op if `group` was deleted while the alert was presented (`nullptr`).
 - (void)runLeaveOrDeleteCompletion:(const TabGroup*)group
                     viewController:(UIViewController*)viewController {
+  if (!group) {
+    return;
+  }
+
   __weak BrowserModalHost* weakSelf = self;
   base::OnceCallback<void(
       collaboration::CollaborationControllerDelegate::ResultCallback)>
@@ -2523,16 +2751,18 @@ const char kContextPanelDismissedHistogram[] =
       collaboration::CollaborationServiceLeaveOrDeleteEntryPoint::kUnknown;
   collaborationService->StartLeaveOrDeleteFlow(
       std::move(delegate), group->tab_group_id(), entryPoint);
-  _lastTabClosingAlert = nil;
 }
 
-// Replaces the last tab with a New Tab Page (NTP).
-// TODO(crbug.com/545566706): This should be done in
-// TabGroupConfirmationCoordinator if possible.
+// Replaces the last tab with a New Tab Page (NTP). No-op if `group` was
+// deleted (`nullptr`), or is not part of this browser's `WebStateList`.
 - (void)runKeepGroup:(const TabGroup*)group lastTabID:(web::WebStateID)tabID {
+  WebStateList* webStateList = _browser->GetWebStateList();
+  if (!group || !webStateList->ContainsGroup(group)) {
+    return;
+  }
+
   TabGroupService* groupService =
       TabGroupServiceFactory::GetForProfile(_browser->GetProfile());
-  WebStateList* webStateList = _browser->GetWebStateList();
   std::unique_ptr<web::WebState> webState =
       groupService->WebStateToAddToEmptyGroup();
   webStateList->InsertWebState(
@@ -2548,7 +2778,6 @@ const char kContextPanelDismissedHistogram[] =
     webStateList->CloseWebStateAt(index,
                                   WebStateList::ClosingReason::kUserAction);
   }
-  _lastTabClosingAlert = nil;
 }
 
 #pragma mark - SyncPresenterCommands
@@ -2791,17 +3020,11 @@ const char kContextPanelDismissedHistogram[] =
 #pragma mark - WhatsNewCommands
 
 - (void)showWhatsNew {
-  [_whatsNewCoordinator stop];
-  _whatsNewCoordinator = [[WhatsNewCoordinator alloc]
-      initWithBaseViewController:_baseViewController
-                         browser:_browser];
-  [_whatsNewCoordinator start];
+  [self showWhatsNewDisplayedAsPromo:NO];
 }
 
-- (void)showWhatsNewWithPromosUIHandler:
-    (id<PromosManagerUIHandler>)promosUIHandler {
-  [self showWhatsNew];
-  [_whatsNewCoordinator setShouldShowPromoOnDismissWithHandler:promosUIHandler];
+- (void)showWhatsNewPromo {
+  [self showWhatsNewDisplayedAsPromo:YES];
 }
 
 - (void)dismissWhatsNew {

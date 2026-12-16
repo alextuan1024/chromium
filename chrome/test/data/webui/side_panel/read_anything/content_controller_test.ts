@@ -4,7 +4,7 @@
 
 import 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
 
-import {ContentController, ContentType, HIGHLIGHTED_LINK_CLASS, LOG_EMPTY_DELAY_MS, MIN_MS_TO_READ, previousReadHighlightClass, ReadAloudNode, TranslationState} from 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
+import {ContentController, ContentType, HIGHLIGHTED_LINK_CLASS, LOG_EMPTY_DELAY_MS, MIN_MS_TO_READ, PDF_BLOCK_IMAGE_CLASS, previousReadHighlightClass, ReadAloudNode, TranslationState} from 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
 import type {ContentListener, NodeStore, SpeechController} from 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
 import {assertArrayEquals, assertDeepEquals, assertEquals, assertFalse, assertNotEquals, assertStringContains, assertTrue} from 'chrome-untrusted://webui-test/chai_assert.js';
 import {MockTimer} from 'chrome-untrusted://webui-test/mock_timer.js';
@@ -1299,6 +1299,99 @@ suite('ContentController', () => {
       assertTrue(root instanceof HTMLDivElement);
     });
 
+    test('replaces disallowed and custom tags with span', () => {
+      const rootId = contentBrowserProxy.rootId;
+      const disallowedTags = [
+        'read-anything-app',
+        'read-anything-toolbar',
+        'cr-button',
+        'style',
+        'STYLE',
+        'script',
+        'iframe',
+        'dialog',
+        'canvas',
+        'head',
+        'html',
+        'title',
+        'not valid',
+      ];
+      const htmlTagMap: {[key: number]: string} = {[rootId]: 'div'};
+      const childrenMap: {[key: number]: number[]} = {[rootId]: []};
+      const textContentMap: {[key: number]: string} = {};
+
+      disallowedTags.forEach((tag, i) => {
+        const elId = 100 + i * 2;
+        const textId = elId + 1;
+        htmlTagMap[elId] = tag;
+        htmlTagMap[textId] = '';
+        childrenMap[rootId]!.push(elId);
+        childrenMap[elId] = [textId];
+        textContentMap[textId] = `text-${i}`;
+      });
+
+      contentBrowserProxy.htmlTagMap = htmlTagMap;
+      contentBrowserProxy.childrenMap = childrenMap;
+      contentBrowserProxy.textContentMap = textContentMap;
+
+      const root = contentController.updateContent();
+
+      assertTrue(root instanceof HTMLDivElement);
+      assertEquals(disallowedTags.length, root.children.length);
+      for (let i = 0; i < disallowedTags.length; i++) {
+        const child = root.children[i]!;
+        assertTrue(child instanceof HTMLSpanElement, disallowedTags[i]);
+        assertEquals(`text-${i}`, child.textContent);
+      }
+      assertEquals(
+          null,
+          root.querySelector(
+              'read-anything-app, read-anything-toolbar, cr-button, ' +
+              'style, script, iframe, dialog, canvas, head, html, title'));
+    });
+
+    test('preserves allowed tags', () => {
+      const rootId = contentBrowserProxy.rootId;
+      const allowedCases: Array<[string, string]> = [
+        ['p', 'P'],
+        ['P', 'P'],
+        ['h1', 'H1'],
+        ['blockquote', 'BLOCKQUOTE'],
+        ['table', 'TABLE'],
+        ['ul', 'UL'],
+        ['a', 'A'],
+        ['math', 'MATH'],
+        ['img', 'CANVAS'],
+      ];
+      visualBrowserProxy.linksEnabled = true;
+      const htmlTagMap: {[key: number]: string} = {[rootId]: 'article'};
+      const childrenMap: {[key: number]: number[]} = {[rootId]: []};
+      const textContentMap: {[key: number]: string} = {};
+
+      allowedCases.forEach(([inputTag], i) => {
+        const elId = 200 + i * 2;
+        const textId = elId + 1;
+        htmlTagMap[elId] = inputTag;
+        htmlTagMap[textId] = '';
+        childrenMap[rootId]!.push(elId);
+        childrenMap[elId] = [textId];
+        textContentMap[textId] = `allowed-${i}`;
+      });
+
+      contentBrowserProxy.htmlTagMap = htmlTagMap;
+      contentBrowserProxy.childrenMap = childrenMap;
+      contentBrowserProxy.textContentMap = textContentMap;
+
+      const root = contentController.updateContent();
+
+      assertTrue(root instanceof HTMLElement);
+      assertEquals('ARTICLE', root.nodeName);
+      assertEquals(allowedCases.length, root.children.length);
+      allowedCases.forEach(([inputTag, expectedNodeName], i) => {
+        assertEquals(expectedNodeName, root.children[i]!.nodeName, inputTag);
+      });
+    });
+
     test('builds a bolded and overlined text node', () => {
       const text = 'Overlined and bold';
       contentBrowserProxy.textContentMap = {[contentBrowserProxy.rootId]: text};
@@ -1948,17 +2041,70 @@ suite('ContentController', () => {
     });
 
     test('does nothing if node is replaced while decoding', async () => {
+      visualBrowserProxy.pdf = true;
       nodeStore.setDomNode(canvas, nodeId);
 
       // Don't await yet, so that this node can be redrawn with a new canvas
       // while the image for the old canvas is still decoding.
       const downloaded = contentController.onImageDownloaded(nodeId);
-      nodeStore.setDomNode(document.createElement('canvas'), nodeId);
+      nodeStore.replaceDomNode(canvas, document.createElement('canvas'));
       await downloaded;
       await microtasksFinished();
 
       assertFalse(drewImage);
       assertFalse(receivedContentChange);
+      assertFalse(canvas.classList.contains(PDF_BLOCK_IMAGE_CLASS));
+    });
+
+    function createImageData(width: number, height: number, scale: number) {
+      return {
+        data: new Uint8ClampedArray(width * height * 4),
+        width,
+        height,
+        scale,
+      };
+    }
+
+    async function downloadPdfImage(
+        width: number, height: number, scale: number) {
+      visualBrowserProxy.pdf = true;
+      nodeStore.setDomNode(canvas, nodeId);
+      contentBrowserProxy.imageBitmap = createImageData(width, height, scale);
+      await contentController.onImageDownloaded(nodeId);
+      await microtasksFinished();
+    }
+
+    test('applies block class to narrow zoomed PDF canvas', async () => {
+      await downloadPdfImage(351, 467, 0.376);
+      assertTrue(canvas.classList.contains(PDF_BLOCK_IMAGE_CLASS));
+    });
+
+    test(
+        'applies block class to PDF canvas at exact min area boundary',
+        async () => {
+          await downloadPdfImage(64, 64, 1);
+          assertTrue(canvas.classList.contains(PDF_BLOCK_IMAGE_CLASS));
+        });
+
+    test('keeps small PDF icon canvas inline', async () => {
+      await downloadPdfImage(48, 48, 1);
+      assertFalse(canvas.classList.contains(PDF_BLOCK_IMAGE_CLASS));
+    });
+
+    test('keeps high-DPI small PDF icon canvas inline', async () => {
+      await downloadPdfImage(100, 100, 0.25);
+      assertFalse(canvas.classList.contains(PDF_BLOCK_IMAGE_CLASS));
+    });
+
+    test('does not apply PDF block class to non-PDF canvas', async () => {
+      visualBrowserProxy.pdf = false;
+      nodeStore.setDomNode(canvas, nodeId);
+      contentBrowserProxy.imageBitmap = createImageData(351, 467, 1);
+
+      await contentController.onImageDownloaded(nodeId);
+      await microtasksFinished();
+
+      assertFalse(canvas.classList.contains(PDF_BLOCK_IMAGE_CLASS));
     });
   });
 

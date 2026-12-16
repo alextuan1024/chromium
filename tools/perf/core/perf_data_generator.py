@@ -142,21 +142,19 @@ UPLOAD_SKIA_JSON_BUILDERS = frozenset(
     'android-builder-perf',
     'android-go-wembley-perf',
     'android-go-wembley_webview-perf',
-    'android-pixel-fold-perf',
     'android-pixel-tangor-perf',
     'android-pixel4-perf',
     'android-pixel4_webview-perf',  # One of the mobile testers.
     'android-pixel4_webview-perf-pgo',
     'android-pixel6-perf-pgo',
     'android-pixel9-perf',
-    'android-pixel9-pro-perf',
-    'android-pixel9-pro-xl-perf',
     'android-pixel10-perf',
     'android-pixel10_webview-perf',
     'android-pixel10_webview-perf-pgo',
     'android-pixel10_webview-perf-pgo-fieldtrial',
     'android-pixel10_webview-perf-pgo-heapdump',
     'android-brya-kano-i5-8gb-perf',
+    'ios-iphone15pro-perf',
     'ios-iphone15pro-perf-fyi',
     'linux-arm-builder-perf',
     'linux-builder-perf',
@@ -197,15 +195,12 @@ PUBLIC_PERF_BUILDERS = [
   'android-builder-perf',
   'android-go-wembley-perf',
   'android-go-wembley_webview-perf',
-  'android-pixel-fold-perf',
   'android-pixel-tangor-perf',
   'android-pixel4-perf',
   'android-pixel4_webview-perf',  # One of the mobile testers.
   'android-pixel4_webview-perf-pgo',
   'android-pixel6-perf-pgo',
   'android-pixel9-perf',
-  'android-pixel9-pro-perf',
-  'android-pixel9-pro-xl-perf',
   'android-pixel10-perf',
   'android-pixel10_webview-perf',
   'android-pixel10_webview-perf-pgo',
@@ -289,8 +284,6 @@ FYI_BUILDERS = {
         'timeout': 3600,
         'extra_args': [
           '--benchmark-name=bling',
-          # TODO(crbug.com/570775933): Keep synced with xcode.ios.xcode_default.
-          '--xcode-build-version=27a266a',
           '--out-dir=${ISOLATED_OUTDIR}',
           '--xcodebuild-device-runner',
           '--xctest',
@@ -315,7 +308,7 @@ FYI_BUILDERS = {
     },
     'named_caches': [
       {
-        'name': 'xcode_ios_27a266a',
+        'name': 'xcode_ios',
         'path': 'Xcode.app',
       },
     ],
@@ -769,21 +762,6 @@ BUILDERS = {
       'device_os_flavor': 'google',
     },
   },
-  'android-pixel-fold-perf': {
-    'tests': [
-      {
-        'isolate': 'performance_test_suite_android_chrome_google_bundle',
-      }
-    ],
-    'platform': 'android-chrome-bundle',
-    'dimension': {
-      'pool': 'chrome.tests.perf',
-      'os': 'Android',
-      'device_type': 'felix',
-      # 'device_os': 'UQ1A.240205.002', # relax before all pixel folds are reimaged
-      'device_os_flavor': 'google',
-    },
-  },
   'android-pixel-tangor-perf': {
     'tests': [
       {
@@ -824,36 +802,6 @@ BUILDERS = {
       'pool': 'chrome.tests.perf',
       'os': 'Android',
       'device_type': 'tokay',
-      'device_os': 'B',
-      'device_os_flavor': 'google',
-    },
-  },
-  'android-pixel9-pro-perf': {
-    'tests': [
-      {
-        'isolate': 'performance_test_suite_android_chrome_google_bundle',
-      }
-    ],
-    'platform': 'android-chrome-bundle',
-    'dimension': {
-      'pool': 'chrome.tests.perf',
-      'os': 'Android',
-      'device_type': 'caiman',
-      'device_os': 'B',
-      'device_os_flavor': 'google',
-    },
-  },
-  'android-pixel9-pro-xl-perf': {
-    'tests': [
-      {
-        'isolate': 'performance_test_suite_android_chrome_google_bundle',
-      }
-    ],
-    'platform': 'android-chrome-bundle',
-    'dimension': {
-      'pool': 'chrome.tests.perf',
-      'os': 'Android',
-      'device_type': 'komodo',
       'device_os': 'B',
       'device_os_flavor': 'google',
     },
@@ -980,6 +928,44 @@ BUILDERS = {
       'device_os_flavor': 'google',
     },
   },
+  'ios-iphone15pro-perf': {
+    'tests': [
+      {
+        'isolate': 'ios_chrome_perf_benchmarks_eg2tests_module',
+        'type': TEST_TYPES.GENERIC,
+        'num_shards': 1,
+        'timeout': 3600,
+        'extra_args': [
+          '--benchmark-name=bling',
+          '--out-dir=${ISOLATED_OUTDIR}',
+          '--xcodebuild-device-runner',
+          '--xctest',
+          # Back-to-back runs on one pinned device drift slower over time,
+          # so start every run from a freshly booted device.
+          '--reboot-device-before-test',
+        ],
+      }
+    ],
+    'platform': 'ios',
+    'dimension': {
+      'cpu': None,
+      'device': 'iPhone16,1',
+      'device_status': 'available',
+      'os': 'iOS-26',
+      'pool': 'chrome.tests.perf',
+    },
+    'cipd': {
+      'cipd_package': 'infra/tools/mac_toolchain/${platform}',
+      'location': '.',
+      'revision': 'git_revision:ed58ac9443fe1754e84d596bdaf9961cbaa6e85b',
+    },
+    'named_caches': [
+      {
+        'name': 'xcode_ios',
+        'path': 'Xcode.app',
+      },
+    ],
+  },
   'linux-perf': {
     'tests': [
       {
@@ -1080,7 +1066,7 @@ BUILDERS = {
     },
   },
   # Uses the shared chrome.tests.intelligence pool and is reserved exclusively
-  # for blink-ai.crossbench (enforced via allowed_benchmarks in bot_platforms).
+  # for chiaperf.crossbench (enforced via allowed_benchmarks in bot_platforms).
   'linux-rtx4070-perf': {
     'tests': [
       {
@@ -1670,6 +1656,14 @@ GTEST_BENCHMARKS = {
   'load_library_perf_tests': BenchmarkMetadata(
     'xhwang@chromium.org, jrummell@chromium.org', 'Internals>Media>Encrypted'
   ),
+  'performance_browser_tests': BenchmarkMetadata(
+    'jophba@chromium.org, mfoltz@chromium.org',
+    'Internals>Media>SurfaceCapture',
+    (
+      'https://chromium.googlesource.com/chromium/src/+/HEAD/chrome/browser/'
+      'media/webrtc/tab_capture_performancetest.cc'
+    ),
+  ),
   'views_perftests': BenchmarkMetadata(
     'tapted@chromium.org', 'Internals>Views'
   ),
@@ -1708,6 +1702,14 @@ OTHER_BENCHMARKS.update(
       documentation_url=(
         'https://chromium.googlesource.com/chromium/'
         'src/+/HEAD/tools/binary_size/README.md#resource_sizes_py'
+      ),
+    ),
+    'ios_chrome_perf_benchmarks_eg2tests_module': BenchmarkMetadata(
+      emails='justincohen@chromium.org, bling-engprod@google.com',
+      component='UI>Browser>Mobile',
+      documentation_url=(
+        'https://chromium.googlesource.com/chromium/'
+        'src/+/HEAD/ios/chrome/test/perf/perf_egtest.mm'
       ),
     ),
   }

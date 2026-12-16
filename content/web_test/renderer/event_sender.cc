@@ -16,8 +16,7 @@
 #include "base/check_op.h"
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
-#include "base/containers/auto_spanification_helper.h"
-#include "base/containers/span.h"
+#include "base/feature_list.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
@@ -38,6 +37,7 @@
 #include "gin/wrappable.h"
 #include "net/base/filename_util.h"
 #include "third_party/blink/public/common/context_menu_data/context_menu_data.h"
+#include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/input/web_coalesced_input_event.h"
 #include "third_party/blink/public/common/input/web_gesture_event.h"
 #include "third_party/blink/public/common/input/web_keyboard_event.h"
@@ -447,9 +447,8 @@ std::vector<std::string> MakeMenuItemStringsFor(ContextMenuData* context_menu) {
   // These constants are based on Safari's context menu because tests are made
   // for it.
   static const char* kNonEditableMenuStrings[] = {
-      "Back",        "Reload Page",     "Open in Dashboard",
-      "<separator>", "View Source",     "Save Page As",
-      "Print Page",  "Inspect Element", nullptr};
+      "Back",        "Reload Page",  "Open in Dashboard", "<separator>",
+      "View Source", "Save Page As", "Print Page",        "Inspect Element"};
   static const char* kEditableMenuStrings[] = {"Cut",
                                                "Copy",
                                                "<separator>",
@@ -459,8 +458,7 @@ std::vector<std::string> MakeMenuItemStringsFor(ContextMenuData* context_menu) {
                                                "Font",
                                                "Speech",
                                                "Paragraph Direction",
-                                               "<separator>",
-                                               nullptr};
+                                               "<separator>"};
 
   // This is possible because mouse events are cancelleable.
   if (!context_menu)
@@ -472,9 +470,8 @@ std::vector<std::string> MakeMenuItemStringsFor(ContextMenuData* context_menu) {
   PopulateCustomItems(context_menu->custom_items, "", &strings);
 
   if (context_menu->is_editable) {
-    for (base::span<const char*> item = kEditableMenuStrings; item[0];
-         base::PreIncrementSpan(item)) {
-      strings.push_back(item[0]);
+    for (const char* item : kEditableMenuStrings) {
+      strings.push_back(item);
     }
     std::vector<WebString> suggestions;
     WebTestSpellChecker::FillSuggestionList(
@@ -482,9 +479,8 @@ std::vector<std::string> MakeMenuItemStringsFor(ContextMenuData* context_menu) {
     for (const WebString& suggestion : suggestions)
       strings.push_back(suggestion.Utf8());
   } else {
-    for (base::span<const char*> item = kNonEditableMenuStrings; item[0];
-         base::PreIncrementSpan(item)) {
-      strings.push_back(item[0]);
+    for (const char* item : kNonEditableMenuStrings) {
+      strings.push_back(item);
     }
   }
 
@@ -2811,6 +2807,7 @@ std::optional<blink::WebInputEventResult>
 EventSender::HandleInputEventOnViewOrPopup(const WebInputEvent& event,
                                            bool async) {
   last_event_timestamp_ = event.TimeStamp();
+  MaybeAddExpectedUserActivation(event);
 
   blink::WebWidget* target =
       view()->GetPagePopup() &&
@@ -2825,6 +2822,59 @@ EventSender::HandleInputEventOnViewOrPopup(const WebInputEvent& event,
   } else {
     return target->HandleInputEvent(
         blink::WebCoalescedInputEvent(event, ui::LatencyInfo()));
+  }
+}
+
+void EventSender::MaybeAddExpectedUserActivation(const WebInputEvent& event) {
+  if (!base::FeatureList::IsEnabled(
+          blink::features::kTrustedUserActivationTriggers)) {
+    return;
+  }
+
+  // Filter to input event types that can trigger user activation in Blink.
+  // This differs from RenderWidgetHostImpl's event list because tests do not
+  // necessarily mimic a whole event stream. For example, gesture tests inject
+  // kGesture* events directly without a preceding low-level event like
+  // kTouchStart.
+  switch (event.GetType()) {
+    case WebInputEvent::Type::kMouseDown:
+    case WebInputEvent::Type::kKeyDown:
+    case WebInputEvent::Type::kRawKeyDown:
+    case WebInputEvent::Type::kPointerDown:
+    case WebInputEvent::Type::kGestureTap:
+    case WebInputEvent::Type::kGestureLongPress:
+      break;
+    case WebInputEvent::Type::kGestureTapDown:
+      // Only WebPagePopupImpl::HandleGestureEvent notifies user activation on
+      // kGestureTapDown.
+      if (!view()->GetPagePopup()) {
+        return;
+      }
+      break;
+    default:
+      return;
+  }
+
+  blink::WebLocalFrame* target_frame = web_frame_widget_->LocalRoot();
+  // Without an open page popup, key events are dispatched to the focused
+  // frame. In a same-process nested OOPIF like A1(B(A2)), the focused frame
+  // can belong to a different local root (and thus a different widget host)
+  // than `web_frame_widget_`.
+  if (WebInputEvent::IsKeyboardEventType(event.GetType()) &&
+      !view()->GetPagePopup()) {
+    if (blink::WebLocalFrame* focused = view()->FocusedFrame()) {
+      target_frame = focused;
+    }
+  }
+  if (auto* frame_proxy = static_cast<WebFrameTestProxy*>(
+          RenderFrame::FromWebFrame(target_frame))) {
+    // Because WebTestControlHost and LocalFrameHost are both channel-associated
+    // Mojo interfaces sharing the same underlying FIFO message pipe, this
+    // message is strictly ordered before any resulting
+    // UpdateUserActivationState IPC without needing a sync call.
+    frame_proxy->GetWebTestControlHostRemote()
+        ->AddExpectedUserActivationNotification(
+            target_frame->GetLocalFrameToken());
   }
 }
 

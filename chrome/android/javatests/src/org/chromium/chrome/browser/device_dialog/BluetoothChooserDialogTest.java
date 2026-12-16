@@ -34,7 +34,7 @@ import org.chromium.base.test.util.CriteriaHelper;
 import org.chromium.base.test.util.DisabledTest;
 import org.chromium.base.test.util.MaxAndroidSdkLevel;
 import org.chromium.chrome.R;
-import org.chromium.chrome.browser.profiles.ProfileManager;
+import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.transit.AutoResetCtaTransitTestRule;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
@@ -145,6 +145,7 @@ public class BluetoothChooserDialogTest {
     }
 
     private BluetoothChooserDialog createDialog() {
+        Profile profile = mActivityTestRule.getProfile(false);
         return ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     mWindowAndroid = mActivityTestRule.getActivity().getWindowAndroid();
@@ -153,8 +154,7 @@ public class BluetoothChooserDialogTest {
                                     mWindowAndroid,
                                     "https://origin.example.com/",
                                     ConnectionSecurityLevel.SECURE,
-                                    new ChromeBluetoothChooserAndroidDelegate(
-                                            ProfileManager.getLastUsedRegularProfile()),
+                                    new ChromeBluetoothChooserAndroidDelegate(profile),
                                     /* nativeBluetoothChooserDialogPtr= */ 42);
                     dialog.show();
                     return dialog;
@@ -653,22 +653,6 @@ public class BluetoothChooserDialogTest {
         public boolean handlePermissionResult(
                 int requestCode, String[] permissions, int[] grantResults) {
             return false;
-        }
-    }
-
-    private static class FakeLocationUtils extends LocationUtils {
-        public boolean mLocationGranted;
-
-        @Override
-        public boolean hasAndroidLocationPermission() {
-            return mLocationGranted;
-        }
-
-        public boolean mSystemLocationSettingsEnabled = true;
-
-        @Override
-        public boolean isSystemLocationSettingEnabled() {
-            return mSystemLocationSettingsEnabled;
         }
     }
 }

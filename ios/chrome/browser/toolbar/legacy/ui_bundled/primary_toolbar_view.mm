@@ -8,7 +8,6 @@
 #import "base/ios/ios_util.h"
 #import "ios/chrome/browser/content_suggestions/ui/content_suggestions_collection_utils.h"
 #import "ios/chrome/browser/omnibox/public/omnibox_ui_features.h"
-#import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
 #import "ios/chrome/browser/toolbar/legacy/ui_bundled/banner_promo_view.h"
 #import "ios/chrome/browser/toolbar/legacy/ui_bundled/buttons/legacy_toolbar_button.h"
@@ -329,6 +328,14 @@ const CGFloat kBannerPromoVerticalSpacing = 8;
   [self setNeedsUpdateConstraints];
 }
 
+- (void)setLocationBarSpansFullWidth:(BOOL)locationBarSpansFullWidth {
+  if (_locationBarSpansFullWidth == locationBarSpansFullWidth) {
+    return;
+  }
+  _locationBarSpansFullWidth = locationBarSpansFullWidth;
+  [self setNeedsUpdateConstraints];
+}
+
 #pragma mark - Properties
 
 - (void)updateConstraints {
@@ -339,7 +346,7 @@ const CGFloat kBannerPromoVerticalSpacing = 8;
   if (_expanded) {
     [NSLayoutConstraint activateConstraints:self.expandedConstraints];
   } else {
-    if (_splitToolbarMode) {
+    if (_splitToolbarMode || _locationBarSpansFullWidth) {
       [NSLayoutConstraint
           activateConstraints:self.contractedNoMarginConstraints];
     } else {
@@ -363,7 +370,6 @@ const CGFloat kBannerPromoVerticalSpacing = 8;
 // Sets tabgroupIndicatorView.
 - (void)setTabGroupIndicatorView:(TabGroupIndicatorView*)view {
   _tabGroupIndicatorView = view;
-  _tabGroupIndicatorView.hidden = YES;
   _tabGroupIndicatorView.translatesAutoresizingMaskIntoConstraints = NO;
   _tabGroupIndicatorView.backgroundColor =
       self.buttonFactory.toolbarConfiguration.backgroundColor;
@@ -412,11 +418,6 @@ const CGFloat kBannerPromoVerticalSpacing = 8;
     if (!isTopOmnibox) {
       height -= kTopToolbarUnsplitMargin;
     }
-  }
-  if (!IsFullscreenRefactoringEnabled()) {
-    // TODO(crbug.com/40279063): Find out why primary toolbar height cannot be
-    // zero. This is a temporary fix for the pdf bug.
-    height = height > 0 ? height : 1;
   }
   return CGSizeMake(UIViewNoIntrinsicMetric, height);
 }
@@ -537,7 +538,7 @@ const CGFloat kBannerPromoVerticalSpacing = 8;
   _bannerPromoBackground = [[UIView alloc] init];
   _bannerPromoBackground.translatesAutoresizingMaskIntoConstraints = NO;
   _bannerPromoBackground.backgroundColor =
-      [UIColor colorNamed:@"banner_promo_background_color"];
+      [UIColor colorNamed:kBannerPromoBackgroundColor];
   _bannerPromoBackground.clipsToBounds = YES;
   [self addSubview:_bannerPromoBackground];
 

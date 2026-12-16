@@ -351,6 +351,40 @@ export namespace Session {
   );
 }
 export namespace Session {
+  export const CapabilityResponseSchema: z.ZodLazy<
+    z.ZodIntersection<
+      z.ZodObject<{
+        acceptInsecureCerts: z.ZodBoolean;
+        browserName: z.ZodString;
+        browserVersion: z.ZodString;
+        platformName: z.ZodString;
+        setWindowRect: z.ZodBoolean;
+        userAgent: z.ZodString;
+        proxy: z.ZodOptional<typeof Session.ProxyConfigurationSchema>;
+        unhandledPromptBehavior: z.ZodOptional<
+          typeof Session.UserPromptHandlerSchema
+        >;
+        webSocketUrl: z.ZodOptional<z.ZodString>;
+      }>,
+      typeof ExtensibleSchema
+    >
+  > = z.lazy(() =>
+    z
+      .object({
+        acceptInsecureCerts: z.boolean(),
+        browserName: z.string(),
+        browserVersion: z.string(),
+        platformName: z.string(),
+        setWindowRect: z.boolean(),
+        userAgent: z.string(),
+        proxy: Session.ProxyConfigurationSchema.optional(),
+        unhandledPromptBehavior: Session.UserPromptHandlerSchema.optional(),
+        webSocketUrl: z.string().optional(),
+      })
+      .and(ExtensibleSchema),
+  );
+}
+export namespace Session {
   export const ProxyConfigurationSchema: z.ZodLazy<
     z.ZodUnion<
       readonly [
@@ -616,39 +650,12 @@ export namespace Session {
   export const NewResultSchema: z.ZodLazy<
     z.ZodObject<{
       sessionId: z.ZodString;
-      capabilities: z.ZodIntersection<
-        z.ZodObject<{
-          acceptInsecureCerts: z.ZodBoolean;
-          browserName: z.ZodString;
-          browserVersion: z.ZodString;
-          platformName: z.ZodString;
-          setWindowRect: z.ZodBoolean;
-          userAgent: z.ZodString;
-          proxy: z.ZodOptional<typeof Session.ProxyConfigurationSchema>;
-          unhandledPromptBehavior: z.ZodOptional<
-            typeof Session.UserPromptHandlerSchema
-          >;
-          webSocketUrl: z.ZodOptional<z.ZodString>;
-        }>,
-        typeof ExtensibleSchema
-      >;
+      capabilities: typeof Session.CapabilityResponseSchema;
     }>
   > = z.lazy(() =>
     z.object({
       sessionId: z.string(),
-      capabilities: z
-        .object({
-          acceptInsecureCerts: z.boolean(),
-          browserName: z.string(),
-          browserVersion: z.string(),
-          platformName: z.string(),
-          setWindowRect: z.boolean(),
-          userAgent: z.string(),
-          proxy: Session.ProxyConfigurationSchema.optional(),
-          unhandledPromptBehavior: Session.UserPromptHandlerSchema.optional(),
-          webSocketUrl: z.string().optional(),
-        })
-        .and(ExtensibleSchema),
+      capabilities: Session.CapabilityResponseSchema,
     }),
   );
 }
@@ -736,6 +743,7 @@ export const BrowserCommandSchema: z.ZodLazy<
       typeof Browser.RemoveUserContextSchema,
       typeof Browser.SetClientWindowStateSchema,
       typeof Browser.SetDownloadBehaviorSchema,
+      typeof Browser.SetFileDialogBehaviorSchema,
     ]
   >
 > = z.lazy(() =>
@@ -747,6 +755,7 @@ export const BrowserCommandSchema: z.ZodLazy<
     Browser.RemoveUserContextSchema,
     Browser.SetClientWindowStateSchema,
     Browser.SetDownloadBehaviorSchema,
+    Browser.SetFileDialogBehaviorSchema,
   ]),
 );
 export const BrowserResultSchema: z.ZodLazy<
@@ -759,6 +768,7 @@ export const BrowserResultSchema: z.ZodLazy<
       typeof Browser.RemoveUserContextResultSchema,
       typeof Browser.SetClientWindowStateResultSchema,
       typeof Browser.SetDownloadBehaviorResultSchema,
+      typeof Browser.SetFileDialogBehaviorResultSchema,
     ]
   >
 > = z.lazy(() =>
@@ -770,6 +780,7 @@ export const BrowserResultSchema: z.ZodLazy<
     Browser.RemoveUserContextResultSchema,
     Browser.SetClientWindowStateResultSchema,
     Browser.SetDownloadBehaviorResultSchema,
+    Browser.SetFileDialogBehaviorResultSchema,
   ]),
 );
 export namespace Browser {
@@ -1101,6 +1112,78 @@ export namespace Browser {
     typeof EmptyResultSchema
   > = z.lazy(() => EmptyResultSchema);
 }
+export namespace Browser {
+  export const SetFileDialogBehaviorSchema: z.ZodLazy<
+    z.ZodObject<{
+      method: z.ZodLiteral<'browser.setFileDialogBehavior'>;
+      params: typeof Browser.SetFileDialogBehaviorParametersSchema;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      method: z.literal('browser.setFileDialogBehavior'),
+      params: Browser.SetFileDialogBehaviorParametersSchema,
+    }),
+  );
+}
+export namespace Browser {
+  export const SetFileDialogBehaviorParametersSchema: z.ZodLazy<
+    z.ZodObject<{
+      fileDialogBehavior: z.ZodUnion<
+        readonly [typeof Browser.FileDialogBehaviorSchema, z.ZodNull]
+      >;
+      userContexts: z.ZodOptional<z.ZodArray<typeof Browser.UserContextSchema>>;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      fileDialogBehavior: z.union([Browser.FileDialogBehaviorSchema, z.null()]),
+      userContexts: z.array(Browser.UserContextSchema).nonempty().optional(),
+    }),
+  );
+}
+export namespace Browser {
+  export const FileDialogBehaviorSchema: z.ZodLazy<
+    z.ZodUnion<
+      readonly [
+        typeof Browser.FileDialogBehaviorAcceptSchema,
+        typeof Browser.FileDialogBehaviorDismissSchema,
+      ]
+    >
+  > = z.lazy(() =>
+    z.union([
+      Browser.FileDialogBehaviorAcceptSchema,
+      Browser.FileDialogBehaviorDismissSchema,
+    ]),
+  );
+}
+export namespace Browser {
+  export const FileDialogBehaviorAcceptSchema: z.ZodLazy<
+    z.ZodObject<{
+      type: z.ZodLiteral<'accept'>;
+      paths: z.ZodArray<z.ZodString>;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      type: z.literal('accept'),
+      paths: z.array(z.string()).nonempty(),
+    }),
+  );
+}
+export namespace Browser {
+  export const FileDialogBehaviorDismissSchema: z.ZodLazy<
+    z.ZodObject<{
+      type: z.ZodLiteral<'dismiss'>;
+    }>
+  > = z.lazy(() =>
+    z.object({
+      type: z.literal('dismiss'),
+    }),
+  );
+}
+export namespace Browser {
+  export const SetFileDialogBehaviorResultSchema: z.ZodLazy<
+    typeof EmptyResultSchema
+  > = z.lazy(() => EmptyResultSchema);
+}
 export const BrowsingContextCommandSchema: z.ZodLazy<
   z.ZodUnion<
     readonly [
@@ -1244,6 +1327,7 @@ export namespace BrowsingContext {
           readonly [typeof BrowsingContext.BrowsingContextSchema, z.ZodNull]
         >
       >;
+      title: z.ZodOptional<z.ZodString>;
     }>
   > = z.lazy(() =>
     z.object({
@@ -1259,6 +1343,7 @@ export namespace BrowsingContext {
       parent: z
         .union([BrowsingContext.BrowsingContextSchema, z.null()])
         .optional(),
+      title: z.string().optional(),
     }),
   );
 }
@@ -2150,13 +2235,29 @@ export namespace BrowsingContext {
   export const ContextCreatedSchema: z.ZodLazy<
     z.ZodObject<{
       method: z.ZodLiteral<'browsingContext.contextCreated'>;
-      params: typeof BrowsingContext.InfoSchema;
+      params: typeof BrowsingContext.ContextCreatedParametersSchema;
     }>
   > = z.lazy(() =>
     z.object({
       method: z.literal('browsingContext.contextCreated'),
-      params: BrowsingContext.InfoSchema,
+      params: BrowsingContext.ContextCreatedParametersSchema,
     }),
+  );
+}
+export namespace BrowsingContext {
+  export const ContextCreatedParametersSchema: z.ZodLazy<
+    z.ZodIntersection<
+      typeof BrowsingContext.BaseInfoSchema,
+      z.ZodObject<{
+        hasPlannedNavigation: z.ZodBoolean;
+      }>
+    >
+  > = z.lazy(() =>
+    BrowsingContext.BaseInfoSchema.and(
+      z.object({
+        hasPlannedNavigation: z.boolean(),
+      }),
+    ),
   );
 }
 export namespace BrowsingContext {
@@ -4812,22 +4913,22 @@ export namespace Script {
   );
 }
 export namespace Script {
-  export const EvaluateResultSchema: z.ZodLazy<
+  export const EvaluationResultSchema: z.ZodLazy<
     z.ZodUnion<
       readonly [
-        typeof Script.EvaluateResultSuccessSchema,
-        typeof Script.EvaluateResultExceptionSchema,
+        typeof Script.EvaluationResultSuccessSchema,
+        typeof Script.EvaluationResultExceptionSchema,
       ]
     >
   > = z.lazy(() =>
     z.union([
-      Script.EvaluateResultSuccessSchema,
-      Script.EvaluateResultExceptionSchema,
+      Script.EvaluationResultSuccessSchema,
+      Script.EvaluationResultExceptionSchema,
     ]),
   );
 }
 export namespace Script {
-  export const EvaluateResultSuccessSchema: z.ZodLazy<
+  export const EvaluationResultSuccessSchema: z.ZodLazy<
     z.ZodObject<{
       type: z.ZodLiteral<'success'>;
       result: typeof Script.RemoteValueSchema;
@@ -4842,7 +4943,7 @@ export namespace Script {
   );
 }
 export namespace Script {
-  export const EvaluateResultExceptionSchema: z.ZodLazy<
+  export const EvaluationResultExceptionSchema: z.ZodLazy<
     z.ZodObject<{
       type: z.ZodLiteral<'exception'>;
       exceptionDetails: typeof Script.ExceptionDetailsSchema;
@@ -6025,8 +6126,8 @@ export namespace Script {
 }
 export namespace Script {
   export const CallFunctionResultSchema: z.ZodLazy<
-    typeof Script.EvaluateResultSchema
-  > = z.lazy(() => Script.EvaluateResultSchema);
+    typeof Script.EvaluationResultSchema
+  > = z.lazy(() => Script.EvaluationResultSchema);
 }
 export namespace Script {
   export const EvaluateSchema: z.ZodLazy<
@@ -6063,6 +6164,11 @@ export namespace Script {
       userActivation: z.boolean().default(false).optional(),
     }),
   );
+}
+export namespace Script {
+  export const EvaluateResultSchema: z.ZodLazy<
+    typeof Script.EvaluationResultSchema
+  > = z.lazy(() => Script.EvaluationResultSchema);
 }
 export namespace Script {
   export const GetRealmsSchema: z.ZodLazy<

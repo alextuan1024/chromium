@@ -8,7 +8,10 @@
 #include "third_party/microsoft_dxheaders/src/include/directx/d3d12.h"
 // Windows SDK headers should be included after DirectX headers.
 
+#include <stdint.h>
 #include <wrl.h>
+
+#include <vector>
 
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr_exclusion.h"
@@ -17,6 +20,7 @@
 #include "media/base/encoder_status.h"
 #include "media/gpu/media_gpu_export.h"
 #include "media/gpu/svc_layers.h"
+#include "media/gpu/windows/d3d12_copy_command_list_wrapper.h"
 #include "media/gpu/windows/d3d12_video_encoder_wrapper.h"
 #include "media/gpu/windows/d3d12_video_helpers.h"
 #include "media/gpu/windows/d3d12_video_processor_wrapper.h"
@@ -33,6 +37,41 @@ class MEDIA_GPU_EXPORT D3D12VideoEncodeDelegate {
   struct EncodeResult {
     int32_t bitstream_buffer_id;
     BitstreamBufferMetadata metadata;
+  };
+
+  struct MEDIA_GPU_EXPORT LevelLimits {
+    uint64_t max_luma_samples_per_second = 0;
+    // Maximum picture area in luma samples allowed by the level (0 if
+    // unknown).
+    uint64_t max_luma_picture_size = 0;
+    // Optional per-dimension limits (used by AV1 MaxHSize/MaxVSize; 0 if
+    // unconstrained).
+    uint32_t max_width = 0;
+    uint32_t max_height = 0;
+    // Spec maximum framerate cap for the codec and level.
+    uint32_t max_framerate = 300;
+
+    bool operator==(const LevelLimits& other) const = default;
+  };
+
+  struct MEDIA_GPU_EXPORT SupportedProfileInfo {
+    SupportedProfileInfo();
+    SupportedProfileInfo(VideoCodecProfile profile,
+                         std::vector<VideoPixelFormat> pixel_formats);
+    SupportedProfileInfo(VideoCodecProfile profile,
+                         std::vector<VideoPixelFormat> pixel_formats,
+                         LevelLimits level_limits);
+    SupportedProfileInfo(const SupportedProfileInfo& other);
+    SupportedProfileInfo& operator=(const SupportedProfileInfo& other);
+    SupportedProfileInfo(SupportedProfileInfo&& other);
+    SupportedProfileInfo& operator=(SupportedProfileInfo&& other);
+    ~SupportedProfileInfo();
+
+    bool operator==(const SupportedProfileInfo& other) const;
+
+    VideoCodecProfile profile = VIDEO_CODEC_PROFILE_UNKNOWN;
+    std::vector<VideoPixelFormat> pixel_formats;
+    LevelLimits level_limits;
   };
 
   // Returns the supported profiles for given |codecs|.
@@ -107,6 +146,13 @@ class MEDIA_GPU_EXPORT D3D12VideoEncodeDelegate {
 
   D3D12VideoProcessorWrapper* GetVideoProcessorWrapperForTesting() {
     return video_processor_wrapper_.get();
+  }
+
+  void SetCopyCommandQueueWrapperFactoryForTesting(
+      base::RepeatingCallback<std::unique_ptr<D3D12CopyCommandQueueWrapper>(
+          ID3D12Device*)> copy_command_queue_wrapper_factory) {
+    copy_command_queue_wrapper_factory_ =
+        std::move(copy_command_queue_wrapper_factory);
   }
 
   // The DXGI format the underlying D3D12 video encoder consumes. Valid after
@@ -218,6 +264,16 @@ class MEDIA_GPU_EXPORT D3D12VideoEncodeDelegate {
   const gpu::GpuDriverBugWorkarounds gpu_workarounds_;
 
  private:
+  // Crops |input_visible_rect| out of |picture_buffer| into
+  // |processed_input_frame_| with CopyTextureRegion() on the copy command
+  // queue. Only valid when the input matches the encoder input format and
+  // color space and the crop does not need scaling.
+  base::expected<D3D12PictureBuffer, EncoderStatus>
+  CropToProcessedFrameWithCopy(const D3D12PictureBuffer& picture_buffer,
+                               const gfx::Rect& input_visible_rect);
+  // Allocates |processed_input_frame_| if it does not exist yet.
+  EncoderStatus EnsureProcessedInputFrame();
+
   // The video processor factory that may be changed for testing.
   base::RepeatingCallback<
       decltype(std::make_unique<D3D12VideoProcessorWrapper,
@@ -225,10 +281,28 @@ class MEDIA_GPU_EXPORT D3D12VideoEncodeDelegate {
       video_processor_wrapper_factory_ = base::BindRepeating(
           &std::make_unique<D3D12VideoProcessorWrapper,
                             Microsoft::WRL::ComPtr<ID3D12VideoDevice>>);
+  // The copy command queue factory that may be changed for testing. The queue
+  // is only created the first time a same-format crop is encoded.
+  base::RepeatingCallback<std::unique_ptr<D3D12CopyCommandQueueWrapper>(
+      ID3D12Device*)>
+      copy_command_queue_wrapper_factory_ =
+          base::BindRepeating(&D3D12CopyCommandQueueWrapper::Create);
+
+  // The destination of the crop copy (and of the video processor pass). Always
+  // input_size_ @ input_format_. The two producer queues need no fence between
+  // them: Encode() CPU-syncs the frame's producer, directly or through the
+  // encoder queue that waited on it, before returning.
   Microsoft::WRL::ComPtr<ID3D12Resource> processed_input_frame_;
+
+  // Crops same-format inputs with CopyTextureRegion() instead of the video
+  // processor.
+  std::unique_ptr<D3D12CopyCommandQueueWrapper> copy_command_queue_wrapper_;
+
   // The video processor used for possible resolution, format, or color space
   // conversion.
   std::unique_ptr<D3D12VideoProcessorWrapper> video_processor_wrapper_;
+  // Whether the first video processor pass has been checked for support.
+  bool video_processor_support_checked_ = false;
 };
 
 // A class to manage the decoded picture buffers for D3D12 video encode and

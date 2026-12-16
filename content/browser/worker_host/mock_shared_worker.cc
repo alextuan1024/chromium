@@ -145,7 +145,7 @@ void MockSharedWorkerFactory::CreateSharedWorker(
     const std::string& user_agent,
     const blink::UserAgentMetadata& ua_metadata,
     bool pause_on_start,
-    const base::UnguessableToken& devtools_worker_token,
+    const blink::DevToolsWorkerToken& devtools_worker_token,
     const blink::RendererPreferences& renderer_preferences,
     mojo::PendingReceiver<blink::mojom::RendererPreferenceWatcher>
         preference_watcher_receiver,
@@ -182,6 +182,7 @@ void MockSharedWorkerFactory::CreateSharedWorker(
   create_params_->require_cross_site_request_for_cookies =
       require_cross_site_request_for_cookies;
   last_storage_access_api_status_ = storage_access_api_status;
+  browser_interface_broker_ = std::move(browser_interface_broker);
   if (create_worker_callback_) {
     std::move(create_worker_callback_).Run();
   }

@@ -6,6 +6,7 @@
 
 #include <optional>
 #include <string_view>
+#include <utility>
 
 #include "base/byte_size.h"
 #include "base/command_line.h"
@@ -18,9 +19,10 @@
 #include "components/network_session_configurator/common/network_switches.h"
 #include "content/browser/devtools/devtools_instrumentation.h"
 #include "content/browser/loader/browser_initiated_resource_request.h"
+#include "content/browser/renderer_host/local_network_access_util.h"
+#include "content/browser/renderer_host/policy_container_host.h"
 #include "content/browser/renderer_preferences_util.h"
 #include "content/browser/service_worker/service_worker_consts.h"
-#include "content/browser/service_worker/service_worker_context_core.h"
 #include "content/browser/service_worker/service_worker_metrics.h"
 #include "content/browser/service_worker/service_worker_synthetic_response_manager.h"
 #include "content/browser/storage_partition_impl.h"
@@ -35,6 +37,7 @@
 #include "net/base/url_util.h"
 #include "services/network/public/cpp/constants.h"
 #include "services/network/public/cpp/permissions_policy/permissions_policy.h"
+#include "services/network/public/mojom/client_security_state.mojom.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/mime_util/mime_util.h"
 #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
@@ -171,6 +174,30 @@ const base::flat_set<std::string>& GetSyntheticResponseDeniedUrlParams() {
 }
 
 }  // namespace
+
+network::mojom::ClientSecurityStatePtr BuildClientSecurityStateForWorker(
+    const PolicyContainerPolicies& policies,
+    BrowserContext* browser_context,
+    const url::Origin& origin) {
+  network::mojom::ClientSecurityStatePtr client_security_state =
+      DeriveClientSecurityState(policies,
+                                LocalNetworkAccessRequestContext::kWorker);
+  // For service workers, apply embedder Local Network Access policy overrides
+  // based on the storage key's origin. `browser_context` is null when the
+  // service worker process manager is shutting down.
+  if (browser_context) {
+    ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride
+        policy_override = GetContentClient()
+                              ->browser()
+                              ->ShouldOverrideLocalNetworkAccessRequestPolicy(
+                                  browser_context, origin);
+    client_security_state->local_network_access_request_policy =
+        OverrideLocalNetworkAccessPolicy(
+            client_security_state->local_network_access_request_policy,
+            policy_override);
+  }
+  return client_security_state;
+}
 
 bool CheckResponseHead(
     const network::mojom::URLResponseHead& response_head,
@@ -482,7 +509,7 @@ bool IsEligibleForSyntheticResponseInternal(
     const base::flat_set<std::string>& denied_url_params) {
   // If this StoragePartition is for guests (e.g., for a <webview>
   // tag). We don't enable it because the embedder may intercept the request.
-  if (storage_partition && storage_partition->is_guest()) {
+  if (storage_partition && storage_partition->IsGuest()) {
     return false;
   }
   // If `client_url` should be either 1) allowed by the browser content
@@ -512,15 +539,14 @@ bool IsSyntheticResponseDryRunModeEnabled() {
 }
 
 storage::mojom::ServiceWorkerFindRegistrationResultPtr
-GetOrCreateSyntheticRegistration(ServiceWorkerContextCore* context,
-                                 const GURL& client_url,
+GetOrCreateSyntheticRegistration(const GURL& client_url,
                                  const blink::StorageKey& key) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
   // Extract the first path segment (e.g. "/foo" from
   // "https://example.com/foo/bar") to establish a broader synthetic scope. This
   // guarantees that subsequent navigations across different paths within the
-  // same search feature (e.g. "/foo/baz") successfully match the registration
-  // scope without triggering longest-scope mismatch crashes.
+  // same first segment (e.g. "/foo/baz") match the registration scope without
+  // triggering longest-scope mismatch crashes.
   std::string_view path = client_url.path();
   size_t second_slash = path.find('/', 1);
   std::string first_path_segment(path.substr(0, second_slash));
@@ -530,40 +556,28 @@ GetOrCreateSyntheticRegistration(ServiceWorkerContextCore* context,
   replacements_for_scope.SetPathStr(first_path_segment);
   const auto kScope = client_url.ReplaceComponents(replacements_for_scope);
 
-  // Cache registration IDs based on the StorageKey so that subsequent calls
-  // for the same key return the same registration object. Using LRUCache to
-  // prevent unbounded memory growth.
+  // Cache registration IDs by `(StorageKey, scope)` so subsequent calls for the
+  // same scope reuse the same registration object while distinct scopes under
+  // the same `StorageKey` never collide across concurrent async lookups or
+  // surviving live versions. Using LRUCache prevents unbounded memory growth.
   constexpr int kMaxCachedRegistrations = 100;
-  static base::NoDestructor<base::LRUCache<blink::StorageKey, int64_t>>
+  static base::NoDestructor<
+      base::LRUCache<std::pair<blink::StorageKey, GURL>, int64_t>>
       key_to_registration_id_map(kMaxCachedRegistrations);
 
   static int64_t synthetic_id_counter = 0;
   int64_t registration_id;
 
-  auto it = key_to_registration_id_map->Get(key);
+  const auto cache_key = std::make_pair(key, kScope);
+  auto it = key_to_registration_id_map->Get(cache_key);
   if (it != key_to_registration_id_map->end()) {
     registration_id = it->second;
-    // If an in-memory registration already exists but its scope does not match
-    // the requested synthetic scope (e.g. navigation across independent search
-    // paths like /foo vs /baz), evict the cached ID and allocate a new one.
-    // This prevents longest-scope mismatch crashes during navigation
-    // validation.
-    if (context) {
-      if (scoped_refptr<ServiceWorkerRegistration> live_reg =
-              context->GetLiveRegistration(registration_id);
-          live_reg && live_reg->scope() != kScope) {
-        key_to_registration_id_map->Erase(it);
-        it = key_to_registration_id_map->end();
-      }
-    }
-  }
-
-  if (it == key_to_registration_id_map->end()) {
+  } else {
     registration_id =
         blink::mojom::kSyntheticResponseServiceWorkerRegistrationId -
         synthetic_id_counter;
     synthetic_id_counter++;
-    key_to_registration_id_map->Put(key, registration_id);
+    key_to_registration_id_map->Put(cache_key, registration_id);
   }
 
   GURL::Replacements replacements_for_script;

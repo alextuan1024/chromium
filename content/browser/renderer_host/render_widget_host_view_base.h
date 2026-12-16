@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "base/containers/span.h"
 #include "base/functional/callback_forward.h"
 #include "base/gtest_prod_util.h"
 #include "base/i18n/rtl.h"
@@ -119,6 +120,11 @@ class CONTENT_EXPORT RenderWidgetHostViewBase
   // Returns the focused RenderWidgetHost inside this |view|'s RWH.
   RenderWidgetHostImpl* GetFocusedWidget() const;
 
+  // Returns the length of this view's selected text. Unlike GetSelectedText(),
+  // this also counts a masked password selection, for UI that only needs to
+  // know whether and how much text is selected.
+  size_t GetSelectedTextLength();
+
   // Create a platform specific SyntheticGestureTarget implementation that will
   // be used to inject synthetic input events.
   virtual std::unique_ptr<SyntheticGestureTarget>
@@ -175,6 +181,9 @@ class CONTENT_EXPORT RenderWidgetHostViewBase
   void ProcessGestureEvent(const blink::WebGestureEvent& event,
                            const ui::LatencyInfo& latency) override;
   RenderWidgetHostViewBase* GetRootView() override;
+  input::RenderWidgetHostViewInput* GetUnboundedSurfaceTargetAtPoint(
+      const gfx::PointF& point_in_root,
+      gfx::PointF* transformed_point) override;
   void OnAutoscrollStart() override;
   void OnAutoscrollTargetResolved(bool success) override;
   const viz::DisplayHitTestQueryMap& GetDisplayHitTestQuery() const override;
@@ -293,9 +302,15 @@ class CONTENT_EXPORT RenderWidgetHostViewBase
   // The following methods can be overridden by derived classes.
 
   // Notifies the View that the renderer text selection has changed.
+  // `set_by_script` is true when script made the selection.
   virtual void SelectionChanged(const std::u16string& text,
                                 size_t offset,
-                                const gfx::Range& range);
+                                const gfx::Range& range,
+                                bool set_by_script);
+
+  // Called on the outermost root view when the focused widget changes so that
+  // touch selection state belonging to an unfocused widget can be cleared.
+  virtual void OnFocusedWidgetChanged() {}
 
   // The requested size of the renderer. May differ from GetViewBounds().size()
   // when the view requires additional throttling.
@@ -463,6 +478,14 @@ class CONTENT_EXPORT RenderWidgetHostViewBase
   // Dismisses any active unbounded surface associated with this view or its
   // root view.
   void DismissUnboundedSurface();
+  // Dismisses any active unbounded surface on the root view if none of
+  // `points_in_view` (in this view's DIP coordinates) fall inside the surface's
+  // bounds. When `is_touch` is true, also skips dismissal if the surface window
+  // already has an active touch point (e.g. a secondary finger landing on the
+  // parent view while finger 0 is active on the surface window).
+  void MaybeDismissUnboundedSurfaceForPoints(
+      base::span<const gfx::PointF> points_in_view,
+      bool is_touch);
   bool TakeDismissUnboundedSurfaceCalledForTesting();
   // Destroys the active unbounded surface if `this` is either the root view
   // hosting it or the subframe view (`GetTargetView()`) that owns it.
@@ -578,6 +601,11 @@ class CONTENT_EXPORT RenderWidgetHostViewBase
 
   // Returns the associated RenderWidgetHostImpl.
   RenderWidgetHostImpl* host() const { return host_; }
+
+  // If the frame or page associated with this view is in the back-forward
+  // cache, evicts the cached page with `reason` (a DisallowActivationReasonId)
+  // and returns true. Otherwise returns false.
+  virtual bool EvictIfInBackForwardCache(uint64_t reason);
 
   // Process swap messages sent before |frame_token| in RenderWidgetHostImpl.
   void OnFrameTokenChangedForView(uint32_t frame_token,
@@ -801,6 +829,10 @@ class CONTENT_EXPORT RenderWidgetHostViewBase
   // Helper function to return whether the current background color is fully
   // opaque.
   bool IsBackgroundColorOpaque();
+
+  // Returns true if the root view hosts an active unbounded surface containing
+  // `point_in_view` (in this view's DIP coordinates).
+  bool IsPointInUnboundedSurface(const gfx::PointF& point_in_view);
 
   // This is only ever assigned in the constructor and cleared in
   // `DestroyOrDefer()`. RenderWidgetHostImpl::Destroy() always routes through

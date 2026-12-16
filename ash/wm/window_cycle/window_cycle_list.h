@@ -11,6 +11,7 @@
 #include "ash/ash_export.h"
 #include "ash/wm/window_cycle/window_cycle_controller.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/timer/timer.h"
 #include "ui/aura/window_observer.h"
 #include "ui/display/display_observer.h"
@@ -105,6 +106,10 @@ class ASH_EXPORT WindowCycleList : public aura::WindowObserver,
 
   const WindowList& windows_for_testing() const { return windows_; }
 
+  const aura::Window* active_window_before_window_cycle() {
+    return active_window_before_window_cycle_;
+  }
+
  private:
   friend class ModeSelectionWindowCycleControllerTest;
   friend class MultiUserWindowCycleControllerTest;
@@ -192,6 +197,8 @@ class ASH_EXPORT WindowCycleList : public aura::WindowObserver,
   // cycle, used to determine if alt-tab should focus the first or the second
   // window in the list.
   raw_ptr<aura::Window> active_window_before_window_cycle_ = nullptr;
+
+  base::WeakPtrFactory<WindowCycleList> weak_ptr_factory_{this};
 };
 
 }  // namespace ash

@@ -306,11 +306,6 @@ void WebElement::SelectText(bool select_all) {
   }
 }
 
-void WebElement::Click() {
-  auto* element = Unwrap<Element>();
-  element->DispatchSimulatedClick(nullptr);
-}
-
 std::optional<WebElementInteractionDisallowedReason>
 WebElement::InteractionDisallowedReason(bool check_aria) const {
   // Querying can update lifecycle state, but it never retargets this wrapper.
@@ -505,13 +500,6 @@ bool WebElement::IsAutonomousCustomElement() const {
   return false;
 }
 
-WebNode WebElement::ShadowRoot() const {
-  auto* root = ConstUnwrap<Element>()->GetShadowRoot();
-  if (!root || root->IsUserAgent())
-    return WebNode();
-  return WebNode(root);
-}
-
 WebElement WebElement::OwnerShadowHost() const {
   if (auto* host = ConstUnwrap<Element>()->OwnerShadowHost()) {
     return WebElement(host);
@@ -519,12 +507,18 @@ WebElement WebElement::OwnerShadowHost() const {
   return WebElement();
 }
 
-WebNode WebElement::OpenOrClosedShadowRoot() {
-  if (IsNull())
+WebNode WebElement::OpenOrClosedShadowRoot() const {
+  if (IsNull()) {
     return WebNode();
+  }
+  return WebNode(ConstUnwrap<Element>()->AuthorShadowRoot());
+}
 
-  auto* root = ConstUnwrap<Element>()->AuthorShadowRoot();
-  return WebNode(root);
+WebNode WebElement::OpenShadowRoot() const {
+  if (IsNull()) {
+    return WebNode();
+  }
+  return WebNode(ConstUnwrap<Element>()->OpenShadowRoot());
 }
 
 gfx::Rect WebElement::BoundsInWidget() const {
@@ -533,6 +527,9 @@ gfx::Rect WebElement::BoundsInWidget() const {
 
 gfx::Rect WebElement::VisibleBoundsInWidget() const {
   const Element* element = ConstUnwrap<Element>();
+  // Computing the bounds requires up-to-date layout, e.g. for inline elements.
+  element->GetDocument().UpdateStyleAndLayoutForNode(
+      element, DocumentUpdateReason::kUnknown);
   LocalFrame* frame = element->GetDocument().GetFrame();
   if (!frame || !frame->View()) {
     return gfx::Rect();
@@ -903,7 +900,7 @@ class PartialOcclusionHitTestHelper
       // interested in evaluating nodes that visually occlude the target, as
       // seen by the user.
       case HitNodeOcclusion::kZeroOpacity:
-      case HitNodeOcclusion::kNotPainted:
+      case HitNodeOcclusion::kSeeThrough:
         return kContinueHitTesting;
       case HitNodeOcclusion::kOccluding:
       case HitNodeOcclusion::kInUserAgentShadowTree:

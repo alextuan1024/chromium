@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 
+#include <concepts>
 #include <iterator>
 #include <type_traits>
 
@@ -26,7 +27,8 @@ namespace zucchini {
 // Header for a Zucchini patch, found at the beginning of an ensemble patch.
 struct PatchHeader {
   // Magic signature at the beginning of a Zucchini patch file.
-  enum : uint32_t { kMagic = 'Z' | ('u' << 8) | ('c' << 16) | ('c' << 24) };
+  static constexpr uint32_t kMagic =
+      'Z' | ('u' << 8) | ('c' << 16) | ('c' << 24);
 
   uint32_t magic = 0;
   uint16_t major_version = kInvalidVersion;
@@ -71,7 +73,7 @@ struct RawDeltaUnit {
 //   EncodeVarUInt(value, std::back_inserter(vector));
 template <class T, class It>
 It EncodeVarUInt(T value, It dst) {
-  static_assert(std::is_unsigned<T>::value, "Value type must be unsigned");
+  static_assert(std::unsigned_integral<T>, "Value type must be unsigned");
 
   while (value >= 0x80) {
     *dst++ = static_cast<uint8_t>(value) | 0x80;
@@ -84,13 +86,14 @@ It EncodeVarUInt(T value, It dst) {
 // Same as EncodeVarUInt(), but for signed values.
 template <class T, class It>
 It EncodeVarInt(T value, It dst) {
-  static_assert(std::is_signed<T>::value, "Value type must be signed");
+  static_assert(std::signed_integral<T>, "Value type must be signed");
 
-  using unsigned_value_type = typename std::make_unsigned<T>::type;
-  if (value < 0)
-    return EncodeVarUInt((unsigned_value_type(~value) << 1) | 1, dst);
-  else
-    return EncodeVarUInt(unsigned_value_type(value) << 1, dst);
+  using UnsignedType = std::make_unsigned_t<T>;
+  if (value < 0) {
+    return EncodeVarUInt((static_cast<UnsignedType>(~value) << 1) | 1, dst);
+  } else {
+    return EncodeVarUInt(static_cast<UnsignedType>(value) << 1, dst);
+  }
 }
 
 // Tries to read a varint unsigned integer from |[first, last)|. If
@@ -100,19 +103,20 @@ template <class T, class It>
 typename std::iterator_traits<It>::difference_type DecodeVarUInt(It first,
                                                                  It last,
                                                                  T* value) {
-  static_assert(std::is_unsigned<T>::value, "Value type must be unsigned");
+  static_assert(std::unsigned_integral<T>, "Value type must be unsigned");
 
   uint8_t sh = 0;
   T val = 0;
   for (auto it = first; it != last;) {
-    val |= T(*it & 0x7F) << sh;
+    val |= static_cast<T>(*it & 0x7F) << sh;
     if (*(UNSAFE_TODO(it++)) < 0x80) {
       *value = val;
       return it - first;
     }
     sh += 7;
-    if (sh >= sizeof(T) * 8)  // Overflow!
+    if (sh >= sizeof(T) * 8) {  // Overflow!
       return 0;
+    }
   }
   return 0;
 }
@@ -122,15 +126,16 @@ template <class T, class It>
 typename std::iterator_traits<It>::difference_type DecodeVarInt(It first,
                                                                 It last,
                                                                 T* value) {
-  static_assert(std::is_signed<T>::value, "Value type must be signed");
+  static_assert(std::signed_integral<T>, "Value type must be signed");
 
-  typename std::make_unsigned<T>::type tmp = 0;
+  std::make_unsigned_t<T> tmp = 0;
   auto res = DecodeVarUInt(first, last, &tmp);
   if (res) {
-    if (tmp & 1)
+    if (tmp & 1) {
       *value = ~static_cast<T>(tmp >> 1);
-    else
+    } else {
       *value = static_cast<T>(tmp >> 1);
+    }
   }
   return res;
 }

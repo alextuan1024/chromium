@@ -39,13 +39,11 @@
 #include "chrome/browser/ui/webui/suggest_internals/suggest_internals_ui.h"
 #include "chrome/browser/ui/webui/usb_internals/usb_internals.mojom.h"
 #include "chrome/browser/ui/webui/usb_internals/usb_internals_ui.h"
-#include "chrome/common/webui_url_constants.h"
 #include "components/actor/public/mojom/actor_internals.mojom.h"
 #include "components/commerce/content/browser/commerce_internals_ui.h"
 #include "components/commerce/core/internals/mojom/commerce_internals.mojom.h"
 #include "components/contextual_tasks/public/features.h"
 #include "components/enterprise/connectors/connectors_internals.mojom.h"
-#include "components/history_clusters/history_clusters_internals/webui/history_clusters_internals_ui.h"
 #include "components/policy/core/common/features.h"
 #include "components/site_engagement/core/mojom/site_engagement_details.mojom.h"
 #include "content/public/browser/navigation_controller.h"
@@ -65,10 +63,10 @@
 #include "chrome/browser/ui/webui/critical_actions/critical_actions_ui.h"
 #include "chrome/browser/ui/webui/indigo_internals/indigo_internals.mojom.h"
 #include "chrome/browser/ui/webui/indigo_internals/indigo_internals_ui.h"
+#include "chrome/browser/ui/webui/omnibox_everywhere/omnibox_everywhere_ui.h"
 #include "chrome/browser/ui/webui/omnibox_popup/mojom/omnibox_popup.mojom.h"
 #include "chrome/browser/ui/webui/omnibox_popup/mojom/omnibox_popup_aim.mojom.h"
 #include "chrome/browser/ui/webui/omnibox_popup/omnibox_popup_ui.h"
-#include "chrome/browser/ui/webui/omnibox_everywhere/omnibox_everywhere_ui.h"
 #include "chrome/browser/ui/webui/password_manager/password_manager_ui.h"
 #include "chrome/browser/ui/webui/side_panel/reading_list/reading_list_ui.h"
 #include "chrome/browser/ui/webui/user_education_internals/user_education_internals_ui.h"
@@ -87,6 +85,8 @@
 #include "chrome/browser/new_tab_page/modules/file_suggestion/drive_suggestion.mojom.h"
 #include "chrome/browser/new_tab_page/modules/v2/calendar/google_calendar.mojom.h"
 #include "chrome/browser/new_tab_page/modules/v2/most_relevant_tab_resumption/most_relevant_tab_resumption.mojom.h"
+#include "chrome/browser/new_tab_page/modules/widget_platform/widget_platform.mojom.h"
+#include "chrome/browser/new_tab_page/modules/widget_platform/widgets/recently_closed/recently_closed.mojom.h"
 #include "chrome/browser/new_tab_page/new_tab_page_util.h"
 #include "chrome/browser/ui/webui/new_tab_page/action_chips/action_chips.mojom.h"
 #include "chrome/browser/ui/webui/new_tab_page/new_tab_page_ui.h"
@@ -242,10 +242,6 @@ void PopulateChromeWebUIFrameBindersPartsAllPlatforms(
                                          UsbInternalsUI>(map);
 
   RegisterWebUIControllerInterfaceBinder<
-      history_clusters_internals::mojom::PageHandlerFactory,
-      HistoryClustersInternalsUI>(map);
-
-  RegisterWebUIControllerInterfaceBinder<
       optimization_guide_internals::mojom::PageHandlerFactory,
       OptimizationGuideInternalsUI>(map);
 
@@ -337,18 +333,32 @@ void PopulateChromeWebUIFrameBindersPartsAllPlatforms(
         action_chips::mojom::ActionChipsHandlerFactory, NewTabPageUI>(map);
   }
   if (base::FeatureList::IsEnabled(
-          ntp_features::kNtpMostRelevantTabResumptionModule)) {
+          ntp_features::kNtpMostRelevantTabResumptionModule) ||
+      (base::FeatureList::IsEnabled(ntp_features::kNtpWidgetPlatform) &&
+       ntp_features::kNtpWidgetPlatformTabResumptionParam.Get())) {
     content::RegisterWebUIControllerInterfaceBinder<
         ntp::most_relevant_tab_resumption::mojom::PageHandler, NewTabPageUI>(
         map);
   }
-  if (IsDriveModuleEnabled()) {
+  if (IsDriveModuleEnabled() || IsDriveWidgetEnabled()) {
     content::RegisterWebUIControllerInterfaceBinder<
         file_suggestion::mojom::DriveSuggestionHandler, NewTabPageUI>(map);
   }
-  if (base::FeatureList::IsEnabled(ntp_features::kNtpCalendarModule)) {
+  if (base::FeatureList::IsEnabled(ntp_features::kNtpCalendarModule) ||
+      (base::FeatureList::IsEnabled(ntp_features::kNtpWidgetPlatform) &&
+       ntp_features::kNtpWidgetPlatformCalendarParam.Get())) {
     content::RegisterWebUIControllerInterfaceBinder<
         ntp::calendar::mojom::GoogleCalendarPageHandler, NewTabPageUI>(map);
+  }
+  if (base::FeatureList::IsEnabled(ntp_features::kNtpWidgetPlatform)) {
+    content::RegisterWebUIControllerInterfaceBinder<
+        ntp::widget_platform::mojom::PageHandlerFactory, NewTabPageUI,
+        CustomizeChromeUI>(map);
+  }
+  if (base::FeatureList::IsEnabled(ntp_features::kNtpWidgetPlatform) &&
+      ntp_features::kNtpRecentlyClosedWidgetParam.Get()) {
+    content::RegisterWebUIControllerInterfaceBinder<
+        ntp::recently_closed::mojom::PageHandlerFactory, NewTabPageUI>(map);
   }
 #endif  // BUILDFLAG(ENABLE_WEBUI_NTP)
 

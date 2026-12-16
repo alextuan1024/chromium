@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -35,6 +36,7 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/i18n/language_tag.h"
+#include "base/i18n/tag_converters.h"
 #include "base/location.h"
 #include "base/logging.h"
 #include "base/memory/ptr_util.h"
@@ -69,6 +71,7 @@
 #include "chrome/browser/ash/floating_workspace/floating_workspace_service_factory.h"
 #include "chrome/browser/ash/floating_workspace/floating_workspace_util.h"
 #include "chrome/browser/ash/hats/hats_config.h"
+#include "chrome/browser/ash/hats/hats_notification_controller.h"
 #include "chrome/browser/ash/login/auth/chrome_safe_mode_delegate.h"
 #include "chrome/browser/ash/login/chrome_restart_request.h"
 #include "chrome/browser/ash/login/demo_mode/demo_session.h"
@@ -98,6 +101,7 @@
 #include "chrome/browser/ash/login/wizard_controller.h"
 #include "chrome/browser/ash/net/alwayson_vpn_pre_connect_url_allowlist_service.h"
 #include "chrome/browser/ash/net/alwayson_vpn_pre_connect_url_allowlist_service_factory.h"
+#include "chrome/browser/ash/net/xdr_manager.h"
 #include "chrome/browser/ash/policy/core/browser_policy_connector_ash.h"
 #include "chrome/browser/ash/policy/handlers/adb_sideloading_allowance_mode_policy_handler.h"
 #include "chrome/browser/ash/policy/handlers/minimum_version_policy_handler.h"
@@ -134,6 +138,7 @@
 #include "chromeos/ash/components/install_attributes/install_attributes.h"
 #include "chromeos/ash/components/logging/log_redirect.h"
 #include "chromeos/ash/components/login/auth/auth_session_authenticator.h"
+#include "chromeos/ash/components/login/auth/authenticator.h"
 #include "chromeos/ash/components/login/auth/authenticator_builder.h"
 #include "chromeos/ash/components/login/auth/challenge_response/known_user_pref_utils.h"
 #include "chromeos/ash/components/login/auth/public/user_context.h"
@@ -146,6 +151,7 @@
 #include "chromeos/ash/components/tpm/prepare_tpm.h"
 #include "chromeos/ash/components/trusted_vault/trusted_vault_service_provider.h"
 #include "chromeos/ash/experiences/arc/arc_prefs.h"
+#include "chromeos/ash/experiences/arc/net/always_on_vpn_manager.h"
 #include "chromeos/ash/experiences/frozen_update/frozen_update_notification.h"
 #include "chromeos/dbus/tpm_manager/tpm_manager.pb.h"
 #include "chromeos/dbus/tpm_manager/tpm_manager_client.h"
@@ -1041,7 +1047,14 @@ bool UserSessionManager::RespectLocalePreference(
   // So input methods should be enabled somewhere.
   const bool enable_layouts =
       user_manager::UserManager::Get()->IsLoggedInAsGuest();
-  locale_util::SwitchLanguage(&application_locale_storage_.get(), pref_locale,
+  // `pref_locale` is always well-formed here: it either passed
+  // IsAllowedUILanguage() above, which rejects malformed tags, or was replaced
+  // with GetAllowedFallbackUILanguage(), which only returns allowed UI
+  // languages or a well-formed default.
+  const std::optional<base::i18n::LanguageTag> locale =
+      base::i18n::GetLanguageTagFromString(pref_locale);
+  CHECK(locale) << "Malformed locale: " << pref_locale;
+  locale_util::SwitchLanguage(&application_locale_storage_.get(), *locale,
                               enable_layouts, false /* login_layouts_only */,
                               std::move(callback), profile);
 
@@ -1388,7 +1401,7 @@ void UserSessionManager::InitDemoSessionIfNeeded(base::OnceClosure callback) {
 
 void UserSessionManager::UpdateArcFileSystemCompatibilityAndPrepareProfile() {
   arc::UpdateArcFileSystemCompatibilityPrefIfNeeded(
-      user_context_.GetAccountId(),
+      &local_state_.get(), user_context_.GetAccountId(),
       ProfileHelper::GetProfilePathByUserIdHash(user_context_.GetUserIDHash()),
       base::BindOnce(&UserSessionManager::InitializeAccountManager,
                      GetUserSessionManagerAsWeakPtr()));
@@ -1763,11 +1776,7 @@ void UserSessionManager::UserProfileInitialized(Profile* profile,
               &UserSessionManager::CompleteProfileCreateAfterAuthTransfer,
               GetUserSessionManagerAsWeakPtr(), profile));
     } else {
-      base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
-          FROM_HERE,
-          base::BindOnce(
-              &UserSessionManager::CompleteProfileCreateAfterAuthTransfer,
-              GetUserSessionManagerAsWeakPtr(), profile));
+      CompleteProfileCreateAfterAuthTransfer(profile);
     }
     return;
   }
@@ -2320,7 +2329,7 @@ void UserSessionManager::NotifyPendingUserSessionsRestoreFinished() {
 
 void UserSessionManager::OnChildPolicyReady(
     Profile* profile,
-    ChildPolicyObserver::InitialPolicyRefreshResult result) {
+    ChildPolicyInitialRefreshResult result) {
   VLOG(1) << "Child policy refresh finished with result "
           << static_cast<int>(result) << " - showing session UI";
   CHECK(profile->IsChild(), base::NotFatalUntil::M161);
@@ -2436,7 +2445,8 @@ void UserSessionManager::DoBrowserLaunchInternal(Profile* profile,
   TRACE_EVENT0("login", "LaunchBrowser");
   if (should_launch_browser_) {
     const bool floating_workspace_handles_restore =
-        floating_workspace_util::IsFloatingWorkspaceV2Enabled();
+        floating_workspace_util::IsFloatingWorkspaceEnabled(
+            CHECK_DEREF(profile->GetPrefs()));
     if (floating_workspace_handles_restore ||
         floating_workspace_util::IsFloatingSsoEnabled(profile)) {
       // Calling `GetForProfile` here ensures that `FloatingWorkspaceService` is
@@ -2467,30 +2477,35 @@ void UserSessionManager::DoBrowserLaunchInternal(Profile* profile,
             /*window_ids=*/{}, /*restore_automatically=*/false);
   }
 
-  if (HatsNotificationController::ShouldShowSurveyToProfile(
-          profile, kHatsGeneralSurvey)) {
-    hats_notification_controller_ =
-        new HatsNotificationController(profile, kHatsGeneralSurvey);
-  } else if (HatsNotificationController::ShouldShowSurveyToProfile(
-                 profile, kHatsSlowAndLaggyDeepDive)) {
-    hats_notification_controller_ =
-        new HatsNotificationController(profile, kHatsSlowAndLaggyDeepDive);
-  } else if (HatsNotificationController::ShouldShowSurveyToProfile(
-                 profile, kHatsStabilitySurvey)) {
-    hats_notification_controller_ =
-        new HatsNotificationController(profile, kHatsStabilitySurvey);
-  } else if (HatsNotificationController::ShouldShowSurveyToProfile(
-                 profile, kHatsPerformanceSurvey)) {
-    hats_notification_controller_ =
-        new HatsNotificationController(profile, kHatsPerformanceSurvey);
-  } else if (HatsNotificationController::ShouldShowSurveyToProfile(
-                 profile, kHatsBatteryLifeSurvey)) {
-    hats_notification_controller_ =
-        new HatsNotificationController(profile, kHatsBatteryLifeSurvey);
-  } else if (HatsNotificationController::ShouldShowSurveyToProfile(
-                 profile, kHatsPeripheralsSurvey)) {
-    hats_notification_controller_ =
-        new HatsNotificationController(profile, kHatsPeripheralsSurvey);
+  // There is no user for ash-internal browser contexts, which never reach a
+  // survey.
+  if (user_manager::User* const hats_user =
+          BrowserContextHelper::Get()->GetUserByBrowserContext(profile)) {
+    if (HatsNotificationController::ShouldShowSurveyToUser(
+            *hats_user, kHatsGeneralSurvey)) {
+      hats_notification_controller_ =
+          new HatsNotificationController(hats_user, kHatsGeneralSurvey);
+    } else if (HatsNotificationController::ShouldShowSurveyToUser(
+                   *hats_user, kHatsSlowAndLaggyDeepDive)) {
+      hats_notification_controller_ =
+          new HatsNotificationController(hats_user, kHatsSlowAndLaggyDeepDive);
+    } else if (HatsNotificationController::ShouldShowSurveyToUser(
+                   *hats_user, kHatsStabilitySurvey)) {
+      hats_notification_controller_ =
+          new HatsNotificationController(hats_user, kHatsStabilitySurvey);
+    } else if (HatsNotificationController::ShouldShowSurveyToUser(
+                   *hats_user, kHatsPerformanceSurvey)) {
+      hats_notification_controller_ =
+          new HatsNotificationController(hats_user, kHatsPerformanceSurvey);
+    } else if (HatsNotificationController::ShouldShowSurveyToUser(
+                   *hats_user, kHatsBatteryLifeSurvey)) {
+      hats_notification_controller_ =
+          new HatsNotificationController(hats_user, kHatsBatteryLifeSurvey);
+    } else if (HatsNotificationController::ShouldShowSurveyToUser(
+                   *hats_user, kHatsPeripheralsSurvey)) {
+      hats_notification_controller_ =
+          new HatsNotificationController(hats_user, kHatsPeripheralsSurvey);
+    }
   }
 
   base::OnceClosure login_host_finalized_callback = base::BindOnce(

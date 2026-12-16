@@ -4,9 +4,12 @@
 
 #import "ios/chrome/browser/intelligence/bwg/coordinator/gemini_container_ui_state_manager.h"
 
+#import "base/check.h"
 #import "base/notreached.h"
 #import "base/time/time.h"
+#import "ios/chrome/browser/intelligence/bwg/coordinator/gemini_actuation_worklog_display_mode.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_session_delegate.h"
+#import "ios/chrome/browser/intelligence/bwg/utils/gemini_constants.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 
@@ -56,21 +59,20 @@ GeminiContainerUIState GeminiContainerUIState::Actuating() {
   };
 }
 
+bool GeminiContainerUIState::InputPlateVisible() const {
+  return !actuating;
+}
+
+bool GeminiContainerUIState::HeaderVisible() const {
+  return !actuating;
+}
+
 std::optional<ActuationWorklogDisplayMode>
 GeminiContainerUIState::WorklogDisplayMode() const {
   if (!actuating) {
     return std::nullopt;
   }
-  // The minimized detent only shows the header, the medium detent shows the
-  // compact worklog and the large detent shows the full timeline.
-  switch (detent) {
-    case AssistantContainerDetent::kMinimized:
-      return ActuationWorklogDisplayModeMinimized;
-    case AssistantContainerDetent::kMedium:
-      return ActuationWorklogDisplayModeCompact;
-    case AssistantContainerDetent::kLarge:
-      return ActuationWorklogDisplayModeExpanded;
-  }
+  return ActuationWorklogDisplayModeForDetent(detent);
 }
 
 #pragma mark - GeminiContainerUIStateManager
@@ -92,6 +94,24 @@ GeminiContainerUIState::WorklogDisplayMode() const {
 @implementation GeminiContainerUIStateManager {
   // Start time of the thinking state.
   base::TimeTicks _thinkingStartTime;
+  // Whether the personalization notice is currently shown, suppressing
+  // zero-state suggestion chips until dismissed.
+  BOOL _personalizationNoticeVisible;
+  // Entry points such as `AppSwitcherAISummarization` require suppressing
+  // zero-state suggestion chips on invocation while restoring them once the
+  // user starts a new chat. Cached here until `handleNewChat`, a new
+  // invocation, or `reset` so intermediate refetches (e.g. when a loading
+  // page's context becomes eligible, when the personalization notice is
+  // dismissed, or on tab/attachment changes) keep chips suppressed, while
+  // tapping New Chat can clear suppression without mutating the session's
+  // initial entry point.
+  BOOL _entryPointSuppressesSuggestionChips;
+}
+
++ (BOOL)shouldSuppressSuggestionChipsForEntryPoint:
+    (gemini::EntryPoint)entryPoint {
+  return entryPoint == gemini::EntryPoint::AppSwitcherAISummarization &&
+         IsAppSwitcherAISummarizationEnabled();
 }
 
 - (instancetype)init {
@@ -102,6 +122,10 @@ GeminiContainerUIState::WorklogDisplayMode() const {
     _lastProcessingStatusUpdateViewMode = GeminiViewMode::kUnknown;
   }
   return self;
+}
+
+- (BOOL)zeroStateSuggestionChipsSuppressed {
+  return _personalizationNoticeVisible || _entryPointSuppressesSuggestionChips;
 }
 
 - (void)setupInitialUIStateWithConversation:(BOOL)hasConversation {
@@ -120,13 +144,35 @@ GeminiContainerUIState::WorklogDisplayMode() const {
   }
 }
 
+- (void)setupInitialUIStateForAutoSubmit {
+  CHECK(IsIOSGeminiBottomSheetMigrationEnabled());
+
+  _viewMode = GeminiViewMode::kFloaty;
+  // Preemptively applies the minimized `kThinking` UI state so the container
+  // does not flash zero-state, padding, or the grabber before the SDK reports
+  // `kThinking`.
+  [self updateUIState:GeminiContainerUIState::Minimized(/*has_grabber=*/NO)];
+}
+
 - (void)handleActuationStateChanged:(BOOL)actuating {
+  // The actuation UI (e.g. the worklog replacing the input plate) only exists
+  // with the bottom sheet migration.
+  if (!IsIOSGeminiBottomSheetMigrationEnabled()) {
+    return;
+  }
+
   if (_currentUIState.actuating == actuating) {
     return;
   }
 
-  if (!actuating && _processingStatus == GeminiClientMode::kThinking) {
-    _thinkingStartTime = base::TimeTicks::Now();
+  if (!actuating) {
+    // Restart the thinking timer if still thinking after actuation; otherwise
+    // clear any pre-actuation timer (e.g. after `kDormant` arrived during
+    // actuation) so the next `kThinking` turn is not misclassified as a failed
+    // transition.
+    _thinkingStartTime = (_processingStatus == GeminiClientMode::kThinking)
+                             ? base::TimeTicks::Now()
+                             : base::TimeTicks();
   }
 
   GeminiContainerUIState state;
@@ -211,6 +257,7 @@ GeminiContainerUIState::WorklogDisplayMode() const {
 }
 
 - (void)handleNewChat {
+  _entryPointSuppressesSuggestionChips = NO;
   [self resetToZeroStateWithDetent:_currentUIState.detent];
 }
 
@@ -222,6 +269,16 @@ GeminiContainerUIState::WorklogDisplayMode() const {
 
   _thinkingStartTime = base::TimeTicks();
   [self updateUIState:[self defaultFloatyUIState]];
+}
+
+- (void)handlePersonalizationNoticeVisibilityChanged:(BOOL)visible {
+  _personalizationNoticeVisible = visible;
+}
+
+- (void)updateSuggestionChipsSuppressionForEntryPoint:
+    (gemini::EntryPoint)entryPoint {
+  _entryPointSuppressesSuggestionChips = [GeminiContainerUIStateManager
+      shouldSuppressSuggestionChipsForEntryPoint:entryPoint];
 }
 
 - (void)didFinishLoadingConversationWithID:(NSString*)conversationID
@@ -242,7 +299,27 @@ GeminiContainerUIState::WorklogDisplayMode() const {
 - (BOOL)shouldBeDismissed {
   return !_currentUIState.actuating && _viewMode == GeminiViewMode::kFloaty &&
          _currentUIState.detent == AssistantContainerDetent::kMinimized &&
-         !_hasConversation && IsChromeNextIaEnabled();
+         _currentUIState.zeroStateVisible && IsChromeNextIaEnabled();
+}
+
+- (BOOL)shouldFocusInputPlateOnInitialInvocation {
+  // Minimized initial invocations (e.g. auto-submit) and states with a hidden
+  // input plate (e.g. actuation) must not focus the input plate.
+  if (_currentUIState.detent == AssistantContainerDetent::kMinimized ||
+      !_currentUIState.InputPlateVisible()) {
+    return NO;
+  }
+  switch (GetIOSGeminiBottomSheetInitialInputPlateFocus()) {
+    case GeminiBottomSheetInitialInputPlateFocus::kNever:
+      return NO;
+    case GeminiBottomSheetInitialInputPlateFocus::kAlways:
+      return YES;
+    case GeminiBottomSheetInitialInputPlateFocus::kWithConversation:
+      return _hasConversation;
+    case GeminiBottomSheetInitialInputPlateFocus::kZeroStateOnly:
+      return !_hasConversation;
+  }
+  NOTREACHED();
 }
 
 - (BOOL)isInGeminiLiveMode {
@@ -255,6 +332,8 @@ GeminiContainerUIState::WorklogDisplayMode() const {
   _viewMode = GeminiViewMode::kUnknown;
   _processingStatus = GeminiClientMode::kUnknown;
   _lastProcessingStatusUpdateViewMode = GeminiViewMode::kUnknown;
+  _personalizationNoticeVisible = NO;
+  _entryPointSuppressesSuggestionChips = NO;
   _currentUIState = {};
 }
 

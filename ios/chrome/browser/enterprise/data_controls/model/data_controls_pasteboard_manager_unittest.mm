@@ -8,7 +8,11 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #import "base/memory/raw_ptr.h"
+#import "base/run_loop.h"
+#import "base/scoped_observation.h"
 #import "base/strings/sys_string_conversions.h"
+#import "base/task/sequenced_task_runner.h"
+#import "base/task/thread_pool/thread_pool_instance.h"
 #import "base/test/ios/wait_util.h"
 #import "base/test/task_environment.h"
 #import "base/test/test_future.h"
@@ -65,6 +69,10 @@ class DataControlsPasteboardManagerTest : public PlatformTest {
     PlatformTest::TearDown();
   }
 
+  bool IsObserving() const { return manager_->pasteboard_observer_ != nil; }
+
+  void ResetManager() { manager_->ResetForTesting(); }
+
   void CallOnPasteboardChanged(UIPasteboard* pasteboard) {
     manager_->OnPasteboardChanged(pasteboard);
   }
@@ -86,6 +94,16 @@ class DataControlsPasteboardManagerTest : public PlatformTest {
     ASSERT_TRUE(WaitForKnownPasteboardSource());
 
     manager_->RestorePlaceholderToGeneralPasteboardIfNeeded();
+  }
+
+  // Flushes pending thread-pool tasks and runs the main sequence until
+  // previously posted replies have executed.
+  void FlushThreadPoolAndMainSequence() {
+    base::ThreadPoolInstance::Get()->FlushForTesting();
+    base::RunLoop run_loop;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, run_loop.QuitClosure());
+    run_loop.Run();
   }
 
   base::test::TaskEnvironment task_environment_;
@@ -228,6 +246,34 @@ TEST_F(DataControlsPasteboardManagerTest, ReplaceItems) {
 
   EXPECT_TRUE(WaitForStringInPasteboard(l10n_util::GetNSString(
       IDS_ENTERPRISE_DATA_CONTROLS_COPY_PREVENTION_WARNING_MESSAGE)));
+}
+
+// Tests that protected items are still replaced with a placeholder and tracked
+// as a known source when the app resigns active immediately after copying.
+TEST_F(DataControlsPasteboardManagerTest,
+       ReplaceItemsWhenWillResignActiveFollowsCopy) {
+  GURL source_url(kSourceURL);
+  manager_->SetNextPasteboardItemsSource(source_url, profile_,
+                                         /*os_clipboard_allowed=*/false);
+  UIPasteboard.generalPasteboard.string = @(kPasteboardString);
+  [[NSNotificationCenter defaultCenter]
+      postNotificationName:UIApplicationWillResignActiveNotification
+                    object:nil
+                  userInfo:nil];
+
+  EXPECT_TRUE(WaitForStringInPasteboard(l10n_util::GetNSString(
+      IDS_ENTERPRISE_DATA_CONTROLS_COPY_PREVENTION_WARNING_MESSAGE)));
+  ASSERT_TRUE(WaitForKnownPasteboardSource());
+
+  // Flush the thread pool and main sequence so any trailing
+  // `UIPasteboardChangedNotification` reply from writing the placeholder runs
+  // and is verified to be deduplicated without invalidating the known source.
+  FlushThreadPoolAndMainSequence();
+
+  PasteboardSource pasteboard_source =
+      manager_->GetCurrentPasteboardItemsSource();
+  EXPECT_EQ(source_url, pasteboard_source.source_url);
+  EXPECT_EQ(profile_, pasteboard_source.source_profile);
 }
 
 // Tests that protected items are restored to the pasteboard.
@@ -570,6 +616,80 @@ TEST_F(DataControlsPasteboardManagerTest,
   std::optional<PasteboardContentDLP> result = future.Take();
 
   EXPECT_FALSE(result.has_value());
+}
+
+// Tests that `DataControlsPasteboardManager` observes notifications only while
+// it has observers or a tracked pasteboard source, and stops automatically when
+// idle.
+TEST_F(DataControlsPasteboardManagerTest, StopsObservingWhenIdle) {
+  EXPECT_FALSE(IsObserving());
+
+  TestObserver observer;
+  base::ScopedObservation<DataControlsPasteboardManager,
+                          DataControlsPasteboardManagerObserver>
+      observation(&observer);
+  observation.Observe(manager_);
+  EXPECT_TRUE(IsObserving());
+
+  UIPasteboard.generalPasteboard.string = @(kPasteboardString);
+  EXPECT_TRUE(observer.Wait());
+
+  // Removing the last observer with no tracked source stops observation.
+  observation.Reset();
+  EXPECT_FALSE(IsObserving());
+
+  // Setting a source starts observing even with no observers, and stays active
+  // while the source is known.
+  manager_->SetNextPasteboardItemsSource(GURL(kSourceURL), profile_,
+                                         /*os_clipboard_allowed=*/true);
+  EXPECT_TRUE(IsObserving());
+
+  UIPasteboard.generalPasteboard.string = @(kNewPasteboardString);
+  ASSERT_TRUE(WaitForKnownPasteboardSource());
+  EXPECT_TRUE(IsObserving());
+
+  // Invalidating the source with no observers stops observation automatically.
+  UIPasteboard.generalPasteboard.string = @(kPasteboardString);
+  ASSERT_TRUE(WaitForUnknownPasteboardSource());
+  EXPECT_FALSE(IsObserving());
+}
+
+// Tests that `ResetForTesting()` stops observing pasteboard and app lifecycle
+// notifications until observation is started again.
+TEST_F(DataControlsPasteboardManagerTest, ResetForTestingStopsObserving) {
+  TestObserver observer;
+  base::ScopedObservation<DataControlsPasteboardManager,
+                          DataControlsPasteboardManagerObserver>
+      observation(&observer);
+  observation.Observe(manager_);
+  EXPECT_TRUE(IsObserving());
+
+  // Verify the observer receives notifications before reset.
+  UIPasteboard.generalPasteboard.string = @(kPasteboardString);
+  EXPECT_TRUE(observer.Wait());
+
+  ResetManager();
+  EXPECT_FALSE(IsObserving());
+
+  [[NSNotificationCenter defaultCenter]
+      postNotificationName:UIApplicationWillResignActiveNotification
+                    object:nil
+                  userInfo:nil];
+  [[NSNotificationCenter defaultCenter]
+      postNotificationName:UIApplicationDidBecomeActiveNotification
+                    object:nil
+                  userInfo:nil];
+  UIPasteboard.generalPasteboard.string = @(kNewPasteboardString);
+
+  // Flush the thread pool and main sequence to confirm no callback fires.
+  FlushThreadPoolAndMainSequence();
+  EXPECT_FALSE(observer.Notified());
+
+  observation.Reset();
+  observation.Observe(manager_);
+  EXPECT_TRUE(IsObserving());
+  UIPasteboard.generalPasteboard.string = @(kPasteboardString);
+  EXPECT_TRUE(observer.Wait());
 }
 
 }  // namespace data_controls

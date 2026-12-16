@@ -12,13 +12,14 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/time/default_clock.h"
 #include "build/build_config.h"
+#include "build/config/linux/dbus/buildflags.h"
 #include "chrome/browser/badging/badge_manager_delegate.h"
 #include "chrome/browser/badging/badge_manager_factory.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/web_applications/web_app_command_scheduler.h"
 #include "chrome/browser/web_applications/web_app_filter.h"
 #include "chrome/browser/web_applications/web_app_provider.h"
 #include "chrome/browser/web_applications/web_app_registrar.h"
-#include "chrome/browser/web_applications/web_app_sync_bridge.h"
 #include "components/ukm/app_source_url_recorder.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/render_frame_host.h"
@@ -34,6 +35,9 @@
 #include "chrome/browser/badging/badge_manager_delegate_mac.h"
 #elif BUILDFLAG(IS_WIN)
 #include "chrome/browser/badging/badge_manager_delegate_win.h"
+#elif BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
+#include "base/feature_list.h"
+#include "chrome/browser/badging/badge_manager_delegate_linux.h"
 #endif
 
 using web_app::WebAppProvider;
@@ -43,18 +47,9 @@ namespace {
 bool IsLastBadgingTimeWithin(base::TimeDelta time_frame,
                              const webapps::AppId& app_id,
                              const base::Clock* clock,
-                             Profile* profile) {
-  const base::Time last_badging_time =
-      WebAppProvider::GetForLocalAppsUnchecked(profile)
-          ->registrar_unsafe()
-          .GetAppLastBadgingTime(app_id);
+                             const web_app::WebAppRegistrar& registrar) {
+  const base::Time last_badging_time = registrar.GetAppLastBadgingTime(app_id);
   return clock->Now() < last_badging_time + time_frame;
-}
-
-// When web apps are disabled, there is no WebAppProvider.
-web_app::WebAppSyncBridge* GetWebAppSyncBridgeForProfile(Profile* profile) {
-  auto* provider = WebAppProvider::GetForLocalAppsUnchecked(profile);
-  return provider ? &provider->sync_bridge_unsafe() : nullptr;
 }
 
 }  // namespace
@@ -69,6 +64,10 @@ BadgeManager::BadgeManager(Profile* profile)
   SetDelegate(std::make_unique<BadgeManagerDelegateMac>(profile, this));
 #elif BUILDFLAG(IS_WIN)
   SetDelegate(std::make_unique<BadgeManagerDelegateWin>(profile, this));
+#elif BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
+  if (base::FeatureList::IsEnabled(kLinuxWebAppBadging)) {
+    SetDelegate(std::make_unique<BadgeManagerDelegateLinux>(profile, this));
+  }
 #endif
 }
 
@@ -149,8 +148,15 @@ std::optional<BadgeManager::BadgeValue> BadgeManager::GetBadgeValue(
 }
 
 bool BadgeManager::HasRecentApiUsage(const webapps::AppId& app_id) const {
-  return IsLastBadgingTimeWithin(kBadgingOverrideLifetime, app_id, clock_,
-                                 profile_);
+  auto pending = pending_badging_times_.find(app_id);
+  if (pending != pending_badging_times_.end() &&
+      clock_->Now() < pending->second + kBadgingOverrideLifetime) {
+    return true;
+  }
+  auto* provider = WebAppProvider::GetForLocalAppsUnchecked(profile_);
+  return provider &&
+         IsLastBadgingTimeWithin(kBadgingOverrideLifetime, app_id, clock_,
+                                 provider->registrar_unsafe());
 }
 
 void BadgeManager::SetBadgeForTesting(const webapps::AppId& app_id,
@@ -190,12 +196,21 @@ void BadgeManager::FlushReceiversForTesting() {
 
 void BadgeManager::UpdateBadge(const webapps::AppId& app_id,
                                std::optional<BadgeValue> value) {
-  web_app::WebAppSyncBridge* sync_bridge =
-      GetWebAppSyncBridgeForProfile(profile_.get());
-  if (sync_bridge &&
-      !IsLastBadgingTimeWithin(badging::kBadgingMinimumUpdateInterval, app_id,
-                               clock_, profile_)) {
-    sync_bridge->SetAppLastBadgingTime(app_id, clock_->Now());
+  auto* provider = WebAppProvider::GetForLocalAppsUnchecked(profile_);
+  const base::Time now = clock_->Now();
+  auto pending = pending_badging_times_.find(app_id);
+  if (provider &&
+      provider->registrar_unsafe().AppMatches(
+          app_id, web_app::WebAppFilter::DisplaysBadgeOnOs()) &&
+      (pending == pending_badging_times_.end() ||
+       now >= pending->second + kBadgingMinimumUpdateInterval) &&
+      !IsLastBadgingTimeWithin(kBadgingMinimumUpdateInterval, app_id, clock_,
+                               provider->registrar_unsafe())) {
+    pending_badging_times_[app_id] = now;
+    provider->scheduler().RecordAppBadging(
+        app_id, now,
+        base::BindOnce(&BadgeManager::OnBadgingTimeRecorded,
+                       weak_ptr_factory_.GetWeakPtr(), app_id, now));
   }
 
   if (!value)
@@ -207,6 +222,14 @@ void BadgeManager::UpdateBadge(const webapps::AppId& app_id,
     return;
 
   delegate_->OnAppBadgeUpdated(app_id);
+}
+
+void BadgeManager::OnBadgingTimeRecorded(const webapps::AppId& app_id,
+                                         base::Time time) {
+  auto pending = pending_badging_times_.find(app_id);
+  if (pending != pending_badging_times_.end() && pending->second == time) {
+    pending_badging_times_.erase(pending);
+  }
 }
 
 void BadgeManager::SetBadge(blink::mojom::BadgeValuePtr mojo_value) {

@@ -10,6 +10,7 @@
 
 #import "base/check.h"
 #import "ios/chrome/browser/assistant/ui/assistant_container_accessibility_manager.h"
+#import "ios/chrome/browser/assistant/ui/assistant_container_constants.h"
 #import "ios/chrome/browser/assistant/ui/assistant_container_delegate.h"
 #import "ios/chrome/browser/assistant/ui/assistant_container_detent.h"
 #import "ios/chrome/browser/assistant/ui/assistant_container_layout_utils.h"
@@ -157,8 +158,10 @@ AccessibilityNotificationPoster DefaultAccessibilityNotificationPoster() {
 - (void)loadView {
   // Use a ChromeOverlayContainerView as the root view. Its bounds are static,
   // which prevents excessive layout passes in the parent view when resizing
-  // the Assistant container.
+  // the Assistant container. Clip subviews so the sheet slides behind an
+  // anchored bottom toolbar rather than drawing over it.
   self.view = [[ChromeOverlayContainerView alloc] init];
+  self.view.clipsToBounds = YES;
   [self setupDimmingView];
 
   _assistantContainerView = [[AssistantContainerView alloc] init];
@@ -305,6 +308,15 @@ AccessibilityNotificationPoster DefaultAccessibilityNotificationPoster() {
 
   [self notifyDelegateOfDetentChangeIfNeeded:detentIdentifier];
 
+  // For zero-duration updates, apply the layout immediately without changing
+  // `isAnimating`, so an in-flight animation (such as initial presentation)
+  // keeps `isAnimating` YES until its own completion finishes.
+  if (duration <= 0) {
+    [self executeAlongsideAnimationWithPercentage:targetPercentage];
+    [self updateLayoutStateCutoutRadius];
+    return;
+  }
+
   // The shift converts an animation curve to animation options.
   // `UIViewAnimationOptionBeginFromCurrentState` ensures that if an animation
   // is already running, the new animation smoothly interrupts it from its
@@ -317,13 +329,6 @@ AccessibilityNotificationPoster DefaultAccessibilityNotificationPoster() {
         [_assistantContainerView.grabberButton accessibilityElementIsFocused];
   }
   self.isAnimating = YES;
-
-  if (duration <= 0) {
-    [self executeAlongsideAnimationWithPercentage:targetPercentage];
-    [self updateLayoutStateCutoutRadius];
-    [self didCompleteDetentAnimationWithDetent:detentIdentifier];
-    return;
-  }
 
   __weak __typeof(self) weakSelf = self;
   [UIView animateWithDuration:duration
@@ -346,8 +351,6 @@ AccessibilityNotificationPoster DefaultAccessibilityNotificationPoster() {
       isSheetPresented ? (_bottomCornerRadius + _bottomMargin) : 0.0;
   [self.sceneLayoutState setAssistantContainerCutoutRadius:targetRadius
                                                    passKey:PassKey()];
-  [self.sceneLayoutState setAssistantContainerInvoked:isSheetPresented
-                                              passKey:PassKey()];
 }
 
 - (void)completePresentationAnimation {
@@ -432,7 +435,6 @@ AccessibilityNotificationPoster DefaultAccessibilityNotificationPoster() {
   if (_presentationContext != AssistantPresentationContext::kSheet) {
     [self.sceneLayoutState setAssistantContainerCutoutRadius:0.0
                                                      passKey:PassKey()];
-    [self.sceneLayoutState setAssistantContainerInvoked:NO passKey:PassKey()];
   }
 
   if ([self.delegate respondsToSelector:@selector(assistantContainer:
@@ -562,6 +564,7 @@ AccessibilityNotificationPoster DefaultAccessibilityNotificationPoster() {
   }
   _isAnimating = isAnimating;
   [self updateInteractionEnabledState];
+  [self updateAccessibilityIdentifier];
 }
 
 - (UIView*)dimmingView {
@@ -639,6 +642,8 @@ AccessibilityNotificationPoster DefaultAccessibilityNotificationPoster() {
 - (void)setupDimmingView {
   _dimmingView = [[UIView alloc] init];
   _dimmingView.translatesAutoresizingMaskIntoConstraints = NO;
+  _dimmingView.accessibilityIdentifier =
+      kAssistantContainerDimmingViewAccessibilityIdentifier;
   _dimmingView.backgroundColor = UIColor.blackColor;
   _dimmingView.alpha = 0.0;
 
@@ -725,9 +730,14 @@ AccessibilityNotificationPoster DefaultAccessibilityNotificationPoster() {
 }
 
 // Updates the accessibility identifier of the container view based on the
-// current detent.
+// current detent. Clears the identifier while animating so tests waiting on a
+// detent identifier do not interact before the transition settles.
 - (void)updateAccessibilityIdentifier {
   if (!_assistantContainerView) {
+    return;
+  }
+  if (self.isAnimating) {
+    _assistantContainerView.accessibilityIdentifier = nil;
     return;
   }
   AssistantContainerDetent detent =

@@ -14,26 +14,11 @@ import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
 import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 import type {PropertyValues} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 
-import {normalizeURL, TabData, TabItemType} from './tab_data.js';
+import {TabData, TabItemType} from './tab_data.js';
 import type {Tab} from './tab_search.mojom-webui.js';
 import {getCss} from './tab_search_item.css.js';
 import {getHtml} from './tab_search_item.html.js';
 import {getFaviconUrlForTab, getMediaAlertImageClass, highlightText, tabHasMediaAlerts} from './tab_search_utils.js';
-
-
-function deepGet(obj: Record<string, any>, path: string): any {
-  let value: Record<string, any> = obj;
-
-  const parts = path.split('.');
-  for (const part of parts) {
-    if (value[part] === undefined) {
-      return undefined;
-    }
-    value = value[part];
-  }
-
-  return value;
-}
 
 export enum TabSearchItemSize {
   COMPACT = 'compact',
@@ -51,7 +36,6 @@ export interface TabSearchItemElement {
 
 const TabSearchItemBase = MouseHoverableMixinLit(CrLitElement);
 
-
 export class TabSearchItemElement extends TabSearchItemBase {
   static get is() {
     return 'tab-search-item';
@@ -68,7 +52,6 @@ export class TabSearchItemElement extends TabSearchItemBase {
   static override get properties() {
     return {
       data: {type: Object},
-      buttonRipples_: {type: Boolean},
       hideTimestamp: {type: Boolean},
       hideUrl: {type: Boolean},
       hideCloseButton: {type: Boolean},
@@ -99,7 +82,7 @@ export class TabSearchItemElement extends TabSearchItemBase {
         url: '',
       },
       TabItemType.OPEN_TAB, '');
-  protected accessor buttonRipples_: boolean =
+  protected readonly buttonRipples_: boolean =
       loadTimeData.getBoolean('useRipples');
   accessor hideTimestamp: boolean = false;
   accessor size: TabSearchItemSize = TabSearchItemSize.MEDIUM;
@@ -201,22 +184,25 @@ export class TabSearchItemElement extends TabSearchItemBase {
 
   private dataChanged_() {
     const data = this.data;
-    ([
-      ['tab.title', this.$.primaryText],
-      ['hostname', this.$.secondaryTextInner],
-      ['tabGroup.title', this.shadowRoot.querySelector('#groupTitle')],
-    ] as Array<[string, HTMLElement | null]>)
-        .forEach(([path, element]) => {
-          if (element) {
-            const highlightRanges =
-                data.highlightRanges ? data.highlightRanges[path] : undefined;
-            highlightText(element, deepGet(data, path), highlightRanges);
-          }
-        });
+    const entries: Array<[string, HTMLElement | null, string | undefined]> = [
+      ['tab.title', this.$.primaryText, data.tab.title],
+      ['hostname', this.$.secondaryTextInner, data.hostname],
+      [
+        'tabGroup.title',
+        this.shadowRoot.querySelector<HTMLElement>('#groupTitle'),
+        data.tabGroup?.title,
+      ],
+    ];
+    for (const [path, element, text] of entries) {
+      if (element && text !== undefined) {
+        const highlightRanges =
+            data.highlightRanges ? data.highlightRanges[path] : undefined;
+        highlightText(element, text, highlightRanges);
+      }
+    }
 
     // Show chrome:// if it's a chrome internal url
-    const protocol = new URL(normalizeURL(data.tab.url)).protocol;
-    if (protocol === 'chrome:') {
+    if (URL.parse(data.tab.url)?.protocol === 'chrome:') {
       this.$.secondaryTextInner.prepend(document.createTextNode('chrome://'));
     }
   }

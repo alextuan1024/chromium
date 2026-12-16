@@ -11,6 +11,7 @@
 #import "base/i18n/i18n_constants.h"
 #import "base/ios/block_types.h"
 #import "base/metrics/histogram_macros.h"
+#import "base/notreached.h"
 #import "base/strings/sys_string_conversions.h"
 #import "ios/web/common/features.h"
 #import "ios/web/common/referrer_util.h"
@@ -31,6 +32,7 @@
 #import "net/base/apple/url_conversions.h"
 #import "net/base/url_util.h"
 #import "url/origin.h"
+#import "url/url_constants.h"
 
 using web::wk_navigation_util::kReferrerHeaderName;
 
@@ -185,34 +187,37 @@ using web::wk_navigation_util::kReferrerHeaderName;
   self.currentNavItem->SetTransitionType(
       ui::PageTransition::PAGE_TRANSITION_RELOAD);
   GURL webViewURL = net::GURLWithNSURL(self.webView.URL);
-  // Error pages loaded via `loadHTMLString:baseURL:` with an error page `file:`
-  // URL cannot be reloaded directly via `[self.webView reload]`, as WebKit
-  // would reload the empty placeholder string rather than re-requesting the
-  // failed navigation URL. Fall back to
-  // `loadCurrentURLWithRendererInitiatedNavigation:` to reload the underlying
-  // `NavigationItem` URL.
-  if (!web::GetWebClient()->IsAppSpecificURL(webViewURL) &&
-      ![CRWErrorPageHelper isErrorPageFileURL:webViewURL]) {
-    // New navigation manager can delegate directly to WKWebView to reload
-    // for non-app-specific URLs. The necessary navigation states will be
-    // updated in WKNavigationDelegate callbacks.
-    WKNavigation* navigation = [self.webView reload];
-    [self.navigationHandler.navigationStates
-             setState:web::WKNavigationState::REQUESTED
-        forNavigation:navigation];
-    std::unique_ptr<web::NavigationContextImpl> navigationContext = [self
-        registerLoadRequestForURL:URL
-                         referrer:self.currentNavItemReferrer
-                       transition:ui::PageTransition::PAGE_TRANSITION_RELOAD
-           sameDocumentNavigation:NO
-                   hasUserGesture:YES
-                rendererInitiated:rendererInitiated];
-    [self.navigationHandler.navigationStates
-           setContext:std::move(navigationContext)
-        forNavigation:navigation];
+  BOOL reloadViaLoadCurrentURL = NO;
+  if (base::FeatureList::IsEnabled(
+          web::features::kUseWebViewReloadForErrorPages)) {
+    reloadViaLoadCurrentURL = web::GetWebClient()->IsAppSpecificURL(webViewURL);
   } else {
-    [self loadCurrentURLWithRendererInitiatedNavigation:rendererInitiated];
+    reloadViaLoadCurrentURL =
+        web::GetWebClient()->IsAppSpecificURL(webViewURL) ||
+        [CRWErrorPageHelper isErrorPageFileURL:webViewURL];
   }
+  if (reloadViaLoadCurrentURL) {
+    [self loadCurrentURLWithRendererInitiatedNavigation:rendererInitiated];
+    return;
+  }
+
+  // New navigation manager can delegate directly to WKWebView to reload
+  // for non-app-specific URLs. The necessary navigation states will be
+  // updated in WKNavigationDelegate callbacks.
+  WKNavigation* navigation = [self.webView reload];
+  [self.navigationHandler.navigationStates
+           setState:web::WKNavigationState::REQUESTED
+      forNavigation:navigation];
+  std::unique_ptr<web::NavigationContextImpl> navigationContext =
+      [self registerLoadRequestForURL:URL
+                             referrer:self.currentNavItemReferrer
+                           transition:ui::PageTransition::PAGE_TRANSITION_RELOAD
+               sameDocumentNavigation:NO
+                       hasUserGesture:YES
+                    rendererInitiated:rendererInitiated];
+  [self.navigationHandler.navigationStates
+         setContext:std::move(navigationContext)
+      forNavigation:navigation];
 }
 
 - (std::unique_ptr<web::NavigationContextImpl>)
@@ -249,7 +254,10 @@ using web::wk_navigation_util::kReferrerHeaderName;
                sameDocumentNavigation:sameDocumentNavigation
                        hasUserGesture:hasUserGesture
                     rendererInitiated:rendererInitiated];
-  context->SetWKNavigationType(navigationType);
+  // Only record the type that WebKit reported for this navigation.
+  if (self.navigationHandler.pendingNavigationInfo) {
+    context->SetWKNavigationType(navigationType);
+  }
   return context;
 }
 
@@ -432,27 +440,43 @@ using web::wk_navigation_util::kReferrerHeaderName;
 
 #pragma mark - Private methods
 
-// Checks if a load request of the current navigation item should proceed. If
-// this returns `YES`, caller should create a webView and call
-// `loadRequestForCurrentNavigationItem`. Otherwise this will set the request
-// state to finished and call `didFinishWithURL` with failure.
+// Checks if a load request of the current navigation item should proceed.
+// Returns `NO` if the item's virtual URL is invalid; in that case this also
+// sets the request state to finished and calls `didFinishWithURL` with failure.
+// If this returns `YES`, caller should create a webView and call
+// `loadRequestForCurrentNavigationItem`. It is an error for either the virtual
+// URL or the navigation URL to have the `javascript:` scheme at this point;
+// such a load is aborted the same way.
 - (BOOL)maybeLoadRequestForCurrentNavigationItem {
   web::NavigationItem* item = self.currentNavItem;
-  GURL targetURL = item ? item->GetVirtualURL() : GURL();
-  // Load the url. The UIWebView delegate callbacks take care of updating the
-  // session history and UI.
-  if (!targetURL.is_valid()) {
-    [self didFinishWithURL:targetURL loadSuccess:NO context:nullptr];
-    self.webState->SetIsLoading(false);
-    self.webState->OnPageLoaded(targetURL, NO);
+  const GURL virtualURL = item ? item->GetVirtualURL() : GURL();
+  const GURL navigationURL = item ? item->GetURL() : GURL();
+  // If the virtual URL is invalid, abort the load.
+  if (!virtualURL.is_valid()) {
+    [self abortLoadForURL:virtualURL];
     return NO;
   }
 
   // JavaScript should never be evaluated here. User-entered JS should be
-  // evaluated via stringByEvaluatingUserJavaScriptFromString.
-  DCHECK(!targetURL.SchemeIs(url::kJavaScriptScheme));
+  // evaluated via stringByEvaluatingUserJavaScriptFromString. `NavigationItem`
+  // never stores a `javascript:` URL, so reaching this with one indicates a
+  // broken invariant upstream. Abort rather than evaluate it.
+  if (virtualURL.SchemeIs(url::kJavaScriptScheme) ||
+      navigationURL.SchemeIs(url::kJavaScriptScheme)) {
+    NOTREACHED(base::NotFatalUntil::M164);
+    [self abortLoadForURL:virtualURL];
+    return NO;
+  }
 
+  // The caller can now load the URL.
   return YES;
+}
+
+// Finishes the current request as a failed load of `URL` without starting it.
+- (void)abortLoadForURL:(const GURL&)URL {
+  [self didFinishWithURL:URL loadSuccess:NO context:nullptr];
+  self.webState->SetIsLoading(false);
+  self.webState->OnPageLoaded(URL, NO);
 }
 
 // Internal helper method for loadRequestForCurrentNavigationItem.
@@ -545,7 +569,6 @@ using web::wk_navigation_util::kReferrerHeaderName;
   } else {
     // `didCommitNavigation:` may not be called for fast navigation, so update
     // the navigation type now as it is already known.
-    navigationContext->SetWKNavigationType(WKNavigationTypeBackForward);
     navigationContext->SetMimeType(holder->mime_type());
     holder->set_navigation_type(WKNavigationTypeBackForward);
     navigation =

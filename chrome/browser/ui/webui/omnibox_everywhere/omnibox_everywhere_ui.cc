@@ -4,27 +4,41 @@
 
 #include "chrome/browser/ui/webui/omnibox_everywhere/omnibox_everywhere_ui.h"
 
+#include <utility>
+
+#include "base/containers/flat_map.h"
 #include "base/feature_list.h"
+#include "base/functional/callback.h"
 #include "base/i18n/rtl.h"
 #include "base/metrics/histogram_functions.h"
+#include "base/notreached.h"
 #include "base/strings/strcat.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
+#include "base/types/expected.h"
+#include "base/unguessable_token.h"
 #include "base/values.h"
+#include "build/build_config.h"
 #include "chrome/app/vector_icons/vector_icons.h"
 #include "chrome/browser/autocomplete/aim_eligibility_service_factory.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/contextual_search/contextual_search_service_factory.h"
 #include "chrome/browser/enterprise/browser_management/management_service_factory.h"
 #include "chrome/browser/enterprise/util/managed_browser_utils.h"
+#include "chrome/browser/global_features.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_attributes_entry.h"
 #include "chrome/browser/profiles/profile_attributes_storage.h"
 #include "chrome/browser/profiles/profile_avatar_icon_util.h"
 #include "chrome/browser/profiles/profile_manager.h"
+#include "chrome/browser/search_engines/template_url_service_factory.h"
 #include "chrome/browser/ui/browser_element_identifiers.h"
+#include "chrome/browser/ui/omnibox/omnibox_everywhere/desktop_windows/desktop_window_service.h"
+#include "chrome/browser/ui/omnibox/omnibox_everywhere/desktop_windows/window_chips.h"
+#include "chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_controller.h"
 #include "chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_fre_controller.h"
 #include "chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_prefs.h"
+#include "chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_ui_manager.h"
 #include "chrome/browser/ui/omnibox/omnibox_everywhere_service.h"
 #include "chrome/browser/ui/omnibox/omnibox_everywhere_service_factory.h"
 #include "chrome/browser/ui/omnibox/omnibox_next_features.h"
@@ -42,6 +56,7 @@
 #include "chrome/browser/ui/webui/new_tab_page/composebox/variations/composebox_fieldtrial.h"
 #include "chrome/browser/ui/webui/omnibox_everywhere/composebox_everywhere_handler.h"
 #include "chrome/browser/ui/webui/omnibox_everywhere/debug/omnibox_everywhere_debug_page_handler.h"
+#include "chrome/browser/ui/webui/omnibox_everywhere/mojom/omnibox_everywhere.mojom.h"
 #include "chrome/browser/ui/webui/omnibox_everywhere/omnibox_everywhere_file_selector.h"
 #include "chrome/browser/ui/webui/omnibox_everywhere/omnibox_everywhere_handler.h"
 #include "chrome/browser/ui/webui/omnibox_everywhere/omnibox_everywhere_hotkey_bubble_view.h"
@@ -67,19 +82,25 @@
 #include "components/strings/grit/components_strings.h"
 #include "components/user_education/webui/help_bubble_handler.h"
 #include "components/vector_icons/vector_icons.h"
+#include "content/public/browser/desktop_media_id.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host.h"
 #include "content/public/browser/render_widget_host_view.h"
+#include "content/public/browser/visibility.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_ui.h"
 #include "content/public/browser/web_ui_data_source.h"
+#include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "services/network/public/mojom/content_security_policy.mojom.h"
 #include "third_party/blink/public/common/input/web_mouse_event.h"
+#include "third_party/skia/include/core/SkBitmap.h"
 #include "ui/base/accelerators/accelerator.h"
 #include "ui/base/accelerators/command.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/models/image_model.h"
 #include "ui/base/mojom/menu_source_type.mojom.h"
 #include "ui/display/screen.h"
+#include "ui/gfx/image/image.h"
 #include "ui/strings/grit/ui_strings.h"
 #include "ui/views/controls/menu/menu_item_view.h"
 #include "ui/views/controls/menu/menu_model_adapter.h"
@@ -90,6 +111,7 @@
 #include "ui/webui/resources/cr_components/composebox/composebox.mojom.h"
 #include "ui/webui/tracked_element/tracked_element_handler_document_singleton.h"
 #include "ui/webui/webui_util.h"
+#include "url/gurl.h"
 
 namespace {
 
@@ -106,6 +128,37 @@ bool IsScreenshotCommand(int command_id) {
 // Minimum preferred width for the screenshot Views menu, matching UX specs
 // and the previous dropdown implementation (320px).
 constexpr int kScreenshotMenuWidth = 320;
+
+OmniboxEverywhereUI::WindowChipResult ToWindowChipResult(
+    omnibox_everywhere::WindowChips::AddChipError error) {
+  using AddChipError = omnibox_everywhere::WindowChips::AddChipError;
+  using WindowChipResult = OmniboxEverywhereUI::WindowChipResult;
+  switch (error) {
+    case AddChipError::kWindowClosed:
+      return WindowChipResult::kWindowClosed;
+    case AddChipError::kWindowNotVisible:
+      return WindowChipResult::kWindowNotVisible;
+    case AddChipError::kCaptureFailed:
+      return WindowChipResult::kCaptureFailed;
+  }
+  NOTREACHED();
+}
+
+void RecordWindowChipResult(OmniboxEverywhereUI::WindowChipResult result) {
+  base::UmaHistogramEnumeration("OmniboxEverywhere.WindowChips.Result", result);
+}
+
+void RecordWindowChipAttachDone(
+    base::OnceCallback<void(bool)> callback,
+    base::expected<base::UnguessableToken,
+                   omnibox_everywhere::WindowChips::AddChipError> result) {
+  if (result.has_value()) {
+    RecordWindowChipResult(OmniboxEverywhereUI::WindowChipResult::kAttached);
+  } else {
+    RecordWindowChipResult(ToWindowChipResult(result.error()));
+  }
+  std::move(callback).Run(result.has_value());
+}
 
 class OmniboxEverywhereMostVisitedPrefObserver
     : public MostVisitedPrefObserver {
@@ -201,16 +254,7 @@ OmniboxEverywhereUI::OmniboxEverywhereUI(content::WebUI* web_ui)
           kProfileAvatarSizePx);
       profile_avatar_url = webui::GetBitmapDataUrl(icon.AsBitmap());
 
-      std::u16string gaia_name = entry->GetGAIANameToDisplay();
-      std::u16string local_name = entry->GetLocalProfileName();
-      std::u16string display_name;
-      if (!gaia_name.empty() && !local_name.empty() &&
-          gaia_name != local_name) {
-        display_name = gaia_name + u" (" + local_name + u")";
-      } else {
-        display_name = entry->GetName();
-      }
-      source->AddString("profileName", base::UTF16ToUTF8(display_name));
+      source->AddString("profileName", base::UTF16ToUTF8(entry->GetName()));
       source->AddString("profileEmail",
                         base::UTF16ToUTF8(entry->GetUserName()));
     } else {
@@ -221,9 +265,23 @@ OmniboxEverywhereUI::OmniboxEverywhereUI(content::WebUI* web_ui)
   source->AddString("profileAvatarUrl", profile_avatar_url);
   source->AddBoolean("omniboxEverywhereProfilePickerEnabled",
                      omnibox::kOmniboxEverywhereProfilePickerParam.Get());
+  source->AddBoolean("omniboxEverywhereUnboundedEnabled",
+                     omnibox::IsOmniboxEverywhereUnboundedEnabled());
   bool is_enterprise_profile =
       enterprise_util::CanShowEnterpriseBadgingForAvatar(profile_);
   source->AddBoolean("isEnterpriseProfile", is_enterprise_profile);
+
+  auto search_engine_info = OmniboxEverywhereHandler::GetSearchEngineInfo(
+      TemplateURLServiceFactory::GetForProfile(profile_));
+  source->AddBoolean("hasDefaultSearchEngine", !!search_engine_info);
+  source->AddString(
+      "searchEnginePlaceholderText",
+      search_engine_info ? search_engine_info->placeholder_text : "");
+  source->AddString("searchEngineIconPath",
+                    search_engine_info ? search_engine_info->icon_path : "");
+  source->AddString(
+      "searchEngineDarkModeIconPath",
+      search_engine_info ? search_engine_info->dark_mode_icon_path : "");
   static constexpr webui::LocalizedString kStrings[] = {
       {"loomniboxFreChangeShortcutIn", IDS_LOOMNIBOX_FRE_CHANGE_SHORTCUT_IN},
       {"loomniboxFreCloseButtonAria", IDS_LOOMNIBOX_FRE_CLOSE_BUTTON_ARIA},
@@ -241,8 +299,11 @@ OmniboxEverywhereUI::OmniboxEverywhereUI(content::WebUI* web_ui)
       {"managedByYourOrganization", IDS_MANAGED},
       // Reuses the standard "More options" accessible label for the overflow
       // (three-dot) button.
+      {"otherChromeProfilesLabel",
+       IDS_OMNIBOX_EVERYWHERE_OTHER_CHROME_PROFILES},
       {"overflowMenuButtonLabel", IDS_FUSEBOX_MORE_OPTIONS},
       {"profileButtonLabel", IDS_OVERFLOW_MENU_ITEM_TEXT_PROFILE},
+      {"profileManagedLabel", IDS_OMNIBOX_EVERYWHERE_PROFILE_MANAGED},
       {"profileTooltipHeader", IDS_OMNIBOX_EVERYWHERE_PROFILE_TOOLTIP},
       {"screenshotEntireScreenLabel", IDS_OMNIBOX_EVERYWHERE_ENTIRE_SCREEN},
       {"screenshotRegionLabel", IDS_OMNIBOX_EVERYWHERE_REGION},
@@ -254,7 +315,6 @@ OmniboxEverywhereUI::OmniboxEverywhereUI(content::WebUI* web_ui)
        IDS_OMNIBOX_EVERYWHERE_PLACEHOLDER_FILE_OR_IMAGE},
       {"searchBoxHintLens", IDS_OMNIBOX_EVERYWHERE_PLACEHOLDER_LENS},
       {"shareScreenshotLabel", IDS_OMNIBOX_EVERYWHERE_SHARE_SCREENSHOT},
-      {"switchProfileLabel", IDS_OMNIBOX_EVERYWHERE_SWITCH_PROFILE},
   };
   source->AddLocalizedStrings(kStrings);
 
@@ -264,6 +324,11 @@ OmniboxEverywhereUI::OmniboxEverywhereUI(content::WebUI* web_ui)
           ? service->fre_controller()->GetCurrentStage()
           : omnibox_everywhere::FreStage::kNone;
   source->AddInteger("initialFreStage", static_cast<int>(current_stage));
+  const bool is_google_dse =
+      (service && service->fre_controller())
+          ? service->fre_controller()->IsDefaultSearchProviderGoogle()
+          : true;
+  source->AddBoolean("initialFreIsGoogleDse", is_google_dse);
 
   base::ListValue initial_tokens;
   if (g_browser_process && g_browser_process->local_state() &&
@@ -311,11 +376,6 @@ OmniboxEverywhereUI::OmniboxEverywhereUI(content::WebUI* web_ui)
   source->AddBoolean(
       "singleLineOnInlineAutocomplete",
       omnibox::kOmniboxEverywhereSingleLineOnInlineAutocompleteParam.Get());
-  // Empty inputs can only be draggable when clicks inside draggable regions
-  // still reach the page, which the PreHandleMouseEvent drag path provides.
-  source->AddBoolean("draggableEmptyInput",
-                     base::FeatureList::IsEnabled(
-                         omnibox::kOmniboxEverywherePreHandleMouseDrag));
 
   source->AddBoolean("reportMetrics", true);
   source->AddString("charTypedToPaintMetricName",
@@ -367,7 +427,6 @@ OmniboxEverywhereUI::OmniboxEverywhereUI(content::WebUI* web_ui)
   const bool is_fusebox_enabled = IsFuseboxEnabled(profile_);
   source->AddBoolean("searchboxShowComposeEntrypoint", is_fusebox_enabled);
   source->AddBoolean("isFuseboxEnabled", is_fusebox_enabled);
-  source->AddBoolean("isFuseboxEligible", IsFuseboxEligible(profile_));
   source->AddBoolean(
       "ntpRealboxDynamicAiModeButton",
       is_fusebox_enabled && base::FeatureList::IsEnabled(
@@ -393,9 +452,9 @@ OmniboxEverywhereUI::OmniboxEverywhereUI(content::WebUI* web_ui)
       base::FeatureList::IsEnabled(omnibox::kContextManagementInComposebox) &&
           base::FeatureList::IsEnabled(omnibox::kContextManagementInOmnibox) &&
           base::FeatureList::IsEnabled(omnibox::kTabFaviconChipsToCoins));
-  source->AddBoolean(
-      "composeboxSkillsEnabled",
-      base::FeatureList::IsEnabled(omnibox::kComposeboxSkillsOmniboxEverywhere));
+  source->AddBoolean("composeboxSkillsEnabled",
+                     base::FeatureList::IsEnabled(
+                         omnibox::kComposeboxSkillsOmniboxEverywhere));
   source->AddBoolean("composeboxContextMenuTooltipsEnabled",
                      omnibox::IsContextMenuTooltipsInComposeboxEnabled());
 
@@ -460,7 +519,7 @@ void OmniboxEverywhereUI::BindInterface(
 
 void OmniboxEverywhereUI::BindInterface(
     mojo::PendingReceiver<composebox::mojom::PageHandlerFactory> receiver) {
-  if (!omnibox::IsOmniboxEverywhereEnabled(profile_)) {
+  if (!omnibox::IsOmniboxEverywhereEnabled(profile_) || !IsOwnedByUIManager()) {
     return;
   }
   if (composebox_page_factory_receiver_.is_bound()) {
@@ -505,7 +564,7 @@ void OmniboxEverywhereUI::BindInterface(
     content::RenderFrameHost* host,
     mojo::PendingReceiver<searchbox::mojom::PageHandlerFactory>
         pending_page_handler) {
-  if (!omnibox::IsOmniboxEverywhereEnabled(profile_)) {
+  if (!omnibox::IsOmniboxEverywhereEnabled(profile_) || !IsOwnedByUIManager()) {
     return;
   }
   if (searchbox_page_factory_receiver_.is_bound()) {
@@ -534,7 +593,7 @@ void OmniboxEverywhereUI::CreatePageHandler(
 void OmniboxEverywhereUI::BindInterface(
     mojo::PendingReceiver<omnibox_everywhere::mojom::PageHandlerFactory>
         receiver) {
-  if (!omnibox::IsOmniboxEverywhereEnabled(profile_)) {
+  if (!omnibox::IsOmniboxEverywhereEnabled(profile_) || !IsOwnedByUIManager()) {
     return;
   }
   if (page_factory_receiver_.is_bound()) {
@@ -549,6 +608,14 @@ void OmniboxEverywhereUI::CreatePageHandler(
         pending_page_handler) {
   page_handler_ = std::make_unique<OmniboxEverywherePageHandler>(
       std::move(pending_page_handler), std::move(pending_page), this);
+
+  window_chips_.reset();
+  auto* service = OmniboxEverywhereServiceFactory::GetForProfile(profile_);
+  if (auto* desktop_windows =
+          service ? service->GetDesktopWindowService() : nullptr) {
+    window_chips_ =
+        std::make_unique<omnibox_everywhere::WindowChips>(*desktop_windows);
+  }
 }
 
 void OmniboxEverywhereUI::OnScreensharePickerOpened() {
@@ -575,6 +642,17 @@ void OmniboxEverywhereUI::ShowRegionSelectOverlay(
     return;
   }
   std::move(callback).Run(SkBitmap());
+}
+
+void OmniboxEverywhereUI::ShowRegionSelectOverlayForDisplays(
+    const RegionSelectDisplaysParams& params,
+    RegionSelectDisplaysCallback callback) {
+  if (auto* service =
+          OmniboxEverywhereServiceFactory::GetForProfile(profile_)) {
+    service->ShowRegionSelectOverlayForDisplays(params, std::move(callback));
+    return;
+  }
+  std::move(callback).Run({});
 }
 
 bool OmniboxEverywhereUI::CancelChromeDefaultPicker() {
@@ -658,6 +736,16 @@ void OmniboxEverywhereUI::CreateHelpBubbleHandler(
       std::move(handler), std::move(client),
       ui::TrackedElementHandlerDocumentSingleton::GetOrCreate(
           web_ui()->GetRenderFrameHost()));
+}
+
+bool OmniboxEverywhereUI::IsOwnedByUIManager() const {
+  GlobalFeatures* features = g_browser_process->GetFeatures();
+  auto* controller =
+      features ? features->omnibox_everywhere_controller() : nullptr;
+  auto* ui_manager = controller ? controller->ui_manager() : nullptr;
+  content::WebContents* popup_contents =
+      ui_manager ? ui_manager->web_contents() : nullptr;
+  return popup_contents && popup_contents == web_ui()->GetWebContents();
 }
 
 ContextualSearchboxHandler* OmniboxEverywhereUI::GetContextualSearchboxHandler()
@@ -766,10 +854,7 @@ void OmniboxEverywhereUI::ShowScreenshotMenu(
   // re-creating them, avoiding dangling pointers.
   ResetScreenshotMenu();
 
-  if (auto* service =
-          OmniboxEverywhereServiceFactory::GetForProfile(profile_)) {
-    service->OnLensSearchClicked();
-  }
+  OnLensSearchClicked();
 
   active_screenshot_controller_ = std::move(controller);
 
@@ -892,46 +977,40 @@ void OmniboxEverywhereUI::ExecuteCommand(int command_id, int event_flags) {
     screenshot_menu_runner_->Cancel();
   }
 
-  if (!omnibox_everywhere::prefs::IsScreenshotDisclosureAccepted(profile_)) {
-    if (auto* service =
-            OmniboxEverywhereServiceFactory::GetForProfile(profile_)) {
-      // If the user cancels the disclosure prompt, the screenshot command is
-      // aborted.
-      service->ShowScreenshotDisclosureDialog(
-          base::BindOnce(&OmniboxEverywhereUI::ExecuteScreenshotCommand,
-                         weak_factory_.GetWeakPtr(), command_id, controller),
-          /*on_cancelled=*/base::NullCallback());
-    }
+  ExecuteScreenshotOption(command_id, controller);
+}
+
+void OmniboxEverywhereUI::OnLensSearchClicked() {
+  if (auto* service =
+          OmniboxEverywhereServiceFactory::GetForProfile(profile_)) {
+    service->OnLensSearchClicked();
+  }
+}
+
+void OmniboxEverywhereUI::ExecuteScreenshotOption(
+    int command_id,
+    base::WeakPtr<ContextualSearchboxScreenshareController> controller) {
+  if (!IsScreenshotCommand(command_id) || !controller ||
+      !IsCommandIdEnabled(command_id)) {
+    OnContextUploadCanceled();
     return;
   }
-
-  ExecuteScreenshotCommand(command_id, controller);
+  RunAfterScreenshotDisclosure(
+      base::BindOnce(&OmniboxEverywhereUI::ExecuteScreenshotCommand,
+                     weak_factory_.GetWeakPtr(), command_id, controller));
 }
 
 void OmniboxEverywhereUI::ExecuteScreenshotCommand(
     int command_id,
     base::WeakPtr<ContextualSearchboxScreenshareController> controller) {
   if (!controller) {
+    OnContextUploadCanceled();
     return;
   }
 
-  // Re-check AI Mode availability: this may run after the asynchronous
-  // screenshot disclosure dialog, during which eligibility can change. Reset
-  // the page as for a cancelled capture.
-  if (!IsFuseboxEnabled(profile_)) {
-    OnScreenshotCaptureDone(std::nullopt);
+  if (!OpenPendingComposebox()) {
     return;
   }
-
-  context_upload_origin_was_searchbox_ = !is_composebox_mode_;
-
-  // Open Composebox immediately from the Lens entry point with a pending
-  // screenshot state so that when the capture/picker UI dismisses, the view
-  // transitions directly into Composebox without briefly rendering the
-  // Loomnibox omnibox or flashing zero-prefix suggestions.
-  auto initial_state = omnibox_everywhere::mojom::ComposeboxInitialState::New();
-  initial_state->is_pending_context_upload = true;
-  OpenComposebox(std::move(initial_state));
 
   auto on_capture_done =
       base::BindOnce(&OmniboxEverywhereUI::OnScreenshotCaptureDone,
@@ -961,6 +1040,156 @@ void OmniboxEverywhereUI::ExecuteScreenshotCommand(
     default:
       NOTREACHED();
   }
+}
+
+void OmniboxEverywhereUI::GetWindowChips(
+    omnibox_everywhere::WindowChips::GetChipsCallback callback) {
+  if (!window_chips_ || !CanUseWindowChips()) {
+    std::move(callback).Run({});
+    return;
+  }
+  window_chips_->GetChips(std::move(callback));
+}
+
+void OmniboxEverywhereUI::AddWindowChipContext(
+    uint32_t chip_id,
+    base::OnceCallback<void(bool attached)> callback) {
+  // There is no picker, so the browser requires recent user input in a visible
+  // popup.
+  content::RenderFrameHost* frame = web_ui()->GetRenderFrameHost();
+  if (!frame || !frame->HasTransientUserActivation() ||
+      !CanCaptureWindowChip()) {
+    std::move(callback).Run(false);
+    return;
+  }
+  // Resolve the chip now: the chip list can change while the disclosure is
+  // open.
+  std::optional<omnibox_everywhere::WindowId> window =
+      window_chips_->GetWindowId(chip_id);
+  if (!window) {
+    RecordWindowChipResult(WindowChipResult::kStaleChip);
+    std::move(callback).Run(false);
+    return;
+  }
+  if (IsAnyScreenshareInProgress()) {
+    RecordWindowChipResult(WindowChipResult::kBusy);
+    std::move(callback).Run(false);
+    return;
+  }
+  if (!frame->ConsumeTransientUserActivation()) {
+    std::move(callback).Run(false);
+    return;
+  }
+  // Dropped (e.g. the disclosure is cancelled) means nothing was attached.
+  RunAfterScreenshotDisclosure(base::BindOnce(
+      &OmniboxEverywhereUI::CaptureWindowChip, weak_factory_.GetWeakPtr(),
+      *window,
+      mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(callback), false)));
+}
+
+void OmniboxEverywhereUI::RunAfterScreenshotDisclosure(base::OnceClosure task) {
+  if (!omnibox_everywhere::prefs::IsScreenshotDisclosureAccepted(profile_)) {
+    auto* service = OmniboxEverywhereServiceFactory::GetForProfile(profile_);
+    if (!service) {
+      OnContextUploadCanceled();
+      return;
+    }
+    // If the user cancels the disclosure prompt, `task` is dropped.
+    service->ShowScreenshotDisclosureDialog(
+        std::move(task),
+        base::BindOnce(&OmniboxEverywhereUI::OnContextUploadCanceled,
+                       weak_factory_.GetWeakPtr()));
+    return;
+  }
+
+  std::move(task).Run();
+}
+
+bool OmniboxEverywhereUI::OpenPendingComposebox() {
+  // Re-check AI Mode availability: this may run after the asynchronous
+  // screenshot disclosure dialog, during which eligibility can change. Reset
+  // the page as for a cancelled capture.
+  if (!IsFuseboxEnabled(profile_)) {
+    OnScreenshotCaptureDone(std::nullopt);
+    return false;
+  }
+
+  context_upload_origin_was_searchbox_ = !is_composebox_mode_;
+
+  // Open Composebox immediately from the Lens entry point with a pending
+  // screenshot state so that when the capture/picker UI dismisses, the view
+  // transitions directly into Composebox without briefly rendering the
+  // Loomnibox omnibox or flashing zero-prefix suggestions.
+  auto initial_state = omnibox_everywhere::mojom::ComposeboxInitialState::New();
+  initial_state->is_pending_context_upload = true;
+  OpenComposebox(std::move(initial_state));
+
+  return true;
+}
+
+bool OmniboxEverywhereUI::CanUseWindowChips() const {
+  // Window titles and screenshots are shared with AI Mode, and the page should
+  // only ask while the popup is showing (not demoted to the background).
+  content::WebContents* web_contents = web_ui()->GetWebContents();
+  auto* service = OmniboxEverywhereServiceFactory::GetForProfile(profile_);
+  return web_contents &&
+         web_contents->GetVisibility() == content::Visibility::VISIBLE &&
+         service && service->IsPopupVisibleForProfile() &&
+         IsFuseboxEnabled(profile_) &&
+         ContextualSearchServiceFactory::GetForProfile(profile_) &&
+         contextual_search::ContextualSearchService::IsContextSharingEnabled(
+             profile_->GetPrefs());
+}
+
+bool OmniboxEverywhereUI::CanCaptureWindowChip() const {
+  return window_chips_ && GetContextualSearchboxHandler() &&
+         CanUseWindowChips() && IsCommandIdEnabled(kScreenshotWindow);
+}
+
+bool OmniboxEverywhereUI::CanStartWindowChipCaptureOrRecordBusy() {
+  if (!CanCaptureWindowChip()) {
+    return false;
+  }
+  if (IsAnyScreenshareInProgress()) {
+    RecordWindowChipResult(WindowChipResult::kBusy);
+    return false;
+  }
+  return true;
+}
+
+bool OmniboxEverywhereUI::IsAnyScreenshareInProgress() const {
+  // A capture started from the searchbox keeps running on the omnibox
+  // handler's controller after the composebox opens, so check both.
+  return (omnibox_handler_ && omnibox_handler_->IsScreenshareInProgress()) ||
+         (composebox_handler_ &&
+          composebox_handler_->IsScreenshareInProgress());
+}
+
+void OmniboxEverywhereUI::CaptureWindowChip(
+    omnibox_everywhere::WindowId window,
+    base::OnceCallback<void(bool attached)> callback) {
+  // The disclosure may have been open for a while, so check again.
+  if (!CanStartWindowChipCaptureOrRecordBusy()) {
+    std::move(callback).Run(false);
+    return;
+  }
+  window_chips_->AddChipContext(
+      window,
+      base::BindOnce(&OmniboxEverywhereUI::StartWindowChipCapture,
+                     weak_factory_.GetWeakPtr()),
+      base::BindOnce(&RecordWindowChipAttachDone, std::move(callback)));
+}
+
+void OmniboxEverywhereUI::StartWindowChipCapture(
+    const content::DesktopMediaID& window,
+    omnibox_everywhere::WindowChips::CaptureDoneCallback done) {
+  // Things may have changed during the window re-check. Returning drops `done`,
+  // which replies false via the wrapper in `AddWindowChipContext()` without
+  // recording a capture failure.
+  if (!CanStartWindowChipCaptureOrRecordBusy()) {
+    return;
+  }
+  GetContextualSearchboxHandler()->CaptureWindow(window, std::move(done));
 }
 
 void OmniboxEverywhereUI::OnScreenshotCaptureDone(
@@ -1077,7 +1306,7 @@ void OmniboxEverywhereUI::AddFileContext(
 
 void OmniboxEverywhereUI::AddScreenshotContextToken(
     const base::UnguessableToken& token) {
-  if (is_composebox_mode_ && composebox_handler_) {
+  if (composebox_handler_) {
     composebox_handler_->AddScreenshotContextToken(token);
   } else {
     pending_screenshot_tokens_.push_back(token);
@@ -1145,6 +1374,112 @@ void OmniboxEverywhereUI::OnDemoted() {
   }
 }
 
+std::vector<omnibox_everywhere::mojom::OtherEligibleProfileInfoPtr>
+OmniboxEverywhereUI::BuildOtherEligibleProfilesForSwitch() {
+  if (!omnibox::kOmniboxEverywhereProfilePickerParam.Get()) {
+    other_profile_paths_.clear();
+    return {};
+  }
+
+  base::flat_map<base::FilePath, base::UnguessableToken> existing_tokens;
+  for (const auto& [token, path] : other_profile_paths_) {
+    existing_tokens.emplace(path, token);
+  }
+  other_profile_paths_.clear();
+
+  std::vector<omnibox_everywhere::mojom::OtherEligibleProfileInfoPtr> profiles;
+  if (!g_browser_process || !g_browser_process->profile_manager() ||
+      !profile_) {
+    return profiles;
+  }
+
+  ProfileManager* profile_manager = g_browser_process->profile_manager();
+  auto* service = OmniboxEverywhereServiceFactory::GetForProfile(profile_);
+  const base::FilePath guest_path = ProfileManager::GetGuestProfilePath();
+#if !BUILDFLAG(IS_CHROMEOS)
+  const base::FilePath system_path = ProfileManager::GetSystemProfilePath();
+#endif
+  for (ProfileAttributesEntry* entry :
+       profile_manager->GetProfileAttributesStorage()
+           .GetAllProfilesAttributesSortedByNameWithCheck()) {
+    if (!entry || entry->IsOmitted()) {
+      continue;
+    }
+    const base::FilePath& path = entry->GetPath();
+    if (path == profile_->GetPath() || path == guest_path
+#if !BUILDFLAG(IS_CHROMEOS)
+        || path == system_path
+#endif
+    ) {
+      continue;
+    }
+    if (Profile* loaded_profile = profile_manager->GetProfileByPath(path);
+        loaded_profile && service &&
+        !service->IsProfileEligible(loaded_profile)) {
+      continue;
+    }
+
+    auto token_it = existing_tokens.find(path);
+    const base::UnguessableToken id = token_it != existing_tokens.end()
+                                          ? token_it->second
+                                          : base::UnguessableToken::Create();
+    other_profile_paths_[id] = path;
+
+    gfx::Image icon = profiles::GetSizedAvatarIcon(
+        entry->GetAvatarIcon(kProfileAvatarSizePx), kProfileAvatarSizePx,
+        kProfileAvatarSizePx);
+    std::string avatar_url = webui::GetBitmapDataUrl(icon.AsBitmap());
+
+    auto info = omnibox_everywhere::mojom::OtherEligibleProfileInfo::New();
+    info->id = id;
+    info->name = base::UTF16ToUTF8(entry->GetName());
+    info->avatar_url = GURL(avatar_url);
+    profiles.push_back(std::move(info));
+  }
+  return profiles;
+}
+
+void OmniboxEverywhereUI::PushOtherEligibleProfilesForSwitch() {
+  if (!omnibox::kOmniboxEverywhereProfilePickerParam.Get()) {
+    return;
+  }
+  if (page_handler_) {
+    page_handler_->UpdateOtherEligibleProfilesForSwitch(
+        BuildOtherEligibleProfilesForSwitch());
+  }
+}
+
+void OmniboxEverywhereUI::SwitchToProfile(
+    const base::UnguessableToken& profile_id) {
+  if (!omnibox::kOmniboxEverywhereProfilePickerParam.Get()) {
+    return;
+  }
+  auto it = other_profile_paths_.find(profile_id);
+  if (it == other_profile_paths_.end() || !g_browser_process ||
+      !g_browser_process->profile_manager()) {
+    return;
+  }
+
+  const base::FilePath target_path = it->second;
+  ProfileAttributesEntry* entry =
+      g_browser_process->profile_manager()
+          ->GetProfileAttributesStorage()
+          .GetProfileAttributesWithPath(target_path);
+  if (!entry || entry->IsOmitted()) {
+    return;
+  }
+
+  auto* service = OmniboxEverywhereServiceFactory::GetForProfile(profile_);
+  if (!service) {
+    return;
+  }
+  if (entry->IsSigninRequired()) {
+    service->ShowProfilePicker();
+    return;
+  }
+  service->SwitchToProfile(target_path, gfx::NativeWindow());
+}
+
 void OmniboxEverywhereUI::OnFileChooserOpened() {
   // Record whether the user launched the file chooser from the Searchbox so
   // `OnContextUploadCanceled()` can return to the Searchbox if the dialog is
@@ -1196,16 +1531,7 @@ void OmniboxEverywhereUI::ShowContextActionMenu(const gfx::Rect& anchor_rect) {
     return;
   }
 
-  if (!file_selector_) {
-    file_selector_ = std::make_unique<OmniboxEverywhereFileSelector>(
-        web_contents->GetTopLevelNativeWindow(),
-        base::BindRepeating(&OmniboxEverywhereUI::OnFileChooserOpened,
-                            weak_factory_.GetWeakPtr()),
-        base::BindRepeating(&OmniboxEverywhereUI::OnFileChooserClosed,
-                            weak_factory_.GetWeakPtr()),
-        base::BindRepeating(&OmniboxEverywhereUI::OnContextUploadCanceled,
-                            weak_factory_.GetWeakPtr()));
-  }
+  EnsureFileSelector(web_contents);
 
   gfx::Point screen_point = CalculateContextMenuAnchorPoint(
       anchor_rect, web_contents->GetContainerBounds());
@@ -1215,6 +1541,42 @@ void OmniboxEverywhereUI::ShowContextActionMenu(const gfx::Rect& anchor_rect) {
       base::BindRepeating(&OmniboxEverywhereUI::OnContextMenuClosed,
                           weak_factory_.GetWeakPtr()));
   context_menu_->RunMenuAt(screen_point, ui::mojom::MenuSourceType::kNone);
+}
+
+void OmniboxEverywhereUI::EnsureFileSelector(
+    content::WebContents* web_contents) {
+  if (file_selector_) {
+    return;
+  }
+  file_selector_ = std::make_unique<OmniboxEverywhereFileSelector>(
+      web_contents->GetTopLevelNativeWindow(),
+      base::BindRepeating(&OmniboxEverywhereUI::OnFileChooserOpened,
+                          weak_factory_.GetWeakPtr()),
+      base::BindRepeating(&OmniboxEverywhereUI::OnFileChooserClosed,
+                          weak_factory_.GetWeakPtr()),
+      base::BindRepeating(&OmniboxEverywhereUI::OnContextUploadCanceled,
+                          weak_factory_.GetWeakPtr()));
+}
+
+void OmniboxEverywhereUI::OpenFileUploadDialog(bool is_image) {
+  if (!IsFuseboxEnabled(profile_) ||
+      !omnibox::IsContentSharingEnabled(profile_,
+                                        GetOrCreateContextualSessionHandle())) {
+    OnContextUploadCanceled();
+    return;
+  }
+  content::WebContents* web_contents = web_ui()->GetWebContents();
+  if (!web_contents) {
+    OnContextUploadCanceled();
+    return;
+  }
+  // Route through `OmniboxEverywhereFileSelector` so macOS waits for the
+  // collapsed Composebox height before presenting the sheet.
+  EnsureFileSelector(web_contents);
+  file_selector_->OpenFileUploadDialog(
+      web_contents, is_image, /*edit_model=*/nullptr,
+      OmniboxPopupFileSelector::CreateImageEncodingOptions(),
+      /*was_ai_mode_open=*/is_composebox_mode_);
 }
 
 // The overflow menu is hosted by `OmniboxEverywhereUIManager` (via the service)

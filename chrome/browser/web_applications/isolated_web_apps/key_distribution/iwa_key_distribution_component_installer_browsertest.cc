@@ -11,6 +11,7 @@
 #include "base/test/gmock_expected_support.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/test/scoped_path_override.h"
 #include "base/threading/thread_restrictions.h"
 #include "base/version.h"
 #include "chrome/browser/web_applications/isolated_web_apps/test/key_distribution/test_utils.h"
@@ -104,7 +105,7 @@ IN_PROC_BROWSER_TEST_F(IwaKeyDistributionComponentInstallBrowserTest,
 
   // Trigger a call to GetKeyRotationInfo() to ensure the correctness of logged
   // UMAs.
-  IwaKeyDistributionInfoProvider::GetInstanceForTesting().GetKeyRotationInfo(
+  test::GetKeyDistributionInfoProviderForTesting().GetKeyRotationInfo(
       "anything");
 
   EXPECT_THAT(
@@ -118,7 +119,7 @@ IN_PROC_BROWSER_TEST_F(IwaKeyDistributionComponentInstallBrowserTest,
 
   // Trigger a call to GetKeyRotationInfo() to ensure the correctness of logged
   // UMAs.
-  IwaKeyDistributionInfoProvider::GetInstanceForTesting().GetKeyRotationInfo(
+  test::GetKeyDistributionInfoProviderForTesting().GetKeyRotationInfo(
       "anything");
 
   EXPECT_THAT(ht.GetAllSamples(kIwaKeyRotationInfoSource),

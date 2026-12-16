@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+import {assertNotReachedCase} from 'chrome://resources/js/assert.js';
 import type {GlicAssistantSelection, GlicBrowserProxy, LoginPermission} from 'chrome://settings/settings.js';
 import {TestBrowserProxy} from 'chrome://webui-test/test_browser_proxy.js';
 
@@ -15,6 +16,7 @@ export class TestGlicBrowserProxy extends TestBrowserProxy implements
   private glicShortcutResponse_: string = '';
   private glicFocusToggleShortcutResponse_: string = '';
   private glicDisallowedByAdmin_: boolean = false;
+  private showGeicDevicePolicyToggle_: boolean = false;
   private webActuationToggleVisibilityResponse_: boolean = false;
   private webActuationEnabledResponse_: boolean = false;
   private experimentalTriggeringEnabledResponse_: boolean = true;
@@ -34,6 +36,7 @@ export class TestGlicBrowserProxy extends TestBrowserProxy implements
       'setGlicFocusToggleShortcut',
       'setShortcutSuspensionState',
       'getDisallowedByAdmin',
+      'getShowGeicDevicePolicyToggle',
       'getWebActuationToggleVisibility',
       'getGlicSelectionShortcut',
       'setGlicSelectionShortcut',
@@ -76,7 +79,7 @@ export class TestGlicBrowserProxy extends TestBrowserProxy implements
         this.setGlicFocusToggleShortcutResponse(response);
         break;
       default:
-        break;
+        assertNotReachedCase(shortcut);
     }
   }
 
@@ -111,6 +114,15 @@ export class TestGlicBrowserProxy extends TestBrowserProxy implements
 
   setDisallowedByAdmin(disallowed: boolean) {
     this.glicDisallowedByAdmin_ = disallowed;
+  }
+
+  getShowGeicDevicePolicyToggle() {
+    this.methodCalled('getShowGeicDevicePolicyToggle');
+    return Promise.resolve(this.showGeicDevicePolicyToggle_);
+  }
+
+  setShowGeicDevicePolicyToggle(show: boolean) {
+    this.showGeicDevicePolicyToggle_ = show;
   }
 
   getWebActuationToggleVisibility() {

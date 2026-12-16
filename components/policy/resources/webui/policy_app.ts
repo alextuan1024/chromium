@@ -248,20 +248,21 @@ export class PolicyAppElement extends CrLitElement {
           group.policies ? Object.keys(group.policies) : [];
       const allPolicyNames =
           Array.from(new Set([...knownPolicyNames, ...receivedPolicyNames]));
-      const policies = allPolicyNames.map(
-          name => Object.assign(
-              {
-                name,
-                link: [
-                  policyNames['chrome']?.policyNames,
-                  policyNames['precedence']?.policyNames,
-                ].includes(knownPolicyNames) &&
-                        knownPolicyNamesSet.has(name) ?
-                    `https://chromeenterprise.google/policies/?policy=${name}` :
-                    undefined,
-                isExtension: group.isExtension || false,
-              },
-              group?.policies[name]));
+      const policies = allPolicyNames.map(name => {
+        return Object.assign(
+            {
+              name,
+              link: [
+                policyNames['chrome']?.policyNames,
+                policyNames['precedence']?.policyNames,
+              ].includes(knownPolicyNames) &&
+                      knownPolicyNamesSet.has(name) ?
+                  `https://chromeenterprise.google/policies/?policy=${name}` :
+                  undefined,
+              isExtension: group.isExtension || false,
+            },
+            group?.policies[name]);
+      });
 
       return {
         name: group.forSigninScreen ?
@@ -389,7 +390,11 @@ export class PolicyAppElement extends CrLitElement {
 
   protected onMoreActionsClick_(e: Event) {
     this.shadowRoot.querySelector<CrActionMenuElement>('#actionMenu')!.showAt(
-        e.target as HTMLElement);
+        e.currentTarget as HTMLElement, {
+          anchorAlignmentX: AnchorAlignment.AFTER_START,
+          anchorAlignmentY: AnchorAlignment.AFTER_END,
+          noOffset: true,
+        });
   }
 
   protected async onExportPoliciesClick_() {

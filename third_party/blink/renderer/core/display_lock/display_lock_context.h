@@ -6,10 +6,13 @@
 #define THIRD_PARTY_BLINK_RENDERER_CORE_DISPLAY_LOCK_DISPLAY_LOCK_CONTEXT_H_
 
 #include <array>
+#include <cstdint>
 #include <utility>
 
+#include "base/numerics/checked_math.h"
 #include "third_party/blink/renderer/core/core_export.h"
 #include "third_party/blink/renderer/core/css/style_recalc_change.h"
+#include "third_party/blink/renderer/core/dom/node.h"
 #include "third_party/blink/renderer/core/dom/node_rare_data_field.h"
 #include "third_party/blink/renderer/core/frame/local_frame_view.h"
 #include "third_party/blink/renderer/core/paint/pre_paint_subtree_walk_reasons.h"
@@ -79,6 +82,10 @@ class CORE_EXPORT DisplayLockContext final
   explicit DisplayLockContext(Element*);
   ~DisplayLockContext() = default;
 
+  // Called by style to update the requested `content-visibility` state and
+  // containment force-unlock state for `style`.
+  void UpdateStateForStyle(const ComputedStyle& style);
+
   // Called by style to update the current state of content-visibility.
   void SetRequestedState(EContentVisibility state);
   // Called by style to adjust the element's style based on the current state.
@@ -90,41 +97,22 @@ class CORE_EXPORT DisplayLockContext final
   void NotifyIsNotIntersectingViewport();
 
   // Lifecycle state functions.
+  // Returns true if style and layout tree updates are allowed for children,
+  // either because the lock allows child style directly or because this lock is
+  // activatable for accessibility and accessibility requires child style.
   ALWAYS_INLINE bool ShouldStyleChildren() const {
-    // Any of the following allows style:
-    // - This isn't locked.
-    // - Style and layout tree are forced for this lock.
-    // - This is an activatable lock and activatable locks of this type are
-    //   forced.
-    // - This is content-visibility: auto within an element with a non-none
-    //   scroll-marker-group property.
-    // - This is an activatable for a11y lock and a11y is enabled.
-    return !is_locked_ ||
-           forced_info_.is_forced(ForcedPhase::kStyleAndLayoutTree) ||
-           (IsActivatable(DisplayLockActivationReason::kAny) &&
-            ActivatableDisplayLocksForced()) ||
-           (IsAuto() && HasScrollerWithScrollMarkerGroup()) ||
+    return ShouldStyleChildrenWithoutAccessibility() ||
            (IsActivatable(DisplayLockActivationReason::kAccessibility) &&
-            IsScreenReaderActive());
+            ShouldAllowStyleForAccessibility(*document_));
   }
 
   void DidStyleSelf();
   void DidStyleChildren();
+  // Returns true if layout is allowed for children, either because the lock
+  // allows child layout directly or because a screen reader is active during a
+  // container query update.
   ALWAYS_INLINE bool ShouldLayoutChildren() const {
-    // Any of the following allows layout:
-    // - This isn't locked.
-    // - Layout is forced for this lock.
-    // - This is an activatable lock and activatable locks of this type are
-    //   forced.
-    // - We're doing a container query, and one of the following is true:
-    //   - This is content-visibility: auto within an element with a non-none
-    //     scroll-marker-group property.
-    //   - This is an activatable for a11y lock and a11y is enabled.
-    // TODO(400977357): Optimize layout for the scroll-marker-group cases.
-    bool should = !is_locked_ || forced_info_.is_forced(ForcedPhase::kLayout) ||
-                  (IsActivatable(DisplayLockActivationReason::kAny) &&
-                   ActivatableDisplayLocksForced()) ||
-                  (IsAuto() && HasScrollerWithScrollMarkerGroup()) ||
+    bool should = ShouldLayoutChildrenWithoutAccessibility() ||
                   ShouldActivateForScreenReader();
     // Should only lay out if style recalc is allowed.
     DCHECK(!should || ShouldStyleChildren());
@@ -173,6 +161,10 @@ class CORE_EXPORT DisplayLockContext final
   // Returns true if this context is locked.
   bool IsLocked() const { return is_locked_; }
 
+  // Returns true if this context is forcibly unlocked due to missing
+  // containment eligibility while retaining its requested `state_`.
+  bool IsForceUnlocked() const { return is_force_unlocked_; }
+
   EContentVisibility GetState() { return state_; }
 
   // This is called when the element with which this context is associated is
@@ -216,26 +208,53 @@ class CORE_EXPORT DisplayLockContext final
   void ElementDisconnected();
   void ElementConnected();
 
-  void DetachLayoutTree();
+  // Called after `element_` attaches a `LayoutObject` so containment
+  // eligibility can be validated once layout tree building finishes.
+  void DidAttachLayoutTree();
+
+  // Called when `element_` detaches its `LayoutObject`. Resets requested state
+  // to visible if `ComputedStyle` was cleared, or queues containment validation
+  // when `reason` is `kReattach` and a `ComputedStyle` remains (for example, if
+  // an ancestor reattachment suppresses `element_`'s `LayoutObject`).
+  void DetachLayoutTree(Node::DetachReason reason);
+
+  // Validates this context's force-unlock and `SkipsContents()` state against
+  // its `LayoutObject`, updating force-unlock state if needed. Returns true if
+  // `element_` needs a style recalc to apply the updated lock state.
+  bool ValidateContainment();
+
+  // Returns true if this context's force-unlock and `SkipsContents()` state
+  // match its `LayoutObject`'s containment eligibility (or if validation does
+  // not apply). Returns false if containment state needs an update.
+  bool IsContainmentValid() const;
+
+  // Returns true if `element_` currently has a `LayoutObject` eligible for
+  // display locking containment (size, style, layout, and paint containment).
+  bool HasEligibleLayoutObjectForContainment() const;
+
+  // Marks or clears force-unlock due to containment eligibility without
+  // modifying `state_`.
+  void MarkForceUnlockedDueToContainment();
+  void ClearForceUnlockDueToContainment();
 
   void NotifySubtreeLostFocus();
   void NotifySubtreeGainedFocus();
+  bool SubtreeHasFocus() const;
 
   void NotifySubtreeLostSelection();
   void NotifySubtreeGainedSelection();
 
   void SetNeedsPrePaintSubtreeWalk(PrePaintSubtreeWalkReasons reasons) {
-    pre_paint_subtree_walk_reasons_ = reasons;
-    // TODO(crbug.com/547894783): Clear this after update.
+    pre_paint_subtree_walk_reasons_.PutAll(reasons);
     needs_pre_paint_subtree_walk_ = true;
   }
 
   void DidForceActivatableDisplayLocks() {
     if (IsLocked() && IsActivatable(DisplayLockActivationReason::kAny) &&
         ActivatableDisplayLocksForced()) {
-      MarkForStyleRecalcIfNeeded();
-      MarkForLayoutIfNeeded();
-      MarkForPrePaintIfNeeded();
+      MarkNewlyAllowedLifecyclePhasesIfNeeded(/*was_style_allowed=*/false,
+                                              /*was_layout_allowed=*/false,
+                                              /*was_prepaint_allowed=*/false);
     }
   }
 
@@ -249,7 +268,11 @@ class CORE_EXPORT DisplayLockContext final
   // Debugging functions.
   String RenderAffectingStateToString() const;
 
-  bool IsAuto() const { return state_ == EContentVisibility::kAuto; }
+  // Returns true if this context is actively in `content-visibility: auto` mode
+  // (and not force-unlocked due to missing containment).
+  bool IsAuto() const {
+    return state_ == EContentVisibility::kAuto && !is_force_unlocked_;
+  }
   bool HadLifecycleUpdateSinceLastUnlock() const {
     return had_lifecycle_update_since_last_unlock_;
   }
@@ -266,16 +289,19 @@ class CORE_EXPORT DisplayLockContext final
   }
 
   bool HasElement() const { return element_ != nullptr; }
+  Element* GetElement() { return element_; }
 
   // Top layer implementation.
   void NotifyHasTopLayerElement();
   void ClearHasTopLayerElement();
 
   void ScheduleTopLayerCheck();
+  void ScheduleSubtreeChecks();
 
   // State control for view transition element render affecting state.
   void ResetDescendantIsViewTransitionElement();
   void SetDescendantIsViewTransitionElement();
+  bool DescendantIsViewTransitionElement() const;
 
   void SetAffectedByAnchorPositioning(bool);
 
@@ -288,14 +314,13 @@ class CORE_EXPORT DisplayLockContext final
   bool DescendantIsAnchorTargetFromOutsideDisplayLock();
 
   // Sets whether this lock is in a subtree of an element with a
-  // scroll-marker-group non-none property. This is set after setting the
+  // scroll-marker-group non-none property. Must only be called from
+  // Element::StyleForLayoutObject() during style recalc, after setting the
   // requested state of the lock. Note that this affects whether auto locks
   // process style and layout, but does not affect whether the context is
-  // unlocked.
-  void SetHasScrollerWithScrollMarkerGroup(bool flag) {
-    render_affecting_state_[static_cast<int>(
-        RenderAffectingState::kHasScrollerWithScrollMarkerGroup)] = flag;
-  }
+  // unlocked. If this transitions child layout from disallowed to allowed while
+  // locked, blocked layout dirty bits are propagated to ancestors.
+  void SetHasScrollerWithScrollMarkerGroup(bool flag);
 
  private:
   // Give access to |NotifyForcedUpdateScopeStarted()| and
@@ -352,6 +377,46 @@ class CORE_EXPORT DisplayLockContext final
   bool MarkForCompositingUpdatesIfNeeded();
   bool MarkForVisualOverflowRecalcIfNeeded();
 
+  // Propagates blocked dirty bits when child style, layout, or pre-paint
+  // transitions from disallowed to allowed while `is_locked_` remains true.
+  void MarkNewlyAllowedLifecyclePhasesIfNeeded(bool was_style_allowed,
+                                               bool was_layout_allowed,
+                                               bool was_prepaint_allowed);
+
+  // Called by DisplayLockUtilities when a descendant size container skips style
+  // recalc, so this lock can propagate blocked layout dirty bits if layout is
+  // now allowed.
+  void NotifyStyleWasSkippedForContainer();
+
+  ALWAYS_INLINE bool ShouldStyleChildrenWithoutAccessibility() const {
+    // Any of the following allows child style (excluding accessibility):
+    // - This isn't locked.
+    // - Style and layout tree are forced for this lock.
+    // - This is an activatable lock and activatable locks of this type are
+    //   forced.
+    // - This is content-visibility: auto within an element with a non-none
+    //   scroll-marker-group property.
+    return !is_locked_ ||
+           forced_info_.is_forced(ForcedPhase::kStyleAndLayoutTree) ||
+           (IsActivatable(DisplayLockActivationReason::kAny) &&
+            ActivatableDisplayLocksForced()) ||
+           (IsAuto() && HasScrollerWithScrollMarkerGroup());
+  }
+  ALWAYS_INLINE bool ShouldLayoutChildrenWithoutAccessibility() const {
+    // Any of the following allows child layout (excluding accessibility):
+    // - This isn't locked.
+    // - Layout is forced for this lock.
+    // - This is an activatable lock and activatable locks of this type are
+    //   forced.
+    // - This is content-visibility: auto within an element with a non-none
+    //   scroll-marker-group property.
+    // TODO(400977357): Optimize layout for the scroll-marker-group cases.
+    return !is_locked_ || forced_info_.is_forced(ForcedPhase::kLayout) ||
+           (IsActivatable(DisplayLockActivationReason::kAny) &&
+            ActivatableDisplayLocksForced()) ||
+           (IsAuto() && HasScrollerWithScrollMarkerGroup());
+  }
+
   bool IsElementDirtyForStyleRecalc() const;
   bool IsElementDirtyForLayout() const;
 
@@ -362,16 +427,26 @@ class CORE_EXPORT DisplayLockContext final
   // frame.
   void ScheduleAnimation();
 
-  // Checks whether we should force unlock the lock (due to not meeting
-  // containment/display requirements), returns a string from rejection_names
-  // if we should, nullptr if not. Note that this can only be called if the
-  // style is clean. It checks the layout object if it exists. Otherwise,
-  // falls back to checking computed style.
-  const char* ShouldForceUnlock() const;
+  // Returns true when containment validation applies (a lock is requested via
+  // non-visible `content-visibility` and `document_` is non-null), and enforces
+  // that visible contexts are never force-unlocked.
+  bool RequiresContainmentValidation() const;
 
-  // Unlocks the lock if the element doesn't meet requirements
-  // (containment/display type). Returns true if we did unlock.
-  bool ForceUnlockIfNeeded();
+  // Queues this context for post-rebuild/post-layout containment validation if
+  // validation is active and current containment state is invalid.
+  void QueueContainmentValidationIfNeeded();
+
+  // Returns true if a null `LayoutObject` should defer containment validation
+  // (for example, `::scroll-marker` boxes attached during layout, or elements
+  // whose attachment was blocked by a skipped size container or locked
+  // ancestor).
+  bool ShouldDeferNullLayoutObjectValidation() const;
+
+  // Fast style-based estimate of whether this element lacks the containment
+  // required for display locking and should be force-unlocked during style
+  // recalc. This is accurate enough for most elements so containment checks
+  // pass without needing extra work.
+  bool ShouldForceUnlockBasedOnStyle(const ComputedStyle& style) const;
 
   // Returns true if the element is connected to a document that has a view.
   // If we're not connected,  or if we're connected but the document doesn't
@@ -422,10 +497,17 @@ class CORE_EXPORT DisplayLockContext final
   void SetKeepUnlockedUntilLifecycleCount(int count);
 
   // Returns true if the context can dirty element's style in the current
-  // processing. Note that this returns false if the document is doing a style
-  // recalc, or if we're currently setting a new requested state which happens
-  // in style adjustment.
+  // processing. Note that this returns false during style recalc (including
+  // interleaved style recalc), during post-rebuild display-lock validation, or
+  // while setting a new requested state during style adjustment.
   bool CanDirtyStyle() const;
+
+  // Returns true if synchronous lock/unlock transitions are valid while
+  // `CanDirtyStyle()` is false: either this context is updating its own style
+  // (`UpdateStateForStyle()`, `SetRequestedState()`, or `DidStyleSelf()`), or
+  // `DisplayLockDocumentState::ValidationLoopScope` is validating containment
+  // and will explicitly mark affected elements for the retry pass.
+  bool CanTransitionLockDuringStyleRecalc() const;
 
   // When a scroller becomes locked, we store off its current scroll offset, to
   // avoid losing the offset when the scroller becomes unlocked in the future.
@@ -433,6 +515,7 @@ class CORE_EXPORT DisplayLockContext final
   void StashScrollOffsetIfAvailable();
   void RestoreScrollOffsetIfStashed();
   bool HasStashedScrollOffset() const;
+  bool NeedsLayoutDueToScrollOffsets() const;
 
   bool SubtreeHasTopLayerElement() const;
 
@@ -446,7 +529,9 @@ class CORE_EXPORT DisplayLockContext final
         RenderAffectingState::kHasScrollerWithScrollMarkerGroup)];
   }
 
-  bool IsScreenReaderActive() const;
+  // Returns true if accessibility requires allowing style inside activatable
+  // locked subtrees for `document`.
+  static bool ShouldAllowStyleForAccessibility(const Document& document);
 
   Member<Element> element_;
   WeakMember<Document> document_;
@@ -473,13 +558,17 @@ class CORE_EXPORT DisplayLockContext final
         case ForcedPhase::kNone:
           break;
         case ForcedPhase::kStyleAndLayoutTree:
-          ++style_update_forced_;
+          style_update_forced_ =
+              base::CheckAdd(style_update_forced_, 1u).ValueOrDie();
           break;
         case ForcedPhase::kLayout:
-          ++layout_update_forced_;
+          layout_update_forced_ =
+              base::CheckAdd(layout_update_forced_, 1u).ValueOrDie();
           break;
         case ForcedPhase::kPrePaint:
-          ++prepaint_update_forced_;
+          prepaint_update_forced_ =
+              base::CheckAdd(prepaint_update_forced_, 1u).ValueOrDie();
+          break;
       }
     }
 
@@ -488,16 +577,17 @@ class CORE_EXPORT DisplayLockContext final
         case ForcedPhase::kNone:
           break;
         case ForcedPhase::kStyleAndLayoutTree:
-          DCHECK(style_update_forced_);
-          --style_update_forced_;
+          style_update_forced_ =
+              base::CheckSub(style_update_forced_, 1u).ValueOrDie();
           break;
         case ForcedPhase::kLayout:
-          DCHECK(layout_update_forced_);
-          --layout_update_forced_;
+          layout_update_forced_ =
+              base::CheckSub(layout_update_forced_, 1u).ValueOrDie();
           break;
         case ForcedPhase::kPrePaint:
-          DCHECK(prepaint_update_forced_);
-          --prepaint_update_forced_;
+          prepaint_update_forced_ =
+              base::CheckSub(prepaint_update_forced_, 1u).ValueOrDie();
+          break;
       }
     }
 
@@ -505,9 +595,9 @@ class CORE_EXPORT DisplayLockContext final
     // Each of the forced modes includes forcing phases before. For instance,
     // layout_update_forced_ == 1 would also ensure that style and layout tree
     // are up to date.
-    int style_update_forced_ = 0;
-    int layout_update_forced_ = 0;
-    int prepaint_update_forced_ = 0;
+    uint32_t style_update_forced_ = 0;
+    uint32_t layout_update_forced_ = 0;
+    uint32_t prepaint_update_forced_ = 0;
   };
 
   UpdateForcedInfo forced_info_;
@@ -548,6 +638,10 @@ class CORE_EXPORT DisplayLockContext final
   // Lock has been requested.
   bool is_locked_ = false;
 
+  // If true, this context is ineligible for containment and is forcibly
+  // unlocked without clearing `state_`.
+  bool is_force_unlocked_ = false;
+
   // If true, this lock is kept unlocked at least until the beginning of the
   // lifecycle. If nothing else is keeping it unlocked, then it will be locked
   // again at the start of the lifecycle.
@@ -582,11 +676,13 @@ class CORE_EXPORT DisplayLockContext final
 
   bool had_lifecycle_update_since_last_unlock_ = false;
 
-  // Tracks whether we're updating requested state, which can only happen from
-  // the style adjuster. Note that this is different from a InStyleRecalc check
-  // since we can also force update style outside of this call (via ensure
-  // computed style).
+  // Tracks whether we're updating state for style (`UpdateStateForStyle()` or
+  // `SetRequestedState()`). Note that this is separate from `InStyleRecalc()`
+  // because style can also be computed outside normal style recalc.
   bool set_requested_state_scope_ = false;
+
+  // Tracks whether we're executing `DidStyleSelf()` for `element_`.
+  bool is_in_did_style_self_ = false;
 
   std::optional<ScrollOffset> stashed_scroll_offset_;
 

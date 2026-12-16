@@ -42,11 +42,7 @@ const size_t kMaxCacheSize = 4;
 const char kFinalResultHistogram[] = "PrefetchProxy.CanaryChecker.FinalState";
 const char kTimeUntilSuccess[] = "PrefetchProxy.CanaryChecker.TimeUntilSuccess";
 const char kTimeUntilFailure[] = "PrefetchProxy.CanaryChecker.TimeUntilFailure";
-const char kAttemptsBeforeSuccessHistogram[] =
-    "PrefetchProxy.CanaryChecker.NumAttemptsBeforeSuccess";
 const char kNetErrorHistogram[] = "PrefetchProxy.CanaryChecker.NetError";
-const char kCacheEntryAgeHistogram[] =
-    "PrefetchProxy.CanaryChecker.CacheEntryAge";
 const char kCacheLookupResult[] =
     "PrefetchProxy.CanaryChecker.CacheLookupResult";
 
@@ -300,14 +296,6 @@ void PrefetchCanaryChecker::ProcessSuccess() {
         base::NotFatalUntil::M159);
   CHECK(time_when_set_active_.has_value(), base::NotFatalUntil::M159);
 
-  base::LinearHistogram::FactoryGet(
-      AppendNameToHistogram(kAttemptsBeforeSuccessHistogram), 1 /* minimum */,
-      25 /* maximum */, 25 /* bucket_count */,
-      base::HistogramBase::kUmaTargetedHistogramFlag)
-      // |failure_count| is zero when the first attempt is successful.
-      // Increase by one for more intuitive metrics.
-      ->Add(backoff_entry_.failure_count() + 1);
-
   OnCheckEnd(true);
 }
 
@@ -356,12 +344,6 @@ std::optional<bool> PrefetchCanaryChecker::LookupAndRunChecksIfNeeded() {
 
   const PrefetchCanaryChecker::CacheEntry& entry = it->second;
   base::TimeDelta cache_entry_age = base::Time::Now() - entry.last_modified;
-
-  base::LinearHistogram::FactoryTimeGet(
-      AppendNameToHistogram(kCacheEntryAgeHistogram),
-      base::Hours(0) /* minimum */, base::Hours(72) /* maximum */,
-      50 /* bucket_count */, base::HistogramBase::kUmaTargetedHistogramFlag)
-      ->Add(cache_entry_age.InHours());
 
   // Check if the cache entry should be revalidated because it has expired or
   // cache_entry_age is negative because the clock was moved back.

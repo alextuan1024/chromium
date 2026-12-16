@@ -86,6 +86,7 @@ class TabDragControllerInteractiveStepsMixin : public T {
   using T::WaitForState;
   using typename T::MultiStep;
   using typename T::RelativePositionSpecifier;
+  using typename T::StepBuilder;
 
   // Starts the state pollers that the steps below wait on. If `attach_target`
   // is set, also tracks whether the drag has attached to `attach_target`.
@@ -185,12 +186,61 @@ class TabDragControllerInteractiveStepsMixin : public T {
     });
   }
 
+  // Returns a drop point in `target` that stays clear of `source`'s window on
+  // small bot screens (see `TODO(crbug.com/571898137)` on
+  // `MoveOverTabStripUntilAttached()`).
+  static base::RepeatingCallback<gfx::Point(ui::TrackedElement*)>
+  DropPointInTabStrip(TabStrip* target,
+                      TabStrip* source,
+                      bool at_center = false) {
+    return base::BindLambdaForTesting([target, source,
+                                       at_center](ui::TrackedElement* el) {
+      if (!test::PlatformSupportsScreenCoordinates()) {
+        const int x_offset = at_center ? 0 : target->width() / 2 - 50;
+        return el->GetScreenBounds().CenterPoint() + gfx::Vector2d(x_offset, 0);
+      }
+      const gfx::Rect target_bounds = target->GetBoundsInScreen();
+      const int preferred_x = at_center ? target_bounds.CenterPoint().x()
+                                        : target_bounds.right() - 50;
+      const gfx::Point point = test::DragPointInTabStrip(
+          target_bounds, source->GetWidget()->GetWindowBoundsInScreen(),
+          preferred_x);
+      EXPECT_TRUE(target_bounds.Contains(point));
+      return point;
+    });
+  }
+
   // Presses the pointer on `tab_strip->group_header(group)`.
   auto PressGroupHeader(TabStrip* tab_strip, tab_groups::TabGroupId group) {
     static constexpr char kPressedGroupHeader[] = "PressedGroupHeader";
     return Steps(NameGroupHeader(kPressedGroupHeader, tab_strip, group),
                  MoveMouseTo(kPressedGroupHeader).SetMustRemainVisible(false),
                  ClickMouse(ui_controls::LEFT, /*release=*/false));
+  }
+
+  // Presses `tab_strip->group_header(group)` and nudges the pointer
+  // horizontally past the drag threshold so the drag starts and the group
+  // collapses. Use this before targeting another tab when the post-collapse
+  // layout differs from the pre-drag layout (for example, when remaining tabs
+  // expand after the dragged group collapses on narrower windows).
+  auto StartGroupHeaderDrag(TabStrip* tab_strip, tab_groups::TabGroupId group) {
+    // Must exceed both TabDragController's `kMinimumDragDistance` (10 DIP) and
+    // gesture touch slop (up to 15 DIP). Moving right stays within the group's
+    // own tabs (before collapse) and away from any group to the left.
+    constexpr int kStartDragOffsetX = 20;
+    static constexpr char kDraggedGroupHeader[] = "DraggedGroupHeader";
+    return Steps(
+        NameGroupHeader(kDraggedGroupHeader, tab_strip, group),
+        MoveMouseTo(kDraggedGroupHeader).SetMustRemainVisible(false),
+        ClickMouse(ui_controls::LEFT, /*release=*/false),
+        MoveMouseTo(kDraggedGroupHeader,
+                    CenterPointWithOffset(gfx::Vector2d(kStartDragOffsetX, 0)))
+            .SetMustRemainVisible(false),
+        CheckResult([]() { return TabDragController::IsActive(); }, true,
+                    "Group drag is active"),
+        CheckResult(
+            [tab_strip, group]() { return tab_strip->IsGroupCollapsed(group); },
+            true, "Dragged group is collapsed"));
   }
 
   // Moves the pressed pointer straight down from
@@ -236,31 +286,18 @@ class TabDragControllerInteractiveStepsMixin : public T {
   // itself when all of its tabs are dragged.
   // TODO(crbug.com/571898137): Fix the window overlap in
   // `CreateAnotherBrowserAndResize()` and target `target` directly.
-  auto MoveOverTabStripUntilAttached(TabStrip* target, TabStrip* source) {
-    static constexpr char kTargetTabStrip[] = "TargetTabStrip";
-    return Steps(
-        Do([this, target]() { StopAnimating(target); }),
-        NameView(kTargetTabStrip, target),
-        MoveMouseTo(kTargetTabStrip,
-                    base::BindLambdaForTesting(
-                        [target, source](ui::TrackedElement* el) {
-                          if (!test::PlatformSupportsScreenCoordinates()) {
-                            return el->GetScreenBounds().CenterPoint() +
-                                   gfx::Vector2d(target->width() / 2 - 50, 0);
-                          }
-                          const gfx::Rect target_bounds =
-                              target->GetBoundsInScreen();
-                          const gfx::Point point = test::DragPointInTabStrip(
-                              target_bounds,
-                              source->GetWidget()->GetWindowBoundsInScreen(),
-                              target_bounds.right() - 50);
-                          EXPECT_TRUE(target_bounds.Contains(point));
-                          return point;
-                        }))
-            .SetMustRemainVisible(false),
-        WaitForState(kTabDragAttachedToTargetState, true),
-        WaitForState(kTabDragWindowLoopActiveState, false),
-        Do([this, target]() { StopAnimating(target); }));
+  MultiStep MoveOverTabStripUntilAttached(TabStrip* target, TabStrip* source) {
+    return MoveOverTabStripUntilAttachedImpl(target, source,
+                                             /*at_center=*/false);
+  }
+
+  // Same as `MoveOverTabStripUntilAttached()`, but aims at `target`'s
+  // horizontal center rather than its trailing end (for e.g. dropping into the
+  // middle of a group).
+  MultiStep MoveOverTabStripCenterUntilAttached(TabStrip* target,
+                                                TabStrip* source) {
+    return MoveOverTabStripUntilAttachedImpl(target, source,
+                                             /*at_center=*/true);
   }
 
   // Releases the pointer and waits for the drag to end.
@@ -420,6 +457,38 @@ class TabDragControllerInteractiveStepsMixin : public T {
     });
   }
 
+  // Runs `check` on the browser that isn't in `existing`.
+  static StepBuilder CheckNewBrowser(
+      std::set<BrowserWindowInterface*> existing,
+      base::OnceCallback<void(BrowserWindowInterface*)> check) {
+    return Do(base::BindOnce(
+        [](const std::set<BrowserWindowInterface*>& existing,
+           base::OnceCallback<void(BrowserWindowInterface*)> check) {
+          BrowserWindowInterface* const new_browser =
+              ui_test_utils::GetBrowserNotInSet(existing);
+          ASSERT_TRUE(new_browser);
+          std::move(check).Run(new_browser);
+        },
+        std::move(existing), std::move(check)));
+  }
+
+  // Runs `check` on the browser that isn't `browser()`.
+  StepBuilder CheckNewBrowser(
+      base::OnceCallback<void(BrowserWindowInterface*)> check) {
+    return CheckNewBrowser({T::browser()}, std::move(check));
+  }
+
+  // Drags `source`'s tab at `index` out into a new window and releases it.
+  // Also checks that the tab kept its width.
+  MultiStep DragTabOutAndRelease(BrowserWindowInterface* source, int index) {
+    TabStrip* const tab_strip = test::GetTabStripForBrowser(source);
+    return Steps(
+        PressTab(tab_strip, index), MoveTabOutUntilDetached(tab_strip, index),
+        WaitForBrowserCount(2u),
+        CheckDetachedTabWidth(source, tab_strip->tab_at(index)->width()),
+        ReleaseDrag());
+  }
+
  private:
   // Names `tab_strip->tab_at(index)` as `name` once animations have settled.
   // `index` is resolved when the step runs, not when the sequence is built.
@@ -460,6 +529,20 @@ class TabDragControllerInteractiveStepsMixin : public T {
       return el->GetScreenBounds().CenterPoint() +
              gfx::Vector2d(0, test::GetDetachY(tab_strip));
     });
+  }
+
+  MultiStep MoveOverTabStripUntilAttachedImpl(TabStrip* target,
+                                              TabStrip* source,
+                                              bool at_center) {
+    static constexpr char kTargetTabStrip[] = "TargetTabStrip";
+    return Steps(Do([this, target]() { StopAnimating(target); }),
+                 NameView(kTargetTabStrip, target),
+                 MoveMouseTo(kTargetTabStrip,
+                             DropPointInTabStrip(target, source, at_center))
+                     .SetMustRemainVisible(false),
+                 WaitForState(kTabDragAttachedToTargetState, true),
+                 WaitForState(kTabDragWindowLoopActiveState, false),
+                 Do([this, target]() { StopAnimating(target); }));
   }
 };
 

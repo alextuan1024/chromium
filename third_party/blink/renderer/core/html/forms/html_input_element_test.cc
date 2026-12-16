@@ -803,6 +803,93 @@ TEST_F(HTMLInputElementTest, CheckboxHasNoShadowRoot) {
   EXPECT_EQ(nullptr, input->UserAgentShadowRoot());
 }
 
+TEST_F(HTMLInputElementTest, SwitchShadowTreeCreatedLazily) {
+  ScopedHTMLSwitchAttributeForTest switch_attribute(true);
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(
+      "<input id=test type=checkbox switch>");
+  auto& input = TestElement();
+  EXPECT_EQ(nullptr, input.UserAgentShadowRoot());
+
+  UpdateAllLifecyclePhasesForTest();
+
+  ASSERT_NE(nullptr, input.UserAgentShadowRoot());
+  auto* track = input.UserAgentShadowRoot()->firstChild();
+  ASSERT_NE(nullptr, track);
+  EXPECT_NE(nullptr, track->firstChild());
+}
+
+TEST_F(HTMLInputElementTest, SwitchAttributeValuePreservesShadowTree) {
+  ScopedHTMLSwitchAttributeForTest switch_attribute(true);
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(
+      "<input id=test type=checkbox switch>");
+  UpdateAllLifecyclePhasesForTest();
+  auto& input = TestElement();
+  ASSERT_NE(nullptr, input.UserAgentShadowRoot());
+  auto* track = input.UserAgentShadowRoot()->firstChild();
+  ASSERT_NE(nullptr, track);
+  auto* thumb = track->firstChild();
+  ASSERT_NE(nullptr, thumb);
+
+  input.setAttribute(html_names::kSwitchAttr, AtomicString("switch"));
+  EXPECT_EQ(track, input.UserAgentShadowRoot()->firstChild());
+  EXPECT_EQ(thumb, track->firstChild());
+
+  input.setAttribute(html_names::kSwitchAttr, g_empty_atom);
+  EXPECT_EQ(track, input.UserAgentShadowRoot()->firstChild());
+  EXPECT_EQ(thumb, track->firstChild());
+
+  input.removeAttribute(html_names::kSwitchAttr);
+  EXPECT_EQ(nullptr, input.UserAgentShadowRoot()->firstChild());
+
+  input.setAttribute(html_names::kSwitchAttr, g_empty_atom);
+  EXPECT_NE(nullptr, input.UserAgentShadowRoot()->firstChild());
+  EXPECT_NE(track, input.UserAgentShadowRoot()->firstChild());
+}
+
+class HTMLInputElementSwitchUseCounterTest
+    : public HTMLInputElementTest,
+      public ::testing::WithParamInterface<bool> {};
+
+INSTANTIATE_TEST_SUITE_P(All,
+                         HTMLInputElementSwitchUseCounterTest,
+                         ::testing::Bool());
+
+TEST_P(HTMLInputElementSwitchUseCounterTest, Parsed) {
+  ScopedHTMLSwitchAttributeForTest switch_attribute(GetParam());
+  SetBodyContent("<input id=test type=checkbox switch>");
+  EXPECT_EQ(GetParam(), GetDocument().IsWebDXFeatureCounted(
+                            mojom::blink::WebDXFeature::kSwitchControl));
+}
+
+TEST_P(HTMLInputElementSwitchUseCounterTest, ParsedSwitchBeforeType) {
+  ScopedHTMLSwitchAttributeForTest switch_attribute(GetParam());
+  SetBodyContent("<input id=test switch type=checkbox>");
+  EXPECT_EQ(GetParam(), GetDocument().IsWebDXFeatureCounted(
+                            mojom::blink::WebDXFeature::kSwitchControl));
+}
+
+TEST_P(HTMLInputElementSwitchUseCounterTest, AttributeAdded) {
+  ScopedHTMLSwitchAttributeForTest switch_attribute(GetParam());
+  SetBodyContent("<input id=test type=checkbox>");
+  EXPECT_FALSE(GetDocument().IsWebDXFeatureCounted(
+      mojom::blink::WebDXFeature::kSwitchControl));
+
+  TestElement().setAttribute(html_names::kSwitchAttr, g_empty_atom);
+  EXPECT_EQ(GetParam(), GetDocument().IsWebDXFeatureCounted(
+                            mojom::blink::WebDXFeature::kSwitchControl));
+}
+
+TEST_P(HTMLInputElementSwitchUseCounterTest, TypeChanged) {
+  ScopedHTMLSwitchAttributeForTest switch_attribute(GetParam());
+  SetBodyContent("<input id=test switch>");
+  EXPECT_FALSE(GetDocument().IsWebDXFeatureCounted(
+      mojom::blink::WebDXFeature::kSwitchControl));
+
+  TestElement().setAttribute(html_names::kTypeAttr, AtomicString("checkbox"));
+  EXPECT_EQ(GetParam(), GetDocument().IsWebDXFeatureCounted(
+                            mojom::blink::WebDXFeature::kSwitchControl));
+}
+
 TEST_F(HTMLInputElementTest, ChangingInputTypeCausesShadowRootToBeCreated) {
   GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(
       "<input type='checkbox' />");
@@ -903,6 +990,43 @@ TEST_F(HTMLInputElementTest, HasBeenPasswordField) {
   EXPECT_FALSE(input->HasBeenPasswordField());
   input->MaybeSetHasBeenPasswordField();
   EXPECT_FALSE(input->HasBeenPasswordField());
+}
+
+// The "has been password" latches must survive cloning even after the revealed
+// element's type attribute is no longer "password".
+TEST_F(HTMLInputElementTest, CloneKeepsHasBeenPasswordLatches) {
+  ScopedAIPageContentTrackedElementsPasswordForTest scoped_feature(true);
+  viz::TrackedElementFeature tracking_feature =
+      viz::TrackedElementFeature::kPasswordTracking;
+  GetDocument().body()->SetInnerHTMLWithoutTrustedTypes(
+      "<input type=password><input type=text><input type=text>");
+  auto* password = To<HTMLInputElement>(GetDocument().body()->firstChild());
+  password->SetValue("secret");
+  password->setType(input_type_names::kText);
+  ASSERT_TRUE(password->HasBeenPasswordField());
+  auto& password_clone = To<HTMLInputElement>(password->CloneWithoutChildren());
+  EXPECT_TRUE(password_clone.HasBeenPasswordField());
+  EXPECT_TRUE(password_clone.GetTrackedElementSubRect(tracking_feature));
+
+  auto* js = To<HTMLInputElement>(password->nextSibling());
+  js->SetValue("****a");
+  js->SetValue("secret");
+  ASSERT_TRUE(js->HasBeenHeuristicCustomPasswordJS());
+  auto& js_clone = To<HTMLInputElement>(js->CloneWithoutChildren());
+  EXPECT_TRUE(js_clone.HasBeenHeuristicCustomPasswordJS());
+  EXPECT_TRUE(js_clone.GetTrackedElementSubRect(tracking_feature));
+
+  auto* css = To<HTMLInputElement>(GetDocument().body()->lastChild());
+  css->SetValue("secret");
+  css->setAttribute(html_names::kStyleAttr,
+                    AtomicString("-webkit-text-security: disc;"));
+  UpdateAllLifecyclePhasesForTest();
+  css->removeAttribute(html_names::kStyleAttr);
+  UpdateAllLifecyclePhasesForTest();
+  ASSERT_TRUE(css->HasBeenHeuristicCustomPasswordCSS());
+  auto& css_clone = To<HTMLInputElement>(css->CloneWithoutChildren());
+  EXPECT_TRUE(css_clone.HasBeenHeuristicCustomPasswordCSS());
+  EXPECT_TRUE(css_clone.GetTrackedElementSubRect(tracking_feature));
 }
 
 TEST_F(HTMLInputElementTest, HeuristicCustomPasswordDetectionCSS) {
@@ -1517,6 +1641,26 @@ TEST_F(HTMLInputElementTest, PasswordRevealEmptyInsertion) {
   GetDocument().execCommand("insertText", false, "a", ASSERT_NO_EXCEPTION);
   UpdateAllLifecyclePhasesForTest();
   EXPECT_EQ(button->EnsureComputedStyle()->Display(), EDisplay::kBlock);
+}
+
+TEST_F(HTMLInputElementTest, SetValuePreservesSuggestedValueAlias) {
+  SetBodyContent("<input id=test type=text value='initial'>");
+  UpdateAllLifecyclePhasesForTest();
+  HTMLInputElement& input = TestElement();
+
+  input.SetSuggestedValue("suggested_value");
+  ASSERT_EQ("suggested_value", input.SuggestedValue());
+  // `SuggestedValue()` returns a reference to `suggested_value_`, which
+  // `SetValue()` clears before sanitizing and committing the new value.
+  input.SetValue(input.SuggestedValue());
+  EXPECT_EQ("suggested_value", input.Value());
+  EXPECT_TRUE(input.SuggestedValue().IsNull());
+
+  input.SetSuggestedValue("renderer_suggested");
+  ASSERT_EQ("renderer_suggested", input.SuggestedValue());
+  input.SetValueFromRenderer(input.SuggestedValue());
+  EXPECT_EQ("renderer_suggested", input.Value());
+  EXPECT_TRUE(input.SuggestedValue().IsNull());
 }
 
 }  // namespace blink

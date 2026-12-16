@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -46,6 +47,7 @@ import static org.chromium.chrome.browser.keyboard_accessory.ManualFillingProper
 import static org.chromium.chrome.browser.keyboard_accessory.ManualFillingProperties.SHOULD_EXTEND_KEYBOARD;
 import static org.chromium.chrome.browser.keyboard_accessory.ManualFillingProperties.SHOULD_SHOW_ON_LARGE_FORM_FACTOR;
 import static org.chromium.chrome.browser.keyboard_accessory.ManualFillingProperties.SHOW_WHEN_VISIBLE;
+import static org.chromium.chrome.browser.keyboard_accessory.ManualFillingProperties.SUPPRESSED_BY_BOTTOM_SHEET;
 import static org.chromium.chrome.browser.tab.Tab.INVALID_TAB_ID;
 import static org.chromium.chrome.browser.tab.TabLaunchType.FROM_BROWSER_ACTIONS;
 import static org.chromium.chrome.browser.tab.TabSelectionType.FROM_NEW;
@@ -91,7 +93,6 @@ import org.chromium.chrome.browser.ChromeTabbedActivity;
 import org.chromium.chrome.browser.ChromeWindow;
 import org.chromium.chrome.browser.back_press.BackPressManager;
 import org.chromium.chrome.browser.compositor.CompositorViewHolder;
-import org.chromium.chrome.browser.feature_engagement.TrackerFactory;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.fullscreen.BrowserControlsManager;
 import org.chromium.chrome.browser.fullscreen.FullscreenManager;
@@ -124,6 +125,7 @@ import org.chromium.components.autofill.autofill_ai.AutofillAiSourceAttributionI
 import org.chromium.components.autofill.autofill_ai.SourceType;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetContent;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
+import org.chromium.components.browser_ui.bottomsheet.BottomSheetController.ShowContentResult;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController.StateChangeReason;
 import org.chromium.components.browser_ui.settings.SettingsNavigation;
 import org.chromium.components.browser_ui.widget.ActionConfirmationDialog;
@@ -131,8 +133,6 @@ import org.chromium.components.browser_ui.widget.ActionConfirmationDialog.Dialog
 import org.chromium.components.browser_ui.widget.StrictButtonPressController.ButtonClickResult;
 import org.chromium.components.browser_ui.widget.gesture.BackPressHandler;
 import org.chromium.components.embedder_support.view.ContentView;
-import org.chromium.components.feature_engagement.EventConstants;
-import org.chromium.components.feature_engagement.Tracker;
 import org.chromium.content_public.browser.Visibility;
 import org.chromium.content_public.browser.WebContents;
 import org.chromium.content_public.browser.test.mock.MockWebContents;
@@ -226,7 +226,6 @@ public class ManualFillingControllerTest {
     @Mock private EdgeToEdgeController mMockEdgeToEdgeController;
     @Mock private BrowserControlsManager mMockBrowserControlsManager;
     @Mock private SideUiStateProvider mMockSideUiStateProvider;
-    @Mock private ManualFillingComponentBridge.Natives mManualFillingComponentBridgeJniMock;
 
     private TestChromeActivity mActivity;
     private WebContents mLastMockWebContents;
@@ -427,7 +426,6 @@ public class ManualFillingControllerTest {
 
         ProfileJni.setInstanceForTesting(mProfileJniMock);
         when(mProfileJniMock.fromWebContents(any())).thenReturn(mMockProfile);
-        ManualFillingComponentBridgeJni.setInstanceForTesting(mManualFillingComponentBridgeJniMock);
 
         when(mMockWindow.getKeyboardDelegate()).thenReturn(mMockKeyboardDelegate);
         when(mMockKeyboardDelegate.isKeyboardObscuring(any())).thenReturn(false);
@@ -455,22 +453,6 @@ public class ManualFillingControllerTest {
                 mMockBackPressManager,
                 mMockEdgeToEdgeControllerSupplier,
                 mMockSoftKeyboardDelegate);
-    }
-
-    @Test
-    public void testAtMemoryCallbackNotifiesTrackerAndNative() {
-        Tracker tracker = mock(Tracker.class);
-        when(tracker.isInitialized()).thenReturn(true);
-        TrackerFactory.setTrackerForTests(tracker);
-        ArgumentCaptor<Runnable> callbackCaptor = ArgumentCaptor.forClass(Runnable.class);
-        verify(mMockKeyboardAccessory).setAtMemoryCallback(callbackCaptor.capture());
-
-        callbackCaptor.getValue().run();
-
-        verify(tracker).notifyEvent(EventConstants.KEYBOARD_ACCESSORY_AT_MEMORY_USED);
-        verify(mManualFillingComponentBridgeJniMock)
-                .onOptionSelectedForWebContents(
-                        mLastMockWebContents, AccessoryAction.SHOW_AT_MEMORY_BOTTOMSHEET);
     }
 
     @Test
@@ -638,14 +620,15 @@ public class ManualFillingControllerTest {
         spans[1].onClick(null);
         verify(mockSettingsNavigation).startSettings(eq(mActivity), any(), any(), eq(true));
 
-        when(mMockBottomSheetController.requestShowContent(any(), eq(true))).thenReturn(true);
+        when(mMockBottomSheetController.requestShowContentWithResult(any(), eq(true)))
+                .thenReturn(ShowContentResult.SHOWN);
         // Trigger attribution click
         spans[0].onClick(null);
 
         // Trigger attribution click a second time while active and verify debounce
         spans[0].onClick(null);
         verify(mMockBottomSheetController, times(1))
-                .requestShowContent(argThat(isAttributionSheet()), eq(true));
+                .requestShowContentWithResult(argThat(isAttributionSheet()), eq(true));
     }
 
     @Test
@@ -662,7 +645,8 @@ public class ManualFillingControllerTest {
         ClickableSpan[] spans = spanned.getSpans(0, spanned.length(), ClickableSpan.class);
         assertEquals(1, spans.length);
 
-        when(mMockBottomSheetController.requestShowContent(any(), eq(true))).thenReturn(true);
+        when(mMockBottomSheetController.requestShowContentWithResult(any(), eq(true)))
+                .thenReturn(ShowContentResult.SHOWN);
         spans[0].onClick(null);
 
         mMediator.destroy();
@@ -684,7 +668,8 @@ public class ManualFillingControllerTest {
         ClickableSpan[] spans = spanned.getSpans(0, spanned.length(), ClickableSpan.class);
         assertEquals(1, spans.length);
 
-        when(mMockBottomSheetController.requestShowContent(any(), eq(true))).thenReturn(true);
+        when(mMockBottomSheetController.requestShowContentWithResult(any(), eq(true)))
+                .thenReturn(ShowContentResult.SHOWN);
         spans[0].onClick(null);
 
         mMediator.pause();
@@ -694,7 +679,7 @@ public class ManualFillingControllerTest {
         // Debounce guard should be released, allowing sheet to open again.
         spans[0].onClick(null);
         verify(mMockBottomSheetController, times(2))
-                .requestShowContent(argThat(isAttributionSheet()), eq(true));
+                .requestShowContentWithResult(argThat(isAttributionSheet()), eq(true));
     }
 
     @Test
@@ -705,10 +690,11 @@ public class ManualFillingControllerTest {
                                 SourceType.GMAIL,
                                 new GURL("https://mail.google.com/"),
                                 "Flight Confirmation"));
-        when(mMockBottomSheetController.requestShowContent(any(), eq(true))).thenReturn(true);
+        when(mMockBottomSheetController.requestShowContentWithResult(any(), eq(true)))
+                .thenReturn(ShowContentResult.SHOWN);
         mMediator.showAutofillAiSourceAttribution(sources, "Remove passport?");
         verify(mMockBottomSheetController)
-                .requestShowContent(argThat(isAttributionSheet()), eq(true));
+                .requestShowContentWithResult(argThat(isAttributionSheet()), eq(true));
     }
 
     private static ArgumentMatcher<BottomSheetContent> isAttributionSheet() {
@@ -1151,10 +1137,7 @@ public class ManualFillingControllerTest {
         when(mMockKeyboardAccessory.empty()).thenReturn(false);
 
         // Show the accessory bar for the default dimensions (300x128@2.f).
-        mController.show(
-                /* waitForKeyboard= */ true,
-                /* shouldShowOnLargeFormFactor= */ true,
-                /* isUnstructuredField= */ false);
+        mController.show(/* waitForKeyboard= */ true, /* shouldShowOnLargeFormFactor= */ true);
         verify(mMockKeyboardAccessory).show();
 
         // The accessory is shown and the content area plus bar size don't exceed the threshold.
@@ -1180,10 +1163,7 @@ public class ManualFillingControllerTest {
         when(mMockKeyboardAccessory.empty()).thenReturn(false);
 
         // Show the accessory bar for the default dimensions (300x128@2.f).
-        mController.show(
-                /* waitForKeyboard= */ true,
-                /* shouldShowOnLargeFormFactor= */ true,
-                /* isUnstructuredField= */ false);
+        mController.show(/* waitForKeyboard= */ true, /* shouldShowOnLargeFormFactor= */ true);
         verify(mMockKeyboardAccessory).show();
 
         // The accessory is shown and the content area plus bar size don't exceed the threshold.
@@ -1204,10 +1184,7 @@ public class ManualFillingControllerTest {
         when(mMockSoftKeyboardDelegate.isSoftKeyboardShowing(any())).thenReturn(true);
         when(mMockKeyboardAccessory.empty()).thenReturn(false);
 
-        mController.show(
-                /* waitForKeyboard= */ true,
-                /* shouldShowOnLargeFormFactor= */ true,
-                /* isUnstructuredField= */ false);
+        mController.show(/* waitForKeyboard= */ true, /* shouldShowOnLargeFormFactor= */ true);
         setContentAreaDimensions(2.f, 180, 220);
         mMediator.onLayoutChange(mContentView, 0, 0, 540, 360, 0, 0, 640, 360);
         verify(mMockKeyboardAccessory).show();
@@ -1237,10 +1214,7 @@ public class ManualFillingControllerTest {
         // Show the accessory bar for the dimensions exactly at the threshold: 300x128@2.f.
         simulateLayoutSizeChange(
                 2.0f, 300, 128, /* keyboardShown= */ true, VirtualKeyboardMode.RESIZES_CONTENT);
-        mController.show(
-                /* waitForKeyboard= */ true,
-                /* shouldShowOnLargeFormFactor= */ true,
-                /* isUnstructuredField= */ false);
+        mController.show(/* waitForKeyboard= */ true, /* shouldShowOnLargeFormFactor= */ true);
         assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), not(is(HIDDEN)));
         verify(mMockKeyboardAccessory).show();
 
@@ -1280,10 +1254,7 @@ public class ManualFillingControllerTest {
         // Show the accessory bar for the dimensions exactly at the threshold: 180x128@2.f.
         simulateLayoutSizeChange(
                 2.0f, 180, 128, /* keyboardShown= */ true, VirtualKeyboardMode.RESIZES_VISUAL);
-        mController.show(
-                /* waitForKeyboard= */ true,
-                /* shouldShowOnLargeFormFactor= */ true,
-                /* isUnstructuredField= */ false);
+        mController.show(/* waitForKeyboard= */ true, /* shouldShowOnLargeFormFactor= */ true);
         assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), not(is(HIDDEN)));
 
         // Use a width that is too small but with a valid height (e.g. resized multi-window window).
@@ -1731,10 +1702,7 @@ public class ManualFillingControllerTest {
         when(mMockSoftKeyboardDelegate.isSoftKeyboardShowing(any())).thenReturn(true);
 
         // Showing the keyboard should now trigger a transition into EXTENDING state.
-        mController.show(
-                /* waitForKeyboard= */ true,
-                /* shouldShowOnLargeFormFactor= */ true,
-                /* isUnstructuredField= */ false);
+        mController.show(/* waitForKeyboard= */ true, /* shouldShowOnLargeFormFactor= */ true);
 
         assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), is(EXTENDING_KEYBOARD));
     }
@@ -1750,10 +1718,7 @@ public class ManualFillingControllerTest {
         when(mMockKeyboardAccessory.empty()).thenReturn(false);
 
         // Showing the keyboard should now trigger a transition into EXTENDING state.
-        mController.show(
-                /* waitForKeyboard= */ true,
-                /* shouldShowOnLargeFormFactor= */ true,
-                /* isUnstructuredField= */ false);
+        mController.show(/* waitForKeyboard= */ true, /* shouldShowOnLargeFormFactor= */ true);
 
         assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), is(FLOATING_BAR));
     }
@@ -1891,10 +1856,7 @@ public class ManualFillingControllerTest {
         when(mMockKeyboardAccessory.empty()).thenReturn(false);
 
         // Showing the keyboard should now trigger a transition into EXTENDING state.
-        mController.show(
-                /* waitForKeyboard= */ true,
-                /* shouldShowOnLargeFormFactor= */ false,
-                /* isUnstructuredField= */ false);
+        mController.show(/* waitForKeyboard= */ true, /* shouldShowOnLargeFormFactor= */ false);
 
         assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), is(HIDDEN));
         verify(mMockKeyboardAccessory, never()).setStyle(any());
@@ -1914,10 +1876,7 @@ public class ManualFillingControllerTest {
                 new RectF(/* left= */ 10, /* top= */ 10, /* right= */ 20, /* bottom= */ 20));
 
         // Showing the keyboard should now trigger a transition into EXTENDING state.
-        mController.show(
-                /* waitForKeyboard= */ true,
-                /* shouldShowOnLargeFormFactor= */ true,
-                /* isUnstructuredField= */ false);
+        mController.show(/* waitForKeyboard= */ true, /* shouldShowOnLargeFormFactor= */ true);
 
         assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), is(FLOATING_BAR));
         verify(mMockKeyboardAccessory).setStyle(mStyleCaptor.capture());
@@ -1984,10 +1943,7 @@ public class ManualFillingControllerTest {
                         R.dimen.keyboard_accessory_bar_dynamic_positioning_horizontal_margin))
                 .thenReturn(horizontalMargin);
 
-        mController.show(
-                /* waitForKeyboard= */ true,
-                /* shouldShowOnLargeFormFactor= */ true,
-                /* isUnstructuredField= */ false);
+        mController.show(/* waitForKeyboard= */ true, /* shouldShowOnLargeFormFactor= */ true);
 
         // Verify the accessory is shown as a floating bar with the correct style.
         assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), is(FLOATING_BAR));
@@ -2029,10 +1985,7 @@ public class ManualFillingControllerTest {
                         R.dimen.keyboard_accessory_bar_dynamic_positioning_horizontal_margin))
                 .thenReturn(horizontalMargin);
 
-        mController.show(
-                /* waitForKeyboard= */ true,
-                /* shouldShowOnLargeFormFactor= */ true,
-                /* isUnstructuredField= */ false);
+        mController.show(/* waitForKeyboard= */ true, /* shouldShowOnLargeFormFactor= */ true);
 
         // Verify the accessory is shown as a floating bar with the correct style.
         assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), is(FLOATING_BAR));
@@ -2080,10 +2033,7 @@ public class ManualFillingControllerTest {
                         R.dimen.keyboard_accessory_bar_dynamic_positioning_horizontal_margin))
                 .thenReturn(horizontalMargin);
 
-        mController.show(
-                /* waitForKeyboard= */ true,
-                /* shouldShowOnLargeFormFactor= */ true,
-                /* isUnstructuredField= */ false);
+        mController.show(/* waitForKeyboard= */ true, /* shouldShowOnLargeFormFactor= */ true);
 
         assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), is(FLOATING_BAR));
         verify(mMockKeyboardAccessory).setStyle(mStyleCaptor.capture());
@@ -2108,10 +2058,7 @@ public class ManualFillingControllerTest {
         when(mMockKeyboardAccessory.empty()).thenReturn(false);
 
         // Showing the keyboard should now trigger a transition into EXTENDING state.
-        mController.show(
-                /* waitForKeyboard= */ true,
-                /* shouldShowOnLargeFormFactor= */ true,
-                /* isUnstructuredField= */ false);
+        mController.show(/* waitForKeyboard= */ true, /* shouldShowOnLargeFormFactor= */ true);
 
         assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), is(EXTENDING_KEYBOARD));
         verify(mMockKeyboardAccessory).setStyle(mStyleCaptor.capture());
@@ -2157,10 +2104,7 @@ public class ManualFillingControllerTest {
         mController.setFieldBounds(
                 new RectF(/* left= */ 10, /* top= */ 10, /* right= */ 20, /* bottom= */ 20));
 
-        mController.show(
-                /* waitForKeyboard= */ true,
-                /* shouldShowOnLargeFormFactor= */ true,
-                /* isUnstructuredField= */ false);
+        mController.show(/* waitForKeyboard= */ true, /* shouldShowOnLargeFormFactor= */ true);
         assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), is(FLOATING_BAR));
 
         // Scrolling should trigger a transition into HIDDEN state.
@@ -2179,10 +2123,7 @@ public class ManualFillingControllerTest {
         mController.setFieldBounds(
                 new RectF(/* left= */ 10, /* top= */ 10, /* right= */ 20, /* bottom= */ 20));
 
-        mController.show(
-                /* waitForKeyboard= */ true,
-                /* shouldShowOnLargeFormFactor= */ true,
-                /* isUnstructuredField= */ false);
+        mController.show(/* waitForKeyboard= */ true, /* shouldShowOnLargeFormFactor= */ true);
         assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), is(FLOATING_BAR));
 
         // Scrolling shouldn't trigger a transition into HIDDEN state.
@@ -2214,10 +2155,7 @@ public class ManualFillingControllerTest {
 
         // Showing the keyboard should NOT reset mWaitingForFetch if it's already true.
         // (In the actual code, show() calls mMediator.show(), which should respect the flag).
-        mController.show(
-                /* waitForKeyboard= */ true,
-                /* shouldShowOnLargeFormFactor= */ true,
-                /* isUnstructuredField= */ false);
+        mController.show(/* waitForKeyboard= */ true, /* shouldShowOnLargeFormFactor= */ true);
 
         // We can't directly check mWaitingForFetch because it's private in Mediator,
         // but we can verify that dismissIfWaitingForFetch still works.
@@ -2251,7 +2189,7 @@ public class ManualFillingControllerTest {
     }
 
     @Test
-    public void testRefreshTabsUpdatesComponentsInExpectedOrderOnAtMemoryEnabled() {
+    public void testRefreshTabsUpdatesComponentsInExpectedOrder() {
         addBrowserTab(mMediator, 1111, null);
 
         // Clear any calls that happened during initialization:
@@ -2263,76 +2201,8 @@ public class ManualFillingControllerTest {
 
         InOrder inOrder = inOrder(mMockAccessorySheet, mMockKeyboardAccessory);
 
-        inOrder.verify(mMockKeyboardAccessory).setAtMemoryEnabled(anyBoolean());
         inOrder.verify(mMockAccessorySheet).setTabs(any());
         inOrder.verify(mMockKeyboardAccessory).setTabs(any());
-    }
-
-    @Test
-    public void testUpdateAtMemoryEnablement_HidesBottomSheetWhenDisabled() {
-        when(mManualFillingComponentBridgeJniMock.isAtMemoryEnabled(any())).thenReturn(true);
-        Tab tab = addBrowserTab(mMediator, 1111, null);
-        reset(mManualFillingComponentBridgeJniMock);
-
-        when(mManualFillingComponentBridgeJniMock.isAtMemoryEnabled(any())).thenReturn(false);
-        mMediator.getTabModelObserverForTesting().didSelectTab(tab, FROM_NEW, INVALID_TAB_ID);
-        ShadowLooper.idleMainLooper();
-
-        verify(mManualFillingComponentBridgeJniMock)
-                .hideAtMemoryBottomSheet(eq(mLastMockWebContents));
-    }
-
-    @Test
-    public void testContentEditableHidesOtherTabs() {
-        when(mManualFillingComponentBridgeJniMock.isAtMemoryEnabled(any())).thenReturn(true);
-        addBrowserTab(mMediator, 1111, null);
-        mController.registerSheetDataProvider(
-                mLastMockWebContents, AccessoryTabType.PASSWORDS, new Provider<>());
-
-        // Verify that initially the passwords tab is set on both components and AtMemory is
-        // enabled.
-        ArgumentCaptor<KeyboardAccessoryData.Tab[]> barTabCaptor =
-                ArgumentCaptor.forClass(KeyboardAccessoryData.Tab[].class);
-        ArgumentCaptor<KeyboardAccessoryData.Tab[]> sheetTabCaptor =
-                ArgumentCaptor.forClass(KeyboardAccessoryData.Tab[].class);
-        verify(mMockKeyboardAccessory, atLeastOnce()).setTabs(barTabCaptor.capture());
-        verify(mMockAccessorySheet, atLeastOnce()).setTabs(sheetTabCaptor.capture());
-        verify(mMockKeyboardAccessory, atLeastOnce()).setAtMemoryEnabled(true);
-        assertThat(barTabCaptor.getValue().length, is(1));
-        assertThat(sheetTabCaptor.getValue().length, is(1));
-
-        reset(mMockKeyboardAccessory);
-        reset(mMockAccessorySheet);
-
-        // Show accessory on a contenteditable field.
-        mController.show(
-                /* waitForKeyboard= */ true,
-                /* shouldShowOnLargeFormFactor= */ true,
-                /* isUnstructuredField= */ true);
-
-        // Verify that AtMemory remains enabled while empty tabs are passed to both accessory bar
-        // and accessory sheet (so exclusively the AtMemory icon is displayed).
-        verify(mMockKeyboardAccessory).setAtMemoryEnabled(true);
-        verify(mMockKeyboardAccessory).setTabs(barTabCaptor.capture());
-        verify(mMockAccessorySheet).setTabs(sheetTabCaptor.capture());
-        assertThat(barTabCaptor.getValue().length, is(0));
-        assertThat(sheetTabCaptor.getValue().length, is(0));
-
-        reset(mMockKeyboardAccessory);
-        reset(mMockAccessorySheet);
-
-        // Switch focus back to a non-contenteditable field.
-        mController.show(
-                /* waitForKeyboard= */ true,
-                /* shouldShowOnLargeFormFactor= */ true,
-                /* isUnstructuredField= */ false);
-
-        // Verify that the cached tabs (passwords) are restored alongside AtMemory enablement.
-        verify(mMockKeyboardAccessory).setAtMemoryEnabled(true);
-        verify(mMockKeyboardAccessory).setTabs(barTabCaptor.capture());
-        verify(mMockAccessorySheet).setTabs(sheetTabCaptor.capture());
-        assertThat(barTabCaptor.getValue().length, is(1));
-        assertThat(sheetTabCaptor.getValue().length, is(1));
     }
 
     @Test
@@ -2708,5 +2578,172 @@ public class ManualFillingControllerTest {
 
         hiddenTabHelper.providePasswordSheet("HiddenTabPassword");
         assertThat(hiddenTabHelper.getRecordedSheetData(), is(nullValue()));
+    }
+
+    @Test
+    public void testFloatingBarWithSufficientSpaceShowsBarWithoutKeyboard() {
+        addBrowserTab(mMediator, 1111, null);
+        when(mMockSoftKeyboardDelegate.isSoftKeyboardShowing(any())).thenReturn(false);
+        reset(mMockKeyboardAccessory, mMockSoftKeyboardDelegate);
+
+        mController.show(/* waitForKeyboard= */ false, /* shouldShowOnLargeFormFactor= */ true);
+
+        assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), is(FLOATING_BAR));
+        assertThat(mController.getBottomInsetSupplier().get(), is(not(0)));
+        verify(mMockKeyboardAccessory).show();
+        verify(mMockSoftKeyboardDelegate, never()).showSoftKeyboard(any());
+    }
+
+    @Test
+    public void testFloatingBarWithInsufficientSpaceDoesNotShowBar() {
+        addBrowserTab(mMediator, 1111, null);
+        SheetProviderHelper tabHelper = new SheetProviderHelper();
+        mController.registerSheetDataProvider(
+                mLastMockWebContents, AccessoryTabType.PASSWORDS, tabHelper.getSheetDataProvider());
+        when(mMockSoftKeyboardDelegate.isSoftKeyboardShowing(any())).thenReturn(true);
+        mKeyboardInsetSupplier.set(sKeyboardHeightDp * /* density= */ 2);
+        when(mMockKeyboardAccessory.empty()).thenReturn(false);
+
+        // Shrink vertical space below MINIMAL_AVAILABLE_VERTICAL_SPACE (128dp).
+        simulateLayoutSizeChange(
+                2.0f, 300, 114, /* keyboardShown= */ true, VirtualKeyboardMode.RESIZES_VISUAL);
+        reset(mMockKeyboardAccessory);
+        when(mMockKeyboardAccessory.empty()).thenReturn(false);
+
+        List<Integer> observedInsets = new ArrayList<>();
+        mController.getBottomInsetSupplier().addSyncObserver(observedInsets::add);
+
+        // Calling show with waitForKeyboard=false (e.g. showPicker() on an unfocused/unfillable
+        // element) must be rejected by meetsStatePreconditions() before mutating insets or style.
+        mController.show(/* waitForKeyboard= */ false, /* shouldShowOnLargeFormFactor= */ true);
+
+        assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), is(HIDDEN));
+        assertThat(mController.getBottomInsetSupplier().get(), is(0));
+        assertTrue(observedInsets.isEmpty());
+        verify(mMockKeyboardAccessory, never()).setStyle(any());
+        verify(mMockKeyboardAccessory, never()).show();
+    }
+
+    @Test
+    public void testFloatingBarSuppressedByBottomSheetDoesNotShowBar() {
+        addBrowserTab(mMediator, 1111, null);
+        mModel.set(SUPPRESSED_BY_BOTTOM_SHEET, true);
+        reset(mMockKeyboardAccessory);
+
+        mController.show(/* waitForKeyboard= */ false, /* shouldShowOnLargeFormFactor= */ true);
+
+        assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), is(HIDDEN));
+        assertThat(mController.getBottomInsetSupplier().get(), is(0));
+        verify(mMockKeyboardAccessory, never()).show();
+    }
+
+    @Test
+    public void testTransitionIntoStateAbortsWhenSupersededDuringInsetUpdate() {
+        addBrowserTab(mMediator, 1111, null);
+        when(mMockSoftKeyboardDelegate.isSoftKeyboardShowing(any())).thenReturn(false);
+        reset(mMockKeyboardAccessory, mMockSoftKeyboardDelegate);
+        when(mMockKeyboardAccessory.empty()).thenReturn(true);
+
+        // Simulate a viewport inset observer that synchronously hides the accessory while
+        // transitionIntoState() updates the bottom inset.
+        mController
+                .getBottomInsetSupplier()
+                .addSyncObserver(
+                        inset -> {
+                            if (inset > 0) {
+                                mModel.set(KEYBOARD_EXTENSION_STATE, HIDDEN);
+                            }
+                        });
+
+        mController.show(/* waitForKeyboard= */ true, /* shouldShowOnLargeFormFactor= */ true);
+
+        assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), is(HIDDEN));
+        assertThat(mController.getBottomInsetSupplier().get(), is(0));
+        verify(mMockKeyboardAccessory, never()).show();
+        verify(mMockKeyboardAccessory).dismiss();
+        verify(mMockSoftKeyboardDelegate, never()).showSoftKeyboard(any());
+    }
+
+    @Test
+    public void testTransitionIntoStateAbortsBeforeUpdateKeyboardWhenSupersededInEnforce() {
+        addBrowserTab(mMediator, 1111, null);
+        when(mMockSoftKeyboardDelegate.isSoftKeyboardShowing(any())).thenReturn(false);
+        reset(mMockKeyboardAccessory, mMockAccessorySheet, mMockSoftKeyboardDelegate);
+        when(mMockKeyboardAccessory.empty()).thenReturn(true);
+
+        // Simulate a re-entrant transition to HIDDEN triggered while showing the bar.
+        doAnswer(
+                        invocation -> {
+                            mModel.set(KEYBOARD_EXTENSION_STATE, HIDDEN);
+                            return null;
+                        })
+                .when(mMockKeyboardAccessory)
+                .show();
+
+        mController.show(/* waitForKeyboard= */ true, /* shouldShowOnLargeFormFactor= */ true);
+
+        assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), is(HIDDEN));
+        assertThat(mController.getBottomInsetSupplier().get(), is(0));
+        verify(mMockKeyboardAccessory).dismiss();
+        verify(mMockKeyboardAccessory).closeActiveTab();
+        verify(mMockAccessorySheet).hide();
+        verify(mMockSoftKeyboardDelegate, never()).showSoftKeyboard(any());
+    }
+
+    @Test
+    public void testEnforceStatePropertiesAbortsBeforeSheetShowWhenSupersededDuringBarDismiss() {
+        addBrowserTab(mMediator, 1111, null);
+        when(mMockSoftKeyboardDelegate.isSoftKeyboardShowing(any())).thenReturn(false);
+        reset(mMockKeyboardAccessory, mMockAccessorySheet, mMockSoftKeyboardDelegate);
+        when(mMockKeyboardAccessory.empty()).thenReturn(true);
+
+        // Simulate a re-entrant transition to HIDDEN triggered by a bar visibility observer when
+        // FLOATING_SHEET dismisses the bar prior to showing the sheet.
+        doAnswer(
+                        invocation -> {
+                            if (mModel.get(KEYBOARD_EXTENSION_STATE) != HIDDEN) {
+                                mModel.set(KEYBOARD_EXTENSION_STATE, HIDDEN);
+                            }
+                            return null;
+                        })
+                .when(mMockKeyboardAccessory)
+                .dismiss();
+
+        mModel.set(KEYBOARD_EXTENSION_STATE, FLOATING_SHEET);
+
+        assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), is(HIDDEN));
+        assertThat(mController.getBottomInsetSupplier().get(), is(0));
+        verify(mMockAccessorySheet, never()).show();
+        verify(mMockKeyboardAccessory, never()).skipClosingAnimationOnce();
+        verify(mMockKeyboardAccessory, times(2)).dismiss();
+        verify(mMockAccessorySheet).hide();
+        verify(mMockSoftKeyboardDelegate, never()).showSoftKeyboard(any());
+    }
+
+    @Test
+    public void testEnforceStatePropertiesAbortsAfterSheetShowWhenSuperseded() {
+        addBrowserTab(mMediator, 1111, null);
+        when(mMockSoftKeyboardDelegate.isSoftKeyboardShowing(any())).thenReturn(false);
+        reset(mMockKeyboardAccessory, mMockAccessorySheet, mMockSoftKeyboardDelegate);
+        when(mMockKeyboardAccessory.empty()).thenReturn(true);
+
+        // Simulate a re-entrant transition to HIDDEN triggered by a sheet visibility observer.
+        doAnswer(
+                        invocation -> {
+                            mModel.set(KEYBOARD_EXTENSION_STATE, HIDDEN);
+                            return null;
+                        })
+                .when(mMockAccessorySheet)
+                .show();
+
+        mModel.set(KEYBOARD_EXTENSION_STATE, FLOATING_SHEET);
+
+        assertThat(mModel.get(KEYBOARD_EXTENSION_STATE), is(HIDDEN));
+        assertThat(mController.getBottomInsetSupplier().get(), is(0));
+        verify(mMockAccessorySheet).show();
+        verify(mMockKeyboardAccessory, never()).skipClosingAnimationOnce();
+        verify(mMockKeyboardAccessory, times(2)).dismiss();
+        verify(mMockAccessorySheet).hide();
+        verify(mMockSoftKeyboardDelegate, never()).showSoftKeyboard(any());
     }
 }

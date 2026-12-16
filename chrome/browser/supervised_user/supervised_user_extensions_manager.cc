@@ -20,6 +20,7 @@
 #include "chrome/browser/supervised_user/supervised_user_service_factory.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/grit/generated_resources.h"
+#include "components/prefs/scoped_user_pref_update.h"
 #include "components/supervised_user/core/browser/supervised_user_preferences.h"
 #include "components/supervised_user/core/browser/supervised_user_service.h"
 #include "components/supervised_user/core/common/features.h"
@@ -164,7 +165,7 @@ bool SupervisedUserExtensionsManager::CanInstallExtensions() const {
           Profile::FromBrowserContext(context_));
   bool has_custodian = supervised_user_service->GetCustodian() ||
                        supervised_user_service->GetSecondCustodian();
-    return has_custodian;
+  return has_custodian;
 }
 
 void SupervisedUserExtensionsManager::RecordExtensionEnablementUmaMetrics(
@@ -396,7 +397,7 @@ std::u16string SupervisedUserExtensionsManager::GetExtensionsLockedMessage()
       supervised_user_service->GetCustodian();
   return l10n_util::GetStringFUTF16(
       IDS_EXTENSIONS_LOCKED_SUPERVISED_USER,
-      base::UTF8ToUTF16(custodian ? custodian->GetName() : ""));
+      base::UTF8ToUTF16(custodian ? custodian->name() : ""));
 }
 
 void SupervisedUserExtensionsManager::ChangeExtensionStateIfNecessary(

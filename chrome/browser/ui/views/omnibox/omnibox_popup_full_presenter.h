@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 #include "base/callback_list.h"
 #include "base/cancelable_callback.h"
@@ -80,6 +81,7 @@ class OmniboxPopupFullPresenter : public OmniboxPopupPresenterBase,
 
   // Blurs the omnibox and closes the popup unless it holds a draft, i.e. user
   // text or keyword mode, through `OmniboxPopupViewFullWebUI::BlurOmnibox()`.
+  // Also keeps the popup open if `ShouldKeepPopupOpenForInactiveWindow()`.
   // Adds the widget's own steps: drops pending focus work and the permission
   // prompt state, and moves the browser window's focus as `FocusAfterBlur`
   // says.
@@ -97,6 +99,7 @@ class OmniboxPopupFullPresenter : public OmniboxPopupPresenterBase,
   std::string_view GetPopupMetricPrefix() const override;
   // Calls `DeactivatePopupAndKillFocus(FocusAfterBlur::kNone)`.
   void DeactivateAndKillFocus() override;
+  OmniboxPopupState GetSharedPopupKind() const override;
 
   bool ShouldReceiveFocus() const override;
 
@@ -138,6 +141,9 @@ class OmniboxPopupFullPresenter : public OmniboxPopupPresenterBase,
   void OnWidgetPresentedChanged(bool presented) override;
   std::unique_ptr<OmniboxPopupWebUIBaseContent> CreateWebUIContent(
       std::unique_ptr<WebUIContentsWrapperT<OmniboxPopupUI>> contents) override;
+  // The popup shows only once its page is ready (see
+  // `OmniboxPopupViewFullWebUI::OnFocus()`), so `Show()` never creates it.
+  bool NeedsWebUIContentBeforeShow() const override;
   void OnWebUIContentsAdopted() override;
   void OnWebUIContentsReleased() override;
 
@@ -209,7 +215,8 @@ class OmniboxPopupFullPresenter : public OmniboxPopupPresenterBase,
 #if BUILDFLAG(IS_MAC)
   // ImmersiveModeController::Observer:
   // Closes an unfocused kFull popup, keeping its draft, when the immersive
-  // toolbar hides. Refocusing the omnibox reopens it.
+  // toolbar hides, unless `ShouldKeepPopupOpenForInactiveWindow()`. Refocusing
+  // the omnibox reopens it.
   void OnImmersiveRevealEnded() override;
   void OnImmersiveModeControllerDestroyed() override;
 
@@ -236,8 +243,12 @@ class OmniboxPopupFullPresenter : public OmniboxPopupPresenterBase,
   void FocusPopupContent();
   // Blurs the omnibox unless the browser window, including the popup, is
   // active. Any other window taking activation, including a bubble anchored to
-  // the browser window, blurs it, as with the Views omnibox. On ChromeOS, the
-  // system emoji picker is the exception, until it closes.
+  // the browser window, blurs it, as with the Views omnibox. Exceptions:
+  // - On ChromeOS, the system emoji picker, until it closes.
+  // - On Linux, while the browser window still paints as active with no widget
+  //   in its tree active, as during a Wayland compositor grab (e.g. input
+  //   source switching). See
+  //   `OmniboxPopupViewFullWebUI::ShouldDeferBlurForBrowserPaintAsActive()`.
   void BlurIfBrowserOrPopupInactive();
   // If the omnibox is focused with the full popup open, blurs it after another
   // window, such as a bubble, took activation, and sets what the browser window
@@ -245,6 +256,16 @@ class OmniboxPopupFullPresenter : public OmniboxPopupPresenterBase,
   // activation, also closes the popup, even if a draft would keep it open, and
   // even if the omnibox was already blurred. See `OnModalDialogShown()`.
   void BlurForWindowDeactivation();
+  // Returns whether blurring the omnibox, or the immersive toolbar hiding,
+  // leaves the popup open, unfocused, even without a draft. True on macOS while
+  // the browser window is fullscreen and activation is outside it, in another
+  // window or app. Ordering the popup's window out then makes AppKit make the
+  // browser window key again, which takes activation back from the window the
+  // user switched to. False while a widget that the browser window owns, such
+  // as a bubble, is active, and while a modal dialog is shown (see
+  // `OnModalDialogShown()`): both close the popup. Always false on other
+  // platforms.
+  bool ShouldKeepPopupOpenForInactiveWindow();
   // Gives the popup focus if the omnibox is still focused with the popup open.
   // Runs after the browser window or popup is activated while
   // `refocus_on_activation_` is set, and when the popup appears on screen.
@@ -284,7 +305,7 @@ class OmniboxPopupFullPresenter : public OmniboxPopupPresenterBase,
   void OnModalDialogShown();
   void OnModalDialogClosed();
 
-  // Posts `BlurIfBrowserOrPopupInactive()` after `OnModalDialogShown()`.
+  // Posts `BlurIfBrowserOrPopupInactive()`, e.g. after `OnModalDialogShown()`.
   void BlurIfBrowserOrPopupInactiveSoon();
 
   // Refocuses the omnibox after a modal dialog closed, if the dialog blurred it
@@ -352,8 +373,10 @@ class OmniboxPopupFullPresenter : public OmniboxPopupPresenterBase,
   base::CancelableOnceClosure pending_focus_task_;
 
   // Set when `RequestFocus()` couldn't activate the popup because another
-  // window held activation, leaving the omnibox focused with the popup open
-  // but inactive. Cleared once the browser window or popup is activated again,
+  // window held activation, or when `BlurIfBrowserOrPopupInactive()` kept the
+  // omnibox focused while another window holds activation, leaving the omnibox
+  // focused with the popup open but inactive. Cleared once the browser window
+  // or popup is activated again,
   // which refocuses the popup, or when the omnibox is blurred or the popup is
   // hidden.
   bool refocus_on_activation_ = false;
@@ -363,6 +386,14 @@ class OmniboxPopupFullPresenter : public OmniboxPopupPresenterBase,
   // `BlurIfBrowserOrPopupInactive()`.
   base::CallbackListSubscription emoji_picker_hidden_subscription_;
 #endif  // BUILDFLAG(IS_CHROMEOS)
+
+#if BUILDFLAG(IS_LINUX)
+  // Subscriptions that call `BlurIfBrowserOrPopupInactiveSoon()` when the
+  // browser window's activation state changes after
+  // `BlurIfBrowserOrPopupInactive()` kept the omnibox focused. Reset by the
+  // next `BlurIfBrowserOrPopupInactive()`.
+  std::vector<base::CallbackListSubscription> deferred_blur_subscriptions_;
+#endif  // BUILDFLAG(IS_LINUX)
 
   // Keeps the browser window painting as active while the popup is active, and
   // until a posted task after the browser window or popup deactivates.

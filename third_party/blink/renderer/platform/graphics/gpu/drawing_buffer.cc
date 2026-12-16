@@ -70,7 +70,6 @@
 #include "third_party/blink/public/platform/web_graphics_shared_image_interface_provider.h"
 #include "third_party/blink/public/web/blink.h"
 #include "third_party/blink/renderer/platform/graphics/accelerated_static_bitmap_image.h"
-#include "third_party/blink/renderer/platform/graphics/canvas_resource.h"
 #include "third_party/blink/renderer/platform/graphics/exported_canvas_resource.h"
 #include "third_party/blink/renderer/platform/graphics/gpu/canvas_utils.h"
 #include "third_party/blink/renderer/platform/graphics/gpu/extensions_3d_util.h"
@@ -124,33 +123,6 @@ sk_sp<SkData> TryAllocateSkDataForBitmap(viz::SharedImageFormat format,
 
   return TryAllocateSkData(data_size.value());
 }
-
-class ScopedDrawBuffer {
-  STACK_ALLOCATED();
-
- public:
-  explicit ScopedDrawBuffer(gpu::gles2::GLES2Interface* gl,
-                            GLenum prev_draw_buffer,
-                            GLenum new_draw_buffer)
-      : gl_(gl),
-        prev_draw_buffer_(prev_draw_buffer),
-        new_draw_buffer_(new_draw_buffer) {
-    if (prev_draw_buffer_ != new_draw_buffer_) {
-      gl_->DrawBuffersEXT(1, &new_draw_buffer_);
-    }
-  }
-
-  ~ScopedDrawBuffer() {
-    if (prev_draw_buffer_ != new_draw_buffer_) {
-      gl_->DrawBuffersEXT(1, &prev_draw_buffer_);
-    }
-  }
-
- private:
-  gpu::gles2::GLES2Interface* gl_;
-  GLenum prev_draw_buffer_;
-  GLenum new_draw_buffer_;
-};
 
 bool IsBackgroundBufferDiscardEnabled() {
   return base::FeatureList::IsEnabled(features::kWebGLDiscardBackBuffer) ||
@@ -512,7 +484,8 @@ bool DrawingBuffer::PrepareTransferableResource(
 
 DrawingBuffer::CheckForDestructionResult
 DrawingBuffer::CheckForDestructionAndChangeAndResolveIfNeeded(
-    DiscardBehavior discard_behavior) {
+    DiscardBehavior discard_behavior,
+    bool force_export) {
   DCHECK(state_restorer_);
   if (destruction_in_progress_ || context_loss_pending_) {
     // It can be hit in the following sequence.
@@ -527,8 +500,9 @@ DrawingBuffer::CheckForDestructionAndChangeAndResolveIfNeeded(
   // switching scenarios, it seems that this can racily be called for
   // backgrounded tabs.
 
-  if (!contents_changed_)
+  if (!force_export && !contents_changed_) {
     return kContentsUnchanged;
+  }
 
   // If the context is lost, we don't know if we should be producing GPU or
   // software frames, until we get a new context, since the compositor will
@@ -540,6 +514,10 @@ DrawingBuffer::CheckForDestructionAndChangeAndResolveIfNeeded(
     if (software_resource_pool_) {
       software_resource_pool_->Clear();
     }
+    return kDestroyedOrLost;
+  }
+
+  if (force_export && !EnsureBuffers()) {
     return kDestroyedOrLost;
   }
 
@@ -692,7 +670,12 @@ void DrawingBuffer::MailboxReleasedSoftware(
     scoped_refptr<gpu::ClientImage> resource,
     const gpu::SyncToken& sync_token,
     bool lost_resource) {
-  resource->SetReleaseSyncToken(sync_token);
+  // Ignore an empty SyncToken so we do not clobber `creation_sync_token` (or a
+  // prior verified SyncToken), e.g., when an ExportedCanvasResource is dropped
+  // before reaching Viz.
+  if (sync_token.HasData()) {
+    resource->SetReleaseSyncToken(sync_token);
+  }
   if (destruction_in_progress_ || lost_resource || is_hidden_ || !pool) {
     return;
   }
@@ -898,12 +881,13 @@ scoped_refptr<StaticBitmapImage> DrawingBuffer::ExportLowLatencyBitmap() {
       ThreadScheduler::Current()->CleanupTaskRunner(), base::DoNothing());
 }
 
-scoped_refptr<ExportedCanvasResource> DrawingBuffer::ExportCanvasResource() {
+scoped_refptr<ExportedCanvasResource> DrawingBuffer::ExportCanvasResource(
+    bool force_export) {
   ScopedStateRestorer scoped_state_restorer(this);
   TRACE_EVENT0("blink", "DrawingBuffer::ExportCanvasResource");
 
-  if (CheckForDestructionAndChangeAndResolveIfNeeded(kDiscardAllowed) !=
-      kContentsResolvedIfNeeded) {
+  if (CheckForDestructionAndChangeAndResolveIfNeeded(
+          kDiscardAllowed, force_export) != kContentsResolvedIfNeeded) {
     return nullptr;
   }
 
@@ -1451,23 +1435,32 @@ void DrawingBuffer::BeginDestruction() {
   }
 
   // If the drawing buffer is being destroyed due to a real context loss these
-  // calls will be ineffective, but won't be harmful.
-  if (multisample_fbo_)
-    gl_->DeleteFramebuffers(1, &multisample_fbo_);
+  // calls will be ineffective, but won't be harmful. When async WebGL teardown
+  // is enabled, the GPU process releases these objects when the command buffer
+  // is destroyed.
+  if (!base::FeatureList::IsEnabled(
+          ::features::kAsyncWebGLCommandBufferTeardown)) {
+    if (multisample_fbo_) {
+      gl_->DeleteFramebuffers(1, &multisample_fbo_);
+    }
 
-  if (fbo_)
-    gl_->DeleteFramebuffers(1, &fbo_);
+    if (fbo_) {
+      gl_->DeleteFramebuffers(1, &fbo_);
+    }
 
-  if (multisample_renderbuffer_)
-    gl_->DeleteRenderbuffers(1, &multisample_renderbuffer_);
+    if (multisample_renderbuffer_) {
+      gl_->DeleteRenderbuffers(1, &multisample_renderbuffer_);
+    }
 
-  if (depth_stencil_buffer_)
-    gl_->DeleteRenderbuffers(1, &depth_stencil_buffer_);
+    if (depth_stencil_buffer_) {
+      gl_->DeleteRenderbuffers(1, &depth_stencil_buffer_);
+    }
 
-  if (staging_texture_) {
-    gl_->DeleteTextures(1, &staging_texture_);
-    staging_texture_ = 0;
+    if (staging_texture_) {
+      gl_->DeleteTextures(1, &staging_texture_);
+    }
   }
+  staging_texture_ = 0;
 
   size_ = gfx::Size();
 
@@ -1597,24 +1590,30 @@ bool DrawingBuffer::ClearFramebuffersInternal(GLbitfield clear_mask,
   }
   state_restorer_->SetFramebufferBindingDirty();
 
-  GLenum prev_draw_buffer =
-      draw_buffer_ == GL_BACK ? GL_COLOR_ATTACHMENT0 : draw_buffer_;
-
   // Clear the multisample FBO, but also clear the non-multisampled buffer if
   // requested.
   if (multisample_fbo_ && clear_option == kClearAllFBOs) {
+    // When explicit MSAA is enabled, `fbo_` is an internal FBO whose draw
+    // buffer is always GL_COLOR_ATTACHMENT0.
     gl_->BindFramebuffer(GL_FRAMEBUFFER, fbo_);
-    ScopedDrawBuffer scoped_draw_buffer(gl_, prev_draw_buffer,
-                                        GL_COLOR_ATTACHMENT0);
     gl_->Clear(GL_COLOR_BUFFER_BIT);
   }
 
   if (multisample_fbo_ || clear_option == kClearAllFBOs) {
     gl_->BindFramebuffer(GL_FRAMEBUFFER,
                          multisample_fbo_ ? multisample_fbo_ : fbo_);
-    ScopedDrawBuffer scoped_draw_buffer(gl_, prev_draw_buffer,
-                                        GL_COLOR_ATTACHMENT0);
+    // Temporarily set the default FBO's draw buffer to GL_COLOR_ATTACHMENT0
+    // for the clear, then restore it to its previous value.
+    GLenum prev_draw_buffer =
+        draw_buffer_ == GL_BACK ? GL_COLOR_ATTACHMENT0 : draw_buffer_;
+    if (prev_draw_buffer != GL_COLOR_ATTACHMENT0) {
+      constexpr GLenum kColorAttachment0 = GL_COLOR_ATTACHMENT0;
+      gl_->DrawBuffersEXT(1, &kColorAttachment0);
+    }
     gl_->Clear(clear_mask);
+    if (prev_draw_buffer != GL_COLOR_ATTACHMENT0) {
+      gl_->DrawBuffersEXT(1, &prev_draw_buffer);
+    }
   }
   return true;
 }

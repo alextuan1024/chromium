@@ -5,7 +5,9 @@
 #import "ios/chrome/browser/ntp/ui_bundled/new_tab_page_coordinator.h"
 
 #import "base/callback_list.h"
+#import "base/check_op.h"
 #import "base/feature_list.h"
+#import "base/memory/raw_ptr.h"
 #import "base/metrics/field_trial_params.h"
 #import "base/metrics/histogram_functions.h"
 #import "base/metrics/histogram_macros.h"
@@ -32,6 +34,7 @@
 #import "components/safety_check/safety_check_pref_names.h"
 #import "components/search/search.h"
 #import "components/search_engines/template_url_service.h"
+#import "components/segmentation_platform/embedder/home_modules/tips_manager/signal_constants.h"
 #import "components/signin/public/base/consent_level.h"
 #import "components/signin/public/base/signin_metrics.h"
 #import "components/signin/public/identity_manager/identity_manager.h"
@@ -62,6 +65,7 @@
 #import "ios/chrome/browser/composebox/public/composebox_attachment_selection.h"
 #import "ios/chrome/browser/composebox/public/composebox_entrypoint.h"
 #import "ios/chrome/browser/composebox/public/composebox_focus_params.h"
+#import "ios/chrome/browser/composebox/public/features.h"
 #import "ios/chrome/browser/composebox/shared/coordinator/composebox_picker_image_result.h"
 #import "ios/chrome/browser/composebox/shared/coordinator/composebox_picker_presenter.h"
 #import "ios/chrome/browser/content_suggestions/coordinator/content_suggestions_coordinator.h"
@@ -75,7 +79,6 @@
 #import "ios/chrome/browser/content_suggestions/ui/content_suggestions_consumer.h"
 #import "ios/chrome/browser/content_suggestions/ui/content_suggestions_view_controller.h"
 #import "ios/chrome/browser/context_menu/ui_bundled/link_preview/link_preview_coordinator.h"
-#import "ios/chrome/browser/default_browser/model/utils.h"
 #import "ios/chrome/browser/discover_feed/model/discover_feed_observer_bridge.h"
 #import "ios/chrome/browser/discover_feed/model/discover_feed_service.h"
 #import "ios/chrome/browser/discover_feed/model/discover_feed_service_factory.h"
@@ -136,7 +139,6 @@
 #import "ios/chrome/browser/omnibox/model/placeholder_service/placeholder_service_factory.h"
 #import "ios/chrome/browser/overscroll_actions/ui_bundled/overscroll_actions_controller.h"
 #import "ios/chrome/browser/policy/model/policy_util.h"
-#import "ios/chrome/browser/popup_menu/overflow_menu/public/features.h"
 #import "ios/chrome/browser/safari_data_import/coordinator/safari_data_import_child_coordinator_delegate.h"
 #import "ios/chrome/browser/safari_data_import/coordinator/safari_data_import_export_coordinator.h"
 #import "ios/chrome/browser/search_engines/model/template_url_service_factory.h"
@@ -147,7 +149,6 @@
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
-#import "ios/chrome/browser/shared/model/profile/features.h"
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_list.h"
 #import "ios/chrome/browser/shared/public/commands/browser_coordinator_commands.h"
@@ -163,6 +164,7 @@
 #import "ios/chrome/browser/shared/public/commands/settings_commands.h"
 #import "ios/chrome/browser/shared/public/commands/show_signin_command.h"
 #import "ios/chrome/browser/shared/public/commands/snackbar_commands.h"
+#import "ios/chrome/browser/shared/public/commands/voice_search_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/public/snackbar/snackbar_message.h"
 #import "ios/chrome/browser/shared/public/snackbar/snackbar_message_action.h"
@@ -170,6 +172,7 @@
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
 #import "ios/chrome/browser/shared/ui/util/util_swift.h"
 #import "ios/chrome/browser/sharing/ui_bundled/sharing_coordinator.h"
+#import "ios/chrome/browser/sharing/ui_bundled/sharing_coordinator_delegate.h"
 #import "ios/chrome/browser/sharing/ui_bundled/sharing_params.h"
 #import "ios/chrome/browser/signin/model/authentication_service.h"
 #import "ios/chrome/browser/signin/model/authentication_service_factory.h"
@@ -181,10 +184,13 @@
 #import "ios/chrome/browser/signin/model/system_identity_manager.h"
 #import "ios/chrome/browser/supervised_user/model/family_link_user_capabilities_observer_bridge.h"
 #import "ios/chrome/browser/sync/model/sync_service_factory.h"
+#import "ios/chrome/browser/tips_manager/model/tips_manager_ios.h"
+#import "ios/chrome/browser/tips_manager/model/tips_manager_ios_factory.h"
 #import "ios/chrome/browser/toolbar/legacy/ui_bundled/public/fakebox_focuser.h"
 #import "ios/chrome/browser/toolbar/tab_group/coordinator/tab_group_indicator_coordinator.h"
 #import "ios/chrome/browser/url_loading/model/url_loading_browser_agent.h"
 #import "ios/chrome/browser/url_loading/model/url_loading_params.h"
+#import "ios/chrome/browser/voice/model/voice_search_metrics_constants.h"
 #import "ios/chrome/browser/web/model/web_navigation_util.h"
 #import "ios/chrome/common/NSString+Chromium.h"
 #import "ios/chrome/common/material_timing.h"
@@ -223,6 +229,7 @@
                                      ProfileStateObserver,
                                      SafariDataImportChildCoordinatorDelegate,
                                      SceneStateObserver,
+                                     SharingCoordinatorDelegate,
                                      TabGridStateObserving> {
   // Observes changes in the IdentityManager.
   std::unique_ptr<signin::IdentityManagerObserverBridge>
@@ -285,9 +292,6 @@
 // The coordinator contained ViewController.
 @property(nonatomic, strong) UIViewController* containedViewController;
 
-// PrefService used by this Coordinator.
-@property(nonatomic, assign) PrefService* prefService;
-
 // The view controller representing the feed.
 @property(nonatomic, weak) UIViewController* feedViewController;
 
@@ -297,15 +301,6 @@
 
 // The view controller representing the NTP feed header.
 @property(nonatomic, strong) FeedHeaderViewController* feedHeaderViewController;
-
-// Authentication Service for the user's signed-in state.
-@property(nonatomic, assign) AuthenticationService* authService;
-
-// TemplateURL used to get the search engine.
-@property(nonatomic, assign) TemplateURLService* templateURLService;
-
-// DiscoverFeed Service to display the Feed.
-@property(nonatomic, assign) DiscoverFeedService* discoverFeedService;
 
 // Metrics recorder for actions relating to the feed.
 @property(nonatomic, weak) FeedMetricsRecorder* feedMetricsRecorder;
@@ -373,6 +368,15 @@
   // Whether the browser view is currently obscured by an overlay (such as the
   // omnibox popup, voice search, or a modal).
   BOOL _isBrowserViewObscured;
+  // PrefService used by this Coordinator.
+  raw_ptr<PrefService> _prefService;
+  // Authentication Service for the user's signed-in state.
+  raw_ptr<AuthenticationService> _authService;
+  // TemplateURL used to get the search engine.
+  raw_ptr<TemplateURLService> _templateURLService;
+  // DiscoverFeed Service to display the Feed.
+  raw_ptr<DiscoverFeedService> _discoverFeedService;
+  raw_ptr<web::WebState> _webState;
 }
 
 @synthesize baseViewController = _baseViewController;
@@ -541,17 +545,13 @@
   [self.linkPreviewCoordinator stop];
   self.linkPreviewCoordinator = nil;
 
-  self.authService = nil;
-  self.templateURLService = nil;
-  self.prefService = nil;
-  _aimEligibilityService = nullptr;
-
   [self.NTPMediator shutdown];
   self.NTPMediator = nil;
 
   if (self.feedViewController) {
-    self.discoverFeedService->RemoveFeedViewController(self.feedViewController);
+    _discoverFeedService->RemoveFeedViewController(self.feedViewController);
   }
+  _discoverFeedService = nullptr;
   self.feedWrapperViewController = nil;
   self.feedViewController = nil;
   self.feedMetricsRecorder.NTPActionsDelegate = nil;
@@ -596,6 +596,11 @@
     case AimButtonRefactorArm::kDisabled:
       break;
   }
+
+  _authService = nullptr;
+  _templateURLService = nullptr;
+  _prefService = nullptr;
+  _aimEligibilityService = nullptr;
 
   self.started = NO;
 }
@@ -645,19 +650,6 @@
   }
 }
 
-- (void)focusFakebox {
-  [self dismissCustomizationMenu];
-  if (MaybeShowComposebox(self.browser, ComposeboxEntrypoint::kNTPFakebox)) {
-    return;
-  }
-  _fakeboxTapped = NO;
-  if (!IsNTPRedesignEnabled()) {
-    [self.NTPViewController focusOmnibox];
-  } else if (self.NTPRedesignViewController) {
-    [self focusOmnibox];
-  }
-}
-
 - (void)reload {
   if (self.isOffTheRecord) {
     return;
@@ -669,30 +661,8 @@
   if (!IsNTPRedesignEnabled()) {
     [self.NTPViewController resetStateUponReload];
   }
-  self.discoverFeedService->RefreshFeed(
+  _discoverFeedService->RefreshFeed(
       FeedRefreshTrigger::kForegroundUserTriggered);
-}
-
-- (void)locationBarDidBecomeFirstResponder {
-  if (!IsNTPRedesignEnabled()) {
-    [self.NTPViewController omniboxDidBecomeFirstResponder];
-  }
-}
-
-- (void)locationBarWillResignFirstResponder {
-  if (!IsNTPRedesignEnabled()) {
-    [self.NTPViewController omniboxWillResignFirstResponder];
-  }
-}
-
-- (void)locationBarDidResignFirstResponder {
-  if (!IsNTPRedesignEnabled()) {
-    [self.NTPViewController omniboxDidEndEditing];
-  }
-  if (self.isNTPActiveForCurrentWebState) {
-    [self.contentSuggestionsCoordinator
-            logDeferredEphemeralCardVisibilityIfNeeded];
-  }
 }
 
 - (void)handleFeedModelDidEndUpdates:(FeedLayoutUpdateType)updateType {
@@ -714,7 +684,6 @@
 }
 
 - (void)didNavigateAwayFromNTP {
-  [self cancelOmniboxEdit];
   [self dismissCustomizationMenu];
   [self.NTPMediator saveNTPScrollPositionForWebState:self.webState];
   [self updateNTPIsVisible:NO];
@@ -802,18 +771,17 @@
 - (void)initializeServices {
   ProfileIOS* profile = self.profile;
   _identityManager = IdentityManagerFactory::GetForProfile(profile);
-  self.authService = AuthenticationServiceFactory::GetForProfile(profile);
-  self.templateURLService =
-      ios::TemplateURLServiceFactory::GetForProfile(profile);
-  self.discoverFeedService = DiscoverFeedServiceFactory::GetForProfile(profile);
-  self.prefService = profile->GetPrefs();
+  _authService = AuthenticationServiceFactory::GetForProfile(profile);
+  _templateURLService = ios::TemplateURLServiceFactory::GetForProfile(profile);
+  _discoverFeedService = DiscoverFeedServiceFactory::GetForProfile(profile);
+  _prefService = profile->GetPrefs();
   _aimEligibilityService =
       IOSChromeAimEligibilityServiceFactory::GetForProfile(self.profile);
 }
 
 // Starts all NTP observers.
 - (void)startObservers {
-  DCHECK(self.prefService);
+  DCHECK(_prefService);
   DCHECK(self.headerView);
 
   // Start observing IdentityManager.
@@ -827,13 +795,12 @@
       _identityManager, self);
 
   // Start observing DiscoverFeedService.
-  _discoverFeedObserverBridge = std::make_unique<DiscoverFeedObserverBridge>(
-      self, self.discoverFeedService);
+  _discoverFeedObserverBridge =
+      std::make_unique<DiscoverFeedObserverBridge>(self, _discoverFeedService);
 
   // Start observing Authentication service.
   _authServiceObserverBridge =
-      std::make_unique<AuthenticationServiceObserverBridge>(self.authService,
-                                                            self);
+      std::make_unique<AuthenticationServiceObserverBridge>(_authService, self);
 
   BrowserViewVisibilityNotifierBrowserAgent* visibilityNotifier =
       BrowserViewVisibilityNotifierBrowserAgent::FromBrowser(self.browser);
@@ -933,10 +900,10 @@
 
   _composeboxInputStateManager = [[ComposeboxInputStateManager alloc]
        initWithWebStateList:self.browser->GetWebStateList()
-                prefService:self.prefService
+                prefService:_prefService
       aimEligibilityService:_aimEligibilityService
             identityManager:_identityManager
-         templateURLService:self.templateURLService
+         templateURLService:_templateURLService
               sessionHandle:_contextualSearchSession.get()
                  entrypoint:ComposeboxEntrypoint::kOther
                 isIncognito:profile->IsOffTheRecord()];
@@ -976,15 +943,11 @@
   headerView.isGoogleDefaultSearchEngine = [self isGoogleDefaultSearchEngine];
 
   CommandDispatcher* dispatcher = self.browser->GetCommandDispatcher();
-  headerView.fakeboxFocuserHandler =
-      HandlerForProtocol(dispatcher, FakeboxFocuser);
   headerView.helpHandler = HandlerForProtocol(dispatcher, HelpCommands);
 
   headerView.NTPShortcutsHandler = self;
 
   headerView.commandHandler = self;
-  headerView.delegate =
-      (id<NewTabPageHeaderViewDelegate>)[self activeViewController];
   headerView.layoutGuideCenter = LayoutGuideCenterForBrowser(self.browser);
   headerView.scribbleForwardingTarget =
       [self.toolbarDelegate fakeboxScribbleForwardingTarget];
@@ -1239,12 +1202,11 @@
   TriggerHapticFeedbackForSelectionChange();
   [self dismissCustomizationMenu];
   _fakeboxTapped = YES;
-  if (MaybeShowComposebox(self.browser, ComposeboxEntrypoint::kNTPFakebox)) {
-    return;
-  }
-  if (self.NTPViewController) {
-    [self.NTPViewController focusOmnibox];
-  }
+  id<BrowserCoordinatorCommands> browserCoordinatorHandler = HandlerForProtocol(
+      self.browser->GetCommandDispatcher(), BrowserCoordinatorCommands);
+  [browserCoordinatorHandler
+      showComposeboxFromEntrypoint:ComposeboxEntrypoint::kNTPFakebox
+                         withQuery:nil];
 }
 
 - (void)fakeTapViewTapped {
@@ -1300,7 +1262,6 @@
 }
 
 - (void)customizationMenuWasTapped:(UIView*)customizationMenu {
-  CHECK(!IsOverflowMenuHomeCustomizationEntrypointEnabled());
   if (_customizationCoordinator) {
     // The menu is already opened, so tapping an entrypoint again should close
     // it.
@@ -1310,21 +1271,6 @@
 
   // Hide the 'new' badge for the current session after being tapped.
   [self.headerView hideBadgeOnCustomizationMenu];
-
-  [self.NTPMetricsRecorder recordHomeCustomizationMenuOpenedFromEntrypoint:
-                               HomeCustomizationEntrypoint::kMain];
-  [self.contentSuggestionsCoordinator didOpenMainCustomizationMenu];
-  [self openCustomizationMenuAtPage:CustomizationMenuPage::kMain animated:YES];
-}
-
-- (void)customizationMenuWasTapped {
-  CHECK(IsOverflowMenuHomeCustomizationEntrypointEnabled());
-  if (_customizationCoordinator) {
-    // The menu is already opened, so tapping an entrypoint again should close
-    // it.
-    [self dismissCustomizationMenu];
-    return;
-  }
 
   [self.NTPMetricsRecorder recordHomeCustomizationMenuOpenedFromEntrypoint:
                                HomeCustomizationEntrypoint::kMain];
@@ -1435,7 +1381,6 @@
   }
   [self.feedHeaderViewController updateForDefaultSearchEngineChanged];
   [self updateFeedLayout];
-  [self cancelOmniboxEdit];
   if (!IsNTPRedesignEnabled()) {
     [self.NTPViewController setContentOffsetToTop];
   }
@@ -1473,12 +1418,13 @@
                                    title:title
                                 scenario:SharingScenario::MostVisitedEntry];
   UIViewController* baseVC = [self activeViewController];
-  [_sharingCoordinator stop];
+  [self stopSharingCoordinator];
   _sharingCoordinator =
       [[SharingCoordinator alloc] initWithBaseViewController:baseVC
                                                      browser:self.browser
                                                       params:params
                                                   sourceItem:view];
+  _sharingCoordinator.delegate = self;
   [_sharingCoordinator start];
 }
 
@@ -1554,6 +1500,9 @@
   }
   OmniboxFocusBrowserAgent* omniboxFocusAgent =
       OmniboxFocusBrowserAgent::FromBrowser(self.browser);
+  // TODO(crbug.com/493816082): Adapt for the new startup flow, where
+  // `startupParameters` is always nil, so the post-opening action of external
+  // intents isn't considered.
   AppStartupParameters* startupParameters =
       self.browser->GetSceneState().controller.startupParameters;
   return self.willFocusOmniboxAfterNewTabAnimation || _isBrowserViewObscured ||
@@ -1622,6 +1571,7 @@
                                                        SigninContextStyle::
                                                            kDefault
                                                     accessPoint:accessPoint
+                                                 prefilledEmail:nil
                                            confirmChangeProfile:nil
                                            prepareChangeProfile:nil
                                            continuationProvider:
@@ -1654,25 +1604,13 @@
 #pragma mark - FeedWrapperViewControllerDelegate
 
 - (void)updateTheme {
-  self.discoverFeedService->UpdateTheme();
+  _discoverFeedService->UpdateTheme();
 }
 
 #pragma mark - NewTabPageContentDelegate
 
 - (void)signinPromoHasChangedVisibility:(BOOL)visible {
   [self.feedTopSectionCoordinator signinPromoHasChangedVisibility:visible];
-}
-
-- (void)cancelOmniboxEdit {
-  id<BrowserCoordinatorCommands> browserCoordinatorHandler = HandlerForProtocol(
-      self.browser->GetCommandDispatcher(), BrowserCoordinatorCommands);
-  [browserCoordinatorHandler hideComposebox];
-}
-
-- (void)onFakeboxBlur {
-  id<FakeboxFocuser> fakeboxFocuserHandler =
-      HandlerForProtocol(self.browser->GetCommandDispatcher(), FakeboxFocuser);
-  [fakeboxFocuserHandler onFakeboxBlur];
 }
 
 - (void)focusOmnibox {
@@ -1694,7 +1632,7 @@
 }
 
 - (void)refreshNTPContent {
-  self.discoverFeedService->RefreshFeed(
+  _discoverFeedService->RefreshFeed(
       FeedRefreshTrigger::kForegroundFeedVisibleOther);
 }
 
@@ -1744,7 +1682,7 @@
 }
 
 - (BOOL)isGoogleDefaultSearchEngine {
-  return search::DefaultSearchProviderIsGoogle(self.templateURLService);
+  return search::DefaultSearchProviderIsGoogle(_templateURLService);
 }
 
 - (BOOL)isStartSurface {
@@ -1775,7 +1713,7 @@
 }
 
 - (BOOL)isSignInAllowed {
-  return self.authService->SigninEnabled();
+  return _authService->SigninEnabled();
 }
 
 #pragma mark - NewTabPageURLLoaderDelegate
@@ -1824,6 +1762,7 @@
     RecordHomeAction(IOSHomeActionType::kAimInMostVisited,
                      [self isStartSurface]);
     [self.NTPMetricsRecorder recordAIMButtonTapped];
+    [self notifyAIModeUsedSignal];
   }
 }
 
@@ -1831,6 +1770,8 @@
   RecordHomeAction(IOSHomeActionType::kStandaloneAIMModule,
                    [self isStartSurface]);
   [self.NTPMetricsRecorder recordAIMButtonTapped];
+  [self notifyAIModeUsedSignal];
+  [self launchAIM];
 }
 
 - (void)shortcutTileOpened {
@@ -1931,12 +1872,6 @@
   return -[self headerInsetForOverscrollActionsController:controller];
 }
 
-- (FullscreenController*)fullscreenControllerForOverscrollActionsController:
-    (OverscrollActionsController*)controller {
-  // Fullscreen isn't supported here.
-  return nullptr;
-}
-
 - (id<FullscreenCommands>)fullscreenHandlerForOverscrollActionsController:
     (OverscrollActionsController*)controller {
   // Fullscreen isn't supported here.
@@ -2002,7 +1937,7 @@
 #pragma mark - AuthenticationServiceObserving
 
 - (void)onServiceStatusChanged {
-  if (!self.authService->SigninEnabled()) {
+  if (!_authService->SigninEnabled()) {
     // If sign-in becomes disabled, the sign-in promo must be disabled too.
     // TODO(crbug.com/40280872): The sign-in promo should just be hidden
     // instead of resetting the hierarchy.
@@ -2046,7 +1981,29 @@
   [self stopAccountMenuCoordinator];
 }
 
+#pragma mark - SharingCoordinatorDelegate
+
+- (void)sharingCoordinatorShouldStop:(SharingCoordinator*)coordinator {
+  CHECK_EQ(_sharingCoordinator, coordinator);
+  [self stopSharingCoordinator];
+}
+
 #pragma mark - Private
+
+// Notifies `TipsManagerIOS` that the user engaged with AI Mode.
+- (void)notifyAIModeUsedSignal {
+  ProfileIOS* profile = self.profile;
+  if (!profile || profile->IsOffTheRecord()) {
+    return;
+  }
+  // `TipsManagerIOS` can be null in unit tests where its factory is not
+  // registered.
+  if (TipsManagerIOS* tipsManager =
+          TipsManagerIOSFactory::GetForProfile(profile)) {
+    tipsManager->NotifySignal(
+        segmentation_platform::tips_manager::signals::kAIModeUsed);
+  }
+}
 
 // Called when the browser view's visibility state changes.
 - (void)browserViewDidChangeToVisibilityState:
@@ -2061,11 +2018,25 @@
       self.isNTPActiveForCurrentWebState) {
     [self.contentSuggestionsCoordinator
             logDeferredEphemeralCardVisibilityIfNeeded];
+    // The NTP may have been activated while the browser view was not in the
+    // view hierarchy (e.g. from the Tab Grid), so offer the promo again once
+    // the browser view appears. Other transitions to visible (e.g. dismissing
+    // the omnibox popup) are not promo opportunities.
+    if (previousState == BrowserViewVisibilityState::kAppearing) {
+      [self maybeShowContextualDefaultBrowserPromo];
+    }
   }
 }
 
-// Evaluates and triggers a contextual default browser promo if eligible.
+// Notifies the presenter of a contextual default browser promo opportunity.
 - (void)maybeShowContextualDefaultBrowserPromo {
+  // Contextual default browser promos are only shown in regular browsers; the
+  // Feature Engagement Tracker is redirected to the regular profile in
+  // Incognito, so an Incognito NTP must not trigger or consume the promo.
+  if ([self isOffTheRecord]) {
+    return;
+  }
+
   CommandDispatcher* dispatcher = self.browser->GetCommandDispatcher();
   if (![dispatcher
           dispatchingForProtocol:@protocol(
@@ -2073,11 +2044,21 @@
     return;
   }
 
-  id<ContextualDefaultBrowserPromoCommands> promoHandler =
-      HandlerForProtocol(dispatcher, ContextualDefaultBrowserPromoCommands);
-  feature_engagement::Tracker* tracker =
-      feature_engagement::TrackerFactory::GetForProfile(self.profile);
-  MaybeShowContextualDefaultBrowserPromo(tracker, promoHandler);
+  [HandlerForProtocol(dispatcher, ContextualDefaultBrowserPromoCommands)
+      maybeShowContextualDefaultBrowserPromo];
+}
+
+// Opens the AIM experience via composebox if eligible, otherwise via web.
+- (void)launchAIM {
+  if ([self canFocusComposeboxForAIM]) {
+    ComposeboxFocusParams* params = [[ComposeboxFocusParams alloc]
+        initWithEntrypoint:ComposeboxEntrypoint::kNTPAIMButton];
+
+    ShowComposebox(self.browser, params);
+    return;
+  }
+
+  [self openAIMWeb];
 }
 
 // Opens the AIM web page.
@@ -2098,6 +2079,7 @@
 }
 
 - (void)stopSharingCoordinator {
+  _sharingCoordinator.delegate = nil;
   [_sharingCoordinator stop];
   _sharingCoordinator = nil;
 }
@@ -2139,16 +2121,12 @@
 // Updates the feed visibility or content based on the supervision state
 // of the account defined in `value`.
 - (void)updateFeedWithIsSupervisedUser:(BOOL)value {
-  // This may be called asynchronously after the NTP has
-  // been stopped and the object has been stopped. Ignore
-  // the invocation.
-  PrefService* prefService = self.prefService;
-  if (!prefService) {
+  if (!_prefService) {
     return;
   }
 
-  prefService->SetBoolean(prefs::kNTPContentSuggestionsForSupervisedUserEnabled,
-                          !value);
+  _prefService->SetBoolean(
+      prefs::kNTPContentSuggestionsForSupervisedUserEnabled, !value);
 }
 
 - (void)updateStartForVisibilityChange:(BOOL)visible {
@@ -2170,8 +2148,7 @@
 - (void)handleChangeInModules {
   if (IsNTPRedesignEnabled()) {
     if (self.feedViewController) {
-      self.discoverFeedService->RemoveFeedViewController(
-          self.feedViewController);
+      _discoverFeedService->RemoveFeedViewController(self.feedViewController);
     }
     [_feedTopSectionCoordinator stop];
     _feedTopSectionCoordinator = nil;
@@ -2194,7 +2171,7 @@
   [self.NTPViewController resetViewHierarchy];
 
   if (self.feedViewController) {
-    self.discoverFeedService->RemoveFeedViewController(self.feedViewController);
+    _discoverFeedService->RemoveFeedViewController(self.feedViewController);
   }
 
   [_feedTopSectionCoordinator stop];
@@ -2267,6 +2244,10 @@
   _composeboxMenuCoordinator = nil;
 }
 
+- (web::WebState*)webState {
+  return _webState.get();
+}
+
 // Private setter for the `webState` property.
 - (void)setWebState:(web::WebState*)webState {
   if (_webState == webState) {
@@ -2274,9 +2255,9 @@
   }
 
   _webState = webState;
-  self.NTPMediator.webState = _webState;
-  self.contentSuggestionsCoordinator.webState = _webState;
-  [_searchEngineLogoMediator setWebState:_webState];
+  self.NTPMediator.webState = _webState.get();
+  self.contentSuggestionsCoordinator.webState = _webState.get();
+  [_searchEngineLogoMediator setWebState:_webState.get()];
 }
 
 // Called when the NTP changes visibility, either when the user navigates to
@@ -2289,7 +2270,6 @@
   CHECK(self.webState);
 
   self.visible = visible;
-  self.NTPViewController.NTPVisible = visible;
   self.NTPMediator.NTPVisible = visible;
 
   if (visible) {
@@ -2305,13 +2285,12 @@
       [self.NTPMetricsRecorder
           recordCustomizationState:[self currentCustomizationState]];
 
-      PrefService* prefService = self.prefService;
-      BOOL safetyCheckEnabled = prefService->GetBoolean(
+      BOOL safetyCheckEnabled = _prefService->GetBoolean(
           safety_check::prefs::kSafetyCheckHomeModuleEnabled);
-      BOOL tabResumptionEnabled = prefService->GetBoolean(
+      BOOL tabResumptionEnabled = _prefService->GetBoolean(
           ntp_tiles::prefs::kTabResumptionHomeModuleEnabled);
       BOOL tipsEnabled =
-          prefService->GetBoolean(ntp_tiles::prefs::kTipsHomeModuleEnabled);
+          _prefService->GetBoolean(ntp_tiles::prefs::kTipsHomeModuleEnabled);
       [self.NTPMetricsRecorder
           recordMagicStackCustomizationStateWithSafetyCheck:safetyCheckEnabled
                                               tabResumption:tabResumptionEnabled
@@ -2338,8 +2317,6 @@
     }
     // Check if feed is visible before reporting NTP visibility as the feed
     // needs to be visible in order to use for metrics.
-    // TODO(crbug.com/40871863) Move isFeedVisible check to the metrics
-    // recorder
     if ([self isFeedVisible]) {
       [self.feedMetricsRecorder recordNTPDidChangeVisibility:visible];
     }
@@ -2415,11 +2392,10 @@
 // Returns the current customization state represnting the visibility of NTP
 // components.
 - (IOSNTPImpressionCustomizationState)currentCustomizationState {
-  PrefService* prefService = self.prefService;
   BOOL MVTEnabled =
-      prefService->GetBoolean(ntp_tiles::prefs::kMostVisitedHomeModuleEnabled);
+      _prefService->GetBoolean(ntp_tiles::prefs::kMostVisitedHomeModuleEnabled);
   BOOL magicStackEnabled =
-      prefService->GetBoolean(ntp_tiles::prefs::kMagicStackHomeModuleEnabled);
+      _prefService->GetBoolean(ntp_tiles::prefs::kMagicStackHomeModuleEnabled);
   BOOL feedEnabled = [self.NTPMediator isFeedHeaderVisible];
 
   // All components enabled/disabled.
@@ -2567,10 +2543,18 @@
                                                             files:nil
                                                        driveItems:nil];
 
+  // With dynamic AIM fulfillment, the image opens in regular search and routing
+  // decides whether it needs AI Mode.
+  BOOL dynamicAimFulfillment = [_composeboxInputStateManager isEligibleToAIM] &&
+                               IsDynamicAimFulfillmentEnabled(
+                                   ComposeboxEntrypoint::kNTPAttachImageButton);
+  omnibox::ToolMode toolMode = dynamicAimFulfillment
+                                   ? omnibox::ToolMode::TOOL_MODE_UNSPECIFIED
+                                   : omnibox::ToolMode::TOOL_MODE_AIM;
   ComposeboxFocusParams* params = [[ComposeboxFocusParams alloc]
       initWithEntrypoint:ComposeboxEntrypoint::kNTPAttachImageButton
                    query:nil
-                toolMode:omnibox::ToolMode::TOOL_MODE_AIM
+                toolMode:toolMode
                modelMode:omnibox::ModelMode::MODEL_MODE_UNSPECIFIED
           attachmentList:attachments];
 
@@ -2579,18 +2563,17 @@
 
 // Disables the Magic Stack and Discover feed and presents an undo snackbar.
 - (void)disableMagicStackAndFeedWithUndoSnackbar {
-  PrefService* prefService = self.prefService;
   Browser* browser = self.browser;
-  if (!self.started || !prefService || !browser) {
+  if (!self.started || !_prefService || !browser) {
     return;
   }
   DiscoverFeedVisibilityBrowserAgent* feedVisibilityAgent =
       DiscoverFeedVisibilityBrowserAgent::FromBrowser(browser);
   BOOL wasMagicStackEnabled =
-      prefService->GetBoolean(ntp_tiles::prefs::kMagicStackHomeModuleEnabled);
+      _prefService->GetBoolean(ntp_tiles::prefs::kMagicStackHomeModuleEnabled);
   BOOL wasFeedEnabled = feedVisibilityAgent->IsEnabled();
-  self.prefService->SetBoolean(ntp_tiles::prefs::kMagicStackHomeModuleEnabled,
-                               false);
+  _prefService->SetBoolean(ntp_tiles::prefs::kMagicStackHomeModuleEnabled,
+                           false);
   feedVisibilityAgent->SetEnabled(false);
   __weak __typeof(self) weakSelf = self;
   SnackbarMessageAction* action = [[SnackbarMessageAction alloc] init];
@@ -2617,13 +2600,13 @@
 // Restores the Magic Stack and Discover feed visibility when Undo is tapped.
 - (void)restoreMagicStackEnabled:(BOOL)magicStackEnabled
                      feedEnabled:(BOOL)feedEnabled {
-  if (!self.started || !self.prefService || !self.browser) {
+  if (!self.started || !_prefService || !self.browser) {
     return;
   }
   base::UmaHistogramEnumeration(kTipsNTPCustomizationPromoActionHistogram,
                                 IOSTipsNTPCustomizationPromoAction::kUndone);
-  self.prefService->SetBoolean(ntp_tiles::prefs::kMagicStackHomeModuleEnabled,
-                               magicStackEnabled);
+  _prefService->SetBoolean(ntp_tiles::prefs::kMagicStackHomeModuleEnabled,
+                           magicStackEnabled);
   DiscoverFeedVisibilityBrowserAgent::FromBrowser(self.browser)
       ->SetEnabled(feedEnabled);
 }
@@ -2680,16 +2663,8 @@
 - (void)openAIM {
   RecordHomeAction(IOSHomeActionType::kQuickActionAIM, [self isStartSurface]);
   [self.NTPMetricsRecorder recordAIMButtonTapped];
-
-  if ([self canFocusComposeboxForAIM]) {
-    ComposeboxFocusParams* params = [[ComposeboxFocusParams alloc]
-        initWithEntrypoint:ComposeboxEntrypoint::kNTPAIMButton];
-
-    ShowComposebox(self.browser, params);
-    return;
-  }
-
-  [self openAIMWeb];
+  [self notifyAIModeUsedSignal];
+  [self launchAIM];
 }
 
 - (void)openAIMImageGeneration {
@@ -2727,9 +2702,9 @@
 }
 
 - (void)preloadVoiceSearch {
-  id<BrowserCoordinatorCommands> browserCoordinatorHandler = HandlerForProtocol(
-      self.browser->GetCommandDispatcher(), BrowserCoordinatorCommands);
-  [browserCoordinatorHandler preloadVoiceSearch];
+  id<VoiceSearchCommands> voiceSearchHandler = HandlerForProtocol(
+      self.browser->GetCommandDispatcher(), VoiceSearchCommands);
+  [voiceSearchHandler preloadVoiceSearch];
 }
 
 - (void)loadVoiceSearchFromView:(UIView*)voiceSearchSourceView {
@@ -2742,13 +2717,13 @@
   [layoutGuideCenter referenceView:voiceSearchSourceView
                          underName:kVoiceSearchButtonGuide];
 
-  id<BrowserCoordinatorCommands> handler = HandlerForProtocol(
-      self.browser->GetCommandDispatcher(), BrowserCoordinatorCommands);
-  [handler startVoiceSearch];
+  id<VoiceSearchCommands> handler = HandlerForProtocol(
+      self.browser->GetCommandDispatcher(), VoiceSearchCommands);
+  [handler startVoiceSearchFromEntryPoint:VoiceSearchEntryPoint::kNewTabPage];
 }
 
 - (void)openIncognitoSearch {
-  if (IsIncognitoModeDisabled(self.prefService)) {
+  if (IsIncognitoModeDisabled(_prefService)) {
     return;
   }
   RecordHomeAction(IOSHomeActionType::kQuickActionIncognito,
@@ -2760,7 +2735,9 @@
   command.shouldFocusOmnibox = YES;
   id<SceneCommands> sceneHandler =
       HandlerForProtocol(self.browser->GetCommandDispatcher(), SceneCommands);
-  [sceneHandler openURLInNewTab:command];
+  [UIView performWithoutAnimation:^{
+    [sceneHandler openURLInNewTab:command];
+  }];
 }
 
 - (void)openMultimodalActionsMenu {
@@ -2790,6 +2767,9 @@
   RecordHomeAction(IOSHomeActionType::kPlusButton, [self isStartSurface]);
   [self.NTPMetricsRecorder recordPlusButtonTapped];
   [_composeboxMenuCoordinator recordAttachmentsMenuOpen];
+  // TODO(crbug.com/596882716): Fix attachment menu usage recording for
+  // contextual menu.
+  [_composeboxMenuCoordinator recordAttachmentsMenuUsage];
 }
 
 #pragma mark - TabGridStateObserving
@@ -2815,10 +2795,7 @@
   _safariDataImportExportCoordinator = nil;
 }
 
-- (void)showHomeBackgroundCustomizationPromoWithUIHandler:
-            (id<PromosManagerUIHandler>)uiHandler
-                                shouldAlertFETOfDismissal:
-                                    (BOOL)shouldAlertFETOfDismissal {
+- (void)showHomeBackgroundCustomizationPromo {
   // The promo includes an in-product help bubble for the menu button itself.
   if (self.browser) {
     [HandlerForProtocol(self.browser->GetCommandDispatcher(), HelpCommands)
@@ -2826,30 +2803,24 @@
                                          kHomeBackgroundCustomization];
   }
 
-  if (_customizationCoordinator) {
-    // Make sure to alert the coordinator if user education is active, so it
-    // can alert the Feature Engagement Tracker on dismissal.
-    _customizationCoordinator.openedForUserEducation =
-        shouldAlertFETOfDismissal;
-    _customizationCoordinator.promosManagerUIHandler = uiHandler;
-    return;
+  if (!_customizationCoordinator) {
+    // Hide the 'new' badge for the current session after being tapped.
+    [self.headerView hideBadgeOnCustomizationMenu];
+
+    [self.NTPMetricsRecorder recordHomeCustomizationMenuOpenedFromEntrypoint:
+                                 HomeCustomizationEntrypoint::kPromo];
+
+    // Apply and store the cached ephemeral theme if no custom background or
+    // color theme is currently set.
+    [self maybeApplyEphemeralTheme];
+
+    [self openCustomizationMenuAtPage:CustomizationMenuPage::kMain
+                             animated:YES];
   }
 
-  // Hide the 'new' badge for the current session after being tapped.
-  [self.headerView hideBadgeOnCustomizationMenu];
-
-  [self.NTPMetricsRecorder recordHomeCustomizationMenuOpenedFromEntrypoint:
-                               HomeCustomizationEntrypoint::kPromo];
-
-  // Apply and store the cached ephemeral theme if no custom background or
-  // color theme is currently set.
-  [self maybeApplyEphemeralTheme];
-
-  [self openCustomizationMenuAtPage:CustomizationMenuPage::kMain animated:YES];
-  // Make sure to alert the coordinator if user education is active, so it can
-  // alert the Feature Engagement Tracker on dismissal.
-  _customizationCoordinator.openedForUserEducation = shouldAlertFETOfDismissal;
-  _customizationCoordinator.promosManagerUIHandler = uiHandler;
+  // Make sure to alert the coordinator that user education is active, so it can
+  // report the dismissal of the promo to the Promos Manager.
+  _customizationCoordinator.openedForUserEducation = YES;
 }
 
 #pragma mark - ComposeboxPickerPresenterDelegate

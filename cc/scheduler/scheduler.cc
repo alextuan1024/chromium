@@ -64,9 +64,7 @@ Scheduler::Scheduler(
       begin_impl_frame_tracker_(FROM_HERE) {
   if (settings.wait_for_all_pipeline_stages_before_draw) {
     state_machine_ = std::make_unique<HeadlessSchedulerStateMachine>(settings);
-  } else if (settings.using_synchronous_renderer_compositor &&
-             base::FeatureList::IsEnabled(
-                 features::kWebviewSchedulerStateMachine)) {
+  } else if (settings.using_synchronous_renderer_compositor) {
     state_machine_ = std::make_unique<WebviewSchedulerStateMachine>(settings);
   } else {
     state_machine_ = std::make_unique<SchedulerStateMachine>(settings);
@@ -143,7 +141,7 @@ void Scheduler::NotifyReadyToActivate() {
   ProcessScheduledActions();
 }
 
-bool Scheduler::IsReadyToActivate() {
+bool Scheduler::IsReadyToActivate() const {
   return state_machine_->IsReadyToActivate();
 }
 
@@ -182,9 +180,15 @@ void Scheduler::SetNeedsBeginMainFrame(bool now, bool unthrottled) {
 }
 
 void Scheduler::NotifyInputEvent() {
+  const bool was_throttled = state_machine_->ShouldThrottleSendBeginMainFrame();
   state_machine_->NotifyInputEvent();
-  // This is called before we process the input event, so we do not need to
-  // call |ProcessScheduledActions()| here.
+  // Only process scheduled actions when this event actually unthrottled a
+  // suppressed BeginMainFrame, avoiding hot-path overhead and premature frame
+  // actions on unthrottled input events. Callers must invoke NotifyInputEvent()
+  // only after servicing or queuing the input event.
+  if (was_throttled && !state_machine_->ShouldThrottleSendBeginMainFrame()) {
+    ProcessScheduledActions();
+  }
 }
 
 void Scheduler::SetNeedsOneBeginImplFrame() {
@@ -197,6 +201,14 @@ void Scheduler::SetNeedsOneBeginImplFrame() {
 // in the last renderer frame of a cross-document view transition.
 void Scheduler::SendEarlyFinalBeginMainFrame() {
   TRACE_EVENT0("cc", "Scheduler::SendEarlyFinalBeginMainFrame");
+
+  // If we are no longer observing a begin_frame_source that means that
+  // we either destroyed the LayerTreeFrameSink or ran the scheduler
+  // destructor already. No BeginMainFrame should be sent.
+  if (!observing_begin_frame_source_) {
+    return;
+  }
+
   // Start from the latest BeginFrameArgs that the scheduler knows about. The
   // new frame time must not be earlier than the frame time of a BeginFrame
   // that the scheduler already used, even if that BeginFrame never started an
@@ -239,6 +251,11 @@ void Scheduler::SendEarlyFinalBeginMainFrame() {
     }
     TRACE_EVENT_INSTANT("cc", "Scheduler::BeginFrameDropped");
     SendDidNotProduceFrame(pending_args, FrameSkippedReason::kRecoverLatency);
+  }
+
+  if (!state_machine_->BeginFrameNeeded()) {
+    ProcessScheduledActions();
+    return;
   }
 
   // Calculate intervals after potentially finishing the current frame.
@@ -337,11 +354,7 @@ void Scheduler::DidSubmitCompositorFrame(SubmitInfo& submit_info) {
 }
 
 void Scheduler::DidReceiveCompositorFrameAck() {
-  if (base::FeatureList::IsEnabled(features::kNoCompositorFrameAcks)) {
-    NOTREACHED();
-  } else {
-    DCHECK_GT(state_machine_->pending_submit_frames(), 0);
-  }
+  DCHECK_GT(state_machine_->pending_submit_frames(), 0);
   state_machine_->DidReceiveCompositorFrameAck();
   ProcessScheduledActions();
 }
@@ -424,15 +437,15 @@ base::TimeTicks Scheduler::LastBeginImplFrameTime() {
   return begin_impl_frame_tracker_.Current().frame_time;
 }
 
-void Scheduler::StartOrStopBeginFrames() {
+bool Scheduler::StartOrStopBeginFrames() {
   if (state_machine_->begin_impl_frame_state() !=
       SchedulerStateMachine::BeginImplFrameState::IDLE) {
-    return;
+    return false;
   }
 
   bool needs_begin_frames = state_machine_->ShouldSubscribeToBeginFrames();
   if (needs_begin_frames == observing_begin_frame_source_) {
-    return;
+    return false;
   }
 
   if (needs_begin_frames) {
@@ -455,6 +468,7 @@ void Scheduler::StartOrStopBeginFrames() {
                                                      false);
     client_->WillNotReceiveBeginFrame();
   }
+  return true;
 }
 
 void Scheduler::CancelPendingBeginFrameTask() {
@@ -592,11 +606,19 @@ void Scheduler::SetVideoNeedsBeginFrames(bool video_needs_begin_frames) {
 }
 
 void Scheduler::SetIsScrolling(bool is_scrolling) {
+  const bool was_waiting = state_machine_->ShouldWaitForScrollEvent();
   state_machine_->set_is_scrolling(is_scrolling);
+  if (was_waiting != state_machine_->ShouldWaitForScrollEvent()) {
+    ProcessScheduledActions();
+  }
 }
 
 void Scheduler::SetWaitingForScrollEvent(bool waiting_for_scroll_event) {
+  const bool was_waiting = state_machine_->ShouldWaitForScrollEvent();
   state_machine_->set_waiting_for_scroll_event(waiting_for_scroll_event);
+  if (was_waiting != state_machine_->ShouldWaitForScrollEvent()) {
+    ProcessScheduledActions();
+  }
 }
 
 void Scheduler::OnDrawForLayerTreeFrameSink(bool resourceless_software_draw,
@@ -616,9 +638,15 @@ void Scheduler::OnDrawForLayerTreeFrameSink(bool resourceless_software_draw,
   state_machine_->SetSkipDraw(skip_draw);
   OnBeginImplFrameDeadline();
 
-  state_machine_->OnBeginImplFrameIdle();
-  ProcessScheduledActions();
+  // If `OnBeginImplFrameDeadline()` did not finish an active impl frame (i.e.
+  // we entered while `IDLE`), transition back to `IDLE` and process actions.
+  if (state_machine_->begin_impl_frame_state() !=
+      SchedulerStateMachine::BeginImplFrameState::IDLE) {
+    state_machine_->OnBeginImplFrameIdle();
+    ProcessScheduledActions();
+  }
   state_machine_->SetResourcelessSoftwareDraw(false);
+  state_machine_->SetSkipDraw(false);
 }
 
 // This is separate from BeginImplFrameWithDeadline() because we only want at
@@ -655,6 +683,10 @@ void Scheduler::BeginImplFrameWithDeadline(const viz::BeginFrameArgs& args) {
     TRACE_EVENT_INSTANT("cc", "Scheduler::MissedBeginFrameDropped");
     skipped_last_frame_missed_exceeded_deadline_ = true;
     SendDidNotProduceFrame(args, FrameSkippedReason::kRecoverLatency);
+    // Re-run `ProcessScheduledActions()` in case this dropped a pending
+    // BeginFrame that was suppressing a manual BeginFrame (e.g. for a
+    // ViewTransition snapshot `kSave` frame).
+    ProcessScheduledActions();
     return;
   }
   skipped_last_frame_missed_exceeded_deadline_ = false;
@@ -1044,7 +1076,9 @@ void Scheduler::ProcessScheduledActions() {
   base::AutoReset<bool> mark_inside(&inside_process_scheduled_actions_, true);
 
   SchedulerStateMachine::Action action;
+  bool reprocess = false;
   do {
+    reprocess = false;
     action = state_machine_->NextAction();
     TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("cc.debug.scheduler"),
                 "SchedulerStateMachine", [this](perfetto::EventContext ctx) {
@@ -1120,14 +1154,32 @@ void Scheduler::ProcessScheduledActions() {
             state_machine_->RedrawPending());
         break;
     }
-  } while (action != SchedulerStateMachine::Action::NONE);
+
+    // Subscribe/unsubscribe before issuing a snapshot-save manual BeginFrame or
+    // posting a pending BeginFrame task. `AddObserver()` can synchronously
+    // deliver `OnBeginFrameSourcePausedChanged()` (which may trigger actions
+    // such as `ACTIVATE_SYNC_TREE` / `DRAW_ABORT`) or replay a `MISSED`
+    // BeginFrame into `pending_begin_frame_args_`.
+    //
+    // Re-running terminates because `AddObserver()` only updates paused state
+    // or replays a single `MISSED` BeginFrame (which may drain actions and
+    // lead to at most one unsubscribe), and `RemoveObserver()` does not
+    // re-enable begin frames.
+    if (action == SchedulerStateMachine::Action::NONE) {
+      if (StartOrStopBeginFrames()) {
+        reprocess = state_machine_->NextAction() !=
+                        SchedulerStateMachine::Action::NONE ||
+                    state_machine_->ShouldSubscribeToBeginFrames() !=
+                        observing_begin_frame_source_;
+      }
+    }
+  } while (action != SchedulerStateMachine::Action::NONE || reprocess);
 
   MaybeIssueBeginFrameForSnapshotSave();
 
   ScheduleBeginImplFrameDeadline();
 
   PostPendingBeginFrameTask();
-  StartOrStopBeginFrames();
 }
 
 // If the cross-document ViewTransition `kSave` tree activates after the
@@ -1231,7 +1283,21 @@ void Scheduler::ClearHistory() {
 
 void Scheduler::SetRequestHighFramerate(bool flag) {
   TRACE_EVENT("blink", __PRETTY_FUNCTION__);
+  const base::TimeDelta old_interval =
+      state_machine_->MainFrameThrottledInterval();
   state_machine_->SetRequestHighFramerate(flag);
+  if (old_interval != state_machine_->MainFrameThrottledInterval()) {
+    ProcessScheduledActions();
+  }
+}
+
+void Scheduler::SetViewTransitionSnapshotCapturing(bool capturing) {
+  if (state_machine_->view_transition_snapshot_state().IsCapturing() ==
+      capturing) {
+    return;
+  }
+  state_machine_->SetViewTransitionSnapshotCapturing(capturing);
+  ProcessScheduledActions();
 }
 
 }  // namespace cc

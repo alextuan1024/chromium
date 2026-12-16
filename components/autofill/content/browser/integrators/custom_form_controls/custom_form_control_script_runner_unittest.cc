@@ -20,7 +20,10 @@
 #include "base/test/bind.h"
 #include "base/test/gmock_callback_support.h"
 #include "base/test/gmock_move_support.h"
+#include "base/test/metrics/histogram_tester.h"
 #include "base/test/run_until.h"
+#include "base/test/task_environment.h"
+#include "base/time/time.h"
 #include "components/autofill/content/browser/integrators/custom_form_controls/custom_form_control_script_runner_test_api.h"
 #include "components/autofill/content/browser/integrators/custom_form_controls/mock_custom_form_control_agent.h"
 #include "components/autofill/content/browser/test_autofill_client_injector.h"
@@ -50,6 +53,8 @@
 namespace autofill {
 namespace {
 
+using ::base::Bucket;
+using ::base::BucketsAre;
 using ::base::test::RunClosure;
 using ::base::test::RunOnceCallback;
 using ::testing::_;
@@ -89,6 +94,10 @@ MATCHER_P(OptionWithValue, value, "") {
 class CustomFormControlScriptRunnerTest
     : public content::RenderViewHostTestHarness {
  public:
+  CustomFormControlScriptRunnerTest()
+      : content::RenderViewHostTestHarness(
+            base::test::TaskEnvironment::TimeSource::MOCK_TIME) {}
+
   void SetUp() override {
     content::RenderViewHostTestHarness::SetUp();
     ASSERT_TRUE(temp_dir_.CreateUniqueTempDir());
@@ -102,7 +111,8 @@ class CustomFormControlScriptRunnerTest
     // extracted. Without these replies, the mojo responders are dropped without
     // running.
     ON_CALL(agent_, LoadUnsafeScript)
-        .WillByDefault(base::test::RunOnceCallbackRepeatedly<2>(true));
+        .WillByDefault(base::test::RunOnceCallbackRepeatedly<2>(
+            mojom::CustomFormControlOperationResult::kSuccess));
     ON_CALL(agent_, DetectCustomFormControls)
         .WillByDefault(
             [](const blink::DocumentToken&,
@@ -311,10 +321,22 @@ TEST_F(CustomFormControlScriptRunnerTest, LoadsScriptIntoRenderer) {
   base::RunLoop run_loop;
   EXPECT_CALL(agent, LoadUnsafeScript(main_rfh()->GetDocumentToken(),
                                       "example script", _))
-      .WillOnce(
-          DoAll(RunClosure(run_loop.QuitClosure()), RunOnceCallback<2>(true)));
+      .WillOnce(DoAll(RunClosure(run_loop.QuitClosure()),
+                      RunOnceCallback<2>(
+                          mojom::CustomFormControlOperationResult::kSuccess)));
   SeeForms();
   run_loop.Run();
+}
+
+// Tests that the latency of loading the script is logged.
+TEST_F(CustomFormControlScriptRunnerTest, LogsScriptLoadLatency) {
+  base::HistogramTester histogram_tester;
+  ASSERT_TRUE(LoadScript());
+  EXPECT_TRUE(base::test::RunUntil([&histogram_tester] {
+    return histogram_tester
+               .GetAllSamples("Autofill.CustomFormControls.ScriptLoadLatency")
+               .size() == 1;
+  }));
 }
 
 // Tests that the controls are detected when a fill starts, not when the script
@@ -506,25 +528,86 @@ TEST_F(CustomFormControlScriptRunnerTest, FillsCustomSelects) {
       .WillOnce(RunOnceCallback<2>(options()));
   EXPECT_CALL(agent(),
               SetValue(_, FieldRendererId(1), OptionWithValue(u"CA"), _))
-      .WillOnce(RunOnceCallback<3>());
+      .WillOnce(RunOnceCallback<3>(
+          mojom::CustomFormControlOperationResult::kSuccess));
   EXPECT_CALL(agent(), ExtractOptions(_, FieldRendererId(2), _))
       .WillOnce(RunOnceCallback<2>(options()));
   EXPECT_CALL(agent(),
               SetValue(_, FieldRendererId(2), OptionWithValue(u"US"), _))
-      .WillOnce(RunOnceCallback<3>());
+      .WillOnce(RunOnceCallback<3>(
+          mojom::CustomFormControlOperationResult::kSuccess));
   EXPECT_CALL(agent(), ExtractOptions(_, FieldRendererId(3), _))
       .WillOnce(RunOnceCallback<2>(options()));
   EXPECT_CALL(agent(),
               SetValue(_, FieldRendererId(3), OptionWithValue(u"elysium"), _))
-      .WillOnce(RunOnceCallback<3>());
+      .WillOnce(RunOnceCallback<3>(
+          mojom::CustomFormControlOperationResult::kSuccess));
   EXPECT_CALL(agent(), ExtractOptions(_, FieldRendererId(4), _))
       .WillOnce(RunOnceCallback<2>(options()));
   EXPECT_CALL(agent(),
               SetValue(_, FieldRendererId(4), OptionWithValue(u"1"), _))
-      .WillOnce(RunOnceCallback<3>());
+      .WillOnce(RunOnceCallback<3>(
+          mojom::CustomFormControlOperationResult::kSuccess));
   EXPECT_CALL(agent(), ClosePopover).Times(0);
   const AutofillProfile profile = test::GetFullProfile();
   ASSERT_TRUE(FillForm(manager(), &profile));
+}
+
+// Tests that the fill latency is recorded once per fill that handled all
+// detected custom selects: from when the controls are detected until the
+// replies for the last control. The detection itself isn't included.
+TEST_F(CustomFormControlScriptRunnerTest, RecordsFillLatency) {
+  base::HistogramTester histogram_tester;
+  ASSERT_TRUE(InitializeIndex("example.com", "example script"));
+  NavigateAndCommit(GURL("https://example.com/checkout"));
+  // The detection takes 1 s, which isn't part of the fill latency.
+  EXPECT_CALL(BindAgent(), DetectCustomFormControls)
+      .WillOnce(
+          [this](const blink::DocumentToken&,
+                 MockCustomFormControlAgent::DetectCustomFormControlsCallback
+                     callback) {
+            task_environment()->AdvanceClock(base::Seconds(1));
+            std::vector<mojom::DetectedCustomFormControlPtr> controls;
+            controls.push_back(MakeControl(1, "ADDRESS_HOME_STATE"));
+            controls.push_back(MakeControl(2, "ADDRESS_HOME_COUNTRY"));
+            std::move(callback).Run(std::move(controls));
+          });
+  SeeForms();
+  // Each control takes 2 ms to extract its options and 3 ms to set its value.
+  EXPECT_CALL(agent(), ExtractOptions)
+      .Times(2)
+      .WillRepeatedly(
+          [this](const blink::DocumentToken&, FieldRendererId,
+                 MockCustomFormControlAgent::ExtractOptionsCallback callback) {
+            task_environment()->AdvanceClock(base::Milliseconds(2));
+            std::move(callback).Run(MakeOptions(
+                {{u"CA", u"California"}, {u"US", u"United States"}}));
+          });
+  EXPECT_CALL(agent(), SetValue)
+      .Times(2)
+      .WillRepeatedly(
+          [this](const blink::DocumentToken&, FieldRendererId,
+                 mojom::SelectOptionPtr,
+                 MockCustomFormControlAgent::SetValueCallback callback) {
+            task_environment()->AdvanceClock(base::Milliseconds(3));
+            std::move(callback).Run(
+                mojom::CustomFormControlOperationResult::kSuccess);
+          });
+  const AutofillProfile profile = test::GetFullProfile();
+  ASSERT_TRUE(FillForm(manager(), &profile));
+  histogram_tester.ExpectUniqueTimeSample(
+      "Autofill.CustomFormControls.FillLatency", base::Milliseconds(10), 1);
+}
+
+// Tests that no fill latency is recorded if no custom select was detected.
+TEST_F(CustomFormControlScriptRunnerTest,
+       DoesNotRecordFillLatencyWithoutControls) {
+  base::HistogramTester histogram_tester;
+  ASSERT_TRUE(LoadScriptAndDetect({}));
+  const AutofillProfile profile = test::GetFullProfile();
+  ASSERT_TRUE(FillForm(manager(), &profile));
+  histogram_tester.ExpectTotalCount("Autofill.CustomFormControls.FillLatency",
+                                    0);
 }
 
 // Tests that the popover that the extraction left open is closed if no option
@@ -536,7 +619,8 @@ TEST_F(CustomFormControlScriptRunnerTest, ClosesPopoverIfNoOptionMatches) {
   EXPECT_CALL(agent(), ExtractOptions(_, FieldRendererId(1), _))
       .WillOnce(RunOnceCallback<2>(MakeOptions({{u"NY", u"New York"}})));
   EXPECT_CALL(agent(), ClosePopover(_, FieldRendererId(1), _))
-      .WillOnce(RunOnceCallback<2>());
+      .WillOnce(RunOnceCallback<2>(
+          mojom::CustomFormControlOperationResult::kSuccess));
   EXPECT_CALL(agent(), SetValue).Times(0);
   const AutofillProfile profile = test::GetFullProfile();
   ASSERT_TRUE(FillForm(manager(), &profile));
@@ -635,7 +719,8 @@ TEST_F(CustomFormControlScriptRunnerTest, IgnoresFillsWhileFilling) {
       .WillOnce(MoveArg<2>(&extract_reply));
   EXPECT_CALL(agent(),
               SetValue(_, FieldRendererId(1), OptionWithValue(u"CA"), _))
-      .WillOnce(RunOnceCallback<3>());
+      .WillOnce(RunOnceCallback<3>(
+          mojom::CustomFormControlOperationResult::kSuccess));
   const AutofillProfile profile = test::GetFullProfile();
   StartFill(manager(), &profile);
   StartFill(manager(), &profile);
@@ -666,9 +751,11 @@ TEST_F(CustomFormControlScriptRunnerTest, DetectsControlsForEachFill) {
               ElementsAre(FieldsAre(FieldRendererId(2), ADDRESS_HOME_COUNTRY)));
 }
 
-// Tests that the fill ends when the main frame's manager is reset, and that the
-// agent's pending replies for the fill are ignored.
+// Tests that the fill ends when the main frame's manager is reset, that the
+// agent's pending replies for the fill are ignored, and that no fill latency is
+// recorded for the fill.
 TEST_F(CustomFormControlScriptRunnerTest, EndsFillOnReset) {
+  base::HistogramTester histogram_tester;
   std::vector<mojom::DetectedCustomFormControlPtr> controls;
   controls.push_back(MakeControl(1, "ADDRESS_HOME_STATE"));
   ASSERT_TRUE(LoadScriptAndDetect(std::move(controls)));
@@ -686,6 +773,101 @@ TEST_F(CustomFormControlScriptRunnerTest, EndsFillOnReset) {
   EXPECT_FALSE(test_api(runner()).is_filling());
   std::move(extract_reply).Run(MakeOptions({{u"CA", u"California"}}));
   agent().Flush();
+  histogram_tester.ExpectTotalCount("Autofill.CustomFormControls.FillLatency",
+                                    0);
+}
+
+// Tests that the results of `SetValue()` are logged.
+TEST_F(CustomFormControlScriptRunnerTest, LogsSetValueResults) {
+  base::HistogramTester histogram_tester;
+  std::vector<mojom::DetectedCustomFormControlPtr> controls;
+  controls.push_back(MakeControl(1, "ADDRESS_HOME_STATE"));
+  controls.push_back(MakeControl(2, "ADDRESS_HOME_COUNTRY"));
+  ASSERT_TRUE(LoadScriptAndDetect(std::move(controls)));
+  EXPECT_CALL(agent(), ExtractOptions)
+      .WillOnce(RunOnceCallback<2>(MakeOptions({{u"CA", u"California"}})))
+      .WillOnce(RunOnceCallback<2>(MakeOptions({{u"US", u"United States"}})));
+  EXPECT_CALL(agent(), SetValue(_, FieldRendererId(1), _, _))
+      .WillOnce(RunOnceCallback<3>(
+          mojom::CustomFormControlOperationResult::kSuccess));
+  // Simulates a script that doesn't find the option, to check that results
+  // other than success are logged too.
+  EXPECT_CALL(agent(), SetValue(_, FieldRendererId(2), _, _))
+      .WillOnce(RunOnceCallback<3>(
+          mojom::CustomFormControlOperationResult::kOptionNotFound));
+  const AutofillProfile profile = test::GetFullProfile();
+  ASSERT_TRUE(FillForm(manager(), &profile));
+  EXPECT_THAT(
+      histogram_tester.GetAllSamples(
+          "Autofill.CustomFormControls.OperationResult.SetValue"),
+      BucketsAre(
+          Bucket(mojom::CustomFormControlOperationResult::kSuccess, 1),
+          Bucket(mojom::CustomFormControlOperationResult::kOptionNotFound, 1)));
+}
+
+// Tests that the results of `ClosePopover()` are logged.
+TEST_F(CustomFormControlScriptRunnerTest, LogsClosePopoverResults) {
+  base::HistogramTester histogram_tester;
+  std::vector<mojom::DetectedCustomFormControlPtr> controls;
+  controls.push_back(MakeControl(1, "ADDRESS_HOME_STATE"));
+  controls.push_back(MakeControl(2, "ADDRESS_HOME_COUNTRY"));
+  ASSERT_TRUE(LoadScriptAndDetect(std::move(controls)));
+  // No option matches, so the controls can't be filled and their popovers are
+  // closed with `ClosePopover()`.
+  EXPECT_CALL(agent(), ExtractOptions)
+      .WillOnce(RunOnceCallback<2>(MakeOptions({{u"NY", u"New York"}})))
+      .WillOnce(RunOnceCallback<2>(MakeOptions({{u"NY", u"New York"}})));
+  EXPECT_CALL(agent(), ClosePopover(_, FieldRendererId(1), _))
+      .WillOnce(RunOnceCallback<2>(
+          mojom::CustomFormControlOperationResult::kSuccess));
+  EXPECT_CALL(agent(), ClosePopover(_, FieldRendererId(2), _))
+      .WillOnce(RunOnceCallback<2>(
+          mojom::CustomFormControlOperationResult::kScriptError));
+  const AutofillProfile profile = test::GetFullProfile();
+  ASSERT_TRUE(FillForm(manager(), &profile));
+  EXPECT_THAT(
+      histogram_tester.GetAllSamples(
+          "Autofill.CustomFormControls.OperationResult.ClosePopover"),
+      BucketsAre(
+          Bucket(mojom::CustomFormControlOperationResult::kSuccess, 1),
+          Bucket(mojom::CustomFormControlOperationResult::kScriptError, 1)));
+}
+
+// Tests that the result of loading the script is logged.
+TEST_F(CustomFormControlScriptRunnerTest, LogsLoadScriptResult) {
+  base::HistogramTester histogram_tester;
+  ASSERT_TRUE(LoadScript());
+  EXPECT_TRUE(base::test::RunUntil([&histogram_tester] {
+    return histogram_tester
+               .GetAllSamples(
+                   "Autofill.CustomFormControls.OperationResult.LoadScript")
+               .size() == 1;
+  }));
+  EXPECT_THAT(
+      histogram_tester.GetAllSamples(
+          "Autofill.CustomFormControls.OperationResult.LoadScript"),
+      BucketsAre(Bucket(mojom::CustomFormControlOperationResult::kSuccess, 1)));
+}
+
+// Tests that a failure to load the script is logged, without load latency.
+TEST_F(CustomFormControlScriptRunnerTest, LogsLoadScriptFailure) {
+  base::HistogramTester histogram_tester;
+  EXPECT_CALL(agent(), LoadUnsafeScript)
+      .WillOnce(RunOnceCallback<2>(
+          mojom::CustomFormControlOperationResult::kScriptError));
+  ASSERT_TRUE(LoadScript());
+  EXPECT_TRUE(base::test::RunUntil([&histogram_tester] {
+    return histogram_tester
+               .GetAllSamples(
+                   "Autofill.CustomFormControls.OperationResult.LoadScript")
+               .size() == 1;
+  }));
+  EXPECT_THAT(histogram_tester.GetAllSamples(
+                  "Autofill.CustomFormControls.OperationResult.LoadScript"),
+              BucketsAre(Bucket(
+                  mojom::CustomFormControlOperationResult::kScriptError, 1)));
+  histogram_tester.ExpectTotalCount(
+      "Autofill.CustomFormControls.ScriptLoadLatency", 0);
 }
 
 }  // namespace

@@ -5,14 +5,12 @@
 package org.chromium.chrome.browser.ui.bottombar;
 
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.os.SystemClock;
 
 import androidx.annotation.Px;
 
 import org.chromium.base.Callback;
-import org.chromium.base.ContextUtils;
 import org.chromium.base.TriState;
 import org.chromium.base.TriStateUtils;
 import org.chromium.base.lifetime.Destroyable;
@@ -27,7 +25,7 @@ import org.chromium.chrome.browser.glic.GlicKeyedServiceFactory;
 import org.chromium.chrome.browser.layouts.LayoutStateProvider;
 import org.chromium.chrome.browser.layouts.LayoutStateProvider.LayoutStateObserver;
 import org.chromium.chrome.browser.layouts.LayoutType;
-import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
+import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.theme.ThemeColorProvider;
@@ -35,6 +33,8 @@ import org.chromium.chrome.browser.ui.actions.ActionId;
 import org.chromium.chrome.browser.ui.bottombar.BottomBarHostManager.Host;
 import org.chromium.chrome.browser.ui.bottombar.BottomBarMetrics.CandidateAction;
 import org.chromium.chrome.browser.ui.theme.BrandedColorScheme;
+import org.chromium.components.prefs.PrefChangeRegistrar;
+import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.ui.modelutil.PropertyModel;
 
 /** Mediator for the bottom bar */
@@ -43,7 +43,6 @@ public class BottomBarMediator
         implements ThemeColorProvider.TintObserver,
                 BottomBarButtonManager.Listener,
                 LayoutStateObserver,
-                SharedPreferences.OnSharedPreferenceChangeListener,
                 Destroyable {
     /** Delegate for compositor-level visibility changes. */
     public interface VisibilityDelegate {
@@ -97,9 +96,11 @@ public class BottomBarMediator
     private @TriState int mIsVisible;
     private @Nullable LayoutStateProvider mLayoutStateProvider;
     private @Nullable @ActionId Integer mResolvedCandidateExtraAction;
+    private @Nullable PrefChangeRegistrar mGlicButtonPrefChangeRegistrar;
 
     // Mutable State (Primitive / Non-null)
     private boolean mEducationClaimedPromoSlot;
+    private boolean mOtherStartupPromoShown;
     private boolean mCandidateMetricsRecorded;
     private boolean mGlicWasVisible;
     private boolean mGlicTimeToAppearRecorded;
@@ -108,7 +109,6 @@ public class BottomBarMediator
     private long mBottomBarShownTimeMs = -1;
     private long mGlicAppearedTimeMs = -1;
     private boolean mStartupPromoFlowFinished;
-    private boolean mObservingSharedPrefs;
     private @Host int mHost = Host.TABBED;
 
     /**
@@ -263,14 +263,16 @@ public class BottomBarMediator
      *
      * <p>This marks the startup promo flow as finished, unlocking the ability to show the education
      * onboarding. If no startup promo was shown (or if education claimed the slot), it attempts to
-     * show it immediately. If another promo was shown, it defers showing education until a
-     * subsequent visibility change to avoid double-promotions.
+     * show it immediately. If another promo was shown, it defers showing onboarding until a
+     * subsequent visibility change and suppresses the standalone Gemini tooltip for the rest of the
+     * session to avoid double-promotions.
      *
      * @param promoShown True if any startup promo was shown during the startup flow.
      */
     public void onStartupPromoFlowFinished(boolean promoShown) {
         mStartupPromoFlowFinished = true;
-        if (!promoShown || mEducationClaimedPromoSlot) {
+        mOtherStartupPromoShown = promoShown && !mEducationClaimedPromoSlot;
+        if (!mOtherStartupPromoShown) {
             maybeShowEducation();
         }
     }
@@ -290,16 +292,16 @@ public class BottomBarMediator
     }
 
     private void maybeShowEducation() {
-        if (!mStartupPromoFlowFinished) return;
-        boolean isBottomBarVisible = mIsVisible == TriState.TRUE;
+        if (!mStartupPromoFlowFinished || mEducationCoordinator == null) return;
+        if (mIsVisible != TriState.TRUE) return;
+        Tab currentTab = mTabSupplier.get();
+        if (currentTab == null || currentTab.isOffTheRecord()) return;
 
-        if (mEducationCoordinator != null
-                && (mEducationClaimedPromoSlot
-                        || mEducationCoordinator.wouldShowTooltips(mProfileSupplier.get()))) {
-            Tab currentTab = mTabSupplier.get();
-            if (isBottomBarVisible && currentTab != null && !currentTab.isOffTheRecord()) {
-                mEducationCoordinator.maybeShow();
-            }
+        if (mEducationClaimedPromoSlot
+                || mEducationCoordinator.wouldShowTooltips(mProfileSupplier.get())) {
+            mEducationCoordinator.maybeShow();
+        } else if (!mOtherStartupPromoShown) {
+            mEducationCoordinator.maybeShowGlicTooltip();
         }
     }
 
@@ -367,7 +369,7 @@ public class BottomBarMediator
 
         boolean visible =
                 GlicEnabling.isEnabledForProfile(originalProfile)
-                        && BottomBarConfigUtils.isGlicButtonEnabled();
+                        && BottomBarConfigUtils.isGlicButtonEnabled(originalProfile);
 
         if (visible && !mGlicWasVisible) {
             mGlicAppearedTimeMs = SystemClock.uptimeMillis();
@@ -388,10 +390,9 @@ public class BottomBarMediator
                 mGlicKeyedService.removeAllowedChangedObserver(mAllowedChangedObserver);
                 mGlicKeyedService = null;
             }
-            if (mObservingSharedPrefs) {
-                ContextUtils.getAppSharedPreferences()
-                        .unregisterOnSharedPreferenceChangeListener(this);
-                mObservingSharedPrefs = false;
+            if (mGlicButtonPrefChangeRegistrar != null) {
+                mGlicButtonPrefChangeRegistrar.destroy();
+                mGlicButtonPrefChangeRegistrar = null;
             }
             mOriginalProfile = originalProfile;
         }
@@ -420,14 +421,15 @@ public class BottomBarMediator
         }
 
         if (isGlicCandidate) {
-            if (!mObservingSharedPrefs) {
-                ContextUtils.getAppSharedPreferences()
-                        .registerOnSharedPreferenceChangeListener(this);
-                mObservingSharedPrefs = true;
+            if (mGlicButtonPrefChangeRegistrar == null) {
+                mGlicButtonPrefChangeRegistrar =
+                        UserPrefs.get(mOriginalProfile).createPrefChangeRegistrar();
+                mGlicButtonPrefChangeRegistrar.addObserver(
+                        Pref.BOTTOM_BAR_GLIC_BUTTON_ENABLED, this::onGlicButtonEnabledChanged);
             }
-        } else if (mObservingSharedPrefs) {
-            ContextUtils.getAppSharedPreferences().unregisterOnSharedPreferenceChangeListener(this);
-            mObservingSharedPrefs = false;
+        } else if (mGlicButtonPrefChangeRegistrar != null) {
+            mGlicButtonPrefChangeRegistrar.destroy();
+            mGlicButtonPrefChangeRegistrar = null;
         }
     }
 
@@ -448,11 +450,8 @@ public class BottomBarMediator
         updateGlicVisibility(mOriginalProfile);
     }
 
-    @Override
-    public void onSharedPreferenceChanged(
-            SharedPreferences sharedPreferences, @Nullable String key) {
-        if (ChromePreferenceKeys.BOTTOM_BAR_GLIC_BUTTON_ENABLED.equals(key)
-                && mOriginalProfile != null) {
+    private void onGlicButtonEnabledChanged() {
+        if (mOriginalProfile != null) {
             updateGlicVisibility(mOriginalProfile);
         }
     }
@@ -535,9 +534,9 @@ public class BottomBarMediator
         mModel.set(BottomBarProperties.ON_LONG_CLICK_LISTENER, null);
         mThemeColorProvider.removeTintObserver(this);
         mHomepageEnabledSupplier.removeObserver(mHomepageEnabledObserver);
-        if (mObservingSharedPrefs) {
-            ContextUtils.getAppSharedPreferences().unregisterOnSharedPreferenceChangeListener(this);
-            mObservingSharedPrefs = false;
+        if (mGlicButtonPrefChangeRegistrar != null) {
+            mGlicButtonPrefChangeRegistrar.destroy();
+            mGlicButtonPrefChangeRegistrar = null;
         }
         mProfileSupplier.removeObserver(mProfileObserver);
         if (mGlicKeyedService != null) {

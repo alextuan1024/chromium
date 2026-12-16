@@ -13,16 +13,34 @@ import "components/sharing_message/proto/actuator_downstream_message.proto";
 
 // These mirror the internal transport channel message protos. Do not modify
 // without updating the corresponding protos.
+//
+// Wire compatibility:
+// Changes must be additive-only so older Chrome milestones remain compatible
+// with the server. Never renumber, reuse, or change the wire type of existing
+// field numbers or enum values. If removing a field or enum value, reserve its
+// number (and name).
 
 // Payload for a control command that is processed internally by the channel
 // (when the PayloadType is `..._CONTROL_COMMAND` typed).
-// Next ID: 5
+// Next ID: 10
 message ControlCommand {
   oneof command {
     CloseChannel close_channel = 1;
     CloseSession close_session = 2;
     StartSession start_session = 3;
     StartSessionAck start_session_ack = 4;
+    // Server-to-client request asking Chrome to resend upstream envelopes.
+    ResendUpstream resend_upstream = 5;
+    // Client-to-server notification that a requested upstream envelope is no
+    // longer available in Chrome's replay buffer.
+    UpstreamUnavailable upstream_unavailable = 6;
+    // Field 7 is assigned on the server.
+    // Server-to-client request asking an active Chrome session to reconnect
+    // its WatchSessions stream.
+    ReconnectSession reconnect_session = 8;
+    // Client-to-server confirmation that an active Chrome session processed
+    // ReconnectSession.
+    ReconnectSessionAck reconnect_session_ack = 9;
   }
   // Closes the channel between the client and the server.
   message CloseChannel {}
@@ -38,6 +56,35 @@ message ControlCommand {
 
   // Confirmation sent from Chrome to server that a session was started.
   message StartSessionAck {}
+
+  // Next ID: 2
+  message ResendUpstream {
+    // Resend every upstream envelope with client_sequence_number >= this value.
+    // Chrome tombstones the ones it no longer has.
+    int64 from_sequence_number = 1;
+  }
+
+  // Chrome -> libchrome, sent at the original `client_sequence_number` with
+  // `resend_attempt > 0`, as the only typed payload. Chrome no longer has that
+  // envelope; the receiver skips the sequence number.
+  // Next ID: 2
+  message UpstreamUnavailable {
+    enum Reason {
+      REASON_UNSPECIFIED = 0;
+      REASON_EVICTED = 1;
+      REASON_OVERSIZED = 2;
+      REASON_NOT_BUFFERED = 3;
+      REASON_REPLAY_DISABLED = 4;
+    }
+    Reason reason = 1;
+  }
+
+  // Asks an active Chrome session to reconnect its WatchSessions stream.
+  message ReconnectSession {}
+
+  // Confirmation sent from Chrome to server that ReconnectSession was
+  // processed.
+  message ReconnectSessionAck {}
 }
 
 // Synthetic end-to-end transport probe payload (when the PayloadType is
@@ -115,6 +162,7 @@ message ActuatorUpstreamTypedPayload {
 
 // Information from the Chrome client that is stored and received by the
 // server-side transport library.
+// Next ID: 7
 message ActuatorUpstreamMessage {
   // Unique identifier for the active agent session or task.
   string session_id = 1;
@@ -128,17 +176,25 @@ message ActuatorUpstreamMessage {
   optional int64 responding_to_sequence_number = 3;
 
   // Describes the capabilities and version of the browser actuator in Chrome.
+  // Next ID: 4
   message BrowserActuatorCapabilities {
     // Chrome major version number.
     int64 chrome_major_version_number = 1;
     // List of active browser actuator features supported by the Chrome client.
     repeated string supported_features = 2;
+    // Full Chrome version string, e.g. "160.0.8168.0"
+    // (MAJOR.MINOR.BUILD.PATCH).
+    string chrome_version = 3;
   }
   // Versioning and browser actuator capabilities of the target client.
   BrowserActuatorCapabilities capabilities = 4;
 
   // Typed payloads with the intended endpoint feature on the server.
   repeated ActuatorUpstreamTypedPayload typed_payloads = 5;
+
+  // 0 for the original send. Incremented on each resend of the same
+  // `client_sequence_number`.
+  int32 resend_attempt = 6;
 }
 
 // Body uploaded with the (re)connection request that opens the downstream

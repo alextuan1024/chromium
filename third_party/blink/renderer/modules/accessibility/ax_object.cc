@@ -51,7 +51,9 @@
 #include "third_party/blink/renderer/core/accessibility/ax_object_cache.h"
 #include "third_party/blink/renderer/core/accessibility/ax_utilities_generated.h"
 #include "third_party/blink/renderer/core/accessibility/axid.h"
+#include "third_party/blink/renderer/core/css/css_value_id_mappings.h"
 #include "third_party/blink/renderer/core/css/resolver/style_resolver.h"
+#include "third_party/blink/renderer/core/css_value_keywords.h"
 #include "third_party/blink/renderer/core/display_lock/display_lock_utilities.h"
 #include "third_party/blink/renderer/core/dom/dom_node_ids.h"
 #include "third_party/blink/renderer/core/dom/element.h"
@@ -82,6 +84,7 @@
 #include "third_party/blink/renderer/core/html/forms/html_label_element.h"
 #include "third_party/blink/renderer/core/html/forms/html_opt_group_element.h"
 #include "third_party/blink/renderer/core/html/forms/html_option_element.h"
+#include "third_party/blink/renderer/core/html/forms/html_range_group_element.h"
 #include "third_party/blink/renderer/core/html/forms/html_select_element.h"
 #include "third_party/blink/renderer/core/html/forms/html_text_area_element.h"
 #include "third_party/blink/renderer/core/html/forms/text_control_element.h"
@@ -111,6 +114,7 @@
 #include "third_party/blink/renderer/core/html/media/html_media_element.h"
 #include "third_party/blink/renderer/core/html/parser/html_parser_idioms.h"
 #include "third_party/blink/renderer/core/html/shadow/shadow_element_names.h"
+#include "third_party/blink/renderer/core/html_names.h"
 #include "third_party/blink/renderer/core/input/context_menu_allowed_scope.h"
 #include "third_party/blink/renderer/core/input/event_handler.h"
 #include "third_party/blink/renderer/core/input_type_names.h"
@@ -129,6 +133,7 @@
 #include "third_party/blink/renderer/core/page/page_popup_client.h"
 #include "third_party/blink/renderer/core/page/scrolling/top_document_root_scroller_controller.h"
 #include "third_party/blink/renderer/core/scroll/scroll_into_view_util.h"
+#include "third_party/blink/renderer/core/style/computed_style.h"
 #include "third_party/blink/renderer/core/style/computed_style_constants.h"
 #include "third_party/blink/renderer/core/svg/svg_desc_element.h"
 #include "third_party/blink/renderer/core/svg/svg_element.h"
@@ -142,6 +147,7 @@
 #include "third_party/blink/renderer/modules/accessibility/ax_inline_text_box.h"
 #include "third_party/blink/renderer/modules/accessibility/ax_object-inl.h"
 #include "third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.h"
+#include "third_party/blink/renderer/modules/accessibility/ax_post_layout_callback_queue.h"
 #include "third_party/blink/renderer/modules/accessibility/ax_range.h"
 #include "third_party/blink/renderer/modules/accessibility/ax_relation_cache.h"
 #include "third_party/blink/renderer/modules/accessibility/ax_selection.h"
@@ -164,6 +170,7 @@
 #include "ui/accessibility/ax_action_data.h"
 #include "ui/accessibility/ax_common.h"
 #include "ui/accessibility/ax_enums.mojom-blink-forward.h"
+#include "ui/accessibility/ax_event.h"
 #include "ui/accessibility/ax_node_data.h"
 #include "ui/accessibility/ax_role_properties.h"
 #include "ui/accessibility/ax_tree_id.h"
@@ -337,16 +344,61 @@ const QualifiedName& DeprecatedAriaRowtextAttrName() {
 
 const AtomicString& AriaTokenAttributeFromValue(const QualifiedName& attribute,
                                                 const AtomicString& value) {
+  DCHECK(IsAriaTokenAttribute(attribute) || IsAriaTokenListAttribute(attribute))
+      << "Not a token attribute. Use AriaFloatAttribute(), "
+         "AriaIntAttribute(), AriaStringAttribute(), etc. instead.";
+  if (value.empty()) {
+    return g_null_atom;
+  }
   static const base::NoDestructor<AtomicString> undefined_value(
       AtomicString::FromLiteral<"undefined">());
-  if (IsAriaTokenAttribute(attribute) || IsAriaTokenListAttribute(attribute)) {
-    // These properties support a list of tokens, and "undefined"/"" is
-    // equivalent to not setting the attribute.
-    return value.empty() || value == *undefined_value ? g_null_atom : value;
+  // These properties support a list of tokens, and "undefined"/"" is
+  // equivalent to not setting the attribute.
+  return value == *undefined_value ? g_null_atom : value;
+}
+
+void SerializeDisplayStyle(const ComputedStyle& computed_style,
+                           ui::AXNodeData* node_data) {
+  if (computed_style.IsDisplayLayoutCustom()) [[unlikely]] {
+    String display_style =
+        CSSProperty::Get(CSSPropertyID::kDisplay)
+            .CSSValueFromComputedStyle(
+                computed_style, /*layout_object=*/nullptr,
+                /*allow_visited_style=*/false, CSSValuePhase::kComputedValue)
+            ->CssText();
+    if (!display_style.empty()) {
+      TruncateAndAddStringAttribute(node_data,
+                                    ax::mojom::blink::StringAttribute::kDisplay,
+                                    display_style);
+    }
+    return;
   }
-  DCHECK(false) << "Not a token attribute. Use AriaFloatAttribute(), "
-                   "AriaIntAttribute(), AriaStringAttribute(), etc. instead.";
-  return value;
+  std::string_view display_name;
+  switch (computed_style.Display()) {
+    case EDisplay::kBlockMath:
+      display_name = "block math";
+      break;
+    case EDisplay::kBlockRuby:
+      display_name = "block ruby";
+      break;
+    case EDisplay::kInlineListItem:
+      display_name = "inline list-item";
+      break;
+    case EDisplay::kFlowRootListItem:
+      display_name = "flow-root list-item";
+      break;
+    case EDisplay::kInlineFlowRootListItem:
+      display_name = "inline flow-root list-item";
+      break;
+    default:
+      display_name =
+          GetCSSValueName(PlatformEnumToCSSValueID(computed_style.Display()));
+      break;
+  }
+  if (!display_name.empty()) {
+    node_data->AddStringAttribute(ax::mojom::blink::StringAttribute::kDisplay,
+                                  std::string(display_name));
+  }
 }
 
 bool IsGenericWrapper(const Element& element, const AtomicString& role_str) {
@@ -1016,10 +1068,13 @@ void AXObject::ShowAXTreeForThis() const {
 // static
 bool AXObject::HasAriaAttribute(const Element& element,
                                 const QualifiedName& attribute) {
-  if (element.FastHasAttribute(attribute)) {
+  if (element.HasElementData() && element.FastHasAttribute(attribute)) {
     return true;
   }
 
+  if (!element.IsCustomElement()) {
+    return false;
+  }
   const ElementInternals* internals = element.GetElementInternals();
   return internals && internals->HasAttribute(attribute);
 }
@@ -1035,9 +1090,11 @@ bool AXObject::HasAriaAttribute(const QualifiedName& attribute) const {
 // static
 const AtomicString& AXObject::AriaAttribute(const Element& element,
                                             const QualifiedName& attribute) {
-  const AtomicString& value = element.FastGetAttribute(attribute);
-  if (!value.IsNull()) {
-    return value;
+  if (element.HasElementData()) {
+    const AtomicString& value = element.FastGetAttribute(attribute);
+    if (!value.IsNull()) {
+      return value;
+    }
   }
   return GetInternalsAttribute(element, attribute);
 }
@@ -1150,6 +1207,9 @@ const AtomicString& AXObject::AriaTokenAttribute(
 const AtomicString& AXObject::GetInternalsAttribute(
     const Element& element,
     const QualifiedName& attribute) {
+  if (!element.IsCustomElement()) {
+    return g_null_atom;
+  }
   const ElementInternals* internals = element.GetElementInternals();
   if (!internals) {
     return g_null_atom;
@@ -1161,6 +1221,9 @@ void AXObject::SetCachedValuesNeedUpdate(
     bool cached_values_need_update,
     std::optional<TreeUpdateReason> reason) {
   cached_values_need_update_ = cached_values_need_update;
+  if (cached_values_need_update) {
+    is_cached_local_bounding_box_valid_ = false;
+  }
   cached_values_dirty_reason_ =
       cached_values_need_update ? reason : std::nullopt;
 #if AX_FAIL_FAST_BUILD()
@@ -1606,7 +1669,7 @@ void AXObject::SerializeHTMLTagAndClass(ui::AXNodeData* node_data) const {
 
   TruncateAndAddStringAttribute(node_data,
                                 ax::mojom::blink::StringAttribute::kHtmlTag,
-                                element->tagName().ToAsciiLower());
+                                element->TagQName().ToString().ToAsciiLower());
 
   if (const AtomicString& class_name = element->GetClassAttribute()) {
     TruncateAndAddStringAttribute(
@@ -1697,7 +1760,6 @@ void AXObject::SerializeInlineTextBox(ui::AXNodeData* node_data) const {
   DCHECK_EQ(ax::mojom::blink::Role::kInlineTextBox, node_data->role);
 
   SerializeLineAttributes(node_data);
-  SerializeMarkerAttributes(node_data);
   SerializeBoundingBoxAttributes(*node_data);
   const auto text_direction = GetTextDirection();
   if (text_direction != ax::mojom::blink::WritingDirection::kNone) {
@@ -1907,20 +1969,9 @@ void AXObject::SerializeScreenReaderAttributes(ui::AXNodeData* node_data) const 
   }
   SerializeHTMLTagAndClass(node_data);
 
-  String display_style;
   if (Element* element = GetElement()) {
     if (const ComputedStyle* computed_style = element->GetComputedStyle()) {
-      display_style = CSSProperty::Get(CSSPropertyID::kDisplay)
-                          .CSSValueFromComputedStyle(
-                              *computed_style, /* layout_object */ nullptr,
-                              /* allow_visited_style */ false,
-                              CSSValuePhase::kComputedValue)
-                          ->CssText();
-      if (!display_style.empty()) {
-        TruncateAndAddStringAttribute(
-            node_data, ax::mojom::blink::StringAttribute::kDisplay,
-            display_style);
-      }
+      SerializeDisplayStyle(*computed_style, node_data);
     }
 
     // Whether it has ARIA attributes at all.
@@ -1930,12 +1981,13 @@ void AXObject::SerializeScreenReaderAttributes(ui::AXNodeData* node_data) const 
     }
   }
 
-  if (KeyboardShortcut().length() &&
+  String keyboard_shortcut = KeyboardShortcut();
+  if (keyboard_shortcut.length() &&
       !node_data->HasStringAttribute(
           ax::mojom::blink::StringAttribute::kKeyShortcuts)) {
     TruncateAndAddStringAttribute(
         node_data, ax::mojom::blink::StringAttribute::kKeyShortcuts,
-        KeyboardShortcut());
+        keyboard_shortcut);
   }
 
   if (AXObject* active_descendant = ActiveDescendant()) {
@@ -1944,8 +1996,9 @@ void AXObject::SerializeScreenReaderAttributes(ui::AXNodeData* node_data) const 
         active_descendant->AXObjectID());
   }
 
-  if (CheckedState() != ax::mojom::blink::CheckedState::kNone) {
-    node_data->SetCheckedState(CheckedState());
+  const ax::mojom::blink::CheckedState checked_state = CheckedState();
+  if (checked_state != ax::mojom::blink::CheckedState::kNone) {
+    node_data->SetCheckedState(checked_state);
   }
 
   SerializeTextChangeTypesAttributes(node_data);
@@ -1980,6 +2033,19 @@ String AXObject::KeyboardShortcut() const {
 void AXObject::SerializeOtherScreenReaderAttributes(
     ui::AXNodeData* node_data) const {
   DCHECK_NE(node_data->role, ax::mojom::blink::Role::kUnknown);
+
+  // Text nodes without an associated `Element` cannot have HTML/ARIA attributes
+  // or role-specific properties handled below (such as links, form controls,
+  // or dialogs). They only need line attributes and their default action verb
+  // (e.g., `kClickAncestor` when inside a clickable element).
+  if (node_data->role == ax::mojom::blink::Role::kStaticText && !GetElement()) {
+    SerializeLineAttributes(node_data);
+    if (const ax::mojom::blink::DefaultActionVerb action = Action();
+        action != ax::mojom::blink::DefaultActionVerb::kNone) {
+      node_data->SetDefaultActionVerb(action);
+    }
+    return;
+  }
 
   if (IsA<Document>(GetNode())) {
     // The busy attribute is only relevant for actual Documents, not popups.
@@ -2024,14 +2090,17 @@ void AXObject::SerializeOtherScreenReaderAttributes(
         RadioButtonsInGroup(), node_data);
   }
 
-  if (GetAriaCurrentState() != ax::mojom::blink::AriaCurrentState::kNone) {
+  const ax::mojom::blink::AriaCurrentState aria_current = GetAriaCurrentState();
+  if (aria_current != ax::mojom::blink::AriaCurrentState::kNone) {
     node_data->AddIntAttribute(
         ax::mojom::blink::IntAttribute::kAriaCurrentState,
-        static_cast<int32_t>(GetAriaCurrentState()));
+        static_cast<int32_t>(aria_current));
   }
 
-  if (GetInvalidState() != ax::mojom::blink::InvalidState::kNone)
-    node_data->SetInvalidState(GetInvalidState());
+  const ax::mojom::blink::InvalidState invalid_state = GetInvalidState();
+  if (invalid_state != ax::mojom::blink::InvalidState::kNone) {
+    node_data->SetInvalidState(invalid_state);
+  }
 
   if (node_data->role == ax::mojom::blink::Role::kListMarker) {
     SerializeListMarkerAttributes(node_data);
@@ -2044,15 +2113,18 @@ void AXObject::SerializeOtherScreenReaderAttributes(
       node_data, ax::mojom::blink::StringAttribute::kAutoComplete,
       AutoComplete());
 
-  if (Action() != ax::mojom::blink::DefaultActionVerb::kNone) {
-    node_data->SetDefaultActionVerb(Action());
+  const ax::mojom::blink::DefaultActionVerb action = Action();
+  if (action != ax::mojom::blink::DefaultActionVerb::kNone) {
+    node_data->SetDefaultActionVerb(action);
   }
 
-  AXObjectVector error_messages = ErrorMessage();
-  if (error_messages.size() > 0) {
-    AddIntListAttributeFromObjects(
-        ax::mojom::blink::IntListAttribute::kErrormessageIds, error_messages,
-        node_data);
+  if (invalid_state != ax::mojom::blink::InvalidState::kFalse) {
+    AXObjectVector error_messages = ErrorMessage();
+    if (error_messages.size() > 0) {
+      AddIntListAttributeFromObjects(
+          ax::mojom::blink::IntListAttribute::kErrormessageIds, error_messages,
+          node_data);
+    }
   }
 
   if (ui::SupportsHierarchicalLevel(node_data->role) && HierarchicalLevel()) {
@@ -2688,6 +2760,24 @@ void AXObject::SerializeComputedDetailsRelation(
     return;
   }
 
+  // Add aria-details for an interest invoker while its rich hint is open. As
+  // with the expanded state (see AXNodeObject::IsExpanded()), a rich hint
+  // interest invoker takes precedence over commandfor and popovertarget
+  // (combining them is an authoring error), even when the rich hint is closed.
+  if (rich_hint) {
+    auto* popover = To<HTMLElement>(rich_hint->GetElement());
+    if (popover->popoverOpen()) {
+      if (AXObject* details = GetPopoverForDetailsRelation(
+              *popover, /*exclude_plain_content=*/false)) {
+        node_data->AddIntListAttribute(
+            ax::mojom::blink::IntListAttribute::kDetailsIds,
+            {static_cast<int32_t>(details->AXObjectID())});
+        node_data->SetDetailsFrom(ax::mojom::blink::DetailsFrom::kInterestFor);
+      }
+    }
+    return;
+  }
+
   // Add aria-details for a command invoker.
   if (AXObject* command_for = GetCommandForElementForDetailsRelation()) {
     node_data->AddIntListAttribute(
@@ -2704,23 +2794,6 @@ void AXObject::SerializeComputedDetailsRelation(
         {static_cast<int32_t>(popover->AXObjectID())});
     node_data->SetDetailsFrom(ax::mojom::blink::DetailsFrom::kPopoverTarget);
     return;
-  }
-
-  // Add aria-details for an interest invoker while its rich hint is open. As
-  // with the expanded state (see AXNodeObject::IsExpanded()), this is never
-  // done for a popover invoker, which only relates to the popover it invokes.
-  if (rich_hint && !IsPopoverInvoker()) {
-    auto* popover = To<HTMLElement>(rich_hint->GetElement());
-    if (popover->popoverOpen()) {
-      if (AXObject* details = GetPopoverForDetailsRelation(
-              *popover, /*exclude_plain_content=*/false)) {
-        node_data->AddIntListAttribute(
-            ax::mojom::blink::IntListAttribute::kDetailsIds,
-            {static_cast<int32_t>(details->AXObjectID())});
-        node_data->SetDetailsFrom(ax::mojom::blink::DetailsFrom::kInterestFor);
-        return;
-      }
-    }
   }
 
   // Add aria-details for a scroll marker pseudo-element.
@@ -2829,23 +2902,6 @@ AXObject* AXObject::GetCommandForElementForDetailsRelation() const {
   const bool exclude_plain_content =
       command_for->PopoverType() == PopoverValueType::kHint;
   return GetPopoverForDetailsRelation(*command_for, exclude_plain_content);
-}
-
-bool AXObject::IsPopoverInvoker() const {
-  auto* html_element = DynamicTo<HTMLElement>(GetElement());
-  if (!html_element) {
-    return false;
-  }
-  if (auto* command_for =
-          DynamicTo<HTMLElement>(html_element->commandForElement())) {
-    CommandEventType command = command_for->GetCommandEventType(
-        html_element->command(), html_element->GetExecutionContext());
-    if (command_for->IsValidBuiltinPopoverCommand(command)) {
-      return true;
-    }
-  }
-  auto* form_control = DynamicTo<HTMLFormControlElement>(html_element);
-  return form_control && form_control->popoverTargetElement().popover;
 }
 
 // The target of an interest invoker is a rich hint if it is a popover whose
@@ -3109,20 +3165,26 @@ void AXObject::SerializeTextChangeTypesAttributes(
     return;
   }
 
-  if (ime_context->committed_text_length > 0) {
-    node_data->AddIntAttribute(
-        ax::mojom::blink::IntAttribute::kCommittedTextLength,
-        ime_context->committed_text_length);
-  } else if (ime_context->has_composition) {
-    node_data->AddBoolAttribute(
-        ax::mojom::blink::BoolAttribute::kHasComposition, true);
-    if (ime_context->ime_state ==
-        mojom::blink::ImeState::kTextSuggestionSelected) {
+  // The IME context was recorded for the element focused at that time, and the
+  // page may have changed its role or contenteditable since then. Only text
+  // fields may carry the IME attributes.
+  if (node_data->IsTextField()) {
+    if (ime_context->committed_text_length > 0) {
+      node_data->AddIntAttribute(
+          ax::mojom::blink::IntAttribute::kCommittedTextLength,
+          ime_context->committed_text_length);
+    } else if (ime_context->has_composition) {
       node_data->AddBoolAttribute(
-          ax::mojom::blink::BoolAttribute::kTextSuggestionSelectedByIME, true);
+          ax::mojom::blink::BoolAttribute::kHasComposition, true);
+      if (ime_context->ime_state ==
+          mojom::blink::ImeState::kTextSuggestionSelected) {
+        node_data->AddBoolAttribute(
+            ax::mojom::blink::BoolAttribute::kTextSuggestionSelectedByIME,
+            true);
+      }
+    } else {
+      NOTREACHED();
     }
-  } else {
-    NOTREACHED();
   }
   AXObjectCache().ClearImeContext();
 }
@@ -4022,6 +4084,7 @@ void AXObject::UpdateCachedAttributeValuesIfNeeded(
   if (GetLayoutObject() && GetLayoutObject()->IsText()) {
     cached_local_bounding_box_ =
         GetLayoutObject()->LocalBoundingBoxRectForAccessibility();
+    is_cached_local_bounding_box_valid_ = true;
   }
 
   if (is_changing_inherited_values) {
@@ -4242,18 +4305,14 @@ bool AXObject::ComputeIsInert(IgnoredReasons* ignored_reasons) const {
 }
 
 bool AXObject::IsAriaHiddenRoot() const {
-  if (AXObjectCache().HasBadAriaHidden(*this)) {
-    return false;
-  }
-
+  const Element* element = GetElement();
   // aria-hidden:true works a bit like display:none.
   // * aria-hidden=true affects entire subtree.
   // * aria-hidden=false is a noop.
-  if (!IsAriaAttributeTrue(html_names::kAriaHiddenAttr)) {
+  if (!element || !IsAriaAttributeTrue(*element, html_names::kAriaHiddenAttr) ||
+      AXObjectCache().HasBadAriaHidden(*this)) {
     return false;
   }
-
-  auto* node = GetNode();
 
   // The aria-hidden attribute is not valid for the main html and body elements:
   // See more at https://github.com/w3c/aria/pull/1880.
@@ -4261,8 +4320,9 @@ bool AXObject::IsAriaHiddenRoot() const {
   // logic in the case where the option is selected, and aria-hidden does not
   // prevent selection of the option (it cannot because ARIA does not affect
   // behavior outside of assistive tech driven by a11y API).
-  if (IsA<HTMLBodyElement>(node) || node == GetDocument()->documentElement() ||
-      IsA<HTMLOptionElement>(node)) {
+  if (IsA<HTMLBodyElement>(element) ||
+      element == GetDocument()->documentElement() ||
+      IsA<HTMLOptionElement>(element)) {
     AXObjectCache().DiscardBadAriaHiddenBecauseOfElement(*this);
     return false;
   }
@@ -4371,16 +4431,26 @@ bool AXObject::IsDescendantOfDisabledNode() {
 }
 
 bool AXObject::ComputeIsDescendantOfDisabledNode() {
-  if (IsA<Document>(GetNode()))
+  Node* node = GetNode();
+  if (IsA<Document>(node)) {
     return false;
+  }
 
-  bool disabled = false;
-  if (AriaBooleanAttribute(html_names::kAriaDisabledAttr, &disabled)) {
-    return disabled;
+  if (const Element* element = DynamicTo<Element>(node)) {
+    bool disabled = false;
+    if (AriaBooleanAttribute(*element, html_names::kAriaDisabledAttr,
+                             &disabled)) {
+      return disabled;
+    }
   }
 
   if (AXObject* parent = ParentObject()) {
-    return parent->IsDescendantOfDisabledNode() || parent->IsDisabled();
+    // Native rangegroup disabledness is resolved per control, including legend
+    // exceptions. Its aggregate state must not disable unrelated descendants.
+    // The inherited state still carries explicit and ancestor aria-disabled.
+    return parent->IsDescendantOfDisabledNode() ||
+           (!IsA<HTMLRangeGroupElement>(parent->GetNode()) &&
+            parent->IsDisabled());
   }
 
   return false;
@@ -4494,13 +4564,15 @@ bool AXObject::ComputeIsIgnoredButIncludedInTree() {
     return false;
   }
 
-  if (AXObjectCache().IsAriaOwned(this) || HasARIAOwns(GetElement())) {
+  Node* node = GetNode();
+  Element* element = DynamicTo<Element>(node);
+
+  if (AXObjectCache().IsAriaOwned(this, /*checks=*/DCHECK_IS_ON()) ||
+      HasARIAOwns(element)) {
     // Always include an aria-owned object. It must be a child of the
     // element with aria-owns.
     return true;
   }
-
-  const Node* node = GetNode();
 
   if (!node) {
     if (GetLayoutObject()) {
@@ -4599,8 +4671,6 @@ bool AXObject::ComputeIsIgnoredButIncludedInTree() {
     }
   }
 
-  Element* element = GetElement();
-
   // Include all pseudo-element content. Any anonymous subtree is included
   // from above, in the condition where there is no node.
   if (element && element->IsPseudoElement()) {
@@ -4613,16 +4683,7 @@ bool AXObject::ComputeIsIgnoredButIncludedInTree() {
   // pseudo-elements: Specifically, ::first-letter/::backdrop are not visited by
   // LayoutTreeBuilderTraversal, and cannot be in the tree, therefore do not add
   // a special rule to include their parents.
-  if (element && (element->GetPseudoElement(kPseudoIdBefore) ||
-                  element->GetPseudoElement(kPseudoIdAfter) ||
-                  element->GetPseudoElement(kPseudoIdMarker) ||
-                  element->GetPseudoElement(kPseudoIdScrollButtonBlockStart) ||
-                  element->GetPseudoElement(kPseudoIdScrollButtonInlineStart) ||
-                  element->GetPseudoElement(kPseudoIdScrollButtonInlineEnd) ||
-                  element->GetPseudoElement(kPseudoIdScrollButtonBlockEnd) ||
-                  element->GetPseudoElement(kPseudoIdScrollMarkerGroupBefore) ||
-                  element->GetPseudoElement(kPseudoIdScrollMarkerGroupAfter) ||
-                  element->GetPseudoElement(kPseudoIdScrollMarker))) {
+  if (element && element->HasAXIncludedPseudos()) {
     return true;
   }
 
@@ -4686,7 +4747,7 @@ bool AXObject::ComputeIsIgnoredButIncludedInTree() {
 
   // Always pass through Line Breaking objects, this is necessary to
   // detect paragraph edges, which are defined as hard-line breaks.
-  if (IsLineBreakingObject() && IsVisible()) {
+  if (IsVisible() && IsLineBreakingObject()) {
     return true;
   }
 
@@ -4711,7 +4772,7 @@ bool AXObject::ComputeIsIgnoredButIncludedInTree() {
   }
 
   // Preserve nodes with language attributes.
-  if (HasAriaAttribute(html_names::kLangAttr)) {
+  if (HasAriaAttribute(*element, html_names::kLangAttr)) {
     return true;
   }
 
@@ -5103,7 +5164,7 @@ String AXObject::GetName(ax::mojom::blink::NameFrom& name_from,
   name_from = ax::mojom::blink::NameFrom::kNone;
   String text = TextAlternative(
       /*recursive=*/false, /*aria_label_or_description_root=*/nullptr, visited,
-      name_from, &related_objects, name_sources);
+      name_from, &related_objects, name_sources, /*name_root=*/this);
 
   if (name_objects) {
     name_objects->clear();
@@ -5117,23 +5178,25 @@ String AXObject::GetName(ax::mojom::blink::NameFrom& name_from,
 String AXObject::RecursiveTextAlternative(
     const AXObject& ax_obj,
     const AXObject* aria_label_or_description_root,
-    AXObjectSet& visited) {
+    AXObjectSet& visited,
+    const AXObject* name_root) {
   ax::mojom::blink::NameFrom tmp_name_from;
   return RecursiveTextAlternative(ax_obj, aria_label_or_description_root,
-                                  visited, tmp_name_from);
+                                  visited, tmp_name_from, name_root);
 }
 
 String AXObject::RecursiveTextAlternative(
     const AXObject& ax_obj,
     const AXObject* aria_label_or_description_root,
     AXObjectSet& visited,
-    ax::mojom::blink::NameFrom& name_from) {
+    ax::mojom::blink::NameFrom& name_from,
+    const AXObject* name_root) {
   if (visited.Contains(&ax_obj) && !aria_label_or_description_root) {
     return String();
   }
 
   return ax_obj.TextAlternative(true, aria_label_or_description_root, visited,
-                                name_from, nullptr, nullptr);
+                                name_from, nullptr, nullptr, name_root);
 }
 
 const ComputedStyle* AXObject::GetComputedStyle() const {
@@ -5159,10 +5222,10 @@ const ComputedStyle* AXObject::GetComputedStyle() const {
   }
 
   // For elements with layout objects we can get their style directly.
-  if (GetLayoutObject()) {
-    return &GetLayoutObject()->Style();
+  if (LayoutObject* layout_object = GetLayoutObject()) {
+    return &layout_object->Style();
   }
-  if (const Element* element = GetElement()) {
+  if (const Element* element = DynamicTo<Element>(node)) {
     return element->GetComputedStyle();
   }
   return nullptr;
@@ -5401,7 +5464,8 @@ String AXObject::AriaTextAlternative(
     ax::mojom::blink::NameFrom& name_from,
     AXRelatedObjectVector* related_objects,
     NameSources* name_sources,
-    bool* found_text_alternative) const {
+    bool* found_text_alternative,
+    const AXObject* name_root) const {
   String text_alternative;
 
   bool already_visited = !visited.insert(this).is_new_entry;
@@ -5454,8 +5518,9 @@ String AXObject::AriaTextAlternative(
         // DevTools
         if (const GCedHeapVector<Member<Element>>* elements_from_attribute =
                 ElementsFromAttributeOrInternals(element, *attr)) {
-          text_from_aria_labelledby = TextFromElements(
-              true, visited, *elements_from_attribute, related_objects);
+          text_from_aria_labelledby =
+              TextFromElements(true, visited, *elements_from_attribute,
+                               related_objects, name_root);
         }
         if (!text_from_aria_labelledby.ContainsOnlyWhitespaceOrEmpty()) {
           if (name_sources) {
@@ -5546,11 +5611,11 @@ void AXObject::CheckSubtreeIsForLabelOrDescription(const AXObject* obj) const {
 }
 #endif
 
-String AXObject::TextFromElements(
-    bool in_aria_labelledby_traversal,
-    AXObjectSet& visited,
-    base::span<const Member<Element>> elements,
-    AXRelatedObjectVector* related_objects) const {
+String AXObject::TextFromElements(bool in_aria_labelledby_traversal,
+                                  AXObjectSet& visited,
+                                  base::span<const Member<Element>> elements,
+                                  AXRelatedObjectVector* related_objects,
+                                  const AXObject* name_root) const {
   StringBuilder accumulated_text;
   bool found_valid_element = false;
   AXRelatedObjectVector local_related_objects;
@@ -5565,8 +5630,8 @@ String AXObject::TextFromElements(
       AXObject* aria_labelled_by_node = nullptr;
       if (in_aria_labelledby_traversal)
         aria_labelled_by_node = ax_element;
-      String result =
-          RecursiveTextAlternative(*ax_element, aria_labelled_by_node, visited);
+      String result = RecursiveTextAlternative(
+          *ax_element, aria_labelled_by_node, visited, name_root);
       visited.insert(ax_element);
       local_related_objects.push_back(
           MakeGarbageCollected<NameSourceRelatedObject>(ax_element, result));
@@ -5853,18 +5918,7 @@ void AXObject::GetWordBoundariesForText(Vector<int>& word_starts,
   }
 }
 
-int AXObject::TextLength() const {
-  if (IsAtomicTextField())
-    return GetValueForControl().length();
-  return 0;
-}
-
 int AXObject::TextOffsetInFormattingContext(int offset) const {
-  DCHECK_GE(offset, 0);
-  return offset;
-}
-
-int AXObject::TextOffsetInContainer(int offset) const {
   DCHECK_GE(offset, 0);
   return offset;
 }
@@ -6110,36 +6164,23 @@ bool AXObject::IsActiveLiveRegionRoot() const {
 }
 
 const AtomicString& AXObject::LiveRegionStatus() const {
-  static const base::NoDestructor<AtomicString> live_region_status_assertive(
-      AtomicString::FromLiteral<"assertive">());
-  static const base::NoDestructor<AtomicString> live_region_status_polite(
-      AtomicString::FromLiteral<"polite">());
   static const base::NoDestructor<AtomicString> live_region_status_undefined(
       AtomicString::FromLiteral<"undefined">());
 
-  const AtomicString& live_region_status =
-      AriaTokenAttribute(html_names::kAriaLiveAttr);
-  if (!live_region_status.empty()) {
-    return live_region_status;
+  if (const Element* element = GetElement()) {
+    const AtomicString& live_region_status = AriaTokenAttributeFromValue(
+        html_names::kAriaLiveAttr,
+        AriaAttribute(*element, html_names::kAriaLiveAttr));
+    if (!live_region_status.empty()) {
+      return live_region_status;
+    }
   }
 
   const AtomicString& implicit_value = GetImplicitAriaLive(RoleValue());
   // "undefined" means this element is not a live region.
   // See: https://github.com/w3c/aria/issues/2653
-  if (implicit_value == *live_region_status_undefined) {
-    return g_null_atom;
-  }
-  if (implicit_value == *live_region_status_assertive) {
-    return *live_region_status_assertive;
-  }
-  if (implicit_value == *live_region_status_polite) {
-    return *live_region_status_polite;
-  }
-  if (implicit_value == keywords::kOff) {
-    return keywords::kOff;
-  }
-
-  return g_null_atom;
+  return implicit_value == *live_region_status_undefined ? g_null_atom
+                                                         : implicit_value;
 }
 
 const AtomicString& AXObject::LiveRegionRelevant() const {
@@ -6156,34 +6197,36 @@ const AtomicString& AXObject::LiveRegionRelevant() const {
 }
 
 bool AXObject::IsDisabled() const {
+  Element* element = GetElement();
+  if (!element) {
+    return false;
+  }
+
   // <embed> or <object> with unsupported plugin, or more iframes than allowed.
   if (IsEmbeddingElement()) {
     if (IsAriaHidden()) {
       return true;
     }
-    auto* html_frame_owner_element = To<HTMLFrameOwnerElement>(GetElement());
+    auto* html_frame_owner_element = To<HTMLFrameOwnerElement>(element);
     return !html_frame_owner_element->ContentFrame();
   }
 
-  Node* node = GetNode();
-  if (node) {
-    // Check for HTML form control with the disabled attribute.
-    if (GetElement() && GetElement()->IsDisabledFormControl()) {
+  // Check for HTML form control with the disabled attribute.
+  if (element->IsDisabledFormControl()) {
+    return true;
+  }
+  // This is for complex pickers, such as a date picker.
+  if (AXObject::IsControl()) {
+    Element* owner_shadow_host = element->OwnerShadowHost();
+    if (owner_shadow_host &&
+        owner_shadow_host->FastHasAttribute(html_names::kDisabledAttr)) {
       return true;
-    }
-    // This is for complex pickers, such as a date picker.
-    if (AXObject::IsControl()) {
-      Element* owner_shadow_host = node->OwnerShadowHost();
-      if (owner_shadow_host &&
-          owner_shadow_host->FastHasAttribute(html_names::kDisabledAttr)) {
-        return true;
-      }
     }
   }
   // Check aria-disabled. According to ARIA in HTML section 3.1, aria-disabled
   // attribute does NOT override the native HTML disabled attribute.
   // https://www.w3.org/TR/html-aria/
-  if (IsAriaAttributeTrue(html_names::kAriaDisabledAttr)) {
+  if (IsAriaAttributeTrue(*element, html_names::kAriaDisabledAttr)) {
     return true;
   }
 
@@ -7338,13 +7381,18 @@ bool AXObject::ShouldDestroyWhenDetachingFromParent() const {
     return true;
   }
 
-  // Image map children are entirely dependent on the parent image.
+  // Image map children are entirely dependent on the parent image, so they are
+  // destroyed when detached from it. They are kept when they are aria-owned,
+  // because their owner adopts them, or when the image is still their natural
+  // parent, so that they can be re-added to it when its children are rebuilt.
   // Use ParentObjectIfPresent() because during detachment the parent may
   // already be detached, and we should not destroy the child in that case
   // since the parent's destruction will handle cleanup.
   AXObject* parent = ParentObjectIfPresent();
   if (parent && !parent->IsDetached() &&
-      IsA<HTMLImageElement>(parent->GetNode())) {
+      IsA<HTMLImageElement>(parent->GetNode()) &&
+      !AXObjectCache().IsAriaOwned(this, /*checks=*/false) &&
+      ComputeNonARIAParent(AXObjectCache(), GetNode()) != parent) {
     return true;
   }
 
@@ -7870,6 +7918,21 @@ AXObject::AXObjectVector AXObject::TableCellChildren() const {
 }
 
 // static
+bool AXObject::IsNodeInCanvasSubtree(const Node* node) {
+  if (!node) {
+    return false;
+  }
+  if (const auto* element = DynamicTo<Element>(node)) {
+    return element->HasInCanvasSubtreeStyle();
+  }
+  const Element* parent = FlatTreeTraversal::ParentElement(*node);
+  const ComputedStyle* parent_style =
+      parent ? parent->GetComputedStyle() : nullptr;
+  return parent_style &&
+         (parent_style->IsInCanvasSubtree() || IsA<HTMLCanvasElement>(parent));
+}
+
+// static
 const Node* AXObject::GetParentNodeAcrossFrames(const Node* node) {
   if (!node) {
     return nullptr;
@@ -7881,35 +7944,48 @@ const Node* AXObject::GetParentNodeAcrossFrames(const Node* node) {
 }
 
 // Elements under a <canvas content=drawable> should only have geometry/layout
-// bounds in the accessibility tree if they have a set canvas element
-// transform, or are descendants of a drawable element with a set canvas
-// element transform.
+// bounds in the accessibility tree if they or their nearest drawable ancestor
+// has a set canvas element transform.
 // TODO(crbug.com/532229486): This loop is iterating up the tree, and this
 // should be optimized.
 bool AXObject::IsInCanvasSubtreeWithoutCanvasTransform() const {
   const Node* node = GetNode();
-  if (!node) {
+  if (!IsNodeInCanvasSubtree(node)) {
     return false;
   }
-  const Element* element = DynamicTo<Element>(node);
-  if (!element) {
-    element = node->parentElement();
-  }
-  if (!element || !element->IsInCanvasSubtree()) {
-    return false;
-  }
-  for (const Node* curr = element; curr;
-       curr = GetParentNodeAcrossFrames(curr)) {
-    if (const Element* curr_elem = DynamicTo<Element>(curr)) {
-      if (curr_elem->GetUsedCanvasTransform()) {
-        return false;
+  const Element* nearest_drawable = nullptr;
+  const Node* curr = node;
+  while (curr) {
+    if (curr != node) {
+      if (const auto* canvas = DynamicTo<HTMLCanvasElement>(curr)) {
+        return canvas->IsContentDrawable() &&
+               (!nearest_drawable || !nearest_drawable->GetCanvasTransform());
       }
     }
-    if (auto* canvas = DynamicTo<HTMLCanvasElement>(curr)) {
-      return canvas->IsContentDrawable();
+    if (const Element* curr_elem = DynamicTo<Element>(curr)) {
+      if (!curr_elem->GetDocument().TopLayerElements().empty()) {
+        if (const ComputedStyle* style = curr_elem->GetComputedStyle();
+            style && style->IsRenderedInTopLayer(*curr_elem)) {
+          // Top-layer elements escape any enclosing <canvas> in the same
+          // document. Discard any drawable encountered inside the top-layer
+          // subtree and jump to the enclosing frame owner (if any) so
+          // top-layer elements inside an iframe under an outer <canvas> remain
+          // governed by that outer <canvas>.
+          nearest_drawable = nullptr;
+          curr = curr_elem->GetDocument().LocalOwner();
+          continue;
+        }
+      }
+      if (!nearest_drawable && curr_elem->CanvasForDrawing()) {
+        nearest_drawable = curr_elem;
+      }
     }
+    curr = GetParentNodeAcrossFrames(curr);
   }
-  NOTREACHED();
+  // Style can be stale (e.g., under a display-locked ancestor moved out of a
+  // `<canvas>` subtree, or before style recalc), or the node escaped into the
+  // top layer.
+  return false;
 }
 
 void AXObject::GetRelativeBounds(AXObject** out_container,
@@ -8012,22 +8088,16 @@ void AXObject::GetRelativeBounds(AXObject** out_container,
   } else {
     while (container) {
       container_layout_object = container->GetLayoutObject();
+      // If it's absolutely positioned, the container must be the nearest
+      // positioned container, or the root.
       if (container_layout_object && container_layout_object->IsBox() &&
+          (container_layout_object->HasLayer() ||
+           container->IsScrollableContainer()) &&
+          (!layout_object->IsAbsolutePositioned() ||
+           IsA<LayoutView>(layout_object) ||
+           container_layout_object->IsPositioned()) &&
           layout_object->IsDescendantOf(container_layout_object)) {
-        if (container->IsScrollableContainer() ||
-            container_layout_object->HasLayer()) {
-          if (layout_object->IsAbsolutePositioned()) {
-            // If it's absolutely positioned, the container must be the
-            // nearest positioned container, or the root.
-            if (IsA<LayoutView>(layout_object)) {
-              break;
-            }
-            if (container_layout_object->IsPositioned())
-              break;
-          } else {
-            break;
-          }
-        }
+        break;
       }
 
       container = container->ParentObjectUnignored();
@@ -8037,8 +8107,7 @@ void AXObject::GetRelativeBounds(AXObject** out_container,
   if (!container)
     return;
   *out_container = container;
-  out_bounds_in_container =
-      layout_object->LocalBoundingBoxRectForAccessibility();
+  out_bounds_in_container = LocalBoundingBoxRectForAccessibility();
 
   // Frames need to take their border and padding into account so the
   // child element's computed position will be correct.
@@ -8074,13 +8143,20 @@ void AXObject::GetRelativeBounds(AXObject** out_container,
   }
 }
 
-gfx::RectF AXObject::LocalBoundingBoxRectForAccessibility() {
-  if (!GetLayoutObject())
+gfx::RectF AXObject::LocalBoundingBoxRectForAccessibility() const {
+  LayoutObject* layout_object = GetLayoutObject();
+  if (!layout_object) {
     return gfx::RectF();
-  DCHECK(GetLayoutObject()->IsText());
-  CHECK(!cached_values_need_update_ || !AXObjectCache().IsFrozen());
-  UpdateCachedAttributeValuesIfNeeded();
-  return cached_local_bounding_box_;
+  }
+  if (layout_object->IsText()) {
+    if (!is_cached_local_bounding_box_valid_) {
+      cached_local_bounding_box_ =
+          layout_object->LocalBoundingBoxRectForAccessibility();
+      is_cached_local_bounding_box_valid_ = true;
+    }
+    return cached_local_bounding_box_;
+  }
+  return layout_object->LocalBoundingBoxRectForAccessibility();
 }
 
 PhysicalRect AXObject::GetBoundsInFrameCoordinates() const {
@@ -8119,7 +8195,7 @@ void AXObject::UpdateStyleAndLayoutTreeForNode(Node& node) {
 
 bool AXObject::PerformAction(const ui::AXActionData& action_data) {
   Document* document = GetDocument();
-  if (!document) {
+  if (!document || !document->View()) {
     return false;
   }
   AXObjectCacheImpl& cache = AXObjectCache();
@@ -8131,8 +8207,13 @@ bool AXObject::PerformAction(const ui::AXActionData& action_data) {
     }
   }
 
-  UpdateStyleAndLayoutTreeForNode(*node);
-  cache.UpdateAXForAllDocuments();
+  if (!::features::IsAccessibilityAsyncActionsEnabled() ||
+      !AXPostLayoutCallbackQueue::IsFrameTreeLayoutClean(cache) ||
+      document->NeedsLayoutTreeUpdateForNodeIncludingDisplayLocked(*node) ||
+      cache.IsDirty()) {
+    UpdateStyleAndLayoutTreeForNode(*node);
+    cache.UpdateAXForAllDocuments();
+  }
 
   // Updating style and layout for the node can cause it to gain layout,
   // detaching the original AXNodeObject to make room for a new one with layout.
@@ -8158,6 +8239,21 @@ bool AXObject::PerformAction(const ui::AXActionData& action_data) {
       return RequestFocusAction();
     case ax::mojom::blink::Action::kIncrement:
       return RequestIncrementAction();
+    case ax::mojom::blink::Action::kLoadInlineTextBoxes: {
+      const AXID ax_id = AXObjectID();
+      LoadInlineTextBoxes();
+      if (cache.CanProcessPostLayoutCallbacks()) {
+        if (AXObject* obj = cache.ObjectFromAXID(ax_id);
+            obj && obj->IsIncludedInTree()) {
+          cache.AddEventToSerializationQueue(
+              ui::AXEvent(ax_id, ax::mojom::blink::Event::kTreeChanged,
+                          ax::mojom::blink::EventFrom::kAction,
+                          ax::mojom::blink::Action::kLoadInlineTextBoxes),
+              /*immediate_serialization=*/true);
+        }
+      }
+      return true;
+    }
     case ax::mojom::blink::Action::kReplaceRanges:
       return RequestReplaceRangesAction(action_data);
     case ax::mojom::blink::Action::kScrollToPoint:
@@ -8221,7 +8317,6 @@ bool AXObject::PerformAction(const ui::AXActionData& action_data) {
     case ax::mojom::blink::Action::kGetTextLocation:
     case ax::mojom::blink::Action::kHitTest:
     case ax::mojom::blink::Action::kInternalInvalidateTree:
-    case ax::mojom::blink::Action::kLoadInlineTextBoxes:
     case ax::mojom::blink::Action::kNone:
     case ax::mojom::blink::Action::kReplaceSelectedText:
     case ax::mojom::blink::Action::kSetSelection:
@@ -9167,6 +9262,28 @@ bool AXObject::SupportsARIAReadOnly() const {
   return false;
 }
 
+bool AXObject::SupportsARIARequired() const {
+  if (RoleSupportsAriaAttribute(RoleValue(), html_names::kAriaRequiredAttr)) {
+    return true;
+  }
+
+  // TODO(accessibility): The ARIA spec says `aria-required` is supported on
+  // radiogroup, not individual radio buttons. However, the
+  // `aria-required-changed.html` test uses `aria-required` directly on a radio
+  // button and expects it to be supported.
+  // See https://github.com/w3c/aria/issues/2669.
+  return RoleValue() == ax::mojom::blink::Role::kRadioButton;
+}
+
+bool AXObject::SupportsRequired() const {
+  if (auto* form_control = DynamicTo<HTMLFormControlElement>(GetNode());
+      form_control && form_control->SupportsRequired()) {
+    return true;
+  }
+
+  return SupportsARIARequired();
+}
+
 ax::mojom::blink::Role AXObject::ButtonRoleType() const {
   // If aria-pressed is present, then it should be exposed as a toggle button.
   // http://www.w3.org/TR/wai-aria/states_and_properties#aria-pressed
@@ -9261,15 +9378,16 @@ const AXObject* AXObject::LowestCommonAncestor(const AXObject& first,
 }
 
 // Extra checks that only occur during serialization.
-void AXObject::PreSerializationConsistencyCheck() const{
-  int reason_val = cached_values_dirty_reason_.has_value()
-                       ? static_cast<int>(cached_values_dirty_reason_.value())
-                       : -1;
-  SCOPED_CRASH_KEY_NUMBER("AXObject", "DirtyReason", reason_val);
-
+void AXObject::PreSerializationConsistencyCheck() const {
   CHECK(!IsDetached()) << "Do not serialize detached nodes: " << this;
   CHECK(AXObjectCache().IsFrozen());
-  CHECK(!NeedsToUpdateCachedValues()) << "Stale values on: " << this;
+  if (NeedsToUpdateCachedValues()) [[unlikely]] {
+    int reason_val = cached_values_dirty_reason_.has_value()
+                         ? static_cast<int>(cached_values_dirty_reason_.value())
+                         : -1;
+    SCOPED_CRASH_KEY_NUMBER("AXObject", "DirtyReason", reason_val);
+    NOTREACHED() << "Stale values on: " << this;
+  }
   CHECK(!IsMissingParent());
   if (!IsIncludedInTree()) {
     AXObject* included_parent = ParentObjectIncludedInTree();

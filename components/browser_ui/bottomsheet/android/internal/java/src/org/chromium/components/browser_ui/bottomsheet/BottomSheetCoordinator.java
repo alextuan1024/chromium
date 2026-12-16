@@ -297,7 +297,7 @@ class BottomSheetCoordinator
         // Listen to height changes on the root.
         mContainerLayoutChangeListener =
                 (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) ->
-                        onContainerLayoutChange(left, top, right, bottom, keyboardDelegate);
+                        onContainerLayoutChange(left, top, right, bottom, oldTop, keyboardDelegate);
         mSheetContainer.addOnLayoutChangeListener(mContainerLayoutChangeListener);
 
         mWindowInsetsAnimationListener =
@@ -305,6 +305,7 @@ class BottomSheetCoordinator
                     @Override
                     public void onPrepare(WindowInsetsAnimationCompat animation) {
                         maybeCacheStateForImeAnimation(animation);
+                        mMediator.onPrepareImeAnimation(animation.getTypeMask());
                         mMediator.notifyBeforeInsetAnimationStart();
                     }
 
@@ -313,16 +314,44 @@ class BottomSheetCoordinator
                             WindowInsetsAnimationCompat animation,
                             WindowInsetsAnimationCompat.BoundsCompat bounds) {
                         onInsetChanged();
+                        if (!BottomSheetFeatureMap.sBottomSheetSmoothKeyboardTransition
+                                .isEnabled()) {
+                            mMediator.resetImeTransition();
+                            return;
+                        }
+                        mMediator.onStartImeAnimation(
+                                animation,
+                                bounds,
+                                mInsetObserver.getLastRawWindowInsets(),
+                                mInsetObserver.isKeyboardInOverlayMode());
                     }
 
                     @Override
                     public void onProgress(
                             WindowInsetsCompat insets, List<WindowInsetsAnimationCompat> list) {
-                        onInsetChanged();
+                        if (!mMediator.isImeTransitionActive()) {
+                            onInsetChanged();
+                            return;
+                        }
+                        boolean hasNonImeAnimation = hasNonImeAnimation(list);
+                        if (hasNonImeAnimation) {
+                            onInsetChanged();
+                        }
+                        if (mMediator.onProgressImeAnimation(
+                                insets, list, mInsetObserver.getLastRawWindowInsets())) {
+                            if (!hasNonImeAnimation) {
+                                updateViewport();
+                            }
+                            return;
+                        }
+                        if (!hasNonImeAnimation) {
+                            onInsetChanged();
+                        }
                     }
 
                     @Override
                     public void onEnd(WindowInsetsAnimationCompat animation) {
+                        mMediator.onEndImeAnimation(animation);
                         onInsetChanged();
                         mMediator.notifyInsetAnimationEnd();
                     }
@@ -378,13 +407,21 @@ class BottomSheetCoordinator
     }
 
     private void onContainerLayoutChange(
-            int left, int top, int right, int bottom, KeyboardVisibilityDelegate keyboardDelegate) {
+            int left,
+            int top,
+            int right,
+            int bottom,
+            int oldTop,
+            KeyboardVisibilityDelegate keyboardDelegate) {
         if (mIsRelayingOutContainer) return;
 
         // Compute the new height taking the keyboard into account.
         // TODO(mdjones): Share this logic with LocationBarLayout: crbug.com/725725.
         int previousWidth = mMediator.getSheetContainerWidth();
         int previousHeight = mMediator.getSheetContainerHeight();
+        if (previousHeight > 0 && top != oldTop) {
+            mMediator.resetImeTransition();
+        }
         int containerWidth = right - left;
         int containerHeight = bottom - top;
         mMediator.setSheetContainerDimensions(containerWidth, containerHeight);
@@ -413,6 +450,9 @@ class BottomSheetCoordinator
             } finally {
                 mIsRelayingOutContainer = false;
             }
+        }
+        if (mMediator.isImeTransitionActive()) {
+            mMediator.syncImeTranslationAfterLayout(mInsetObserver.getLastRawWindowInsets());
         }
     }
 
@@ -503,6 +543,15 @@ class BottomSheetCoordinator
 
     private void maybeCacheStateForImeAnimation(WindowInsetsAnimationCompat animation) {
         mMediator.maybeCacheStateForImeAnimation(animation.getTypeMask(), isKeyboardShowing());
+    }
+
+    private static boolean hasNonImeAnimation(List<WindowInsetsAnimationCompat> animations) {
+        for (int i = 0; i < animations.size(); i++) {
+            if ((animations.get(i).getTypeMask() & ~WindowInsetsCompat.Type.ime()) != 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -840,7 +889,7 @@ class BottomSheetCoordinator
 
     private @Px int getResizingContentContainerHeight() {
         return mMediator.calculateContentContainerHeight(
-                getSheetHeightForState(SheetState.FULL), mCurrentOffsetPx);
+                getSheetHeightForState(SheetState.FULL), mCurrentOffsetPx, getHandlebarHeight());
     }
 
     /** Returns the resolved PEEK height in pixels for the current content. */
@@ -1467,6 +1516,7 @@ class BottomSheetCoordinator
         if (targetTopMargin != params.topMargin) {
             params.topMargin = targetTopMargin;
             mSheetContainer.setLayoutParams(params);
+            mMediator.resetImeTransition();
         }
     }
 
@@ -1476,7 +1526,17 @@ class BottomSheetCoordinator
     }
 
     void setBottomMargin(@Px int bottomMargin) {
+        @Px int previousEdgeToEdgeBottomInset = getEdgeToEdgeBottomInset();
         mMediator.setBottomMargin(bottomMargin);
+        if (getCurrentSheetContent() == null
+                || getEdgeToEdgeBottomInset() == previousEdgeToEdgeBottomInset) {
+            return;
+        }
+        // The edge-to-edge bottom inset only applies while the container has no bottom margin.
+        // Apply the content padding that depends on it now, before the layout pass that resizes
+        // the container. Padding changed from a layout callback during that pass would not be laid
+        // out, leaving the bottom of the content clipped (crbug.com/572884371).
+        updateContentContainerHeight();
     }
 
     void onSheetBackgroundColorOverrideChanged() {
@@ -1573,6 +1633,11 @@ class BottomSheetCoordinator
         }
     }
 
+    /** Seeks the running settle animation to {@code fraction} without ending it. */
+    void setSettleAnimationFractionForTesting(float fraction) {
+        assumeNonNull(mSettleAnimator).setCurrentFraction(fraction);
+    }
+
     /**
      * Get the color to use for bottom sheet that's shown on a scrim. The sheet on scrim has
      * different color based on light / dark theme, since the scrim can cause contrast issue between
@@ -1623,6 +1688,13 @@ class BottomSheetCoordinator
         @Px
         int topInset =
                 insets != null ? insets.getInsets(WindowInsetsCompat.Type.statusBars()).top : 0;
+        if (mSheetContainer.isAttachedToWindow() && mSheetContainer.isLaidOut()) {
+            int[] containerLoc = new int[2];
+            int[] decorLoc = new int[2];
+            mSheetContainer.getLocationInWindow(containerLoc);
+            decorView.getLocationInWindow(decorLoc);
+            topInset = Math.max(containerLoc[1] - decorLoc[1], mTopInset);
+        }
 
         return mMediator.getProjectedContentHeightForIme(
                 insets, decorHeight, topInset, mAppHeaderHeight, getHandlebarHeight());

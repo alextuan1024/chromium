@@ -12,6 +12,8 @@
 #include <optional>
 #include <vector>
 
+#include "base/functional/callback_forward.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/memory/stack_allocated.h"
 #include "base/types/optional_ref.h"
 #include "base/unguessable_token.h"
@@ -26,6 +28,7 @@
 #include "content/public/browser/frame_tree_node_id.h"
 #include "content/public/browser/global_routing_id.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
+#include "net/base/isolation_info.h"
 #include "net/cookies/cookie_setting_override.h"
 #include "net/filter/source_stream_type.h"
 #include "net/http/http_request_headers.h"
@@ -38,12 +41,18 @@
 #include "services/network/public/mojom/url_loader_factory.mojom-forward.h"
 #include "services/network/public/mojom/url_response_head.mojom-forward.h"
 #include "third_party/blink/public/common/page/drag_operation.h"
+#include "third_party/blink/public/mojom/choosers/file_chooser.mojom-forward.h"
 #include "third_party/blink/public/mojom/devtools/inspector_issue.mojom-forward.h"
 #include "third_party/blink/public/mojom/drag/drag.mojom-forward.h"
 #include "third_party/blink/public/mojom/navigation/navigation_params.mojom-forward.h"
 #include "third_party/blink/public/mojom/speculation_rules/speculation_rules.mojom-forward.h"
+#include "ui/shell_dialogs/select_file_dialog.h"
 
 class GURL;
+
+namespace base {
+class FilePath;
+}
 
 namespace blink {
 struct UserAgentMetadata;
@@ -77,8 +86,10 @@ namespace content {
 class BackForwardCacheCanStoreDocumentResult;
 class BackForwardCacheCanStoreTreeResult;
 class BrowserContext;
+class DedicatedWorkerDevToolsAgentHost;
 class DedicatedWorkerHost;
 class DevToolsAgentHostImpl;
+class FileSelectListener;
 class FrameTree;
 class FrameTreeNode;
 class NavigationRequest;
@@ -94,6 +105,13 @@ class WebContents;
 struct DropData;
 struct SignedExchangeError;
 
+// Factory settings used to reconstruct the Cookie header for Fetch.
+struct DevToolsCookieContext {
+  net::IsolationInfo isolation_info;
+  bool is_trusted = false;
+  bool force_disable_partitioned_cookies = false;
+};
+
 namespace protocol::Audits {
 class InspectorIssue;
 }  // namespace protocol::Audits
@@ -102,33 +120,23 @@ namespace devtools_instrumentation {
 
 // Struct which holds output parameters for functions such as
 // `ApplyEmulationOverrides`.
-// TODO(robertlin): Make `ApplyNetworkRequestOverrides` use this struct as well.
 struct DevtoolsOverriddenOutputParams {
   bool user_agent_overridden = false;
   bool accept_language_overridden = false;
 };
 
-// Applies network request overrides to the auction worklet's network
-// request. Will set `network_instrumentation_enabled` to true if there is a
-// network handler listening. Also handles whether cache is disabled or not.
-void ApplyAuctionNetworkRequestOverrides(FrameTreeNode* frame_tree_node,
-                                         network::ResourceRequest* request,
-                                         bool* network_instrumentation_enabled);
-
 // If this function overrides the `User-Agent` header value, it sets
-// `devtools_user_agent_overridden` to true; otherwise, false. If
+// `user_agent_overridden` in the returned struct to true; otherwise, false. If
 // this function overrides the `Accept-Language` header, it sets
-// `devtools_accept_language_overridden` to true; otherwise, false. If
-// this function overrides the `Referrer` header, it sets `referrer_override` to
-// the new Referrer header value. Network overrides are only applied by sessions
-// whose client may attach to `url`.
-void ApplyNetworkRequestOverrides(
+// `accept_language_overridden` in the returned struct to true; otherwise,
+// false. If this function overrides the `Referrer` header, it sets
+// `referrer_override` to the new Referrer header value. Network overrides are
+// only applied by sessions whose client may attach to `url`.
+DevtoolsOverriddenOutputParams ApplyNetworkRequestOverrides(
     FrameTreeNode* frame_tree_node,
     const GURL& url,
     blink::mojom::BeginNavigationParams* begin_params,
     bool* report_raw_headers,
-    bool* devtools_user_agent_overridden,
-    bool* devtools_accept_language_overridden,
     GURL* referrer_override);
 
 // Called on a navigation redirect to `redirect_url`. In `headers`, reverts the
@@ -163,7 +171,12 @@ DevtoolsOverriddenOutputParams ApplyEmulationOverrides(
 // handshake request. This is needed because WebSocket connections bypass the
 // normal URLLoader path where ApplyNetworkRequestOverrides is called.
 // Headers are only applied by sessions whose client may attach to `url`.
-void ApplyExtraHeadersForWebSocket(
+// The arguments are those of WebSocketConnectorImpl:
+// - Frame: `frame_id` is the frame, and `devtools_worker_token` is nullopt.
+// - Dedicated worker: `frame_id` is the ancestor frame.
+// - Shared worker or service worker: the frame routing ID of `frame_id` is
+//   IPC::mojom::kRoutingIdNone.
+CONTENT_EXPORT void ApplyExtraHeadersForWebSocket(
     const GlobalRenderFrameHostId& frame_id,
     const std::optional<base::UnguessableToken>& devtools_worker_token,
     const GURL& url,
@@ -195,14 +208,19 @@ class WillCreateURLLoaderFactoryParams final {
   static std::optional<WillCreateURLLoaderFactoryParams> ForSharedWorker(
       SharedWorkerHost* host);
 
+  // `request_destination` is kWorker for a dedicated worker and kSharedWorker
+  // for a shared worker. `creator_worker` is the parent dedicated worker of a
+  // nested dedicated worker. It is null for all other workers.
   static WillCreateURLLoaderFactoryParams ForWorkerMainScript(
-      DevToolsAgentHostImpl* agent_host,
+      network::mojom::RequestDestination request_destination,
+      const DedicatedWorkerHost* creator_worker,
       const base::UnguessableToken& worker_token,
       RenderFrameHostImpl& ancestor_render_frame_host);
 
   // Calls devtools hooks so that they can add interceptors.
   bool Run(bool is_navigation,
            bool is_download,
+           const DevToolsCookieContext& cookie_context,
            network::URLLoaderFactoryBuilder& factory_builder,
            network::mojom::URLLoaderFactoryOverridePtr* factory_override,
            mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>*
@@ -321,23 +339,6 @@ void OnPrefetchActivationBeaconResponseReceived(
     const GURL& url,
     const network::mojom::URLResponseHead& head);
 void OnPrefetchActivationBeaconRequestComplete(
-    FrameTreeNodeId frame_tree_node_id,
-    const std::string& request_id,
-    const network::URLLoaderCompletionStatus& status);
-
-void OnAuctionWorkletNetworkRequestWillBeSent(
-    FrameTreeNodeId frame_tree_node_id,
-    const network::ResourceRequest& request,
-    base::TimeTicks timestamp);
-
-void OnAuctionWorkletNetworkResponseReceived(
-    FrameTreeNodeId frame_tree_node_id,
-    const std::string& request_id,
-    const std::string& loader_id,
-    const GURL& request_url,
-    const network::mojom::URLResponseHead& headers);
-
-void OnAuctionWorkletNetworkRequestComplete(
     FrameTreeNodeId frame_tree_node_id,
     const std::string& request_id,
     const network::URLLoaderCompletionStatus& status);
@@ -466,8 +467,11 @@ void ThrottleServiceWorkerMainScriptFetch(
 // starting the worker. This function is called when DedicatedWorkerHost, which
 // is the representation of a worker in the browser process, is created.
 // `throttle_handle` controls when the script fetch resumes.
+// `parent_worker_agent_host` is the agent host of the parent dedicated worker
+// of a nested dedicated worker. It is null for all other workers.
 void ThrottleWorkerMainScriptFetch(
-    const base::UnguessableToken& devtools_worker_token,
+    DedicatedWorkerDevToolsAgentHost* agent_host,
+    DedicatedWorkerDevToolsAgentHost* parent_worker_agent_host,
     const GlobalRenderFrameHostId& ancestor_render_frame_host_id,
     scoped_refptr<DevToolsThrottleHandle> throttle_handle);
 
@@ -565,6 +569,23 @@ void UpdateDeviceRequestPrompt(RenderFrameHost* render_frame_host,
 void CleanUpDeviceRequestPrompt(RenderFrameHost* render_frame_host,
                                 DevtoolsDeviceRequestPromptInfo* prompt_info);
 
+// Gives active `PageHandler` sessions attached to `render_frame_host` a chance
+// to intercept a file chooser dialog in the browser process. Returns
+// `std::nullopt` if not intercepted. Otherwise returns a cancellation closure
+// (which may be null) that the caller may optionally run if the chooser is torn
+// down before DevTools handles it. `callback`/`listener` may be invoked
+// synchronously before this returns, and running the returned closure after
+// DevTools has already handled the chooser is a no-op.
+std::optional<base::OnceClosure> MaybeInterceptFileChooser(
+    RenderFrameHost& render_frame_host,
+    ui::SelectFileDialog::Type type,
+    base::OnceCallback<void(std::optional<std::vector<base::FilePath>>)>
+        callback);
+std::optional<base::OnceClosure> MaybeInterceptFileChooser(
+    RenderFrameHost& render_frame_host,
+    const blink::mojom::FileChooserParams& params,
+    scoped_refptr<FileSelectListener> listener);
+
 // Notifies the active FedCmHandlers that a FedCM request is starting.
 // `intercept` should be set to true if the handler is active.
 // `disable_delay` should be set to true if the handler wants to disable
@@ -618,6 +639,10 @@ bool ApplyNetworkCookieControlsOverrides(
 bool ApplyNetworkCookieControlsOverrides(
     DevToolsAgentHostImpl* params,
     net::CookieSettingOverrides& overrides);
+
+// Returns the DevTools frame token of the nearest ancestor (including `rfh`)
+// that would own a RenderFrameDevToolsAgentHost (i.e. a local root).
+base::UnguessableToken GetDevToolsFrameToken(RenderFrameHostImpl& rfh);
 
 }  // namespace devtools_instrumentation
 

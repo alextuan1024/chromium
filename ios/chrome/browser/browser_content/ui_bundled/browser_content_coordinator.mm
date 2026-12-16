@@ -18,7 +18,6 @@
 #import "ios/chrome/browser/composebox/model/ios_contextual_search_service_factory.h"
 #import "ios/chrome/browser/enterprise/data_controls/model/data_controls_edit_menu_builder.h"
 #import "ios/chrome/browser/enterprise/data_protection/public/features.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
 #import "ios/chrome/browser/intelligence/explain_with_gemini/coordinator/explain_with_gemini_mediator.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/link_to_text/model/link_to_text_payload.h"
@@ -26,7 +25,11 @@
 #import "ios/chrome/browser/overlays/model/public/overlay_presenter.h"
 #import "ios/chrome/browser/overlays/ui_bundled/overlay_container_coordinator.h"
 #import "ios/chrome/browser/partial_translate/ui_bundled/partial_translate_mediator.h"
+#import "ios/chrome/browser/reader_mode/coordinator/reader_mode_coordinator.h"
+#import "ios/chrome/browser/reader_mode/model/reader_mode_browser_agent.h"
+#import "ios/chrome/browser/reader_mode/model/reader_mode_browser_agent_delegate.h"
 #import "ios/chrome/browser/reader_mode/model/reader_mode_tab_helper.h"
+#import "ios/chrome/browser/reader_mode/ui/reader_mode_blur_overlay_view_controller.h"
 #import "ios/chrome/browser/search_engines/model/template_url_service_factory.h"
 #import "ios/chrome/browser/search_with/ui_bundled/search_with_mediator.h"
 #import "ios/chrome/browser/shared/coordinator/alert/alert_coordinator.h"
@@ -45,7 +48,9 @@
 #import "url/gurl.h"
 
 @interface BrowserContentCoordinator () <BrowserContentViewControllerDelegate,
-                                         EditMenuAlertDelegate>
+                                         EditMenuAlertDelegate,
+                                         ReaderModeBrowserAgentDelegate,
+                                         ReaderModeCoordinatorDelegate>
 
 // Redefine property as readwrite.
 @property(nonatomic, strong, readwrite)
@@ -77,6 +82,10 @@
   DataControlsEditMenuBuilder* _dataControlsEditMenuBuilder;
   // The handler for the edit menu.
   BrowserEditMenuHandler* _browserEditMenuHandler;
+  // Coordinator to display a web page in Reader Mode UI.
+  ReaderModeCoordinator* _readerModeCoordinator;
+  // View controller displaying the Reader Mode blur overlay.
+  ReaderModeBlurOverlayViewController* _readerModeBlurOverlayViewController;
 }
 
 #pragma mark - ChromeCoordinator
@@ -110,13 +119,10 @@
   _browserEditMenuHandler.linkToTextDelegate = _linkToTextMediator;
 
   PrefService* prefService = profile->GetOriginalProfile()->GetPrefs();
-  FullscreenController* fullscreenController =
-      FullscreenController::FromBrowser(self.browser);
 
   _partialTranslateMediator = [[PartialTranslateMediator alloc]
       initWithBaseViewController:self.viewController
                      prefService:prefService
-            fullscreenController:fullscreenController
                        incognito:incognito];
   _partialTranslateMediator.alertDelegate = self;
   CommandDispatcher* dispatcher = browser->GetCommandDispatcher();
@@ -187,8 +193,13 @@
   _mediator =
       [[BrowserContentMediator alloc] initWithWebStateList:webStateList
                             webContentAreaOverlayPresenter:overlayPresenter];
-
   _mediator.consumer = self.viewController;
+
+  ReaderModeBrowserAgent* readerModeBrowserAgent =
+      ReaderModeBrowserAgent::FromBrowser(browser);
+  if (readerModeBrowserAgent) {
+    readerModeBrowserAgent->SetDelegate(self);
+  }
 
   [super start];
 }
@@ -199,11 +210,21 @@
   }
   [self dismissAlertCoordinator];
   _started = NO;
+  ReaderModeBrowserAgent* readerModeBrowserAgent =
+      ReaderModeBrowserAgent::FromBrowser(self.browser);
+  if (readerModeBrowserAgent) {
+    readerModeBrowserAgent->SetDelegate(nil);
+  }
+  [self hideReaderModeBlurOverlay];
+  self.viewController.readerModeViewController = nil;
+  [_readerModeCoordinator stop];
+  _readerModeCoordinator = nil;
   [_webContentAreaOverlayContainerCoordinator stop];
   [_watermarkOverlayContainerCoordinator stop];
   [_partialTranslateMediator shutdown];
   [_searchWithMediator shutdown];
   self.viewController = nil;
+  [_mediator disconnect];
   _mediator = nil;
   _linkToTextMediator = nil;
   _partialTranslateMediator = nil;
@@ -211,8 +232,72 @@
   [super stop];
 }
 
+#pragma mark - Public
+
 - (id<EditMenuBuilder>)editMenuBuilder {
   return _browserEditMenuHandler;
+}
+
+- (void)showReaderModeBlurOverlay:(ProceduralBlock)completion {
+  if (_readerModeBlurOverlayViewController) {
+    if (completion) {
+      completion();
+    }
+    return;
+  }
+  _readerModeBlurOverlayViewController =
+      [[ReaderModeBlurOverlayViewController alloc] init];
+  self.viewController.readerModeBlurOverlayViewController =
+      _readerModeBlurOverlayViewController;
+  [_readerModeBlurOverlayViewController animateInWithCompletion:completion];
+}
+
+- (void)hideReaderModeBlurOverlay {
+  self.viewController.readerModeBlurOverlayViewController = nil;
+  _readerModeBlurOverlayViewController = nil;
+}
+
+#pragma mark - ReaderModeBrowserAgentDelegate
+
+- (void)readerModeBrowserAgent:(ReaderModeBrowserAgent*)browserAgent
+           showContentAnimated:(BOOL)animated {
+  if (_readerModeCoordinator) {
+    return;
+  }
+  _readerModeCoordinator =
+      [[ReaderModeCoordinator alloc] initWithBaseViewController:nil
+                                                        browser:self.browser];
+  _readerModeCoordinator.delegate = self;
+  _readerModeCoordinator.overscrollDelegate = self.overscrollDelegate;
+  [_readerModeCoordinator start];
+  self.viewController.readerModeViewController =
+      _readerModeCoordinator.viewController;
+  if (animated) {
+    [_readerModeCoordinator animateIn];
+  }
+}
+
+- (void)readerModeBrowserAgent:(ReaderModeBrowserAgent*)browserAgent
+           hideContentAnimated:(BOOL)animated {
+  if (!_readerModeCoordinator) {
+    return;
+  }
+  __weak __typeof(self) weakSelf = self;
+  __weak UIViewController* weakViewController =
+      _readerModeCoordinator.viewController;
+  [_readerModeCoordinator
+      stopAnimated:animated
+        completion:^{
+          [weakSelf detachReaderModeViewController:weakViewController];
+        }];
+  _readerModeCoordinator = nil;
+}
+
+#pragma mark - ReaderModeCoordinatorDelegate
+
+- (void)readerModeCoordinatorAnimationDidComplete:
+    (ReaderModeCoordinator*)coordinator {
+  [self hideReaderModeBlurOverlay];
 }
 
 #pragma mark - EditMenuAlertDelegate
@@ -265,6 +350,14 @@
 - (void)dismissAlertCoordinator {
   [_alertCoordinator stop];
   _alertCoordinator = nil;
+}
+
+// Clears `viewController` from `BrowserContentViewController` if it is still
+// the active Reader Mode view controller.
+- (void)detachReaderModeViewController:(UIViewController*)viewController {
+  if (self.viewController.readerModeViewController == viewController) {
+    self.viewController.readerModeViewController = nil;
+  }
 }
 
 @end

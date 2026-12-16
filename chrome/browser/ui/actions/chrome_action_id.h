@@ -82,9 +82,7 @@
   E(kActionNewTabToRight, IDC_NEW_TAB_TO_RIGHT) \
   E(kActionSaveAutofillAddress, IDC_SAVE_AUTOFILL_ADDRESS) \
   E(kActionOffersAndRewardsForPage, IDC_OFFERS_AND_REWARDS_FOR_PAGE) \
-  E(kActionSharingHub, IDC_SHARING_HUB) \
   E(kActionFilledCardInformation, IDC_FILLED_CARD_INFORMATION) \
-  E(kActionSharingHubScreenshot, IDC_SHARING_HUB_SCREENSHOT) \
   E(kActionVirtualCardEnroll, IDC_VIRTUAL_CARD_ENROLL) \
   E(kActionAutofillMandatoryReauth, IDC_AUTOFILL_MANDATORY_REAUTH) \
   E(kActionShowMemorySaverChip) \
@@ -96,6 +94,7 @@
   E(kActionTabGroupOpenInBrowser) \
   E(kActionTabGroupOpenInNewWindow) \
   E(kActionToggleTabGroupFocus) \
+  E(kActionTabGroupCopyLinks) \
   E(kActionTabGroupPin) \
   E(kActionTabGroupDelete) \
   E(kActionFocusNextTabGroup, IDC_FOCUS_NEXT_TAB_GROUP) \
@@ -121,6 +120,7 @@
   E(kActionManageGoogleAccount, IDC_MANAGE_GOOGLE_ACCOUNT) \
   E(kActionShowSyncSettings, IDC_SHOW_SYNC_SETTINGS) \
   E(kActionShowSyncPassphraseDialog, IDC_SHOW_SYNC_PASSPHRASE_DIALOG) \
+  E(kActionShowPasskeyUnlock, IDC_SHOW_PASSKEY_UNLOCK) \
   E(kActionTurnOnSync, IDC_TURN_ON_SYNC) \
   E(kActionShowSigninWhenPaused, IDC_SHOW_SIGNIN_WHEN_PAUSED) \
   E(kActionOpenGuestProfile, IDC_OPEN_GUEST_PROFILE) \
@@ -198,7 +198,6 @@
   E(kActionShowLensOverlayFromAppMenu, IDC_CONTENT_CONTEXT_LENS_OVERLAY) \
   E(kActionAskGoogleAboutThisPageFromAppMenu, IDC_ASK_GOOGLE_ABOUT_THIS_PAGE) \
   E(kActionShowAiModeOmniboxButton, IDC_SHOW_AI_MODE_OMNIBOX_BUTTON) \
-  E(kActionRecordReplay) \
   E(kActionShowSearchTools, IDC_SHOW_SEARCH_TOOLS) \
   E(kActionSafetyHubShowPasswordCheckup, \
     IDC_SAFETY_HUB_SHOW_PASSWORD_CHECKUP) \
@@ -221,6 +220,7 @@
     IDC_RECENT_TABS_SEE_DEVICE_TABS) \
   E(kActionOpenRecentTab, IDC_OPEN_RECENT_TAB) \
   E(kActionOpenOtherDeviceTab, IDC_OPEN_OTHER_DEVICE_TAB) \
+  E(kActionOtherDeviceTabsSyncHistory, IDC_OTHER_DEVICE_TABS_SYNC_HISTORY) \
   E(kActionIndigo) \
   E(kActionAnchoredContextualCue) \
   E(kActionMultistepFilter) \
@@ -239,6 +239,14 @@
     IDC_CONTENT_CONTEXT_LENS_REGION_SEARCH) \
   E(kActionContentContextAskGoogleAboutThisPage, \
     IDC_CONTENT_CONTEXT_ASK_GOOGLE_ABOUT_THIS_PAGE) \
+  E(kActionContentContextUndo, IDC_CONTENT_CONTEXT_UNDO) \
+  E(kActionContentContextRedo, IDC_CONTENT_CONTEXT_REDO) \
+  E(kActionContentContextCut, IDC_CONTENT_CONTEXT_CUT) \
+  E(kActionContentContextCopy, IDC_CONTENT_CONTEXT_COPY) \
+  E(kActionContentContextPaste, IDC_CONTENT_CONTEXT_PASTE) \
+  E(kActionContentContextPasteAndMatchStyle, \
+    IDC_CONTENT_CONTEXT_PASTE_AND_MATCH_STYLE) \
+  E(kActionContentContextSelectAll, IDC_CONTENT_CONTEXT_SELECTALL) \
   E(kActionAiMode) \
   E(kActionLensOverlayHomework) \
   /* Context menu items in the status tray */ \
@@ -332,9 +340,9 @@
 #define SIDE_PANEL_ACTION_IDS \
   /* Side Panel items */ \
   E(kActionSidePanelShowAboutThisSite) \
+  E(kActionSidePanelShowActorTask) \
   E(kActionSidePanelShowAssistant) \
   E(kActionSidePanelShowBookmarks, IDC_SHOW_BOOKMARK_SIDE_PANEL) \
-  E(kActionSidePanelShowComments, IDC_SHOW_COMMENTS_SIDE_PANEL) \
   E(kActionSidePanelShowCustomizeChrome, IDC_SHOW_CUSTOMIZE_CHROME_SIDE_PANEL) \
   E(kActionSidePanelShowCustomizeChromeFooter) \
   E(kActionSidePanelShowCustomizeChromeToolbar, \
@@ -344,13 +352,13 @@
   E(kActionSidePanelShowGlic) \
   E(kActionSidePanelShowContextualTasks) \
   E(kActionSidePanelShowHistoryCluster, IDC_SHOW_HISTORY_CLUSTERS_SIDE_PANEL) \
-  E(kActionSidePanelShowHistory, IDC_SHOW_HISTORY_SIDE_PANEL) \
   E(kActionSidePanelShowLens) \
   E(kActionSidePanelShowLensOverlayResults) \
   E(kActionSidePanelShowReadAnything) \
   E(kActionShowReadingModeSidePanel, IDC_SHOW_READING_MODE) \
   E(kActionShowReadingModeKeyboard, IDC_SHOW_READING_MODE_KEYBOARD) \
   E(kActionSidePanelShowReadingList, IDC_READING_LIST_MENU_SHOW_UI) \
+  E(kActionSidePanelShowRecordReplay) \
   E(kActionSidePanelShowSearchCompanion) \
   E(kActionSidePanelShowShoppingInsights) \
   E(kActionSidePanelShowSideSearch) \
@@ -419,7 +427,8 @@
   E(kActionDeveloperSubmenu, IDC_DEVELOPER_MENU)                               \
   E(kActionExtensionsSubmenu, IDC_EXTENSIONS_SUBMENU)                          \
   E(kActionSkillsAndExtensionsSubmenu, IDC_SKILLS_AND_EXTENSIONS_MENU)         \
-  E(kActionContextualTasksSubmenu, IDC_CONTEXTUAL_TASKS_MENU)
+  E(kActionContextualTasksSubmenu, IDC_CONTEXTUAL_TASKS_MENU)                  \
+  E(kActionUpgradeSubmenu)
 
 #define CHROME_ACTION_IDS \
     CHROME_COMMON_ACTION_IDS \

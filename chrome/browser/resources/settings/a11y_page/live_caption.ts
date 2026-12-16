@@ -79,8 +79,6 @@ export class SettingsLiveCaptionElement extends SettingsLiveCaptionElementBase {
        * being downloading, this displays the download progress.
        */
       enableLiveCaptionSubtitle_: {type: String},
-      enableLiveCaptionMultiLanguage_: {type: Boolean},
-      enableLiveCaptionSpeechRecognitionSmallExpertModel_: {type: Boolean},
       speechRecognitionSmallExpertModelState_: {type: String},
       speechRecognitionSmallExpertModelProgress_: {type: Number},
       speechRecognitionSmallExpertModelSpeed_: {type: String},
@@ -89,7 +87,6 @@ export class SettingsLiveCaptionElement extends SettingsLiveCaptionElementBase {
 
       // <if expr="not is_chromeos">
       liveCaptionLanguagePref_: {type: Object},
-      enableLiveTranslate_: {type: Boolean},
       installedLanguagePacks_: {type: Array},
       availableLanguagePacks_: {type: Array},
       detailLanguage_: {type: Object},
@@ -101,9 +98,9 @@ export class SettingsLiveCaptionElement extends SettingsLiveCaptionElementBase {
   protected accessor isLiveCaptionEnabled_: boolean = false;
   protected accessor enableLiveCaptionSubtitle_: string =
       loadTimeData.getString('captionsEnableLiveCaptionSubtitle');
-  protected accessor enableLiveCaptionMultiLanguage_: boolean =
+  protected readonly enableLiveCaptionMultiLanguage_: boolean =
       loadTimeData.getBoolean('enableLiveCaptionMultiLanguage');
-  protected accessor enableLiveCaptionSpeechRecognitionSmallExpertModel_:
+  protected readonly enableLiveCaptionSpeechRecognitionSmallExpertModel_:
       boolean = loadTimeData.valueExists(
                     'enableLiveCaptionSpeechRecognitionSmallExpertModel') ?
       loadTimeData.getBoolean(
@@ -118,7 +115,7 @@ export class SettingsLiveCaptionElement extends SettingsLiveCaptionElementBase {
   // <if expr="not is_chromeos">
   private accessor liveCaptionLanguagePref_:
       chrome.settingsPrivate.PrefObject<string>|undefined;
-  protected accessor enableLiveTranslate_: boolean =
+  protected readonly enableLiveTranslate_: boolean =
       loadTimeData.getBoolean('enableLiveTranslate');
   protected accessor installedLanguagePacks_: LiveCaptionLanguageList = [];
   private accessor availableLanguagePacks_: LiveCaptionLanguageList = [];
@@ -163,17 +160,19 @@ export class SettingsLiveCaptionElement extends SettingsLiveCaptionElementBase {
     // <if expr="not is_chromeos">
     this.addWebUiListener(
         'soda-download-progress-changed',
-        (sodaDownloadProgress: string, languageCode: string) =>
-            this.onSodaDownloadProgressChangedForLanguage_(
-                sodaDownloadProgress, languageCode));
+        (sodaDownloadProgress: string, languageCode: string) => {
+          this.onSodaDownloadProgressChangedForLanguage_(
+              sodaDownloadProgress, languageCode);
+        });
     // </if>
 
     this.addWebUiListener(
         'speech-recognition-small-expert-model-state-changed',
         (state: string, progress: number, speed?: string, eta?: string,
-         size?: string) =>
-            this.onSpeechRecognitionSmallExpertModelStateChanged_(
-                state, progress, speed, eta, size));
+         size?: string) => {
+          this.onSpeechRecognitionSmallExpertModelStateChanged_(
+              state, progress, speed, eta, size);
+        });
 
     this.browserProxy_.liveCaptionSectionReady();
   }
@@ -340,9 +339,10 @@ export class SettingsLiveCaptionElement extends SettingsLiveCaptionElementBase {
     if (!this.installedLanguagePacks_.some(
             languagePack =>
                 languagePack.code === this.liveCaptionLanguagePref_!.value)) {
+      const firstPack = this.installedLanguagePacks_[0];
+      assert(firstPack);
       PrefService.getInstance().setPrefValue(
-          'accessibility.captions.live_caption_language',
-          this.installedLanguagePacks_[0].code);
+          'accessibility.captions.live_caption_language', firstPack.code);
     }
   }
 
@@ -374,14 +374,15 @@ export class SettingsLiveCaptionElement extends SettingsLiveCaptionElementBase {
                   installedLanguagePack.code === availableLanguagePack.code);
         });
 
-    return filteredLanguagePacks.map(
-        languagePack => ({
-          code: languagePack.code,
-          displayName: languagePack.displayName,
+    return filteredLanguagePacks.map(languagePack => {
+      return {
+        code: languagePack.code,
+        displayName: languagePack.displayName,
 
-          // The native display name for language packs is not shown.
-          nativeDisplayName: languagePack.nativeDisplayName,
-        }));
+        // The native display name for language packs is not shown.
+        nativeDisplayName: languagePack.nativeDisplayName,
+      };
+    });
   }
   // </if>
 
@@ -419,8 +420,7 @@ export class SettingsLiveCaptionElement extends SettingsLiveCaptionElementBase {
       return;
     }
 
-    for (let i = 0; i < this.installedLanguagePacks_.length; i++) {
-      const language = this.installedLanguagePacks_[i];
+    for (const language of this.installedLanguagePacks_) {
       if (language.code === languageCode) {
         language.downloadProgress = sodaDownloadProgress;
         this.requestUpdate();

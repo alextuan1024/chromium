@@ -72,9 +72,7 @@ TEST(ReportUtilTest, GetSecuritySignalsDictInReportWithPolicySummary) {
       GetSecuritySignalsDictInReport(request, /*include_policy_summary=*/true);
 
   // Policies are summarized rather than listed.
-  const std::string* chrome_policies = dict.FindString("chrome_policies");
-  ASSERT_TRUE(chrome_policies);
-  EXPECT_EQ(*chrome_policies,
+  EXPECT_EQ(dict.FindStr("chrome_policies"),
             "[2 policies collected but omitted for readability]");
   EXPECT_EQ(dict.DebugString().find("Policy1"), std::string::npos);
 
@@ -101,9 +99,7 @@ TEST(ReportUtilTest,
   base::DictValue dict =
       GetSecuritySignalsDictInReport(request, /*include_policy_summary=*/true);
 
-  const std::string* chrome_policies = dict.FindString("chrome_policies");
-  ASSERT_TRUE(chrome_policies);
-  EXPECT_EQ(*chrome_policies,
+  EXPECT_EQ(dict.FindStr("chrome_policies"),
             "[1 policy collected but omitted for readability]");
 }
 
@@ -184,6 +180,36 @@ TEST(ReportUtilTest,
   std::string expected_json;
   base::JSONWriter::WriteWithOptions(*dict, /*options=*/0, &expected_json);
   EXPECT_EQ(json_string, expected_json);
+}
+
+TEST(ReportUtilTest, GetSecuritySignalsInReportWithAppBoundEncryptionState) {
+  em::ChromeProfileReportRequest request;
+  auto* browser_report = request.mutable_browser_report();
+  auto* profile_info = browser_report->add_chrome_user_profile_infos();
+  profile_info->mutable_profile_signals_report()
+      ->set_app_bound_encryption_state(em::APP_BOUND_ENCRYPTION_STATE_ENABLED);
+
+  std::string json_string = GetSecuritySignalsInReport(request);
+  std::optional<base::DictValue> dict =
+      base::JSONReader::ReadDict(json_string, /*options=*/0);
+  ASSERT_TRUE(dict.has_value());
+
+  EXPECT_EQ(dict->FindInt("app_bound_encryption_state"),
+            static_cast<int>(em::APP_BOUND_ENCRYPTION_STATE_ENABLED));
+}
+
+TEST(ReportUtilTest, GetSecuritySignalsInReportWithoutAppBoundEncryptionState) {
+  em::ChromeProfileReportRequest request;
+  auto* browser_report = request.mutable_browser_report();
+  auto* profile_info = browser_report->add_chrome_user_profile_infos();
+  profile_info->mutable_profile_signals_report();
+
+  std::string json_string = GetSecuritySignalsInReport(request);
+  std::optional<base::DictValue> dict =
+      base::JSONReader::ReadDict(json_string, /*options=*/0);
+  ASSERT_TRUE(dict.has_value());
+
+  EXPECT_FALSE(dict->contains("app_bound_encryption_state"));
 }
 
 #if BUILDFLAG(IS_IOS)

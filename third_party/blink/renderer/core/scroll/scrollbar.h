@@ -104,6 +104,8 @@ class CORE_EXPORT Scrollbar : public GarbageCollected<Scrollbar>,
   WebThemeEngine::State GetStateForPart(ScrollbarPart) const;
 
   virtual void StyleChanged() {}
+  virtual void SetNeedsStyleUpdate();
+
   void SetScrollbarsHiddenFromExternalAnimator(bool);
   bool Enabled() const { return enabled_; }
   virtual void SetEnabled(bool);
@@ -122,6 +124,7 @@ class CORE_EXPORT Scrollbar : public GarbageCollected<Scrollbar>,
   virtual void SetPressedPart(ScrollbarPart, WebInputEvent::Type);
 
   void SetProportion(int visible_size, int total_size);
+  void SetMaximum(int maximum);
   void SetPressedPos(int p) { pressed_pos_ = p; }
 
   virtual bool IsSolidColor() const;
@@ -264,6 +267,7 @@ class CORE_EXPORT Scrollbar : public GarbageCollected<Scrollbar>,
 
   int visible_size_;
   int total_size_;
+  int maximum_;
   float current_pos_;
   float drag_origin_;
 

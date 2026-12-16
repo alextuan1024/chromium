@@ -27,6 +27,11 @@ class WebContents;
 // Returns/sets the WebContents contained by this tab.
 @property(nonatomic, readwrite) content::WebContents* webContents;
 
+// Whether an unattached tab has a deferred `pinned:true` request (for example,
+// from `make new tab with properties {pinned:true}`) that should be honored
+// when inserting the tab into a window.
+@property(nonatomic, readonly) BOOL pendingPinned;
+
 // Returns/sets the URL currently visible to the user in the location bar.
 @property(copy) NSString* URL;
 
@@ -34,7 +39,25 @@ class WebContents;
 @property(readonly) NSString* title;
 
 // Is the tab loading any resource?
-@property(readonly) NSNumber* loading;
+@property(readonly) BOOL loading;
+
+// Is the tab currently playing audio?
+@property(readonly) BOOL playingAudio;
+
+// Is the tab's audio muted?
+@property BOOL muted;
+
+// Is the tab pinned?
+@property BOOL pinned;
+
+// Is the tab currently sharing microphone audio?
+@property(readonly) BOOL sharingAudio;
+
+// Is the tab currently sharing camera video?
+@property(readonly) BOOL sharingVideo;
+
+// Is the tab currently sharing a screen, window, or tab?
+@property(readonly) BOOL sharingScreen;
 
 // Standard user commands.
 - (void)handlesUndoScriptCommand:(NSScriptCommand*)command;

@@ -25,6 +25,8 @@
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "cc/layers/layer.h"
+#include "components/viz/test/test_context_provider.h"
+#include "components/viz/test/test_raster_interface.h"
 #include "gpu/command_buffer/client/client_shared_image.h"
 #include "gpu/command_buffer/client/test_shared_image_interface.h"
 #include "media/base/media_content_type.h"
@@ -136,7 +138,12 @@ class FakeWebMediaPlayerDelegate : public WebMediaPlayerDelegate {
                               bool has_video,
                               media::MediaContentType type) override {
     EXPECT_EQ(delegate_id_, delegate_id);
+    has_audio_ = has_audio;
+    ++metadata_change_count_;
   }
+
+  bool has_audio() const { return has_audio_; }
+  int metadata_change_count() const { return metadata_change_count_; }
 
   void DidPlay(int delegate_id) override {
     EXPECT_EQ(delegate_id_, delegate_id);
@@ -187,6 +194,8 @@ class FakeWebMediaPlayerDelegate : public WebMediaPlayerDelegate {
   bool is_page_hidden_ = false;
   bool is_gone_ = true;
   bool is_idle_ = false;
+  bool has_audio_ = false;
+  int metadata_change_count_ = 0;
 };
 
 class ReusableMessageLoopEvent {
@@ -587,7 +596,10 @@ class TestMediaPlayerClient final
   void MediaSourceOpened(std::unique_ptr<WebMediaSource>) override {}
   void RemotePlaybackCompatibilityChanged(const KURL& url,
                                           bool is_compatible) override {}
-  bool WasAlwaysMuted() override { return false; }
+  bool WasAlwaysMuted() override { return was_always_muted_; }
+  void set_was_always_muted(bool was_always_muted) {
+    was_always_muted_ = was_always_muted;
+  }
   bool HasSelectedVideoTrack() override { return false; }
   WebMediaPlayer::TrackId GetSelectedVideoTrackId() override {
     return WebMediaPlayer::TrackId();
@@ -608,7 +620,10 @@ class TestMediaPlayerClient final
                               media::AudioCodec audio_codec,
                               media::VideoCodec video_codec,
                               media::MediaContentType media_content_type,
-                              bool is_encrypted_media) override {}
+                              bool is_encrypted_media) override {
+    has_audio_ = has_audio;
+  }
+  bool has_audio() const { return has_audio_; }
   void DidPlayerMediaPositionStateChange(double playback_rate,
                                          base::TimeDelta duration,
                                          base::TimeDelta position,
@@ -627,6 +642,8 @@ class TestMediaPlayerClient final
 
  private:
   raw_ptr<WebMediaPlayerMSTest> test_;
+  bool was_always_muted_ = false;
+  bool has_audio_ = false;
 };
 
 class WebMediaPlayerMSTest
@@ -731,6 +748,41 @@ class WebMediaPlayerMSTest
       std::vector<base::TimeTicks>* wall_clock_times);
 
   void RunCompositorTaskRunner();
+
+  void EnqueueMappableGpuFrame() {
+    InitializeWebMediaPlayerMS();
+    LoadAndGetFrameProvider(false);
+
+    const gfx::Size frame_size(320, 240);
+    auto shared_image = test_sii_->CreateSharedImage(
+        {viz::MultiPlaneFormat::kNV12, frame_size, gfx::ColorSpace(),
+         gpu::SharedImageUsageSet(gpu::SHARED_IMAGE_USAGE_CPU_WRITE_ONLY |
+                                  gpu::SHARED_IMAGE_USAGE_DISPLAY_READ |
+                                  gpu::SHARED_IMAGE_USAGE_RASTER_READ),
+         "WebMediaPlayerMSTest"},
+        gpu::kNullSurfaceHandle, gfx::BufferUsage::GPU_READ);
+    auto gpu_frame = media::VideoFrame::WrapMappableSharedImage(
+        std::move(shared_image), test_sii_->GenVerifiedSyncToken(),
+        base::NullCallback(), gfx::Rect(frame_size), frame_size,
+        base::TimeDelta());
+
+    compositor_->SetVideoFrameProviderClient(submitter_ptr_);
+    compositor_->EnqueueFrame(std::move(gpu_frame), /*is_copy=*/false);
+    RunCompositorTaskRunner();
+  }
+
+  void ShutdownPlayerAndWaitForCompositorDestruction(
+      bool& compositor_destroyed) {
+    base::RunLoop destroy_loop;
+    EXPECT_CALL(*submitter_ptr_, StopUsingProvider()).WillOnce([&]() {
+      compositor_destroyed = true;
+      destroy_loop.Quit();
+    });
+    compositor_ = nullptr;
+    player_->Shutdown();
+    player_.reset();
+    destroy_loop.Run();
+  }
 
   base::test::TaskEnvironment task_environment_{
       base::test::TaskEnvironment::TimeSource::MOCK_TIME};
@@ -1848,39 +1900,73 @@ TEST_P(WebMediaPlayerMSTest,
     base::OnceClosure on_query_;
   };
 
-  InitializeWebMediaPlayerMS();
-  LoadAndGetFrameProvider(false);
-
-  const gfx::Size frame_size(320, 240);
-  auto shared_image = test_sii_->CreateSharedImage(
-      {viz::MultiPlaneFormat::kNV12, frame_size, gfx::ColorSpace(),
-       gpu::SharedImageUsageSet(gpu::SHARED_IMAGE_USAGE_CPU_WRITE_ONLY |
-                                gpu::SHARED_IMAGE_USAGE_DISPLAY_READ),
-       "WebMediaPlayerMSTest"},
-      gpu::kNullSurfaceHandle, gfx::BufferUsage::GPU_READ);
-  auto gpu_frame = media::VideoFrame::WrapMappableSharedImage(
-      std::move(shared_image), test_sii_->GenVerifiedSyncToken(),
-      base::NullCallback(), gfx::Rect(frame_size), frame_size,
-      base::TimeDelta());
-
-  compositor_->SetVideoFrameProviderClient(submitter_ptr_);
-  compositor_->EnqueueFrame(std::move(gpu_frame), /*is_copy=*/false);
-  RunCompositorTaskRunner();
+  EnqueueMappableGpuFrame();
 
   bool compositor_destroyed = false;
   ScopedTestingPlatformSupport<ContextProviderTestingPlatform,
                                base::OnceClosure>
       platform(base::BindLambdaForTesting([&]() {
-        base::RunLoop destroy_loop;
-        EXPECT_CALL(*submitter_ptr_, StopUsingProvider()).WillOnce([&]() {
-          compositor_destroyed = true;
-          destroy_loop.Quit();
-        });
-        compositor_ = nullptr;
-        player_->Shutdown();
-        player_.reset();
-        destroy_loop.Run();
+        ShutdownPlayerAndWaitForCompositorDestruction(compositor_destroyed);
       }));
+
+  compositor_->ReplaceCurrentFrameWithACopy();
+  EXPECT_TRUE(compositor_destroyed);
+}
+
+TEST_P(WebMediaPlayerMSTest,
+       ReplaceCurrentFrameWithACopyHandlesPlayerShutdownDuringRasterCopy) {
+  class ShutdownOnCopyRasterInterface : public viz::TestRasterInterface {
+   public:
+    explicit ShutdownOnCopyRasterInterface(base::OnceClosure on_copy)
+        : on_copy_(std::move(on_copy)) {}
+
+    void CopySharedImage(const gpu::Mailbox& source_mailbox,
+                         const gpu::Mailbox& dest_mailbox,
+                         GLint xoffset,
+                         GLint yoffset,
+                         GLint x,
+                         GLint y,
+                         GLsizei width,
+                         GLsizei height) override {
+      if (on_copy_) {
+        std::move(on_copy_).Run();
+      }
+    }
+
+   private:
+    base::OnceClosure on_copy_;
+  };
+
+  class ContextProviderTestingPlatform : public TestingPlatformSupport {
+   public:
+    explicit ContextProviderTestingPlatform(
+        scoped_refptr<viz::RasterContextProvider> provider)
+        : provider_(std::move(provider)) {}
+
+    scoped_refptr<viz::RasterContextProvider> SharedMainThreadContextProvider()
+        override {
+      return provider_;
+    }
+
+   private:
+    scoped_refptr<viz::RasterContextProvider> provider_;
+  };
+
+  EnqueueMappableGpuFrame();
+
+  bool compositor_destroyed = false;
+  auto raster_interface = std::make_unique<ShutdownOnCopyRasterInterface>(
+      base::BindLambdaForTesting([&]() {
+        ShutdownPlayerAndWaitForCompositorDestruction(compositor_destroyed);
+      }));
+  auto context_provider =
+      viz::TestContextProvider::CreateRaster(std::move(raster_interface));
+  ASSERT_EQ(context_provider->BindToCurrentSequence(),
+            gpu::ContextResult::kSuccess);
+
+  ScopedTestingPlatformSupport<ContextProviderTestingPlatform,
+                               scoped_refptr<viz::RasterContextProvider>>
+      platform(std::move(context_provider));
 
   compositor_->ReplaceCurrentFrameWithACopy();
   EXPECT_TRUE(compositor_destroyed);
@@ -2226,6 +2312,47 @@ TEST_P(WebMediaPlayerMSTest, AddTrackAfterEmptyStreamLoadError) {
   EXPECT_EQ(1, render_factory_->video_renderer_creation_count());
   ASSERT_TRUE(render_factory_->provider());
   EXPECT_TRUE(render_factory_->provider()->Started());
+}
+
+TEST_P(WebMediaPlayerMSTest, AutoplayMuted) {
+  InitializeWebMediaPlayerMS();
+  is_audio_element_ = true;
+  auto audio_renderer = base::MakeRefCounted<MockMediaStreamAudioRenderer>();
+  render_factory_->set_audio_renderer(audio_renderer);
+  client_->set_was_always_muted(true);
+
+  EXPECT_CALL(*this,
+              DoReadyStateChanged(WebMediaPlayer::kReadyStateHaveNothing));
+  EXPECT_CALL(*this,
+              DoReadyStateChanged(WebMediaPlayer::kReadyStateHaveMetadata));
+  EXPECT_CALL(*this,
+              DoReadyStateChanged(WebMediaPlayer::kReadyStateHaveEnoughData))
+      .WillOnce([&](WebMediaPlayer::ReadyState) {
+        // Metadata must already be reported before reaching HaveEnoughData so
+        // synchronous Play() calls on ready-state transition see the metadata.
+        EXPECT_EQ(1, delegate_.metadata_change_count());
+        EXPECT_FALSE(delegate_.has_audio());
+        player_->Play();
+        EXPECT_TRUE(audio_renderer->Playing());
+      });
+
+  player_->Load(WebMediaPlayer::kLoadTypeURL, WebMediaPlayerSource(),
+                WebMediaPlayer::kCorsModeUnspecified,
+                /*is_cache_disabled=*/false);
+  message_loop_controller_.RunAndWaitForStatus(media::PIPELINE_OK);
+
+  EXPECT_EQ(1, delegate_.metadata_change_count());
+  EXPECT_TRUE(player_->HasAudio());
+  EXPECT_FALSE(client_->has_audio());
+  EXPECT_FALSE(delegate_.has_audio());
+
+  client_->set_was_always_muted(false);
+  EXPECT_CALL(*audio_renderer, SetVolume(1.0));
+  player_->SetVolume(1.0);
+
+  EXPECT_EQ(2, delegate_.metadata_change_count());
+  EXPECT_TRUE(client_->has_audio());
+  EXPECT_TRUE(delegate_.has_audio());
 }
 
 INSTANTIATE_TEST_SUITE_P(All,

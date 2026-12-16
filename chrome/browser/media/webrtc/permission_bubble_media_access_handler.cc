@@ -15,12 +15,10 @@
 #include "chrome/browser/media/webrtc/media_stream_capture_indicator.h"
 #include "chrome/browser/media/webrtc/media_stream_device_permissions.h"
 #include "chrome/browser/profiles/profile.h"
-#include "chrome/common/pref_names.h"
 #include "components/content_settings/browser/page_specific_content_settings.h"
 #include "components/content_settings/core/browser/host_content_settings_map.h"
 #include "components/permissions/permission_util.h"
 #include "components/permissions/permissions_client.h"
-#include "components/pref_registry/pref_registry_syncable.h"
 #include "components/prefs/pref_service.h"
 #include "components/webrtc/media_stream_devices_controller.h"
 #include "content/public/browser/browser_task_traits.h"
@@ -286,15 +284,6 @@ void PermissionBubbleMediaAccessHandler::UpdateMediaRequestState(
   }
 }
 
-// static
-void PermissionBubbleMediaAccessHandler::RegisterProfilePrefs(
-    user_prefs::PrefRegistrySyncable* prefs) {
-  prefs->RegisterBooleanPref(prefs::kVideoCaptureAllowed, true);
-  prefs->RegisterBooleanPref(prefs::kAudioCaptureAllowed, true);
-  prefs->RegisterListPref(prefs::kVideoCaptureAllowedUrls);
-  prefs->RegisterListPref(prefs::kAudioCaptureAllowedUrls);
-}
-
 void PermissionBubbleMediaAccessHandler::OnMediaStreamRequestResponse(
     content::WebContents* web_contents,
     int64_t request_id,
@@ -372,13 +361,15 @@ void PermissionBubbleMediaAccessHandler::OnAccessRequestResponse(
     return;
 
   // Automatically resolve any other pending requests in the queue that are from
-  // the same origin and request the same media device types (e.g.
+  // the same frame and request the same media device types (e.g.
   // microphone/camera). This avoids duplicate permission prompts when WebUI
   // pages (like voice search) generate concurrent media access and stream
   // generation requests. One case is when `SpeechRecognitionManagerImpl`
   // requests permission when speech API is used, but the usual mojo microphone
   // is requested when the browser uses the microphone (for the speech API),
   // causing duplicate permission prompts if not handled.
+  // Requests from other frames, even same-origin ones, are not resolved here
+  // since they need to go through the permission checks for their own frame.
   std::vector<MediaResponseCallback> callbacks_to_run;
   const GURL& target_origin = request_it->second.request.security_origin;
   bool target_audio = request_it->second.request.audio_type !=
@@ -390,6 +381,10 @@ void PermissionBubbleMediaAccessHandler::OnAccessRequestResponse(
   // de-duplicate pending requests.
   for (auto it = requests_map.begin(); it != requests_map.end();) {
     if (it->first != request_id &&
+        it->second.request.render_process_id ==
+            request_it->second.request.render_process_id &&
+        it->second.request.render_frame_id ==
+            request_it->second.request.render_frame_id &&
         it->second.request.security_origin == target_origin) {
       bool it_audio = it->second.request.audio_type !=
                       blink::mojom::MediaStreamType::NO_SERVICE;

@@ -23,6 +23,7 @@
 #include "base/no_destructor.h"
 #include "base/notreached.h"
 #include "base/numerics/safe_conversions.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_split.h"
 #include "base/strings/string_tokenizer.h"
 #include "base/strings/string_util.h"
@@ -750,6 +751,20 @@ std::string GetGtkSettingsStringProperty(GtkSettings* settings,
   return prop_value;
 }
 
+std::vector<std::string> GetThemeChangedSignals(GtkSettings* settings) {
+  std::vector<std::string> signals = {
+      "notify::gtk-theme-name", "notify::gtk-application-prefer-dark-theme"};
+  // GTK 4.20+ binds these to the media features of the theme's CSS provider,
+  // so changing them restyles the theme directly.
+  for (const char* property :
+       {"gtk-interface-color-scheme", "gtk-interface-contrast"}) {
+    if (g_object_class_find_property(G_OBJECT_GET_CLASS(settings), property)) {
+      signals.push_back(base::StrCat({"notify::", property}));
+    }
+  }
+  return signals;
+}
+
 GtkIconTheme* GetDefaultIconTheme() {
   return GtkCheckVersion(4)
              ? gtk_icon_theme_get_for_display(gdk_display_get_default())
@@ -867,14 +882,16 @@ GtkSettings* GetDefaultGtkSettings() {
 
 double GetFontScale() {
   double resolution = 0;
-  if (const int dpi = GetXftDpi()) {
-    resolution = dpi / 1024.0;
-  } else if (!GtkCheckVersion(4)) {
+  if (GtkCheckVersion(4)) {
     // GdkScreen was removed in GTK4.  On GTK4, `gtk-xft-dpi` may be unset
     // (eg. on Wayland without the xdg-desktop-portal Settings interface), in
     // which case the default font scale is used.
-    GdkScreen* screen = gdk_screen_get_default();
-    resolution = gdk_screen_get_resolution(screen);
+    resolution = GetXftDpi() / 1024.0;
+  } else {
+    // On GTK3, the screen resolution is derived from `gtk-xft-dpi` and
+    // additionally scaled by GDK_DPI_SCALE, so it must be preferred over the
+    // raw setting.
+    resolution = gdk_screen_get_resolution(gdk_screen_get_default());
   }
   const double font_scale = resolution > 0 ? resolution / kDefaultDPI : 1.0;
   // Round to the nearest 1/64th so that UI can losslessly multiply and divide
@@ -998,6 +1015,10 @@ GLogWriterOutput GtkLogWriter(GLogLevelFlags log_level,
     }
   }
 
+  if (IsIgnoredGdkMessage(log_domain, message)) {
+    return G_LOG_WRITER_HANDLED;
+  }
+
   return g_log_writer_default(log_level, fields, n_fields, user_data);
 }
 
@@ -1041,6 +1062,16 @@ bool IsGdkFatalErrorMessage(std::string_view log_domain,
     }
   }
   return false;
+}
+
+bool IsIgnoredGdkMessage(std::string_view log_domain,
+                         std::string_view message) {
+  // GTK3 IM modules (e.g. XIM) put key events for the IM client window back on
+  // GDK's event queue. Chrome's client windows are foreign GdkWindows, which
+  // GDK's user time tracking does not support, so GDK warns on every such key
+  // event. The warning is harmless and only spams the log.
+  return log_domain == "Gdk" &&
+         message.starts_with("gdk_window_set_user_time called on non-toplevel");
 }
 
 }  // namespace gtk

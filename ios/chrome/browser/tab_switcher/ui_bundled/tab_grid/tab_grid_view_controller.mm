@@ -6,6 +6,9 @@
 
 #import <objc/runtime.h>
 
+#import <optional>
+
+#import "base/auto_reset.h"
 #import "base/debug/dump_without_crashing.h"
 #import "base/functional/bind.h"
 #import "base/ios/ios_util.h"
@@ -30,6 +33,7 @@
 #import "ios/chrome/browser/shared/public/commands/scene_commands.h"
 #import "ios/chrome/browser/shared/public/commands/tab_grid_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
+#import "ios/chrome/browser/shared/ui/elements/vertical_sidebar_view.h"
 #import "ios/chrome/browser/shared/ui/symbols/symbols.h"
 #import "ios/chrome/browser/shared/ui/util/layout_guide_names.h"
 #import "ios/chrome/browser/shared/ui/util/rtl_geometry.h"
@@ -60,6 +64,7 @@
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/toolbars/tab_grid_page_control.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/toolbars/tab_grid_toolbar_background_view.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/toolbars/tab_grid_top_toolbar.h"
+#import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/toolbars/tab_grid_vertical_sidebar_view_controller.h"
 #import "ios/chrome/browser/tab_switcher/ui_bundled/tab_grid/transitions/tab_grid_transition_layout.h"
 #import "ios/chrome/common/ui/colors/semantic_color_names.h"
 #import "ios/chrome/common/ui/util/constraints_ui_util.h"
@@ -70,6 +75,10 @@
 #import "ui/base/l10n/l10n_util.h"
 
 namespace {
+
+// Space between the floating page control and the bottom of the content area,
+// and between the page control and the grid content above it.
+constexpr CGFloat kFloatingPageControlMargin = 8;
 
 // Types of configurations of this view controller.
 typedef NS_ENUM(NSUInteger, TabGridConfiguration) {
@@ -181,14 +190,29 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
   TabGridToolbarBackgroundView* _topToolbarBackground;
   TabGridToolbarBackgroundView* _bottomToolbarBackground;
 
-  // The constraints for the bottom anchor of the bottom toolbar.
+  // The constraint for the bottom anchor of the bottom toolbar.
   NSLayoutConstraint* _bottomToolbarBottomConstraint;
-  NSLayoutConstraint* _bottomToolbarAppBarConstraint;
-  // The layout guide for the AppBar.
-  UILayoutGuide* _appBarGuide;
   // Tracks the last known visibility of the bottom toolbar used for pinned
   // tabs.
   BOOL _bottomToolbarHiddenForPinnedTabs;
+  // Whether the system vertical bar column (iPhone Duo folded) is active, so
+  // that `verticalSidebarViewController` replaces the toolbars' buttons.
+  BOOL _verticalSidebarActive;
+  // Number of size transitions in progress. The vertical sidebar only switches
+  // once they're all done, as safe area insets and traits go through
+  // transient values during them (e.g. when folding).
+  int _verticalSidebarSizeTransitionCount;
+  // Container of the page control floating at the bottom of the content column
+  // while the top toolbar is hidden for the vertical sidebar. Created on first
+  // use.
+  UIView* _floatingPageControlContainer;
+  // YES while `-setScrollViewAndToolbarContentOffset:animated:` is calling
+  // `-setContentOffset:animated:` on `self.scrollView`, used to ignore
+  // synchronous `-scrollViewDidEndScrollingAnimation:` callbacks from
+  // cancelled prior animations.
+  BOOL _updatingScrollViewContentOffset;
+  // Target page of the currently running animated scroll, if any.
+  std::optional<TabGridPage> _scrollAnimationTargetPage;
 }
 
 - (instancetype)initWithPageConfiguration:
@@ -213,6 +237,10 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
     [_layoutState addObserver:self];
   }
   _bottomToolbar.layoutState = layoutState;
+  if (self.isViewLoaded) {
+    [self updateAppBarBottomConstraints];
+    [self updateGridViewContentInsets];
+  }
 }
 
 - (void)setBottomToolbar:(TabGridBottomToolbar*)bottomToolbar {
@@ -326,35 +354,33 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
 
   [self scrollToPage:self.currentPage animated:NO];
 
-  if (IsChromeNextIaEnabled() && !IsFullscreenRefactoringEnabled()) {
-    [self setContentVisible:self.viewVisible];
-  }
   [self updateAccessibilityElements];
-  NSArray<UITrait>* traits = TraitCollectionSetForTraits(nil);
-  [self registerForTraitChanges:traits
-                     withAction:@selector(handleTraitChanges)];
+  [self
+      registerForTraitChanges:
+          @[ UITraitVerticalSizeClass.class, UITraitHorizontalSizeClass.class ]
+                   withAction:@selector(handleTraitChanges)];
+  if (IsDuoVerticalBarSupported()) {
+    [NSNotificationCenter.defaultCenter
+        addObserver:self
+           selector:@selector(sceneDidActivate:)
+               name:UISceneDidActivateNotification
+             object:nil];
+  }
 }
 
 - (void)viewDidLayoutSubviews {
   [super viewDidLayoutSubviews];
-  if (IsChromeNextIaEnabled()) {
-    if (self.layoutState.appBarPosition == AppBarPosition::kBottom) {
-      _bottomToolbarBottomConstraint.active = NO;
-      _bottomToolbarAppBarConstraint.active = YES;
-    } else {
-      _bottomToolbarAppBarConstraint.active = NO;
-      _bottomToolbarBottomConstraint.active = YES;
-      _bottomToolbarBottomConstraint.constant = 0;
-    }
-  }
+
+  // Runs before `setInsetForGridViews`, since activating the sidebar changes
+  // the bottom toolbar's height. Switching the sidebar requests one more
+  // layout pass, which settles since it only switches on a state change.
+  [self updateVerticalSidebar];
 
   // Modify Incognito and Regular Tabs Insets.
   [self setInsetForGridViews];
 
   if (IsPinnedTabsEnabled()) {
-    BOOL isBottomToolbarHidden = self.bottomToolbar.hidden;
-    if (isBottomToolbarHidden != _bottomToolbarHiddenForPinnedTabs) {
-      _bottomToolbarHiddenForPinnedTabs = isBottomToolbarHidden;
+    if (self.bottomToolbar.hidden != _bottomToolbarHiddenForPinnedTabs) {
       [self updatePinnedTabsViewControllerConstraints];
     }
   }
@@ -364,11 +390,20 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
        withTransitionCoordinator:
            (id<UIViewControllerTransitionCoordinator>)coordinator {
   [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+  // Without a coordinator, no completion would end the transition for the
+  // vertical sidebar.
+  if (!coordinator) {
+    return;
+  }
+  _verticalSidebarSizeTransitionCount++;
   __weak TabGridViewController* weakSelf = self;
   auto animate = ^(id<UIViewControllerTransitionCoordinatorContext> context) {
     [weakSelf animateTransition:context];
   };
-  [coordinator animateAlongsideTransition:animate completion:nil];
+  auto completion = ^(id<UIViewControllerTransitionCoordinatorContext>) {
+    [weakSelf verticalSidebarSizeTransitionDidComplete];
+  };
+  [coordinator animateAlongsideTransition:animate completion:completion];
 }
 
 - (void)animateTransition:
@@ -384,14 +419,6 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
 - (UIStatusBarStyle)preferredStatusBarStyle {
   return UIStatusBarStyleLightContent;
 }
-
-#if defined(__IPHONE_27_1) && __IPHONE_OS_VERSION_MAX_ALLOWED >= __IPHONE_27_1
-// Only read by UIKit while this is the window root (Legacy IA without
-// `SceneViewController`); otherwise the root's preference applies.
-- (UIVerticalBarBehavior)preferredVerticalBarBehavior {
-  return PreferredVerticalBarBehavior(self.traitCollection);
-}
-#endif
 
 - (void)dismissViewControllerAnimated:(BOOL)flag
                            completion:(void (^)())completion {
@@ -424,10 +451,12 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
                                           animated:NO];
 
     TabGridPage page = GetPageFromScrollView(scrollView);
+    // Notify even if `self.currentPage` has not updated yet, e.g. when a drag
+    // interrupts an in-flight page-control scroll back to the starting page;
+    // the mutator deduplicates unchanged pages.
+    [self.mutator pageChanged:page
+                  interaction:TabSwitcherPageChangeInteraction::kScrollDrag];
     if (page != self.currentPage) {
-      // Records when the user drags the scrollView to switch pages.
-      [self.mutator pageChanged:page
-                    interaction:TabSwitcherPageChangeInteraction::kScrollDrag];
       self.currentPage = page;
       [self broadcastIncognitoContentVisibility];
     }
@@ -435,6 +464,9 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
 }
 
 - (void)scrollViewWillBeginDragging:(UIScrollView*)scrollView {
+  // User dragging cancels any in-flight `setContentOffset:animated:YES` without
+  // UIKit invoking `-scrollViewDidEndScrollingAnimation:`.
+  self.scrollViewAnimatingContentOffset = NO;
   // Disable the page control when the user drags on the scroll view since
   // tapping on the page control during scrolling can result in erratic
   // scrolling.
@@ -452,10 +484,10 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
   // important here for 3-finger accessibility swipes since it's not registered
   // as dragging in scrollViewDidScroll:
   TabGridPage page = GetPageFromScrollView(scrollView);
+  [self.mutator
+      pageChanged:page
+      interaction:TabSwitcherPageChangeInteraction::kAccessibilitySwipe];
   if (page != self.currentPage) {
-    [self.mutator
-        pageChanged:page
-        interaction:TabSwitcherPageChangeInteraction::kAccessibilitySwipe];
     self.currentPage = page;
     [self broadcastIncognitoContentVisibility];
     [self.topToolbar.pageControl setSelectedPage:page animated:YES];
@@ -463,6 +495,9 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
 }
 
 - (void)scrollViewDidEndScrollingAnimation:(UIScrollView*)scrollView {
+  if (_updatingScrollViewContentOffset) {
+    return;
+  }
   TabGridPage currentPage = GetPageFromScrollView(scrollView);
   if (currentPage != self.currentPage && self.isDragSessionInProgress) {
     // This happens when the user drags an item from one scroll view into
@@ -512,9 +547,6 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
   _backgroundedSinceEntering = NO;
   [self resetIdlePageStatus];
   self.viewVisible = YES;
-  if (IsChromeNextIaEnabled() && !IsFullscreenRefactoringEnabled()) {
-    [self setContentVisible:YES];
-  }
   [self.topToolbar.pageControl setSelectedPage:self.currentPage animated:NO];
   [self configureViewControllerForCurrentSizeClassesAndPage];
   [self broadcastIncognitoContentVisibility];
@@ -548,21 +580,15 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
   self.tabGridEnterTime = base::TimeTicks();
 }
 
-- (void)setContentVisible:(BOOL)visible {
-  CHECK(IsChromeNextIaEnabled());
-  CHECK(!IsFullscreenRefactoringEnabled());
-
-  self.scrollView.hidden = !visible;
-  self.topToolbar.hidden = !visible;
-  self.bottomToolbar.hidden = !visible;
-  self.pinnedTabsViewController.view.hidden = !visible;
-}
-
 - (void)setCurrentPageAndPageControl:(TabGridPage)page animated:(BOOL)animated {
   if (self.topToolbar.pageControl.selectedPage != page) {
     [self.topToolbar.pageControl setSelectedPage:page animated:animated];
   }
-  if (self.currentPage != page) {
+  if (animated && self.scrollViewAnimatingContentOffset &&
+      _scrollAnimationTargetPage == page) {
+    return;
+  }
+  if (self.currentPage != page || self.scrollViewAnimatingContentOffset) {
     [self.mutator pageChanged:page
                   interaction:TabSwitcherPageChangeInteraction::kNone];
     self.currentPage = page;
@@ -637,12 +663,50 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
 
 #pragma mark - Private
 
-// Returns YES if the bottom toolbar edge background should be created.
-- (BOOL)shouldCreateBottomBackground {
-  if (@available(iOS 26, *)) {
-    return YES;
+// Updates the content offset of `self.scrollView` and both toolbars, and
+// updates `scrollViewAnimatingContentOffset` to match `animated`.
+- (void)setScrollViewAndToolbarContentOffset:(CGPoint)targetOffset
+                                    animated:(BOOL)animated {
+  // UIKit synchronously invokes `-scrollViewDidEndScrollingAnimation:` for any
+  // cancelled in-flight animation inside `-setContentOffset:animated:`. Ignore
+  // that stale callback and update `scrollViewAnimatingContentOffset` for the
+  // new transition afterwards so layout passes do not snap to the cancelled
+  // page.
+  base::AutoReset<BOOL> updating(&_updatingScrollViewContentOffset, YES);
+  [self.scrollView setContentOffset:targetOffset animated:animated];
+  self.scrollViewAnimatingContentOffset = animated;
+  [self.topToolbar setBackgroundContentOffset:targetOffset animated:animated];
+  [self.bottomToolbar setBackgroundContentOffset:targetOffset
+                                        animated:animated];
+}
+
+// Returns the bottom offset needed to clear the App Bar in portrait, or 0 when
+// the App Bar is not at the bottom.
+- (CGFloat)appBarBottomOffset {
+  SceneLayoutState* layoutState = self.layoutState;
+  if (layoutState.appBarPosition != AppBarPosition::kBottom) {
+    return 0;
   }
-  return IsChromeNextIaEnabled();
+  return AppBarHeightPortrait();
+}
+
+// Updates the bottom toolbar and pinned tabs constraints to clear the App Bar.
+// Returns YES if the offset changed.
+- (BOOL)updateAppBarBottomConstraints {
+  if (!self.isViewLoaded) {
+    return NO;
+  }
+  CGFloat newConstant = -[self appBarBottomOffset];
+  if (_bottomToolbarBottomConstraint.constant == newConstant) {
+    return NO;
+  }
+  _bottomToolbarBottomConstraint.constant = newConstant;
+  // When the bottom toolbar is visible, pinned tabs are anchored to its
+  // `topAnchor` and follow `_bottomToolbarBottomConstraint` automatically.
+  if (IsPinnedTabsEnabled() && self.bottomToolbar.hidden) {
+    [self updatePinnedTabsViewControllerConstraints];
+  }
+  return YES;
 }
 
 // Updates elements in response to trait collection changes.
@@ -650,6 +714,9 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
   [self updateConstraintsOnTraitChange];
   [self updateToolbarEdgeEffects];
   UpdateVerticalBarConfiguration(self);
+  // The vertical sidebar stays without a column only while the layout is
+  // folded, so unfolding must update it even if the column went away first.
+  [self.view setNeedsLayout];
 }
 
 // Updates the edge effects on the top and bottom toolbars based on the current
@@ -658,47 +725,218 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
   UIView* topToolbar = self.topToolbar;
   UIView* bottomToolbar = self.bottomToolbar;
 
-  // Only use the edge effects for compact layout (not large width).
-  BOOL shouldUseCompactLayout = [self shouldUseCompactLayout];
+  // Show edge effects across all layouts on iOS 26+, and only in compact layout
+  // on pre-iOS 26.
+  BOOL shouldShowEdgeEffects = [self shouldUseCompactLayout];
+  if (@available(iOS 26, *)) {
+    shouldShowEdgeEffects = YES;
+  }
 
-  if (shouldUseCompactLayout) {
+  if (shouldShowEdgeEffects) {
     UIView* view = self.view;
 
     // `_topToolbarBackground` is only instantiated on iOS 26+.
     if (_topToolbarBackground && !_topToolbarBackground.superview) {
       [view insertSubview:_topToolbarBackground belowSubview:topToolbar];
-      [NSLayoutConstraint activateConstraints:@[
-        [_topToolbarBackground.leadingAnchor
-            constraintEqualToAnchor:view.leadingAnchor],
-        [_topToolbarBackground.trailingAnchor
-            constraintEqualToAnchor:view.trailingAnchor],
-        [_topToolbarBackground.topAnchor
-            constraintEqualToAnchor:view.topAnchor],
-        [_topToolbarBackground.bottomAnchor
-            constraintEqualToAnchor:topToolbar.bottomAnchor],
-      ]];
+      AddSameConstraintsToSides(_topToolbarBackground, view,
+                                LayoutSides::kTop | LayoutSides::kHorizontal);
+      [_topToolbarBackground.bottomAnchor
+          constraintEqualToAnchor:topToolbar.bottomAnchor]
+          .active = YES;
     }
 
-    // `_bottomToolbarBackground` is instantiated on iOS 26+ and on pre-iOS 26
-    // when ChromeNextIA is enabled.
     if (_bottomToolbarBackground && !_bottomToolbarBackground.superview) {
       [view insertSubview:_bottomToolbarBackground belowSubview:bottomToolbar];
-      [NSLayoutConstraint activateConstraints:@[
-        [_bottomToolbarBackground.leadingAnchor
-            constraintEqualToAnchor:view.leadingAnchor],
-        [_bottomToolbarBackground.trailingAnchor
-            constraintEqualToAnchor:view.trailingAnchor],
-        [_bottomToolbarBackground.topAnchor
-            constraintEqualToAnchor:bottomToolbar.topAnchor],
-        [_bottomToolbarBackground.bottomAnchor
-            constraintEqualToAnchor:view.bottomAnchor],
-      ]];
+      AddSameConstraintsToSides(
+          _bottomToolbarBackground, view,
+          LayoutSides::kBottom | LayoutSides::kHorizontal);
+      [_bottomToolbarBackground.topAnchor
+          constraintEqualToAnchor:bottomToolbar.topAnchor]
+          .active = YES;
     }
 
   } else {
-    [_topToolbarBackground removeFromSuperview];
     [_bottomToolbarBackground removeFromSuperview];
   }
+}
+
+// Ends a size transition for the vertical sidebar, and switches it for the
+// layout the last transition ended in.
+- (void)verticalSidebarSizeTransitionDidComplete {
+  CHECK_GT(_verticalSidebarSizeTransitionCount, 0);
+  if (--_verticalSidebarSizeTransitionCount == 0) {
+    [self updateVerticalSidebar];
+  }
+}
+
+// Returns the vertical sidebar's view once it's hosted, or nil.
+- (VerticalSidebarView*)hostedVerticalSidebar {
+  TabGridVerticalSidebarViewController* sidebar =
+      self.verticalSidebarViewController;
+  return sidebar.parentViewController == self ? sidebar.view : nil;
+}
+
+// Hosts `verticalSidebarViewController` as a child view controller.
+- (void)hostVerticalSidebar {
+  TabGridVerticalSidebarViewController* sidebar =
+      self.verticalSidebarViewController;
+  CHECK(sidebar);
+  [self addChildViewController:sidebar];
+  // Above the toolbars and the pinned tabs, which span the full width, but
+  // below views added later over the grid, such as the browser in the Legacy
+  // IA.
+  UIView* view = self.view;
+  UIView* pinnedTabsView = self.pinnedTabsViewController.viewIfLoaded;
+  UIView* viewBelowSidebar =
+      pinnedTabsView.superview == view ? pinnedTabsView : self.bottomToolbar;
+  [view insertSubview:sidebar.view aboveSubview:viewBelowSidebar];
+  [sidebar didMoveToParentViewController:self];
+}
+
+// Places the hosted vertical sidebar at `frame` (the vertical bar column), and
+// keeps it on that edge while the view resizes until the next update.
+- (void)setVerticalSidebarFrame:(CGRect)frame {
+  VerticalSidebarView* sidebar = [self hostedVerticalSidebar];
+  BOOL onRight = CGRectGetMinX(frame) > CGRectGetMinX(self.view.bounds);
+  sidebar.outerEdge = onRight ? UIRectEdgeRight : UIRectEdgeLeft;
+  sidebar.autoresizingMask = UIViewAutoresizingFlexibleHeight |
+                             (onRight ? UIViewAutoresizingFlexibleLeftMargin
+                                      : UIViewAutoresizingFlexibleRightMargin);
+  sidebar.frame = frame;
+}
+
+// Shows the vertical sidebar over the system vertical bar column while it's
+// active (iPhone Duo folded), and hides it otherwise. Runs on layout, since the
+// column's safe area inset appears after UIKit re-queries the window root's
+// vertical bar preference.
+- (void)updateVerticalSidebar {
+  UIView* view = self.view;
+  CGRect column = VerticalBarColumnFrame(view);
+  BOOL active = !CGRectIsNull(column);
+  if (_verticalSidebarSizeTransitionCount > 0) {
+    if (active && _verticalSidebarActive) {
+      [self setVerticalSidebarFrame:column];
+    }
+    return;
+  }
+  // Outside of a foreground active scene, a missing column is transient while
+  // the layout stays folded, and the sidebar stays. E.g. UIKit lays the view
+  // out in a separate window to take a snapshot of it in the background, and
+  // that window's traits don't report the vertical bar. Tearing the folded
+  // layout down there would show it in the snapshot. In a foreground active
+  // scene, the column is gone for real, and the sidebar would cover the grid.
+  BOOL losingColumn = !active && _verticalSidebarActive;
+  BOOL columnLossIsTransient = IsDuoFoldedLayout(self.traitCollection) &&
+                               ![self isInForegroundActiveScene];
+  if (losingColumn && columnLossIsTransient) {
+    return;
+  }
+  if (active) {
+    if (![self hostedVerticalSidebar]) {
+      [self hostVerticalSidebar];
+    }
+    [self setVerticalSidebarFrame:column];
+  }
+  if (active == _verticalSidebarActive) {
+    return;
+  }
+  _verticalSidebarActive = active;
+  [self updateVerticalSidebarVisibility];
+  self.bottomToolbar.verticalSidebarActive = active;
+  if (active) {
+    [self floatPageControl];
+  } else {
+    [self.topToolbar restorePageControl];
+  }
+  [self updateTopToolbarVisibility];
+  // The grid insets depend on the sidebar state, and this can run outside of a
+  // layout pass (at the end of a size transition).
+  [view setNeedsLayout];
+}
+
+// Lays out the page control floating at the bottom of the content column,
+// since the top toolbar hosting it is hidden in normal mode while the vertical
+// sidebar is active. The top toolbar takes it back when the sidebar goes away.
+- (void)floatPageControl {
+  if (!_floatingPageControlContainer) {
+    _floatingPageControlContainer = [[UIView alloc] init];
+    _floatingPageControlContainer.translatesAutoresizingMaskIntoConstraints =
+        NO;
+    _floatingPageControlContainer.accessibilityIdentifier =
+        kTabGridFloatingPageControlIdentifier;
+    // Like the top toolbar it comes from, since the window only turns dark once
+    // the transition to the tab grid ends.
+    _floatingPageControlContainer.overrideUserInterfaceStyle =
+        UIUserInterfaceStyleDark;
+    UIView* view = self.view;
+    [view insertSubview:_floatingPageControlContainer
+           belowSubview:[self hostedVerticalSidebar]];
+    // The App Bar isn't shown while the vertical bar is active, so the bottom
+    // of the safe area is free.
+    UILayoutGuide* safeArea = view.safeAreaLayoutGuide;
+    AddSameCenterXConstraint(_floatingPageControlContainer, safeArea);
+    AddSameConstraintsToSidesWithInsets(
+        _floatingPageControlContainer, safeArea, LayoutSides::kBottom,
+        NSDirectionalEdgeInsets{0, 0, kFloatingPageControlMargin, 0});
+  }
+  // Moving the page control drops its constraints to the top toolbar.
+  UIView* pageControl = self.topToolbar.pageControl;
+  [_floatingPageControlContainer addSubview:pageControl];
+  AddSameConstraints(_floatingPageControlContainer, pageControl);
+}
+
+// Lays the view out again once its scene is foreground active, so that the
+// vertical sidebar goes away if the column went away while it wasn't (see
+// `-updateVerticalSidebar`).
+- (void)sceneDidActivate:(NSNotification*)notification {
+  UIView* view = self.view;
+  if (_verticalSidebarActive &&
+      notification.object == view.window.windowScene) {
+    [view setNeedsLayout];
+  }
+}
+
+// Returns whether the view is in a window of a foreground active scene. Without
+// a window or a scene (e.g. when UIKit lays the view out in a separate window
+// for a snapshot), it isn't, so the snapshot case keeps the sidebar.
+- (BOOL)isInForegroundActiveScene {
+  UIWindowScene* scene = self.view.window.windowScene;
+  return scene &&
+         scene.activationState == UISceneActivationStateForegroundActive;
+}
+
+// Returns whether the top toolbar is hidden for the vertical sidebar: in normal
+// mode the sidebar shows its buttons and its page control floats at the
+// bottom. Search and selection modes still use it.
+- (BOOL)isTopToolbarHiddenForVerticalSidebar {
+  return _verticalSidebarActive && _mode == TabGridMode::kNormal;
+}
+
+// Shows the top toolbar while the grid content is visible, unless it's hidden
+// for the vertical sidebar.
+- (void)updateTopToolbarVisibility {
+  BOOL hiddenForVerticalSidebar = [self isTopToolbarHiddenForVerticalSidebar];
+  BOOL contentHidden = self.scrollView.hidden;
+  self.topToolbar.hidden = hiddenForVerticalSidebar || contentHidden;
+  _topToolbarBackground.hidden = hiddenForVerticalSidebar;
+  // The top toolbar still drives the page control's visibility per mode.
+  if (!_floatingPageControlContainer) {
+    return;
+  }
+  _floatingPageControlContainer.hidden =
+      !hiddenForVerticalSidebar || contentHidden;
+  [self updateAccessibilityElements];
+}
+
+// Shows the vertical sidebar while it's active and the grid content is
+// visible.
+- (void)updateVerticalSidebarVisibility {
+  VerticalSidebarView* sidebar = [self hostedVerticalSidebar];
+  if (!sidebar) {
+    return;
+  }
+  sidebar.hidden = !_verticalSidebarActive || self.scrollView.hidden;
+  [self updateAccessibilityElements];
 }
 
 // Records the idle page status for the current `currentPage`.
@@ -731,6 +969,16 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
   _idleTabGroupsPage = NO;
 }
 
+// Updates the content insets on all grid view controllers without adjusting
+// scroll position or posting accessibility notifications.
+- (void)updateGridViewContentInsets {
+  UIEdgeInsets gridInsets = [self calculateInsetsForGridView];
+  self.incognitoTabsViewController.contentInsets = gridInsets;
+  self.regularTabsViewController.contentInsets =
+      [self calculateInsetsForRegularGridViewWithBaseInsets:gridInsets];
+  self.tabGroupsPanelViewController.contentInsets = gridInsets;
+}
+
 // Sets the proper insets for the Grid ViewControllers to accommodate for the
 // safe area and toolbars.
 - (void)setInsetForGridViews {
@@ -741,18 +989,17 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
     [self scrollToPage:self.currentPage animated:NO];
   }
 
-  self.incognitoTabsViewController.contentInsets =
-      [self calculateInsetsForGridView];
-  self.regularTabsViewController.contentInsets =
-      [self calculateInsetsForRegularGridView];
-  self.tabGroupsPanelViewController.contentInsets =
-      [self calculateInsetsForGridView];
+  [self updateGridViewContentInsets];
 }
 
+// Updates `activePage` and scrolls to it with animation. Does not notify
+// `self.mutator`.
 - (void)setActivePage:(TabGridPage)activePage {
   [self setActivePage:activePage behavior:TabGridScrollBehaviorAnimated];
 }
 
+// Updates `activePage` and scrolls according to `behavior`. Does not notify
+// `self.mutator`, as callers already drive the page change.
 - (void)setActivePage:(TabGridPage)activePage
              behavior:(TabGridScrollBehavior)behavior {
   switch (behavior) {
@@ -862,9 +1109,7 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
   // If the view is visible and `animated` is YES, animate the change.
   // Otherwise don't.
   if (!self.viewVisible || !animated) {
-    [self.scrollView setContentOffset:targetOffset animated:NO];
-    [self.topToolbar setBackgroundContentOffset:targetOffset animated:NO];
-    [self.bottomToolbar setBackgroundContentOffset:targetOffset animated:NO];
+    [self setScrollViewAndToolbarContentOffset:targetOffset animated:NO];
     self.currentPage = targetPage;
     // Important updates (e.g., button configurations, incognito visibility) are
     // made at the end of scrolling animations after `self.currentPage` is set.
@@ -875,12 +1120,17 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
     // change in the contentOffset, as `-scrollViewDidEndScrollingAnimation:` is
     // never called if the animation does not occur.
     if (scrolled) {
-      self.scrollViewAnimatingContentOffset = YES;
-      [self.scrollView setContentOffset:targetOffset animated:YES];
-      [self.topToolbar setBackgroundContentOffset:targetOffset animated:YES];
-      [self.bottomToolbar setBackgroundContentOffset:targetOffset animated:YES];
+      [self setScrollViewAndToolbarContentOffset:targetOffset animated:YES];
+      _scrollAnimationTargetPage = targetPage;
       // `self.currentPage` is set in scrollViewDidEndScrollingAnimation:
     } else {
+      if (self.scrollViewAnimatingContentOffset) {
+        // Cancel any in-flight scroll animation targeting another page before
+        // `scrollView.contentOffset` has moved away from `targetOffset`;
+        // otherwise the animation still finishes on the intermediate page and
+        // `scrollViewDidEndScrollingAnimation:` sets `self.currentPage` to it.
+        [self setScrollViewAndToolbarContentOffset:targetOffset animated:NO];
+      }
       self.currentPage = targetPage;
       if (changed) {
         // When there is no scrolling and the page changed, it can be due to
@@ -912,6 +1162,9 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
 
 - (void)setScrollViewAnimatingContentOffset:
     (BOOL)scrollViewAnimatingContentOffset {
+  if (!scrollViewAnimatingContentOffset) {
+    _scrollAnimationTargetPage.reset();
+  }
   if (_scrollViewAnimatingContentOffset == scrollViewAnimatingContentOffset) {
     return;
   }
@@ -1003,45 +1256,26 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
   UIView* bottomToolbar = self.bottomToolbar;
   CHECK(bottomToolbar);
 
-  if (IsChromeNextIaEnabled()) {
-    [self.view addSubview:bottomToolbar];
+  [self.view addSubview:bottomToolbar];
 
-    _bottomToolbarBottomConstraint = [bottomToolbar.bottomAnchor
-        constraintEqualToAnchor:self.view.bottomAnchor];
+  _bottomToolbarBottomConstraint = [bottomToolbar.bottomAnchor
+      constraintEqualToAnchor:self.view.bottomAnchor
+                     constant:-[self appBarBottomOffset]];
 
-    _appBarGuide = [self.layoutGuideCenter makeLayoutGuideNamed:kAppBarGuide];
-    [self.view addLayoutGuide:_appBarGuide];
-    _bottomToolbarAppBarConstraint = [bottomToolbar.bottomAnchor
-        constraintEqualToAnchor:_appBarGuide.topAnchor];
-
-    [NSLayoutConstraint activateConstraints:@[
-      [bottomToolbar.leadingAnchor
-          constraintEqualToAnchor:self.view.leadingAnchor],
-      [bottomToolbar.trailingAnchor
-          constraintEqualToAnchor:self.view.trailingAnchor],
-      _bottomToolbarBottomConstraint,
-    ]];
-  } else {
-    [self.view addSubview:bottomToolbar];
-
-    [NSLayoutConstraint activateConstraints:@[
-      [bottomToolbar.bottomAnchor
-          constraintEqualToAnchor:self.view.bottomAnchor],
-      [bottomToolbar.leadingAnchor
-          constraintEqualToAnchor:self.view.leadingAnchor],
-      [bottomToolbar.trailingAnchor
-          constraintEqualToAnchor:self.view.trailingAnchor],
-    ]];
-  }
+  [NSLayoutConstraint activateConstraints:@[
+    [bottomToolbar.leadingAnchor
+        constraintEqualToAnchor:self.view.leadingAnchor],
+    [bottomToolbar.trailingAnchor
+        constraintEqualToAnchor:self.view.trailingAnchor],
+    _bottomToolbarBottomConstraint,
+  ]];
 
   [self.layoutGuideCenter referenceView:bottomToolbar
                               underName:kTabGridBottomToolbarGuide];
 
-  if ([self shouldCreateBottomBackground]) {
-    _bottomToolbarBackground = [[TabGridToolbarBackgroundView alloc]
-        initWithPosition:TabGridToolbarBackgroundPosition::kBottom];
-    _bottomToolbarBackground.translatesAutoresizingMaskIntoConstraints = NO;
-  }
+  _bottomToolbarBackground = [[TabGridToolbarBackgroundView alloc]
+      initWithPosition:TabGridToolbarBackgroundPosition::kBottom];
+  _bottomToolbarBackground.translatesAutoresizingMaskIntoConstraints = NO;
 }
 
 // Adds the PinnedTabsViewController and sets constraints.
@@ -1055,7 +1289,6 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
   [pinnedTabsViewController didMoveToParentViewController:self];
 
   [self updatePinnedTabsViewControllerConstraints];
-  _bottomToolbarHiddenForPinnedTabs = self.bottomToolbar.hidden;
 }
 
 - (void)configureViewControllerForCurrentSizeClassesAndPage {
@@ -1283,6 +1516,10 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
 // performed. The _currentPage can be the same page as the `destinationPage`.
 - (BOOL)canPerformOpenNewTabActionForDestinationPage:
     (TabGridPage)destinationPage {
+  if (destinationPage == TabGridPageIncognitoTabs &&
+      self.incognitoTabsViewController.contentNeedsAuthentication) {
+    return NO;
+  }
   return [self isPageEnabled:destinationPage] &&
          self.currentPage != TabGridPageTabGroups;
 }
@@ -1292,7 +1529,8 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
 - (BOOL)canPerformCloseTab {
   switch (self.activePage) {
     case TabGridPageIncognitoTabs:
-      return !self.incognitoTabsViewController.isGridEmpty;
+      return !self.incognitoTabsViewController.isGridEmpty &&
+             !self.incognitoTabsViewController.contentNeedsAuthentication;
     case TabGridPageRegularTabs:
       return !self.regularTabsViewController.isGridEmpty ||
              (self.pinnedTabsViewController &&
@@ -1463,12 +1701,9 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
 // area and toolbar.
 - (UIEdgeInsets)calculateInsetsForGridView {
   CGFloat bottomInset = 0;
-  if (IsChromeNextIaEnabled() &&
-      self.layoutState.appBarPosition == AppBarPosition::kBottom) {
-    UIView* appBar =
-        [self.layoutGuideCenter referencedViewUnderName:kAppBarGuide];
-    CGFloat appBarHeight = appBar.bounds.size.height;
-    bottomInset = appBarHeight + self.bottomToolbar.intrinsicContentSize.height;
+  CGFloat appBarOffset = [self appBarBottomOffset];
+  if (appBarOffset > 0) {
+    bottomInset = appBarOffset + self.bottomToolbar.intrinsicContentSize.height;
   } else {
     // The content inset of the tab grids must be modified so that the toolbars
     // do not obscure the tabs. This may change depending on orientation.
@@ -1478,37 +1713,39 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
     bottomInset += self.scrollView.safeAreaInsets.bottom;
   }
 
-  CGFloat topInset = self.topToolbar.intrinsicContentSize.height;
+  CGFloat topInset = 0;
+  if ([self isTopToolbarHiddenForVerticalSidebar]) {
+    // Keeps the last row of the grid above the floating page control.
+    bottomInset += self.topToolbar.pageControl.intrinsicContentSize.height +
+                   2 * kFloatingPageControlMargin;
+  } else {
+    topInset = self.topToolbar.intrinsicContentSize.height;
+  }
   UIEdgeInsets inset = UIEdgeInsetsMake(topInset, 0, bottomInset, 0);
   inset.left = self.scrollView.safeAreaInsets.left;
   inset.right = self.scrollView.safeAreaInsets.right;
   inset.top += self.scrollView.safeAreaInsets.top;
 
-  if (IsChromeNextIaEnabled()) {
-    if (self.layoutState.appBarPosition == AppBarPosition::kRight) {
-      inset.right += AppBarHeightLandscape();
-    } else if (self.layoutState.appBarPosition == AppBarPosition::kLeft) {
-      inset.left += AppBarHeightLandscape();
-    }
+  if (self.layoutState.appBarPosition == AppBarPosition::kRight) {
+    inset.right += AppBarHeightLandscape();
+  } else if (self.layoutState.appBarPosition == AppBarPosition::kLeft) {
+    inset.left += AppBarHeightLandscape();
   }
 
   return inset;
 }
 
-// Calculates the proper insets for the Regular Grid ViewController to
-// accommodate for the safe area and toolbars. It differs from
-// `calculateInsetsForGridView` when there is the Pinned Tabs tray to account
-// for as well.
-- (UIEdgeInsets)calculateInsetsForRegularGridView {
-  UIEdgeInsets inset = [self calculateInsetsForGridView];
-
+// Calculates the proper insets for the Regular Grid ViewController by adding
+// the Pinned Tabs tray height to `baseInsets` when pinned tabs are visible.
+- (UIEdgeInsets)calculateInsetsForRegularGridViewWithBaseInsets:
+    (UIEdgeInsets)baseInsets {
   if (IsPinnedTabsEnabled() && self.pinnedTabsViewController.visible) {
     CGFloat pinnedViewHeight =
         self.pinnedTabsViewController.view.bounds.size.height;
-    inset.bottom += pinnedViewHeight + kPinnedViewBottomPadding;
+    baseInsets.bottom += pinnedViewHeight + kPinnedViewBottomPadding;
   }
 
-  return inset;
+  return baseInsets;
 }
 
 #pragma mark - TabGroupsPanelViewControllerUIDelegate
@@ -1542,7 +1779,8 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
 - (void)pinnedTabsViewControllerVisibilityDidChange:
     (PinnedTabsViewController*)pinnedTabsViewController {
   [self updateAccessibilityElements];
-  UIEdgeInsets insets = [self calculateInsetsForRegularGridView];
+  UIEdgeInsets insets = [self calculateInsetsForRegularGridViewWithBaseInsets:
+                                  [self calculateInsetsForGridView]];
   [UIView animateWithDuration:kPinnedViewInsetAnimationTime
                    animations:^{
                      self.regularTabsViewController.contentInsets = insets;
@@ -1828,10 +2066,8 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
   TabGridPage newPage = self.topToolbar.pageControl.selectedPage;
 
   // Records when the user uses the pageControl to switch pages.
-  if (self.currentPage != newPage) {
-    [self.mutator pageChanged:newPage
-                  interaction:TabSwitcherPageChangeInteraction::kControlDrag];
-  }
+  [self.mutator pageChanged:newPage
+                interaction:TabSwitcherPageChangeInteraction::kControlDrag];
   [self scrollToPage:newPage animated:YES];
 }
 
@@ -1839,10 +2075,8 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
   TabGridPage newPage = self.topToolbar.pageControl.selectedPage;
 
   // Records when the user uses the pageControl to switch pages.
-  if (self.currentPage != newPage) {
-    [self.mutator pageChanged:newPage
-                  interaction:TabSwitcherPageChangeInteraction::kControlTap];
-  }
+  [self.mutator pageChanged:newPage
+                interaction:TabSwitcherPageChangeInteraction::kControlTap];
   [self scrollToPage:newPage animated:YES];
 }
 
@@ -1905,6 +2139,7 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
   }
 
   [self configureViewControllerForCurrentSizeClassesAndPage];
+  [self updateTopToolbarVisibility];
   [self.view setNeedsLayout];
   self.scrollView.scrollEnabled = (_mode == TabGridMode::kNormal);
   [self updateAccessibilityElements];
@@ -1937,16 +2172,16 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
 }
 
 - (id)targetForAction:(SEL)action withSender:(id)sender {
+  if (self.presentedViewController || !self.tabGridState.tabGridVisible) {
+    return [super targetForAction:action withSender:sender];
+  }
   if ([self.topToolbar canPerformAction:action withSender:sender]) {
     return self.topToolbar;
   }
   if ([self.bottomToolbar canPerformAction:action withSender:sender]) {
     return self.bottomToolbar;
   }
-  if ([self canPerformAction:action withSender:sender]) {
-    return self;
-  }
-  return nil;
+  return [super targetForAction:action withSender:sender];
 }
 
 - (BOOL)canPerformAction:(SEL)action withSender:(id)sender {
@@ -2076,14 +2311,18 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
   BOOL compactLayout = [self shouldUseCompactLayout];
 
   BOOL bottomToolbarHidden = self.bottomToolbar.hidden;
-  BOOL useAppBar = IsChromeNextIaEnabled() && bottomToolbarHidden &&
-                   self.layoutState.appBarPosition == AppBarPosition::kBottom &&
-                   _appBarGuide != nil;
+  _bottomToolbarHiddenForPinnedTabs = bottomToolbarHidden;
 
   NSLayoutYAxisAnchor* bottomAnchor = self.bottomToolbar.topAnchor;
+  CGFloat bottomConstant = -kPinnedViewBottomPadding;
   if (bottomToolbarHidden) {
-    bottomAnchor = useAppBar ? _appBarGuide.topAnchor
-                             : self.view.safeAreaLayoutGuide.bottomAnchor;
+    CGFloat appBarOffset = [self appBarBottomOffset];
+    if (appBarOffset > 0) {
+      bottomAnchor = self.view.bottomAnchor;
+      bottomConstant -= appBarOffset;
+    } else {
+      bottomAnchor = self.view.safeAreaLayoutGuide.bottomAnchor;
+    }
   }
 
   if (compactLayout) {
@@ -2094,9 +2333,8 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
       [pinnedView.trailingAnchor
           constraintEqualToAnchor:self.view.trailingAnchor
                          constant:-kPinnedViewHorizontalPadding],
-      [pinnedView.bottomAnchor
-          constraintEqualToAnchor:bottomAnchor
-                         constant:-kPinnedViewBottomPadding],
+      [pinnedView.bottomAnchor constraintEqualToAnchor:bottomAnchor
+                                              constant:bottomConstant],
     ]];
   } else {
     [pinnedTabsConstraints addObjectsFromArray:@[
@@ -2105,9 +2343,8 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
       [pinnedView.widthAnchor
           constraintEqualToAnchor:self.view.widthAnchor
                        multiplier:kPinnedViewMaxWidthInPercent],
-      [pinnedView.bottomAnchor
-          constraintEqualToAnchor:bottomAnchor
-                         constant:-kPinnedViewBottomPadding],
+      [pinnedView.bottomAnchor constraintEqualToAnchor:bottomAnchor
+                                              constant:bottomConstant],
     ]];
   }
 
@@ -2176,9 +2413,10 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
 
 - (void)layoutState:(SceneLayoutState*)layoutState
     didChangeAppBarPosition:(AppBarPosition)appBarPosition {
-  if (IsPinnedTabsEnabled()) {
-    [self updatePinnedTabsViewControllerConstraints];
+  if (!self.isViewLoaded) {
+    return;
   }
+  [self updateAppBarBottomConstraints];
   [self setInsetForGridViews];
 }
 
@@ -2219,8 +2457,9 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
 #pragma mark - Accessibility
 
 // Updates the accessibility elements on the root view to enforce a logical
-// focus order (Top Toolbar -> Scrim -> Scroll View/Active Page -> Pinned Tabs
-// -> Bottom Toolbar -> Transient Views).
+// focus order (Top Toolbar -> Scrim -> Floating Page Control -> Scroll
+// View/Active Page -> Pinned Tabs -> Bottom Toolbar -> Vertical Sidebar ->
+// Transient Views).
 - (void)updateAccessibilityElements {
   if (!self.viewVisible) {
     // To fix some EGTests on iOS 18.2, caused by OS bugs that prevents sibling
@@ -2242,6 +2481,9 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
   if (self.scrimView && !self.scrimView.hidden) {
     [elements addObject:self.scrimView];
   }
+  if (_floatingPageControlContainer && !_floatingPageControlContainer.hidden) {
+    [elements addObject:_floatingPageControlContainer];
+  }
   if (self.scrollView) {
     [elements addObject:self.scrollView];
   }
@@ -2251,6 +2493,10 @@ NSUInteger GetPageIndexFromPage(TabGridPage page) {
   }
   if (self.bottomToolbar) {
     [elements addObject:self.bottomToolbar];
+  }
+  VerticalSidebarView* verticalSidebar = [self hostedVerticalSidebar];
+  if (verticalSidebar && !verticalSidebar.hidden) {
+    [elements addObject:verticalSidebar];
   }
   if (self.swipeToIncognitoIPH && !self.swipeToIncognitoIPH.hidden) {
     [elements addObject:self.swipeToIncognitoIPH];

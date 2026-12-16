@@ -12,14 +12,15 @@
 #include "base/memory/raw_ref.h"
 #include "base/observer_list.h"
 #include "base/observer_list_types.h"
+#include "base/time/time.h"
 #include "build/build_config.h"
 #include "components/signin/public/base/signin_prefs_accessor.h"
+#include "google_apis/gaia/gaia_id.h"
 
-namespace base {
-class Time;
-}
+namespace signin {
+class GaiaIdHash;
+}  // namespace signin
 
-class GaiaId;
 class PrefService;
 class PrefRegistrySimple;
 class PrefChangeRegistrar;
@@ -239,21 +240,33 @@ class SigninPrefs {
   std::optional<base::Time> GetAvatarButtonSigninPromoLastShownTime(
       const GaiaId& gaia_id) const;
 
-  // Cross-device history page signin promo (nested under
-  // `CrossDevicePromoPrefs` -> `history`).
-  void SetCrossDeviceHistoryPromoShownCount(const GaiaId& gaia_id, int count);
-  int GetCrossDeviceHistoryPromoShownCount(const GaiaId& gaia_id) const;
-  void SetCrossDeviceHistoryPromoShownAfterDismissal(
+  // Surfaces that maintain independent per-account cross-device sign-in promo
+  // impression and dismissal state under `CrossDevicePromoPrefs`.
+  enum class CrossDevicePromoSurface {
+    kHistory,
+    kBookmarkSave,
+    kPasswordSave,
+    kAddressSave,
+    kPaymentSave,
+    kMaxValue = kPaymentSave,
+  };
+
+  // Per-account cross-device sign-in promo state of a single surface (nested
+  // under `CrossDevicePromoPrefs` -> `<surface>`).
+  struct CrossDevicePromoState {
+    friend bool operator==(const CrossDevicePromoState&,
+                           const CrossDevicePromoState&) = default;
+
+    int shown_count = 0;
+    int dismissed_count = 0;
+    std::optional<base::Time> last_dismissed_time;
+  };
+  CrossDevicePromoState GetCrossDevicePromoState(
       const GaiaId& gaia_id,
-      bool shown_after_dismissal);
-  bool GetCrossDeviceHistoryPromoShownAfterDismissal(
-      const GaiaId& gaia_id) const;
-  void SetCrossDeviceHistoryPromoLastDismissedTime(
-      const GaiaId& gaia_id,
-      base::Time last_dismissed_time);
-  void ClearCrossDeviceHistoryPromoLastDismissedTime(const GaiaId& gaia_id);
-  std::optional<base::Time> GetCrossDeviceHistoryPromoLastDismissedTime(
-      const GaiaId& gaia_id) const;
+      CrossDevicePromoSurface surface) const;
+  void SetCrossDevicePromoState(const GaiaId& gaia_id,
+                                CrossDevicePromoSurface surface,
+                                const CrossDevicePromoState& state);
 
   // Updates the dismiss count of the promo and last time it was dismissed.
   void IncrementBookmarkBatchUploadPromoDismissCountWithLastTime(
@@ -269,6 +282,71 @@ class SigninPrefs {
                                                        int count);
   std::optional<int> GetBatchUploadLastUploadRemainingLocalDataCount(
       const GaiaId& gaia_id) const;
+
+  // Smart Account Switching role of an account, used to slice profile metrics
+  // by the tag carried by the profile's current primary account. A
+  // promo-initiated switch moves the user from an original primary account to a
+  // target account on the device (either in-profile or into a new profile).
+  // Returning to the original account in the switched profile tags it
+  // `kSwitchedBack` (preserving the original switch time), and signing in to
+  // any other untagged account clears all switching tags of the profile.
+  // These values are persisted to disk through prefs and logs; they should not
+  // be renumbered or reused.
+  // LINT.IfChange(AccountSwitchingTag)
+  enum class AccountSwitchingTag {
+    // Default value for accounts without a Smart Account Switching role.
+    kNone = 0,
+    // The original primary account left behind in the source profile after
+    // switching to a new profile.
+    kSwitchedFrom = 1,
+    // The target account the user switched to (either in-profile or in the
+    // newly created profile).
+    kSwitchedTo = 2,
+    // The original primary account after the user returns to it in the switched
+    // profile.
+    kSwitchedBack = 3,
+
+    kMaxValue = kSwitchedBack,
+  };
+  // LINT.ThenChange(//tools/metrics/histograms/metadata/signin/enums.xml:AccountSwitchingTag)
+
+  // Smart Account Switching tag of `gaia_id` and the time of the switch that
+  // set it. `tag` must not be `kNone` and `switch_time` must not be null.
+  // `GetAccountSwitchingTag()` returns `kNone` if unset or invalid. Callers
+  // starting a new switch should call `ClearAllAccountSwitchingTags()` first,
+  // so that prior tags and any source account hash are cleared.
+  void SetAccountSwitchingTag(const GaiaId& gaia_id,
+                              AccountSwitchingTag tag,
+                              base::Time switch_time);
+  AccountSwitchingTag GetAccountSwitchingTag(const GaiaId& gaia_id) const;
+  std::optional<base::Time> GetAccountSwitchingTime(
+      const GaiaId& gaia_id) const;
+  // Stores the hash of the original account that a Smart Account Switching
+  // switch (in-profile or to a new profile) originated from on the switched-to
+  // `gaia_id`, so returning to the original account is tagged `kSwitchedBack`
+  // only when the switch-back occurs. Stored as a `GaiaIdHash` rather than a
+  // raw `GaiaId` because this pref lives under `gaia_id` (the switched-to
+  // account) and is not cleaned up when the original account signs out.
+  // `source_account_hash` must be valid.
+  void SetAccountSwitchingSourceAccountHash(
+      const GaiaId& gaia_id,
+      const signin::GaiaIdHash& source_account_hash);
+  // Returns the `GaiaId` of the first tagged account whose stored source
+  // account hash matches `source_account_hash`, or `std::nullopt`.
+  std::optional<GaiaId> FindAccountSwitchedFrom(
+      const signin::GaiaIdHash& source_account_hash) const;
+  // Clears the Smart Account Switching tags, switch times, and source account
+  // hashes of all accounts. No-op (no pref write) if none is set.
+  void ClearAllAccountSwitchingTags();
+
+  // Rolling 28-day UTC active-day bitmask and last active UTC day for
+  // measuring Google web account alignment. `last_active_day` must not be null.
+  int GetGoogleWebActiveDaysBitmask(const GaiaId& gaia_id) const;
+  std::optional<base::Time> GetGoogleWebLastActiveDay(
+      const GaiaId& gaia_id) const;
+  void SetGoogleWebActiveDays(const GaiaId& gaia_id,
+                              int active_days_bitmask,
+                              base::Time last_active_day);
 
   // Multi-account Smart Account Switching promo state (stored in the
   // `signin.multiple_accounts_metadata_list` pref). State is keyed
@@ -286,6 +364,25 @@ class SigninPrefs {
                                                   const GaiaId& gaia_id_2);
   bool IsAccountSwitchingPromoSuppressedBySwitch(const GaiaId& gaia_id_1,
                                                  const GaiaId& gaia_id_2) const;
+  // Start time and completed switch-back count of the Arm 1 Smart Account
+  // Switching 7-day switch-back window for `{gaia_id_1, gaia_id_2}`. At most
+  // one pair per profile should have an active window; callers starting a new
+  // one should call `ClearAllAccountSwitchingSwitchBackWindows()` first.
+  void SetAccountSwitchingSwitchBackWindowStartTime(const GaiaId& gaia_id_1,
+                                                    const GaiaId& gaia_id_2,
+                                                    base::Time start_time);
+  std::optional<base::Time> GetAccountSwitchingSwitchBackWindowStartTime(
+      const GaiaId& gaia_id_1,
+      const GaiaId& gaia_id_2) const;
+  int IncrementAccountSwitchingSwitchBackCount(const GaiaId& gaia_id_1,
+                                               const GaiaId& gaia_id_2);
+  int GetAccountSwitchingSwitchBackCount(const GaiaId& gaia_id_1,
+                                         const GaiaId& gaia_id_2) const;
+  // Clears the switch-back window start time and switch-back count across all
+  // pairs because at most one window exists per profile and callers (e.g.
+  // sign-out, account removal, or feature rollback) may not know both
+  // `GaiaId`s of the active pair. No-op (no pref write) if none is set.
+  void ClearAllAccountSwitchingSwitchBackWindows();
 
   // Note: `callback` will be notified on every change in the single-account
   // dictionary and multi-account metadata list.

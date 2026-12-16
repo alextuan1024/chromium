@@ -1,6 +1,7 @@
 <?xml version="1.0" ?>
 <!DOCTYPE translationbundle>
 <translationbundle lang="fr-CA">
+<translation id="1074351264807130949">Gemini dans Chrome utilise la navigation automatique pour travailler dans vos onglets et vous aider à accomplir des tâches, comme prendre des rendez-vous, créer des paniers pour vos achats et plus encore. Il montre les étapes qu'il suit et essaie d'obtenir une confirmation avant d'entreprendre des étapes délicates. Vous pouvez l'arrêter ou prendre le contrôle en tout temps.</translation>
 <translation id="1076643793026027628">Chrome ouvre automatiquement les liens de la Navigation privée YouTube en mode Navigation privée.</translation>
 <translation id="1081114897601629648">Les mots de passe suivants n'ont pas été importés dans le gestionnaire de mots de passe Google parce qu'ils ne répondent pas aux exigences.</translation>
 <translation id="1086486568852410168">Rechercher avec Lentille Google</translation>
@@ -138,9 +139,11 @@ Vous ne pourrez pas enregistrer de nouveaux favoris dans votre compte tant que v
 <translation id="384394811301901750">Google Chrome ne peut pas utiliser votre appareil photo pour le moment</translation>
 <translation id="3863841106411295595">Ajoute les URL entrées à votre Liste de lecture dans Chrome.</translation>
 <translation id="3878515067127964393">Évitez d'avoir à copier des liens. Définissez Chrome comme navigateur iOS par défaut.</translation>
+<translation id="3894841891831283994">Essayer Gemini dans Chrome</translation>
 <translation id="3901001113120561395">Tirez le meilleur parti de Chrome.</translation>
 <translation id="3913386780052199712">Connecté à Chrome</translation>
 <translation id="3913747277937572860">Définissez Chrome comme navigateur par défaut et ouvrez automatiquement le contenu Web.</translation>
+<translation id="3921132130819999051">Laisser Chrome naviguer pour vous</translation>
 <translation id="3984746313391923992">Votre organisation vous demande de rester déconnecté de Chrome.</translation>
 <translation id="3988789688219830639">Google Chrome n'a pas accès à vos photos ou vidéos. Activez l'accès dans Réglages iOS &gt; Confidentialité &gt; Photos.</translation>
 <translation id="4064699917955374540">Pour utiliser et enregistrer des données Chrome dans votre compte Google, confirmez qu'il s'agit bien de vous.</translation>
@@ -162,6 +165,7 @@ Vous ne pourrez pas enregistrer de nouveaux favoris dans votre compte tant que v
 <translation id="4647910807533196601">Ouvrez Mon dernier onglet dans Chrome.</translation>
 <translation id="4693084815234024320">Vous utilisez la Navigation privée de Chrome</translation>
 <translation id="4713740144985377441">Retournez à Chrome pour téléverser votre fichier</translation>
+<translation id="472030797110265740">Gemini dans Chrome utilise la navigation automatique pour travailler dans vos onglets et accomplir les tâches que vous lui confiez. <ph name="BEGIN_LINK" />En savoir plus<ph name="END_LINK" /></translation>
 <translation id="4724297637870447613">Utiliser Chrome sur toutes les plateformes</translation>
 <translation id="4733290155432110050">Accédez directement à Chrome</translation>
 <translation id="4738647308035481133">Page Google Chrome</translation>
@@ -243,6 +247,7 @@ Essayez d'attendre quelques minutes avant de changer de compte. Si vous changez 
 <translation id="6373751563207403289">Vérification de sécurité vous protège contre les violations de données, les sites Web dangereux et bien plus encore. Recevez des alertes concernant tout problème de confidentialité ou de sécurité que Chrome détecte pour vous.</translation>
 <translation id="6389317667633680932">Découvrez de nouvelles fonctionnalités qui vous aident à tirer le meilleur parti de Chrome.</translation>
 <translation id="6427126399757991875">Votre organisation est en train de configurer Chrome…</translation>
+<translation id="6453685805545451386">Accomplissez des tâches avec la navigation automatique dans Chrome</translation>
 <translation id="6481963882741794338">Associez Chrome et d'autres services Google à des fins de personnalisation et à d'autres fins</translation>
 <translation id="6484712497741564393">Connecté en tant que <ph name="EMAIL" />.
 
@@ -372,7 +377,6 @@ Vos données ont été chiffrées avec votre phrase de passe sur <ph name="TIME"
 <translation id="8610372330814566250">Utilisez vos mots de passe, votre historique, vos favoris et vos cartes de crédit Safari dans Chrome</translation>
 <translation id="8630122478628016441">Activez « Verrouiller les onglets de navigation privée lorsque vous fermez Chrome ».</translation>
 <translation id="8673726683583791503">Magasiner avec Lentille Google</translation>
-<translation id="869525545193934083">Vidéo en plein écran sur la façon de définir Chrome comme navigateur par défaut : ouvrez les paramètres de Chrome dans iOS, touchez « Appli de navigation par défaut », puis sélectionnez Chrome.</translation>
 <translation id="8765470054473112089">Lorsque vous saisissez du texte dans la barre d'adresse ou le champ de recherche, Chrome achemine la requête saisie à votre moteur de recherche par défaut pour obtenir de meilleures suggestions. Ce paramètre est désactivé en mode de navigation privée.</translation>
 <translation id="8772179140489533211">Affiche l'invite de connexion dans Chrome.</translation>
 <translation id="8788269841521769222">Vous n'aurez pas à mémoriser ce mot de passe. Il sera enregistré dans le gestionnaire de mots de passe Google de ce compte : <ph name="EMAIL" /></translation>

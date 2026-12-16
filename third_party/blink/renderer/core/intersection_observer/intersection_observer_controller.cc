@@ -4,18 +4,36 @@
 
 #include "third_party/blink/renderer/core/intersection_observer/intersection_observer_controller.h"
 
+#include "base/auto_reset.h"
 #include "third_party/blink/public/platform/task_type.h"
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/element.h"
+#include "third_party/blink/renderer/core/dom/slot_assignment_recalc_forbidden_scope.h"
 #include "third_party/blink/renderer/core/frame/frame_owner.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
+#include "third_party/blink/renderer/core/frame/local_frame_view.h"
 #include "third_party/blink/renderer/core/intersection_observer/intersection_observation.h"
 #include "third_party/blink/renderer/core/timing/dom_window_performance.h"
 #include "third_party/blink/renderer/platform/instrumentation/tracing/trace_event.h"
 #include "third_party/blink/renderer/platform/wtf/functional.h"
 
 namespace blink {
+
+ComputeIntersectionsContext::ComputeIntersectionsContext(
+    const LocalFrameView& frame_view)
+    : local_root_view_(frame_view.GetFrame().LocalFrameRoot().View()) {
+  CHECK(local_root_view_);
+  CHECK(!local_root_view_->computing_intersections_);
+  local_root_view_->computing_intersections_ = true;
+}
+
+ComputeIntersectionsContext::~ComputeIntersectionsContext() {
+  // GetAndResetNextRunDelay() must have been called.
+  CHECK_EQ(next_run_delay_, base::TimeDelta::Max());
+  CHECK(local_root_view_->computing_intersections_);
+  local_root_view_->computing_intersections_ = false;
+}
 
 base::TimeTicks ComputeIntersectionsContext::GetMonotonicTime() {
   if (monotonic_time_.is_null()) {
@@ -91,10 +109,12 @@ void IntersectionObserverController::PostTaskToDeliverNotifications() {
   DCHECK(GetExecutionContext());
   GetExecutionContext()
       ->GetTaskRunner(TaskType::kInternalIntersectionObserver)
-      ->PostTask(FROM_HERE,
-                 BindOnce(&IntersectionObserverController::DeliverNotifications,
-                          WrapWeakPersistent(this),
-                          IntersectionObserver::kPostTaskToDeliver));
+      ->PostTask(
+          FROM_HERE,
+          BindOnce(base::IgnoreResult(
+                       &IntersectionObserverController::DeliverNotifications),
+                   WrapWeakPersistent(this),
+                   IntersectionObserver::kPostTaskToDeliver));
 }
 
 void IntersectionObserverController::ScheduleIntersectionObserverForDelivery(
@@ -105,22 +125,25 @@ void IntersectionObserverController::ScheduleIntersectionObserverForDelivery(
     PostTaskToDeliverNotifications();
 }
 
-void IntersectionObserverController::DeliverNotifications(
+bool IntersectionObserverController::DeliverNotifications(
     IntersectionObserver::DeliveryBehavior behavior) {
   ExecutionContext* context = GetExecutionContext();
   if (!context) {
     pending_intersection_observers_.clear();
-    return;
+    return false;
   }
+  CHECK(!computing_intersections_);
   HeapVector<Member<IntersectionObserver>> intersection_observers_being_invoked;
   for (auto& observer : pending_intersection_observers_) {
     if (observer->GetDeliveryBehavior() == behavior)
       intersection_observers_being_invoked.push_back(observer);
   }
+  bool delivered = false;
   for (auto& observer : intersection_observers_being_invoked) {
     pending_intersection_observers_.erase(observer);
-    observer->Deliver();
+    delivered |= observer->Deliver();
   }
+  return delivered;
 }
 
 void IntersectionObserverController::UpdateIntersectionObserverStatus() {
@@ -128,7 +151,7 @@ void IntersectionObserverController::UpdateIntersectionObserverStatus() {
   if (!GetExecutionContext()) {
     return;
   }
-
+  CHECK(!computing_intersections_);
   auto update = [&](IntersectionObserver& observer, const auto& observations) {
     for (auto& observation : observations) {
       needs_occlusion_tracking_ |= observer.trackVisibility();
@@ -152,12 +175,16 @@ void IntersectionObserverController::ComputeIntersections(
   if (!GetExecutionContext()) {
     return;
   }
+  SlotAssignmentRecalcForbiddenScope forbid_slot_recalc;
   TRACE_EVENT0("blink,devtools.timeline",
                "IntersectionObserverController::"
                "computeIntersections");
 
   int64_t internal_observation_count = 0;
   int64_t javascript_observation_count = 0;
+
+  CHECK(!computing_intersections_);
+  base::AutoReset<bool> reentry_guard(&computing_intersections_, true);
 
   std::optional<LocalFrameMetricsAggregator::IterativeTimer> metrics_timer;
   LocalFrameMetricsAggregator* metrics_aggregator =
@@ -182,17 +209,20 @@ void IntersectionObserverController::ComputeIntersections(
     }
   };
 
+  // Disconnected same-document roots/targets are only pruned in the
+  // post-lifecycle pass (kUpdateTracking). Other passes compute only a subset
+  // of observers, so pruning there would drop entries that the post-lifecycle
+  // pass still needs to notify as "not intersecting".
   bool update_tracking = flags.Has(IntersectionObservation::kUpdateTracking);
-  if (update_tracking) {
-    // If the root has disappeared, then this observer is toast. If the
-    // root is in another document, that document will take over updates.
-    tracked_explicit_root_observers_.erase_if(
-        [&frame_view](const auto& observer) {
-          return !observer->HasObservations() || !observer->root() ||
-                 observer->root()->GetDocument().GetFrame() !=
-                     &frame_view.GetFrame();
-        });
-  }
+
+  // If the root has disappeared, then this observer is toast. If the
+  // root is in another document, that document will take over updates.
+  tracked_explicit_root_observers_.erase_if([&frame_view](
+                                                const auto& observer) {
+    return !observer->HasObservations() || !observer->root() ||
+           observer->root()->GetDocument().GetFrame() != &frame_view.GetFrame();
+  });
+
   for (auto& observer : tracked_explicit_root_observers_) {
     DCHECK(!observer->RootIsImplicit());
     compute_observer_intersections(*observer, observer->Observations());
@@ -208,15 +238,13 @@ void IntersectionObserverController::ComputeIntersections(
 
   for (auto& [observer, observations] : tracked_implicit_root_observations_) {
     DCHECK(observer->RootIsImplicit());
-    if (update_tracking) {
-      // If the target has disappeared, then this observation is toast. If the
-      // target is in another document, that document will take over updates.
-      observations.erase_if([&frame_view](const auto& observation) {
-        return !observation->Target() ||
-               observation->Target()->GetDocument().GetFrame() !=
-                   &frame_view.GetFrame();
-      });
-    }
+    // If the target has disappeared, then this observation is toast. If the
+    // target is in another document, that document will take over updates.
+    observations.erase_if([&frame_view](const auto& observation) {
+      return !observation->Target() ||
+             observation->Target()->GetDocument().GetFrame() !=
+                 &frame_view.GetFrame();
+    });
     compute_observer_intersections(*observer, observations);
     if (update_tracking) {
       // If the target is not connected, then we should have just generated a
@@ -227,10 +255,8 @@ void IntersectionObserverController::ComputeIntersections(
       });
     }
   }
-  if (update_tracking) {
-    tracked_implicit_root_observations_.erase_if(
-        [](const auto& entry) { return entry.value.empty(); });
-  }
+  tracked_implicit_root_observations_.erase_if(
+      [](const auto& entry) { return entry.value.empty(); });
 
   if (metrics_aggregator) {
     metrics_aggregator->RecordCountSample(
@@ -250,6 +276,7 @@ void IntersectionObserverController::ComputeIntersections(
 
 void IntersectionObserverController::AddTrackedObserver(
     IntersectionObserver& observer) {
+  CHECK(!computing_intersections_);
   // We only track explicit-root observers that have active observations.
   if (observer.RootIsImplicit() || !observer.HasObservations())
     return;
@@ -267,6 +294,7 @@ void IntersectionObserverController::AddTrackedObserver(
 
 void IntersectionObserverController::RemoveTrackedObserver(
     IntersectionObserver& observer) {
+  CHECK(!computing_intersections_);
   if (observer.RootIsImplicit()) {
     return;
   }
@@ -280,6 +308,7 @@ void IntersectionObserverController::RemoveTrackedObserver(
 
 void IntersectionObserverController::AddTrackedObservation(
     IntersectionObservation& observation) {
+  CHECK(!computing_intersections_);
   IntersectionObserver* observer = observation.Observer();
   DCHECK(observer);
   if (!observer->RootIsImplicit())
@@ -301,8 +330,13 @@ void IntersectionObserverController::RemoveTrackedObservation(
     IntersectionObservation& observation) {
   IntersectionObserver* observer = observation.Observer();
   DCHECK(observer);
+  // Check RootIsImplicit() before CHECK(!computing_intersections_) because
+  // Oilpan's IntersectionObserver::ProcessCustomWeakness() calls disconnect()
+  // on explicit-root observers whose root was collected during GC, which may
+  // run while ComputeIntersections() is allocating entries.
   if (!observer->RootIsImplicit())
     return;
+  CHECK(!computing_intersections_);
   auto it = tracked_implicit_root_observations_.find(observer);
   if (it != tracked_implicit_root_observations_.end()) {
     it->value.erase(&observation);

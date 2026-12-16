@@ -7,6 +7,8 @@
 #include <string_view>
 
 #include "base/check.h"
+#include "base/check_op.h"
+#include "base/containers/flat_set.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/strings/strcat.h"
 #include "components/critical_actions/core/browser/critical_action_metrics.h"
@@ -35,7 +37,9 @@ bool IsServerRedirect(ui::PageTransition transition) {
 CriticalActionRedirectMetricsRecorder::CriticalActionRedirectMetricsRecorder(
     size_t cache_capacity)
     : visits_to_actions_cache_(cache_capacity),
-      visit_redirect_types_(cache_capacity) {}
+      visit_redirect_types_(cache_capacity) {
+  CHECK_GT(cache_capacity, 0u);
+}
 
 CriticalActionRedirectMetricsRecorder::
     ~CriticalActionRedirectMetricsRecorder() = default;
@@ -87,8 +91,33 @@ void CriticalActionRedirectMetricsRecorder::OnActionResolvedToVisit(
   auto it = visits_to_actions_cache_.Get(visit_id);
   if (it == visits_to_actions_cache_.end()) {
     it = visits_to_actions_cache_.Put(visit_id, std::vector<VisitAction>());
+    // Put() fails only for a max size of 0, which the constructor rules out.
+    CHECK(it != visits_to_actions_cache_.end());
   }
   it->second.push_back(VisitAction{source, action_type});
+}
+
+void CriticalActionRedirectMetricsRecorder::RemoveVisits(
+    const base::flat_set<int64_t>& visit_ids) {
+  if (visit_ids.empty()) {
+    return;
+  }
+  for (auto it = visits_to_actions_cache_.begin();
+       it != visits_to_actions_cache_.end();) {
+    if (visit_ids.contains(it->first)) {
+      it = visits_to_actions_cache_.Erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = visit_redirect_types_.begin();
+       it != visit_redirect_types_.end();) {
+    if (visit_ids.contains(it->first)) {
+      it = visit_redirect_types_.Erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 void CriticalActionRedirectMetricsRecorder::Clear() {

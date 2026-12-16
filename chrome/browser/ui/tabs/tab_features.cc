@@ -10,6 +10,7 @@
 #include <optional>
 
 #include "base/feature_list.h"
+#include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/memory/ptr_util.h"
 #include "base/no_destructor.h"
@@ -34,8 +35,6 @@
 #include "chrome/browser/contextual_cueing/contextual_cueing_service_factory.h"
 #include "chrome/browser/contextual_cueing/contextual_cueing_web_contents_observer.h"
 #include "chrome/browser/contextual_cueing/features.h"
-#include "chrome/browser/contextual_search/contextual_search_cue_tab_state.h"
-#include "chrome/browser/contextual_search/contextual_search_cue_target.h"
 #include "chrome/browser/contextual_tasks/aba_search_journey_cue_target.h"
 #include "chrome/browser/dictation/features.h"
 #include "chrome/browser/enterprise/data_protection/data_protection_navigation_controller.h"
@@ -57,9 +56,10 @@
 #include "chrome/browser/image_fetcher/image_fetcher_service_factory.h"
 #include "chrome/browser/indigo/indigo_cue_target.h"
 #include "chrome/browser/indigo/indigo_page_action_controller.h"
+#include "chrome/browser/lens/google_search_prompt_endpoint.h"
+#include "chrome/browser/lens/google_search_suggestion_tool.h"
 #include "chrome/browser/lens/lens_suggestion_tool.h"
 #include "chrome/browser/loader/from_gws_navigation_and_keep_alive_request_observer.h"
-#include "chrome/browser/login_detection/login_detection_tab_helper.h"
 #include "chrome/browser/lookalikes/safety_tip_web_contents_observer.h"
 #include "chrome/browser/media/media_engagement_service.h"
 #include "chrome/browser/metrics/variations/google_groups_manager_factory.h"
@@ -107,7 +107,6 @@
 #include "chrome/browser/sync/sessions/sync_sessions_router_tab_helper.h"
 #include "chrome/browser/sync/sessions/sync_sessions_web_contents_router_factory.h"
 #include "chrome/browser/sync/sync_service_factory.h"
-#include "chrome/browser/sync_tab_context/tab_context_decryption_token_tab_helper.h"
 #include "chrome/browser/tab_contents/form_interaction_tab_helper.h"
 #include "chrome/browser/tab_contents/navigation_metrics_recorder.h"
 #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
@@ -172,6 +171,7 @@
 #include "chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.h"
 #include "chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_web_contents_listener.h"
 #include "chrome/browser/ui/tabs/tab_creation_metrics_controller.h"
+#include "chrome/browser/ui/tabs/tab_freezing_vote_controller.h"
 #include "chrome/browser/ui/tabs/tab_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_delegate.h"
@@ -207,6 +207,7 @@
 #include "components/history/core/browser/top_sites.h"
 #include "components/infobars/content/content_infobar_manager.h"
 #include "components/javascript_dialogs/tab_modal_dialog_manager.h"
+#include "components/login_detection/login_detection_tab_helper.h"
 #include "components/multistep_filter/core/features.h"
 #include "components/payments/content/web_payments_observer.h"
 #include "components/payments/core/features.h"
@@ -224,10 +225,7 @@
 #include "chrome/browser/contextual_tasks/contextual_tasks_tab_navigation_observer.h"
 #include "chrome/browser/contextual_tasks/contextual_tasks_tab_visit_tracker.h"
 #include "chrome/browser/contextual_tasks/search_journey_tab_feature.h"
-#include "chrome/browser/record_replay/chrome_record_replay_client.h"
-#include "chrome/browser/ui/views/location_bar/record_replay_page_action_controller.h"
 #include "chrome/browser/wallet/chrome_walletable_pass_client.h"
-#include "components/record_replay/core/common/record_replay_features.h"
 #endif
 
 #if BUILDFLAG(IS_WIN)
@@ -246,6 +244,7 @@
 #include "chrome/browser/glic/public/glic_provider_spec.h"
 #include "chrome/browser/glic/public/widget/glic_side_panel_coordinator_impl.h"
 #include "chrome/browser/glic/selection/quick_answers_tool.h"
+#include "chrome/browser/glic/selection/selection_context_sender.h"
 #include "chrome/browser/glic/selection/selection_overlay_controller.h"
 #include "chrome/browser/glic/selection/selection_suggestion_tool.h"
 #include "chrome/browser/glic/service/glic_instance_helper.h"
@@ -296,7 +295,6 @@
 #include "components/web_modal/web_contents_modal_dialog_manager.h"
 #include "components/webapps/browser/installable/installable_manager.h"
 #include "components/webapps/browser/installable/ml_installability_promoter.h"
-#include "net/base/features.h"
 #include "ui/accessibility/accessibility_features.h"
 #include "ui/base/unowned_user_data/user_data_factory.h"
 
@@ -305,8 +303,8 @@
 #include "chrome/browser/ash/boot_times_recorder/boot_times_recorder_tab_helper.h"
 #include "chrome/browser/ash/growth/campaigns_manager_session_tab_helper.h"
 #include "chrome/browser/ash/mahi/web_contents/mahi_tab_helper.h"
+#include "chrome/browser/ash/policy/dlp/dlp_content_tab_helper.h"
 #include "chrome/browser/chromeos/gemini_app/gemini_app_tab_helper.h"
-#include "chrome/browser/chromeos/policy/dlp/dlp_content_tab_helper.h"
 #include "chrome/browser/ui/ash/google_one/google_one_offer_iph_tab_helper.h"
 #include "chrome/browser/ui/views/web_apps/protocol_handler_picker_coordinator.h"
 #include "chromeos/ash/experiences/isolated_web_app/cros_isolated_web_app_enabler.h"
@@ -354,6 +352,8 @@
 #endif
 
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+#include "chrome/browser/agents/agent_service_factory.h"
+#include "chrome/browser/agents/agent_tab_controller.h"
 #include "chrome/browser/extensions/api/web_navigation/web_navigation_tab_observer.h"
 #include "chrome/browser/extensions/navigation_extension_enabler.h"
 #include "chrome/browser/extensions/tab_helper.h"
@@ -596,14 +596,6 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
             tab, tab, profile->GetPrefs(), *page_action_controller_);
   }
 
-  if (base::FeatureList::IsEnabled(
-          record_replay::features::kRecordReplayBase) &&
-      page_action_controller_->ActionExists(kActionRecordReplay)) {
-    record_replay_page_action_controller_ =
-        GetUserDataFactory().CreateInstance<RecordReplayPageActionController>(
-            tab, tab, *page_action_controller_);
-  }
-
   if (page_action_controller_->ActionExists(kActionShowJsOptimizationsIcon)) {
     js_optimizations_page_action_controller_ =
         GetUserDataFactory()
@@ -655,9 +647,12 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
     }
 
     contextual_cueing_helper_ = glic::ContextualCueingHelper::MaybeCreate(&tab);
-    glic_cue_tab_state_ = std::make_unique<glic::GlicCueTabState>(tab);
-    contextual_search_cue_tab_state_ =
-        std::make_unique<contextual_search::ContextualSearchCueTabState>(tab);
+    if (profile->IsRegularProfile() &&
+        base::FeatureList::IsEnabled(contextual_cueing::kContextualCueingV2) &&
+        glic::GlicKeyedService::Get(profile) &&
+        glic::GlicCueTarget::IsAnyVerticalEnabled()) {
+      glic_cue_tab_state_ = std::make_unique<glic::GlicCueTabState>(tab);
+    }
 
     if (tab_groups::TabGroupSyncService* tab_group_sync_service =
             tab_groups::TabGroupSyncServiceFactory::GetForProfile(profile)) {
@@ -691,6 +686,13 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
               .CreateInstance<commerce::InStockNotificationManager>(tab, &tab);
     }
 
+    // Before the various glic util classes below, which might look it up.
+    if (glic::GlicKeyedService::Get(profile)) {
+      glic_side_panel_coordinator_ =
+          GetUserDataFactory()
+              .CreateInstance<glic::GlicSidePanelCoordinatorImpl>(
+                  tab, &tab, side_panel_registry_.get());
+    }
     if (glic::GlicEnabling::IsProfileEligible(profile)) {
       glic_instance_helper_ =
           GetUserDataFactory().CreateInstance<glic::GlicInstanceHelper>(tab,
@@ -718,27 +720,36 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
       glic_selection_overlay_controller_ =
           GetUserDataFactory().CreateInstance<glic::SelectionOverlayController>(
               tab, &tab, profile->GetPrefs());
+      if (glic_selection_overlay_controller_ &&
+          base::FeatureList::IsEnabled(lens::kSmartSelectionGoogleSearch)) {
+        glic_selection_overlay_controller_->RegisterPromptEndpoint(
+            std::make_unique<lens::GoogleSearchPromptEndpoint>());
+        google_search_suggestion_tool_ =
+            std::make_unique<lens::GoogleSearchSuggestionTool>(
+                tab,
+                base::BindRepeating(
+                    &glic::SelectionOverlayController::InvokeFromSuggestion,
+                    glic_selection_overlay_controller_->GetWeakPtr()));
+      }
       if (base::FeatureList::IsEnabled(features::kGlicWarmOnGeminiWeb)) {
         glic_gemini_web_warming_observer_ =
             std::make_unique<glic::GlicGeminiWebWarmingObserver>(&tab);
       }
 
-      if (glic::GlicEnabling::IsEnabledForProfile(profile)) {
-        glic_selection_observer_ =
-            std::make_unique<glic::GlicSelectionObserver>(tab.GetContents());
+      if (auto* glic_service = glic::GlicKeyedService::Get(profile)) {
+        tab_subscriptions_.push_back(
+            glic_service->enabling().RegisterAllowedChanged(base::BindRepeating(
+                &TabFeatures::UpdateGlicSelectionState,
+                weak_factory_.GetWeakPtr(), base::Unretained(&tab),
+                base::Unretained(profile))));
       }
+      UpdateGlicSelectionState(&tab, profile);
       if (base::FeatureList::IsEnabled(
               features::kGlicSummarizeVideoSuggestion)) {
         glic_page_features_manager_ =
             GetUserDataFactory().CreateInstance<glic::GlicPageFeaturesManager>(
                 tab, &tab);
       }
-    }
-    if (glic::GlicKeyedService::Get(profile)) {
-      glic_side_panel_coordinator_ =
-          GetUserDataFactory()
-              .CreateInstance<glic::GlicSidePanelCoordinatorImpl>(
-                  tab, &tab, side_panel_registry_.get());
     }
     // TODO(crbug.com/433973411): Move this logic to a helper function.
     if (base::FeatureList::IsEnabled(features::kGlicActor) &&
@@ -750,6 +761,14 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
           GetUserDataFactory().CreateInstance<actor::ui::ActorUiTabController>(
               tab, tab, actor::ActorKeyedService::Get(profile));
     }
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+    if (agents::AgentService* agent_service =
+            agents::AgentServiceFactory::GetForProfile(profile)) {
+      agent_tab_controller_ =
+          GetUserDataFactory().CreateInstance<agents::AgentTabController>(
+              tab, tab, *agent_service);
+    }
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
     if (glic::GetGlicProviderSpec(profile).SupportsFeature(
             glic::GlicFeature::kSkills)) {
       skills_ui_tab_controller_ =
@@ -870,7 +889,7 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
       GetUserDataFactory().CreateInstance<FormInteractionTabHelper>(tab, tab);
 
   zero_suggest_prefetch_tab_helper_ =
-      std::make_unique<ZeroSuggestPrefetchTabHelper>(tab.GetContents());
+      std::make_unique<ZeroSuggestPrefetchTabHelper>(tab);
 
   prewarm_tab_helper_ = PrewarmTabHelper::MaybeCreate(tab, tab.GetContents());
 
@@ -964,18 +983,16 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
       std::make_unique<FontPrewarmerTabHelper>(tab.GetContents());
 #endif
 
-  if (base::FeatureList::IsEnabled(net::features::kVerifyQWACs)) {
-    qwac_web_contents_observer_ =
-        std::make_unique<QwacWebContentsObserver>(tab);
-  }
+  qwac_web_contents_observer_ = std::make_unique<QwacWebContentsObserver>(tab);
 
   if (base::FeatureList::IsEnabled(contextual_cueing::kContextualCueingV2)) {
     contextual_cueing_controller_ =
         GetUserDataFactory()
             .CreateInstance<contextual_cueing::ContextualCueingController>(
                 tab, &tab);
-    glic::GlicCueTarget::Register(tab);
-    contextual_search::ContextualSearchCueTarget::Register(tab);
+    if (glic_cue_tab_state_) {
+      glic::GlicCueTarget::Register(tab);
+    }
     if (contextual_tasks::IsABASearchJourneysEnabled()) {
       contextual_tasks::AbaSearchJourneyCueTarget::Register(tab);
     }
@@ -1019,12 +1036,6 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
 
   tab_alert_controller_ =
       GetUserDataFactory().CreateInstance<TabAlertController>(tab, tab);
-
-  if (base::FeatureList::IsEnabled(
-          record_replay::features::kRecordReplayBase)) {
-    record_replay_client_ =
-        GetUserDataFactory().CreateInstance<ChromeRecordReplayClient>(tab, tab);
-  }
 
   tab_contextualization_controller_ =
       GetUserDataFactory().CreateInstance<lens::TabContextualizationController>(
@@ -1195,9 +1206,6 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
 
   glic_marketing_page_tab_helper_ =
       glic::GlicMarketingPageTabHelper::MaybeCreate(tab.GetContents());
-
-  tab_context_decryption_token_tab_helper_ =
-      TabContextDecryptionTokenTabHelper::MaybeCreate(tab.GetContents());
 
   v8_compile_hints_tab_helper_ =
       v8_compile_hints::V8CompileHintsTabHelper::MaybeCreate(tab.GetContents());
@@ -1465,7 +1473,9 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
   HttpsOnlyModeTabHelper::CreateForWebContents(tab.GetContents());
 
   login_detection::LoginDetectionTabHelper::MaybeCreateForWebContents(
-      tab.GetContents());
+      tab.GetContents(),
+      base::BindRepeating(
+          &ChromePasswordManagerClient::NotifyNonFedCmFederatedLogin));
 
   if (!profile->IsOffTheRecord()) {
     HistoryClustersTabHelper::CreateForWebContents(
@@ -1488,6 +1498,9 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
                                performance_manager::PageType::kTab);
     }
   }
+
+  tab_freezing_vote_controller_ =
+      GetUserDataFactory().CreateInstance<TabFreezingVoteController>(tab, tab);
 
   popup_blocker_tab_helper_ =
       GetUserDataFactory()
@@ -1513,6 +1526,25 @@ TabFeatures::SetTabContextualizationControllerForTesting(
   tab_contextualization_controller_ =
       std::move(tab_contextualization_controller);
   return tab_contextualization_controller_.get();
+}
+
+void TabFeatures::UpdateGlicSelectionState(tabs::TabInterface* tab,
+                                           Profile* profile) {
+  if (glic::GlicEnabling::IsEnabledForProfile(profile)) {
+    // The observer looks up the sender in its constructor, so the sender goes
+    // first (and is destroyed after it).
+    if (!glic_selection_context_sender_) {
+      glic_selection_context_sender_ =
+          std::make_unique<glic::SelectionContextSender>(*tab);
+    }
+    if (!glic_selection_observer_) {
+      glic_selection_observer_ =
+          std::make_unique<glic::GlicSelectionObserver>(*tab);
+    }
+  } else {
+    glic_selection_observer_.reset();
+    glic_selection_context_sender_.reset();
+  }
 }
 
 void TabFeatures::WillDiscardContents(tabs::TabInterface* tab,
@@ -1644,9 +1676,6 @@ void TabFeatures::WillDiscardContents(tabs::TabInterface* tab,
                 new_contents);
   }
 
-  zero_suggest_prefetch_tab_helper_ =
-      std::make_unique<ZeroSuggestPrefetchTabHelper>(new_contents);
-
   prewarm_tab_helper_ = PrewarmTabHelper::MaybeCreate(*tab, new_contents);
 
   security_state_event_observer_ =
@@ -1727,12 +1756,6 @@ void TabFeatures::WillDiscardContents(tabs::TabInterface* tab,
     new_tab_page_preload_pipeline_manager_ =
         GetUserDataFactory().CreateInstance<NewTabPagePreloadPipelineManager>(
             *tab, *tab, new_contents);
-  }
-
-  if (glic_selection_observer_) {
-    glic_selection_observer_.reset();
-    glic_selection_observer_ =
-        std::make_unique<glic::GlicSelectionObserver>(new_contents);
   }
 
   if (web_payments_observer_) {
@@ -1850,9 +1873,6 @@ void TabFeatures::WillDiscardContents(tabs::TabInterface* tab,
     glic_marketing_page_tab_helper_ =
         glic::GlicMarketingPageTabHelper::MaybeCreate(new_contents);
   }
-
-  tab_context_decryption_token_tab_helper_ =
-      TabContextDecryptionTokenTabHelper::MaybeCreate(new_contents);
 
   v8_compile_hints_tab_helper_ =
       v8_compile_hints::V8CompileHintsTabHelper::MaybeCreate(new_contents);
@@ -2146,7 +2166,9 @@ void TabFeatures::WillDiscardContents(tabs::TabInterface* tab,
   HttpsOnlyModeTabHelper::CreateForWebContents(new_contents);
 
   login_detection::LoginDetectionTabHelper::MaybeCreateForWebContents(
-      new_contents);
+      new_contents,
+      base::BindRepeating(
+          &ChromePasswordManagerClient::NotifyNonFedCmFederatedLogin));
 
   if (!profile->IsOffTheRecord()) {
     HistoryClustersTabHelper::CreateForWebContents(

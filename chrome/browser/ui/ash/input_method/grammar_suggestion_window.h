@@ -45,9 +45,6 @@ class UI_CHROMEOS_EXPORT GrammarSuggestionWindow
   CompletionSuggestionView* GetSuggestionButtonForTesting();
   views::Button* GetIgnoreButtonForTesting();
 
- protected:
-  void OnThemeChanged() override;
-
  private:
   base::WeakPtr<AssistiveDelegate> delegate_;
   raw_ptr<CompletionSuggestionView> suggestion_button_;
@@ -55,7 +52,8 @@ class UI_CHROMEOS_EXPORT GrammarSuggestionWindow
 
   ButtonId current_highlighted_button_id_ = ButtonId::kNone;
 
-  base::flat_map<views::View*, base::CallbackListSubscription> subscriptions_;
+  base::flat_map<raw_ptr<views::View>, base::CallbackListSubscription>
+      subscriptions_;
 };
 
 BEGIN_VIEW_BUILDER(UI_CHROMEOS_EXPORT,

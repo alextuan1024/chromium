@@ -6,7 +6,10 @@
 
 #include "build/build_config.h"
 #include "content/browser/renderer_host/render_view_host_delegate_view.h"
+#include "content/browser/renderer_host/render_widget_host_impl.h"
+#include "content/browser/renderer_host/render_widget_host_view_base.h"
 #include "content/public/browser/keyboard_event_processing_result.h"
+#include "content/public/common/page_visibility_state.h"
 #include "services/metrics/public/cpp/ukm_source_id.h"
 #include "ui/base/mojom/window_show_state.mojom.h"
 #include "ui/gfx/geometry/rect.h"
@@ -93,6 +96,18 @@ RenderWidgetHostDelegate::GetRenderWidgetHostWithPageFocus() {
 
 bool RenderWidgetHostDelegate::IsFullscreen() {
   return false;
+}
+
+PageVisibilityState RenderWidgetHostDelegate::GetPageVisibilityState() const {
+  return PageVisibilityState::kVisible;
+}
+
+std::optional<SkColor> RenderWidgetHostDelegate::GetBaseBackgroundColor() {
+  return std::nullopt;
+}
+
+ui::ColorProviderKey::ColorMode RenderWidgetHostDelegate::GetColorMode() const {
+  return ui::ColorProviderKey::ColorMode::kLight;
 }
 
 bool RenderWidgetHostDelegate::ShouldShowStaleContentOnEviction() {
@@ -196,6 +211,18 @@ bool RenderWidgetHostDelegate::IsShowingContextMenuOnPage() const {
 gfx::Rect RenderWidgetHostDelegate::ConstrainPopupBounds(
     const gfx::Rect& bounds) {
   return bounds;
+}
+
+void RenderWidgetHostDelegate::SetPopupWidgetBounds(
+    RenderWidgetHostImpl* render_widget_host,
+    const gfx::Rect& bounds) {
+  if (RenderWidgetHostViewBase* view = render_widget_host->GetView()) {
+    view->SetBounds(ConstrainPopupBounds(bounds));
+  }
+}
+
+std::optional<int> RenderWidgetHostDelegate::GetPopupLineOfDeath() {
+  return std::nullopt;
 }
 
 int RenderWidgetHostDelegate::GetVirtualKeyboardResizeHeight() {

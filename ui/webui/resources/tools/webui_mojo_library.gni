@@ -68,12 +68,9 @@ template("webui_mojo_library") {
     visibility = [ ":${base_target_name}_ts" ]
   }
 
-  own_path_mappings = []
   mojo_js_files = []
   foreach(f, mojo_in_files) {
-    js_file = string_replace(f, ".ts", ".js")
-    mojo_js_files += [ js_file ]
-    own_path_mappings += [ "${repo_dir}/${js_file}|./${f}" ]
+    mojo_js_files += [ string_replace(f, ".ts", ".js") ]
   }
 
   minify = optimize_webui && (!defined(invoker.testonly) || !invoker.testonly)
@@ -93,6 +90,7 @@ template("webui_mojo_library") {
     root_dir = target_gen_dir
     out_dir = target_tsc_dir
     composite = true
+    map_root_dir_paths = true
     in_files = mojo_in_files
 
     deps = mojo_ts_deps
@@ -102,7 +100,6 @@ template("webui_mojo_library") {
     ]
     path_mappings_file =
         "$target_gen_dir/path_mappings_${base_target_name}_path_map.json"
-    path_mappings = own_path_mappings
   }
 
   if (minify) {
@@ -136,7 +133,7 @@ template("webui_mojo_library") {
     out_manifest = "$target_gen_dir/${base_target_name}_manifest.json"
     base_dir = js_out_dir
     dts_dir = target_tsc_dir
-    url_prefix = repo_dir
+    import_path_prefix = repo_dir
     in_files = mojo_js_files
     dep_manifests = dep_manifest_files
     public_deps = [ own_target ] + webui_lib_deps

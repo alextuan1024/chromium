@@ -201,7 +201,8 @@ Compositor::Compositor(const viz::FrameSinkId& frame_sink_id,
   // Rasterized tiles must be overlay candidates to be forwarded.
   // This is very similar to the line above for Apple.
   settings.use_gpu_memory_buffer_resources =
-      features::IsDelegatedCompositingEnabled();
+      features::ShouldEnableGpuMemoryBufferCompositorResources(
+          /*is_for_ui=*/true);
 #endif
 
   settings.memory_policy.bytes_limit_when_visible =
@@ -369,7 +370,7 @@ void Compositor::SetLayerTreeFrameSink(
     display_private_->SetDisplayColorMatrix(
         gfx::SkM44ToTransform(display_color_matrix_));
     display_private_->SetOutputIsSecure(output_is_secure_);
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     display_private_->SetVSyncDisplayID(display_id_);
 #endif
     if (has_vsync_params_) {
@@ -471,7 +472,9 @@ void Compositor::ScheduleRedrawRect(const gfx::Rect& damage_rect) {
 void Compositor::SetScaleAndSize(float scale,
                                  const gfx::Size& size_in_pixel,
                                  const viz::LocalSurfaceId& local_surface_id) {
-  CHECK_GT(scale, 0, base::NotFatalUntil::M163);
+  // TODO(crbug.com/591575193): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK_GT(scale, 0);
   bool device_scale_factor_changed = device_scale_factor_ != scale;
   device_scale_factor_ = scale;
 
@@ -540,9 +543,10 @@ void Compositor::SetDisplayColorSpaces(
     display_private_->SetDisplayColorSpaces(display_color_spaces_);
 }
 
-#if BUILDFLAG(IS_MAC)
-void Compositor::SetVSyncDisplayID(const int64_t display_id) {
-  if (display_id_ == display_id) {
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+void Compositor::SetVSyncDisplayID(const int64_t display_id,
+                                   bool force_update) {
+  if (display_id_ == display_id && !force_update) {
     return;
   }
 
@@ -556,7 +560,9 @@ void Compositor::SetVSyncDisplayID(const int64_t display_id) {
 int64_t Compositor::display_id() const {
   return display_id_;
 }
+#endif
 
+#if BUILDFLAG(IS_MAC)
 void Compositor::UpdateRefreshRate(float refresh_rate) {
   if (refresh_rate <= 0 ||
       base::IsApproximatelyEqual(refresh_rate_, refresh_rate,

@@ -5,6 +5,7 @@
 #import "ios/chrome/browser/passwords/model/ios_chrome_password_manager_client.h"
 
 #import <memory>
+#import <optional>
 #import <utility>
 
 #import "base/feature_list.h"
@@ -22,6 +23,7 @@
 #import "components/autofill/ios/browser/autofill_client_ios.h"
 #import "components/device_reauth/device_auth_availability_checker.h"
 #import "components/device_reauth/device_authenticator.h"
+#import "components/device_reauth/device_authenticator_common.h"
 #import "components/enterprise/connectors/core/features.h"
 #import "components/enterprise/connectors/core/reporting_event_router.h"
 #import "components/keyed_service/core/service_access_type.h"
@@ -44,7 +46,6 @@
 #import "components/webauthn/ios/ios_webauthn_credentials_delegate_factory.h"
 #import "components/webauthn/ios/passkey_tab_helper.h"
 #import "ios/chrome/browser/device_reauth/model/ios_device_auth_availability_checker.h"
-#import "ios/chrome/browser/device_reauth/model/ios_device_authenticator.h"
 #import "ios/chrome/browser/device_reauth/model/ios_device_authenticator_factory.h"
 #import "ios/chrome/browser/device_reauth/model/reauthentication_service.h"
 #import "ios/chrome/browser/device_reauth/model/reauthentication_service_factory.h"
@@ -58,6 +59,7 @@
 #import "ios/chrome/browser/passwords/model/ios_chrome_profile_password_store_factory.h"
 #import "ios/chrome/browser/passwords/model/ios_password_requirements_service_factory.h"
 #import "ios/chrome/browser/passwords/model/password_manager_log_router_factory.h"
+#import "ios/chrome/browser/passwords/model/password_manager_reauth_util.h"
 #import "ios/chrome/browser/safe_browsing/model/chrome_password_protection_service.h"
 #import "ios/chrome/browser/safe_browsing/model/chrome_password_protection_service_factory.h"
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
@@ -92,6 +94,20 @@ inline constexpr char kPasswordBreachEntryTrigger[] = "PASSWORD_ENTRY";
 // Threshold within which a login submission is associated with Touch to Fill.
 constexpr base::TimeDelta kTouchToFillSubmissionTimeout = base::Minutes(1);
 
+// Returns the actor control state for `web_state`, or std::nullopt if
+// unavailable.
+std::optional<actor::ActorControlState> GetActorControlState(
+    web::WebState* web_state) {
+  if (!web_state) {
+    return std::nullopt;
+  }
+  ActorTabHelper* actor_tab_helper = ActorTabHelper::FromWebState(web_state);
+  if (!actor_tab_helper) {
+    return std::nullopt;
+  }
+  return actor_tab_helper->GetControlState();
+}
+
 }  // namespace
 
 IOSChromePasswordManagerClient::IOSChromePasswordManagerClient(
@@ -119,6 +135,11 @@ bool IOSChromePasswordManagerClient::PromptUserToChooseCredentials(
   return false;
 }
 
+// Keep `IsReauthBeforeFillingRequired()` and
+// `IsReauthBeforeFillingRequiredLegacy()` in sync with
+// `CheckIfPasswordManagerReauthBeforeFillingRequired()` in
+// `password_manager_reauth_util.mm`, which implements the same policy
+// asynchronously.
 bool IOSChromePasswordManagerClient::IsReauthBeforeFillingRequired(
     device_reauth::DeviceAuthAvailabilityChecker* checker) {
   CHECK(checker);
@@ -144,11 +165,11 @@ std::unique_ptr<device_reauth::DeviceAuthenticator>
 IOSChromePasswordManagerClient::GetDeviceAuthenticator() {
   ProfileIOS* profile = bridge_.profile;
   CHECK(profile);
-  device_reauth::DeviceAuthParams params(
-      base::Seconds(60), device_reauth::DeviceAuthSource::kPasswordManager);
   id<ReauthenticationProtocol> reauthModule =
       ReauthenticationServiceFactory::GetForProfile(profile)->GetReauthModule();
-  return CreateIOSDeviceAuthenticator(reauthModule, profile, params);
+  DeviceAuthenticatorProxy* proxy =
+      DeviceAuthenticatorProxyFactory::GetForProfile(profile);
+  return CreatePasswordManagerDeviceAuthenticator(reauthModule, proxy);
 }
 
 bool IOSChromePasswordManagerClient::PromptUserToSaveOrUpdatePassword(
@@ -209,7 +230,6 @@ void IOSChromePasswordManagerClient::AutomaticPasswordSave(
 }
 
 void IOSChromePasswordManagerClient::PromptUserToEnableAutosignin() {
-  // TODO(crbug.com/40394758): Implement this method.
   NOTIMPLEMENTED();
 }
 
@@ -278,9 +298,7 @@ IOSChromePasswordManagerClient::GetPasswordChangeService() const {
 void IOSChromePasswordManagerClient::NotifyUserAutoSignin(
     std::vector<std::unique_ptr<password_manager::PasswordForm>> local_forms,
     const url::Origin& origin) {
-  DCHECK(!local_forms.empty());
-  helper_.NotifyUserAutoSignin();
-  [bridge_ showAutosigninNotification:std::move(local_forms[0])];
+  NOTIMPLEMENTED();
 }
 
 void IOSChromePasswordManagerClient::NotifyUserCouldBeAutoSignedIn(
@@ -305,14 +323,16 @@ bool IOSChromePasswordManagerClient::IsPasswordChangeOngoing() {
   return false;
 }
 
-bool IOSChromePasswordManagerClient::IsActorTaskActive() {
-  web::WebState* web_state = bridge_.webState;
-  if (!web_state) {
-    return false;
-  }
-  ActorTabHelper* actor_tab_helper = ActorTabHelper::FromWebState(web_state);
-  return actor_tab_helper && actor_tab_helper->GetControlState() ==
-                                 actor::ActorControlState::kActorControlled;
+bool IOSChromePasswordManagerClient::IsActorTaskActive() const {
+  return GetActorControlState(bridge_.webState) ==
+         actor::ActorControlState::kActorControlled;
+}
+
+bool IOSChromePasswordManagerClient::HasActorTaskOnTab() const {
+  std::optional<actor::ActorControlState> control_state =
+      GetActorControlState(bridge_.webState);
+  return control_state.has_value() &&
+         control_state != actor::ActorControlState::kInactive;
 }
 
 void IOSChromePasswordManagerClient::MaybeReportEnterpriseLoginEvent(

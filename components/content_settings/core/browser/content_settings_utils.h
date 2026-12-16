@@ -6,6 +6,7 @@
 #define COMPONENTS_CONTENT_SETTINGS_CORE_BROWSER_CONTENT_SETTINGS_UTILS_H_
 
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "base/compiler_specific.h"
@@ -15,6 +16,10 @@
 #include "components/content_settings/core/common/content_settings_types.h"
 
 class HostContentSettingsMap;
+
+namespace user_prefs {
+class PrefRegistrySyncable;
+}  // namespace user_prefs
 
 namespace content_settings {
 class PermissionSettingsInfo;
@@ -54,7 +59,7 @@ std::string ContentSettingToString(ContentSetting setting);
 // Returns true if |name| specifies a valid content setting, false otherwise.
 bool ContentSettingFromString(const std::string& name, ContentSetting* setting);
 
-PatternPair ParsePatternString(const std::string& pattern_str);
+PatternPair ParsePatternString(std::string_view pattern_str);
 
 std::string CreatePatternString(
     const ContentSettingsPattern& item_pattern,
@@ -124,6 +129,10 @@ PermissionSetting ValueToPermissionSetting(const PermissionSettingsInfo* info,
 // |info|. Expects that the setting is valid.
 base::Value PermissionSettingToValue(const PermissionSettingsInfo* info,
                                      const PermissionSetting& setting);
+
+// Registers profile preferences backing the audio and video capture policies.
+void RegisterMediaCaptureProfilePrefs(
+    user_prefs::PrefRegistrySyncable* registry);
 
 }  // namespace content_settings
 

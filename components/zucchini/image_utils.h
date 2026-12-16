@@ -22,9 +22,9 @@ namespace zucchini {
 // Files bigger than 4GB are not supported.
 using offset_t = uint32_t;
 // Divide by 2 since label marking uses the most significant bit.
-constexpr offset_t kOffsetBound = static_cast<offset_t>(-1) / 2;
+inline constexpr offset_t kOffsetBound = static_cast<offset_t>(-1) / 2;
 // Use 0xFFFFFFF*E*, since 0xFFFFFFF*F* is a sentinel value for Dex references.
-constexpr offset_t kInvalidOffset = static_cast<offset_t>(-2);
+inline constexpr offset_t kInvalidOffset = static_cast<offset_t>(-2);
 
 // key_t is used to identify an offset in a table.
 using key_t = uint32_t;
@@ -52,8 +52,9 @@ struct PoolTag : public TypedValue<PoolTag, uint8_t> {
   using TypedValue<PoolTag, uint8_t>::TypedValue;
 };
 
-constexpr TypeTag kNoTypeTag(0xFF);  // Typically used to identify raw data.
-constexpr PoolTag kNoPoolTag(0xFF);
+inline constexpr TypeTag kNoTypeTag(
+    0xFF);  // Typically used to identify raw data.
+inline constexpr PoolTag kNoPoolTag(0xFF);
 
 // Specification of references in an image file.
 struct ReferenceTypeTraits {
@@ -75,13 +76,11 @@ struct ReferenceTypeTraits {
 // always aggregated into the same container, and so during iteration we'd have
 // |type| already.
 struct Reference {
+  friend bool operator==(const Reference&, const Reference&) = default;
+
   offset_t location;
   offset_t target;
 };
-
-inline bool operator==(const Reference& a, const Reference& b) {
-  return a.location == b.location && a.target == b.target;
-}
 
 // Interface for extracting References through member function GetNext().
 // This is used by Disassemblers to extract references from an image file.
@@ -167,12 +166,9 @@ struct Equivalence {
 
   offset_t src_end() const { return src_offset + length; }
   offset_t dst_end() const { return dst_offset + length; }
-};
 
-inline bool operator==(const Equivalence& a, const Equivalence& b) {
-  return a.src_offset == b.src_offset && a.dst_offset == b.dst_offset &&
-         a.length == b.length;
-}
+  friend bool operator==(const Equivalence&, const Equivalence&) = default;
+};
 
 // Same as Equivalence, but with a similarity score. This is only used when
 // generating the patch.
@@ -244,9 +240,7 @@ struct Element : public BufferRegion {
 
   BufferRegion region() const { return {offset, size}; }
 
-  friend bool operator==(const Element& a, const Element& b) {
-    return a.exe_type == b.exe_type && a.offset == b.offset && a.size == b.size;
-  }
+  friend bool operator==(const Element&, const Element&) = default;
 
   ExecutableType exe_type;
 };

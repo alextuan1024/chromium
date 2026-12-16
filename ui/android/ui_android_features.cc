@@ -8,6 +8,9 @@
 
 namespace ui {
 
+BASE_FEATURE(kAndroidBookmarkDragExternalTargets,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
 BASE_FEATURE(kAndroidHDR, base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kAndroidPreserveStatusBarInsetsWhenUnfocused,
@@ -21,7 +24,7 @@ BASE_FEATURE(kAndroidUseCorrectDisplayWorkArea,
 
 BASE_FEATURE(kAndroidUseCorrectWindowBounds, base::FEATURE_ENABLED_BY_DEFAULT);
 
-BASE_FEATURE(kAndroidUseDisplayTopology, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kAndroidUseDisplayTopology, base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kAndroidWindowOcclusion, base::FEATURE_DISABLED_BY_DEFAULT);
 
@@ -35,6 +38,9 @@ BASE_FEATURE(kCheckIntentCallerPermission, base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kCheckLocalNetworkPermissionRevokedCompat,
              base::FEATURE_ENABLED_BY_DEFAULT);
+
+BASE_FEATURE(kClankStartupOptimizationsUiAndroid,
+             base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kClipboardConfusedDeputyDefenseText,
              base::FEATURE_ENABLED_BY_DEFAULT);
@@ -52,6 +58,8 @@ BASE_FEATURE(kDisablePhotoPickerForVideoCapture,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kDragDropRequiresUriPermissions, base::FEATURE_ENABLED_BY_DEFAULT);
+
+BASE_FEATURE(kDropDataProviderOwnershipCheck, base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kHasContentUri, base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -77,13 +85,11 @@ BASE_FEATURE(kSubmenuTypeOverride, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kSupportKeyboard, base::FEATURE_ENABLED_BY_DEFAULT);
 
-BASE_FEATURE(kUseNewEtc1Decoder, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kUseNewEtc1Decoder, base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kCheckHitEligibility, base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kAndroidTouchpadOverscrollHistoryNavigation,
              base::FEATURE_ENABLED_BY_DEFAULT);
-
-BASE_FEATURE(kAvoidPerContextColorProviders, base::FEATURE_ENABLED_BY_DEFAULT);
 
 }  // namespace ui

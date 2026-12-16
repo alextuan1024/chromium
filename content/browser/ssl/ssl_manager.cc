@@ -96,10 +96,10 @@ class SSLManagerSet : public base::SupportsUserData::Data {
   SSLManagerSet(const SSLManagerSet&) = delete;
   SSLManagerSet& operator=(const SSLManagerSet&) = delete;
 
-  std::set<raw_ptr<SSLManager, SetExperimental>>& get() { return set_; }
+  std::set<raw_ptr<SSLManager>>& get() { return set_; }
 
  private:
-  std::set<raw_ptr<SSLManager, SetExperimental>> set_;
+  std::set<raw_ptr<SSLManager>> set_;
 };
 
 }  // namespace
@@ -184,7 +184,9 @@ SSLManager::~SSLManager() {
   managers->get().erase(this);
 }
 
-void SSLManager::DidCommitProvisionalLoad(const LoadCommittedDetails& details) {
+void SSLManager::DidCommitProvisionalLoad(
+    const LoadCommittedDetails& details,
+    bool skip_unchanged_ssl_notification) {
   NavigationEntryImpl* entry = controller_->GetLastCommittedEntry();
   int add_content_status_flags = 0;
   int remove_content_status_flags = 0;
@@ -217,7 +219,7 @@ void SSLManager::DidCommitProvisionalLoad(const LoadCommittedDetails& details) {
     // load is committed, in case the active navigation entry has changed.
     // Notification will only be called during activation if this commit is
     // triggered by prerendering.
-    if (details.is_in_active_page) {
+    if (details.is_in_active_page && !skip_unchanged_ssl_notification) {
       NotifyDidChangeVisibleSSLState();
     }
   }

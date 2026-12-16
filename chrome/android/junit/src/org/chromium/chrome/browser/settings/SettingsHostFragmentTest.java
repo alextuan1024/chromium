@@ -17,11 +17,13 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.robolectric.Shadows.shadowOf;
 
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.content.res.Resources.Theme;
+import android.net.Uri;
 import android.os.Bundle;
 import android.util.TypedValue;
 import android.view.View;
@@ -33,6 +35,7 @@ import androidx.preference.Preference;
 import androidx.preference.PreferenceFragmentCompat;
 import androidx.preference.PreferenceScreen;
 import androidx.recyclerview.widget.RecyclerView;
+import androidx.test.core.app.ActivityScenario;
 import androidx.test.ext.junit.rules.ActivityScenarioRule;
 
 import org.junit.After;
@@ -46,6 +49,7 @@ import org.robolectric.shadows.ShadowLooper;
 import org.chromium.base.ActivityState;
 import org.chromium.base.ApplicationStatus;
 import org.chromium.base.DeviceInfo;
+import org.chromium.base.IntentUtils;
 import org.chromium.base.supplier.MonotonicObservableSupplier;
 import org.chromium.base.supplier.OneshotSupplier;
 import org.chromium.base.supplier.OneshotSupplierImpl;
@@ -62,11 +66,13 @@ import org.chromium.chrome.browser.search_engines.TemplateUrlServiceFactory;
 import org.chromium.chrome.browser.signin.services.IdentityServicesProvider;
 import org.chromium.chrome.browser.signin.services.SigninManager;
 import org.chromium.chrome.browser.sync.SyncServiceFactory;
+import org.chromium.chrome.browser.toolbar.adaptive.settings.AdaptiveToolbarSettingsFragment;
 import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManager;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
 import org.chromium.components.browser_ui.settings.PaddedItemDecorationWithDivider;
 import org.chromium.components.browser_ui.settings.SettingsNavigation;
 import org.chromium.components.browser_ui.site_settings.BaseSiteSettingsFragment;
+import org.chromium.components.embedder_support.util.UrlConstants;
 import org.chromium.components.search_engines.TemplateUrlService;
 import org.chromium.components.sync.SyncService;
 import org.chromium.ui.base.ActivityResultTracker;
@@ -85,6 +91,7 @@ public class SettingsHostFragmentTest {
             new ActivityScenarioRule<>(TestChromeBaseAppCompatActivity.class);
 
     private TestChromeBaseAppCompatActivity mActivity;
+    private Profile mProfile;
     private SettingsHostFragment mSettingsHostFragment;
 
     /** Subclass SettingsHostFragment to mock initial fragment instantiation. */
@@ -112,7 +119,8 @@ public class SettingsHostFragmentTest {
                             ApplicationStatus.onStateChangeForTesting(
                                     activity, ActivityState.RESUMED);
                         });
-        ProfileManager.setLastUsedProfileForTesting(mock(Profile.class));
+        mProfile = mock(Profile.class);
+        ProfileManager.setLastUsedProfileForTesting(mProfile);
         IdentityServicesProvider.setSigninManagerForTesting(mock(SigninManager.class));
         TemplateUrlServiceFactory.setInstanceForTesting(mock(TemplateUrlService.class));
         SyncServiceFactory.setInstanceForTesting(mock(SyncService.class));
@@ -136,12 +144,13 @@ public class SettingsHostFragmentTest {
     }
 
     @Test
-    @DisableFeatures({ChromeFeatureList.SETTINGS_IN_TAB, ChromeFeatureList.SETTINGS_IN_TAB_DESKTOP})
-    public void testConstructor_SettingsInTabDisabled_Succeeds() {
+    @Config(qualifiers = "sw320dp")
+    public void testConstructor_NarrowScreen_Succeeds() {
         // The framework re-instantiates this fragment when the activity is recreated, which can
         // happen after a screen width change that makes SettingsInTab.shouldOpenSettingsInTab()
         // return false. Construction must keep working so the open settings tab survives. See
         // crbug.com/562619494.
+        assertFalse(SettingsInTab.shouldOpenSettingsInTab());
         SettingsHostFragment fragment = new SettingsHostFragment();
         assertTrue(fragment.isShownInTab());
     }
@@ -253,8 +262,15 @@ public class SettingsHostFragmentTest {
     }
 
     @Test
-    public void testOnViewCreated_noLastIntent_fallsBackToActivityIntent() {
+    public void testOnViewCreated_noLastIntent_ignoresUntrustedActivityIntent() {
         SettingsIntentUtil.setLastIntentForTesting(null);
+        // The host activity is exported, so another app can supply extras on its intent. Without
+        // trusted Chrome extras, the activity intent must be ignored. https://crbug.com/592298349
+        mActivity
+                .getIntent()
+                .putExtra(
+                        SettingsIntentUtil.EXTRA_SHOW_FRAGMENT,
+                        SecondFakeSettingsFragment.class.getName());
 
         var fragment = new TestSettingsHostFragment();
         mActivity
@@ -263,7 +279,59 @@ public class SettingsHostFragmentTest {
                 .add(android.R.id.content, fragment, SettingsHostFragment.SETTINGS_NATIVE_PAGE_TAG)
                 .commitNow();
 
-        assertSame(mActivity.getIntent(), fragment.getCapturedIntent());
+        assertNull(fragment.getCapturedIntent());
+    }
+
+    @Test
+    public void testOnViewCreated_noLastIntent_ignoresTrustedNonSettingsActivityIntent() {
+        SettingsIntentUtil.setLastIntentForTesting(null);
+        Intent nonSettingsIntent = new Intent(mActivity, TestChromeBaseAppCompatActivity.class);
+        nonSettingsIntent.setData(Uri.parse("https://example.com"));
+        nonSettingsIntent.putExtra(
+                SettingsIntentUtil.EXTRA_SHOW_FRAGMENT, SecondFakeSettingsFragment.class.getName());
+        IntentUtils.addTrustedIntentExtras(nonSettingsIntent);
+
+        try (ActivityScenario<TestChromeBaseAppCompatActivity> scenario =
+                ActivityScenario.launch(nonSettingsIntent)) {
+            scenario.onActivity(
+                    activity -> {
+                        var fragment = new TestSettingsHostFragment();
+                        activity.getSupportFragmentManager()
+                                .beginTransaction()
+                                .add(
+                                        android.R.id.content,
+                                        fragment,
+                                        SettingsHostFragment.SETTINGS_NATIVE_PAGE_TAG)
+                                .commitNow();
+                        assertNull(fragment.getCapturedIntent());
+                    });
+        }
+    }
+
+    @Test
+    public void testOnViewCreated_noLastIntent_fallsBackToTrustedSettingsActivityIntent() {
+        SettingsIntentUtil.setLastIntentForTesting(null);
+        Intent settingsIntent = new Intent(mActivity, TestChromeBaseAppCompatActivity.class);
+        settingsIntent.setData(Uri.parse(UrlConstants.SETTINGS_URL));
+        settingsIntent.putExtra(
+                SettingsIntentUtil.EXTRA_SHOW_FRAGMENT, SecondFakeSettingsFragment.class.getName());
+        IntentUtils.addTrustedIntentExtras(settingsIntent);
+
+        try (ActivityScenario<TestChromeBaseAppCompatActivity> scenario =
+                ActivityScenario.launch(settingsIntent)) {
+            scenario.onActivity(
+                    activity -> {
+                        var fragment = new TestSettingsHostFragment();
+                        activity.getSupportFragmentManager()
+                                .beginTransaction()
+                                .add(
+                                        android.R.id.content,
+                                        fragment,
+                                        SettingsHostFragment.SETTINGS_NATIVE_PAGE_TAG)
+                                .commitNow();
+                        assertSame(activity.getIntent(), fragment.getCapturedIntent());
+                    });
+        }
     }
 
     @Test
@@ -606,6 +674,46 @@ public class SettingsHostFragmentTest {
         assertEquals(0, multiColumnSettings.getChildFragmentManager().getBackStackEntryCount());
     }
 
+    /**
+     * A page opened from outside settings by an id that implies no arguments is shown from the
+     * Intent that names it. It is created with an empty Bundle rather than none, as it is when
+     * opened from a preference or a Url, so that the page can read its arguments without a null
+     * check.
+     */
+    @Test
+    @Config(qualifiers = "w320dp")
+    public void testStartSettingsById_WithoutArgs_PageShownFromIntentHasArguments() {
+        DeviceInfo.setIsDesktopForTesting(true);
+        SettingsIntentUtil.setLastIntentForTesting(null);
+
+        new SettingsNavigationImpl()
+                .startSettings(mActivity, SettingsNavigation.SettingsFragment.ADAPTIVE_TOOLBAR);
+        Intent intent = shadowOf(mActivity).getNextStartedActivity();
+        assertNotNull(intent);
+        assertEquals(
+                AdaptiveToolbarSettingsFragment.class.getName(),
+                intent.getStringExtra(SettingsIntentUtil.EXTRA_SHOW_FRAGMENT));
+
+        mSettingsHostFragment = new TestSingleColumnMultiColumnSettingsHostFragment();
+        mActivity
+                .getSupportFragmentManager()
+                .beginTransaction()
+                .add(
+                        android.R.id.content,
+                        mSettingsHostFragment,
+                        SettingsHostFragment.SETTINGS_NATIVE_PAGE_TAG)
+                .commitNow();
+        MultiColumnSettings multiColumnSettings =
+                (MultiColumnSettings) mSettingsHostFragment.getActiveFragment();
+        assertNotNull(multiColumnSettings);
+        multiColumnSettings.setPendingFragmentIntent(intent);
+
+        Fragment page = multiColumnSettings.onCreateInitialDetailFragment();
+        assertTrue(page instanceof AdaptiveToolbarSettingsFragment);
+        assertNotNull(page.getArguments());
+        assertTrue(page.getArguments().isEmpty());
+    }
+
     /** Subclass SettingsHostFragment to mock initial fragment instantiation. */
     public static class TestMultiColumnSettingsHostFragment extends SettingsHostFragment {
         @Override
@@ -901,7 +1009,8 @@ public class SettingsHostFragmentTest {
         mSettingsHostFragment.getChildFragmentManager().executePendingTransactions();
         assertEquals(0, mainSettings.getSetDependenciesCount());
 
-        ProfileManager.setLastUsedProfileForTesting(mock(Profile.class));
+        mProfile = mock(Profile.class);
+        ProfileManager.setLastUsedProfileForTesting(mProfile);
         FragmentDependencyProvider provider =
                 spy(
                         createDependencyProvider(
@@ -1007,7 +1116,7 @@ public class SettingsHostFragmentTest {
         return new FragmentDependencyProvider(
                 mActivity,
                 /* shownInTab= */ true,
-                ProfileManager.getLastUsedRegularProfile(),
+                mProfile,
                 windowAndroidSupplier,
                 mActivity.getActivityResultTracker(),
                 snackbarManagerSupplier,

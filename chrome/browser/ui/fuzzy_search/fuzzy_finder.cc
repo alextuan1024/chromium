@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -13,23 +14,26 @@
 
 #include "base/check.h"
 #include "base/i18n/case_conversion.h"
+#include "base/i18n/char_iterator.h"
 #include "base/i18n/string_search.h"
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
 #include "chrome/browser/ui/fuzzy_search/fuzzy_search_item.h"
+#include "third_party/icu/source/common/unicode/uchar.h"
+#include "third_party/icu/source/common/unicode/uscript.h"
 
 namespace {
-
-// Minimum non-whitespace character threshold required for a search query.
-// Queries shorter than this return an empty result set.
-constexpr size_t kMinQueryLength = 2;
 
 // Base score awarded for each matching character between query and candidate.
 constexpr int kMatchScore = 16;
 
 // Extra bonus awarded when matching a character at the start of a candidate
-// string.
+// string or immediately after whitespace.
 constexpr int kInitialBoundaryBonus = 16;
+
+// Extra bonus for starting a match on a CJK character not preceded by
+// whitespace, since CJK words are not space-delimited.
+constexpr int kInitialCjkBonus = 12;
 
 // Extra bonus awarded when matching a character at a subsequent word boundary.
 constexpr int kBoundaryBonus = 8;
@@ -70,9 +74,40 @@ bool IsWordBoundary(std::u16string_view text, size_t i) {
   return i == 0 || base::IsUnicodeWhitespace(text[i - 1]);
 }
 
-gfx::Range FindExactMatchRange(
-    base::i18n::FixedPatternStringSearchIgnoringCaseAndAccents& search,
-    std::u16string_view text) {
+// Returns true if `code_point` is a CJK character that can start a word without
+// preceding whitespace.
+bool IsCjkCodePoint(UChar32 code_point) {
+  UErrorCode error = U_ZERO_ERROR;
+  switch (uscript_getScript(code_point, &error)) {
+    case USCRIPT_HAN:
+    case USCRIPT_HIRAGANA:
+    case USCRIPT_KATAKANA:
+    case USCRIPT_HANGUL:
+      return U_SUCCESS(error);
+    default:
+      return false;
+  }
+}
+
+// Excludes Hangul Jamo, Bopomofo, and Hiragana so unfinished IME preedit
+// keystrokes do not trigger single-character searches.
+bool IsStandaloneCjk(UChar32 code_point) {
+  UErrorCode error = U_ZERO_ERROR;
+  switch (uscript_getScript(code_point, &error)) {
+    case USCRIPT_HAN:
+    case USCRIPT_KATAKANA:
+      return U_SUCCESS(error);
+    case USCRIPT_HANGUL:
+      return U_SUCCESS(error) &&
+             ublock_getCode(code_point) == UBLOCK_HANGUL_SYLLABLES;
+    default:
+      return false;
+  }
+}
+
+using ExactSearch = base::i18n::FixedPatternStringSearch;
+
+gfx::Range FindExactMatchRange(ExactSearch& search, std::u16string_view text) {
   size_t match_start = 0;
   size_t match_length = 0;
   if (!search.Search(text, &match_start, &match_length) || match_length == 0) {
@@ -94,6 +129,58 @@ std::vector<gfx::Range> MergeRanges(std::vector<gfx::Range> ranges) {
   return merged;
 }
 
+// An exact searcher for one word of a multi-word query. Single-character
+// words only match at word starts, so a trailing character typed mid-word
+// doesn't highlight an unrelated letter.
+struct TokenSearch {
+  std::unique_ptr<ExactSearch> search;
+  bool word_start_only = false;
+};
+
+// Finds the first match of `search` in `text` that begins at a word boundary,
+// or InvalidRange() if none.
+gfx::Range FindWordStartMatchRange(ExactSearch& search,
+                                   std::u16string_view text) {
+  for (size_t offset = 0; offset < text.size(); ++offset) {
+    if (!IsWordBoundary(text, offset)) {
+      continue;
+    }
+    const gfx::Range match = FindExactMatchRange(search, text.substr(offset));
+    if (!match.IsValid()) {
+      return gfx::Range::InvalidRange();
+    }
+    const size_t match_start = offset + match.start();
+    if (IsWordBoundary(text, match_start)) {
+      return gfx::Range(match_start, match_start + match.length());
+    }
+    offset = match_start;
+  }
+  return gfx::Range::InvalidRange();
+}
+
+// Computes the ranges of `title` to highlight from `token_searches` (the words
+// of a multi-word query) regardless of order, when the whole query had no
+// contiguous match.
+//
+// E.g. for query "history open" and title "Open history page", "history"
+// matches [5, 12) and "open" matches [0, 4), highlighting "Open" and
+// "history".
+std::vector<gfx::Range> ComputeTokenHighlightRanges(
+    std::u16string_view title,
+    const std::vector<TokenSearch>& token_searches) {
+  std::vector<gfx::Range> ranges;
+  for (const TokenSearch& token_search : token_searches) {
+    const gfx::Range range =
+        token_search.word_start_only
+            ? FindWordStartMatchRange(*token_search.search, title)
+            : FindExactMatchRange(*token_search.search, title);
+    if (range.IsValid()) {
+      ranges.push_back(range);
+    }
+  }
+  return MergeRanges(std::move(ranges));
+}
+
 }  // namespace
 
 FuzzyFinder::FuzzyFinder(std::vector<raw_ptr<FuzzySearchItem>> searchable_items)
@@ -113,7 +200,13 @@ FuzzyFinder::~FuzzyFinder() = default;
 
 bool FuzzyFinder::HasMinQueryLength(std::u16string_view trimmed_query) {
   CHECK(trimmed_query == base::TrimWhitespace(trimmed_query, base::TRIM_ALL));
-  return trimmed_query.length() >= kMinQueryLength;
+  base::i18n::UTF16CharIterator iter(trimmed_query);
+  if (iter.end()) {
+    return false;
+  }
+  const UChar32 first_cp = iter.get();
+  iter.Advance();
+  return !iter.end() || IsStandaloneCjk(first_cp);
 }
 
 std::vector<FuzzySearchResult> FuzzyFinder::Find(std::u16string_view query,
@@ -132,8 +225,9 @@ std::vector<FuzzySearchResult> FuzzyFinder::Find(std::u16string_view query,
     return {};
   }
 
-  base::i18n::FixedPatternStringSearchIgnoringCaseAndAccents search{
-      std::u16string(trimmed_query)};
+  ExactSearch search{
+      std::u16string(trimmed_query),
+      base::i18n::StringSearchSensitivity::kCaseInsensitiveAsymmetricAccents};
 
   std::vector<FuzzySearchResult> results;
   results.reserve(max_results);
@@ -144,11 +238,12 @@ std::vector<FuzzySearchResult> FuzzyFinder::Find(std::u16string_view query,
     const gfx::Range match_range =
         FindExactMatchRange(search, item->GetTitle());
     if (match_range.IsValid()) {
-      FuzzySearchResult result;
-      result.item = item;
-      result.match_ranges.push_back(match_range);
-      result.exact_match_range = match_range;
-      results.emplace_back(std::move(result));
+      results.push_back(FuzzySearchResult{
+          .item = item,
+          .match_ranges = {match_range},
+          .highlight_ranges = {match_range},
+          .match_source = FuzzySearchResult::MatchSource::kExactTitle,
+      });
       if (results.size() >= max_results) {
         break;
       }
@@ -178,9 +273,7 @@ std::vector<FuzzySearchResult> FuzzyFinder::FuzzyFind(std::u16string_view query,
                              base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
   const bool is_multi_word = tokens.size() >= 2;
   if (is_multi_word &&
-      std::ranges::none_of(tokens, [](std::u16string_view token) {
-        return token.size() >= kMinQueryLength;
-      })) {
+      std::ranges::none_of(tokens, FuzzyFinder::HasMinQueryLength)) {
     return {};
   }
 
@@ -190,7 +283,7 @@ std::vector<FuzzySearchResult> FuzzyFinder::FuzzyFind(std::u16string_view query,
   for (FuzzySearchItem* item : searchable_items_) {
     CHECK(item);
     std::vector<gfx::Range> match_ranges;
-    double score = ScoreItem(item, normalized_query, match_ranges);
+    ItemScore best = ScoreItem(item, normalized_query, match_ranges);
 
     if (is_multi_word) {
       double token_sum = 0.0;
@@ -198,7 +291,7 @@ std::vector<FuzzySearchResult> FuzzyFinder::FuzzyFind(std::u16string_view query,
       bool all_matched = true;
       for (std::u16string_view token : tokens) {
         std::vector<gfx::Range> ranges;
-        const double token_score = ScoreItem(item, token, ranges);
+        const double token_score = ScoreItem(item, token, ranges).score;
         if (token_score <= 0.0 || token_score < params_.min_score) {
           all_matched = false;
           break;
@@ -210,16 +303,21 @@ std::vector<FuzzySearchResult> FuzzyFinder::FuzzyFind(std::u16string_view query,
         continue;
       }
       const double split_score = (token_sum / tokens.size()) * kMultiTokenScale;
-      if (split_score > score) {
-        score = split_score;
+      if (split_score > best.score) {
+        best = {.score = split_score,
+                .source = FuzzySearchResult::MatchSource::kMultiToken};
         match_ranges = MergeRanges(std::move(token_ranges));
       }
     }
 
     // Non-matches (score 0) are always dropped, even if `min_score` is 0.
-    if (score > 0.0 && score >= params_.min_score) {
-      results.push_back(
-          FuzzySearchResult{item, score, std::move(match_ranges)});
+    if (best.score > 0.0 && best.score >= params_.min_score) {
+      results.push_back(FuzzySearchResult{
+          .item = item,
+          .score = best.score,
+          .match_ranges = std::move(match_ranges),
+          .match_source = best.source,
+      });
     }
   }
 
@@ -239,20 +337,47 @@ std::vector<FuzzySearchResult> FuzzyFinder::FuzzyFind(std::u16string_view query,
   }
 
   if (!results.empty()) {
-    base::i18n::FixedPatternStringSearchIgnoringCaseAndAccents search{
-        std::u16string(trimmed_query)};
+    ExactSearch full_search{
+        std::u16string(trimmed_query),
+        base::i18n::StringSearchSensitivity::kCaseInsensitiveAsymmetricAccents};
+    std::vector<TokenSearch> token_searches;
+    if (is_multi_word) {
+      // Split the query before lowercasing so a word's character count is
+      // not skewed by case mappings that change its length (e.g. "İ").
+      for (std::u16string_view token : base::SplitStringPiece(
+               trimmed_query, base::kWhitespaceUTF16, base::TRIM_WHITESPACE,
+               base::SPLIT_WANT_NONEMPTY)) {
+        token_searches.push_back(
+            {std::make_unique<ExactSearch>(
+                 std::u16string(token), base::i18n::StringSearchSensitivity::
+                                            kCaseInsensitiveAsymmetricAccents),
+             /*word_start_only=*/!HasMinQueryLength(token)});
+      }
+    }
     for (FuzzySearchResult& result : results) {
-      result.exact_match_range =
-          FindExactMatchRange(search, result.item->GetTitle());
+      const std::u16string_view title = result.item->GetTitle();
+      if (const gfx::Range exact_match_range =
+              FindExactMatchRange(full_search, title);
+          exact_match_range.IsValid()) {
+        result.highlight_ranges = {exact_match_range};
+        if (result.match_source ==
+            FuzzySearchResult::MatchSource::kFuzzyTitle) {
+          result.match_source = FuzzySearchResult::MatchSource::kExactTitle;
+        }
+      } else {
+        result.highlight_ranges =
+            ComputeTokenHighlightRanges(title, token_searches);
+      }
     }
   }
 
   return results;
 }
 
-double FuzzyFinder::ScoreItem(const FuzzySearchItem* item,
-                              std::u16string_view norm_query,
-                              std::vector<gfx::Range>& match_ranges) {
+FuzzyFinder::ItemScore FuzzyFinder::ScoreItem(
+    const FuzzySearchItem* item,
+    std::u16string_view norm_query,
+    std::vector<gfx::Range>& match_ranges) {
   CHECK(item);
 
   // TODO(crbug.com/549169077): Support full diacritic/accent folding or
@@ -261,27 +386,32 @@ double FuzzyFinder::ScoreItem(const FuzzySearchItem* item,
 
   // 1. Title match. MatchCandidate() leaves `match_ranges` empty if the title
   // does not match.
-  double best_score =
-      MatchCandidate(norm_query, base::i18n::ToLower(item->GetTitle()),
-                     &match_ranges) *
-      params_.title;
+  ItemScore best{
+      .score = MatchCandidate(norm_query, base::i18n::ToLower(item->GetTitle()),
+                              &match_ranges) *
+               params_.title,
+      .source = FuzzySearchResult::MatchSource::kFuzzyTitle,
+  };
 
-  // 2. Secondary text and synonym matches. Match ranges are only reported for
-  // the title, so they are cleared if any other field scores higher.
-  auto score_field = [&](const std::u16string& text, double weight) {
+  // 2. Secondary text and synonym matches. Strict greater-than preserves
+  // title > secondary text > synonym precedence on equal weighted scores.
+  auto score_field = [&](const std::u16string& text, double weight,
+                         FuzzySearchResult::MatchSource source) {
     const double score =
         MatchCandidate(norm_query, base::i18n::ToLower(text)) * weight;
-    if (score > best_score) {
-      best_score = score;
+    if (score > best.score) {
+      best = {.score = score, .source = source};
       match_ranges.clear();
     }
   };
-  score_field(item->GetSecondaryText(), params_.secondary_text);
+  score_field(item->GetSecondaryText(), params_.secondary_text,
+              FuzzySearchResult::MatchSource::kSecondaryText);
   for (const std::u16string& synonym : item->GetSynonyms()) {
-    score_field(synonym, params_.synonym);
+    score_field(synonym, params_.synonym,
+                FuzzySearchResult::MatchSource::kSynonym);
   }
 
-  return best_score;
+  return best;
 }
 
 // Matrix Representation Example:
@@ -363,12 +493,15 @@ double FuzzyFinder::MatchCandidate(std::u16string_view query,
       // For j > 0, only allow diagonal steps if the previous query prefix had
       // a valid alignment (score > 0) to ensure full query coverage.
       if (is_exact_match && j == 0) {
-        // The first query character is the base case where a new match
-        // begins. Matching at a word boundary receives an initial boundary
-        // bonus.
-        diagonal_score =
-            kMatchScore +
-            (IsWordBoundary(candidate, i) ? kInitialBoundaryBonus : 0);
+        int initial_bonus = 0;
+        if (IsWordBoundary(candidate, i)) {
+          initial_bonus = kInitialBoundaryBonus;
+        } else if (IsCjkCodePoint(
+                       base::i18n::UTF16CharIterator::LowerBound(candidate, i)
+                           .get())) {
+          initial_bonus = kInitialCjkBonus;
+        }
+        diagonal_score = kMatchScore + initial_bonus;
         consecutive = 1;
         diag_step = MatchStep::kExactMatch;
       } else if (is_exact_match) {

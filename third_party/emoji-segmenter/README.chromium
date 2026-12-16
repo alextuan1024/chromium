@@ -1,14 +1,13 @@
 Name: Emoji Segmenter
 Short Name: emoji-segmenter
-URL: https://github.com/googlei18n/emoji-segmenter
-Version: 0.3.0
-Date: 2024-10-09
-Revision: 955936be8b391e00835257059607d7c5b72ce744
+URL: https://github.com/google/emoji-segmenter
+Version: 0.4.0
+Revision: 72bdc08c02be6cccdfc8cb1055fea4822a6494c1
 Update Mechanism: Manual
 Security Critical: yes
 Shipped: yes
 License: Apache-2.0
-License File: LICENSE
+License File: src/LICENSE
 
 Description:
 This is an import of the Emoji Segmenter maintained at the source URL above. The

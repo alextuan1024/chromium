@@ -42,6 +42,7 @@
 #include "ui/gfx/geometry/insets.h"
 #include "ui/views/focus/focus_manager.h"
 #include "ui/views/highlight_border.h"
+#include "ui/views/layout/box_layout.h"
 #include "ui/views/layout/layout_types.h"
 
 namespace ash {
@@ -307,7 +308,7 @@ void GlanceableTrayBubbleView::AddedToWidget() {
   TrayBubbleView::AddedToWidget();
 }
 
-void GlanceableTrayBubbleView::OnWidgetClosing(views::Widget* widget) {
+void GlanceableTrayBubbleView::OnBubbleWidgetClosing() {
   if (tasks_bubble_view_) {
     tasks_bubble_view_->CancelUpdates();
   }
@@ -315,7 +316,7 @@ void GlanceableTrayBubbleView::OnWidgetClosing(views::Widget* widget) {
     classroom_bubble_student_view_->CancelUpdates();
   }
 
-  TrayBubbleView::OnWidgetClosing(widget);
+  TrayBubbleView::OnBubbleWidgetClosing();
 }
 
 void GlanceableTrayBubbleView::OnDidApplyDisplayChanges() {

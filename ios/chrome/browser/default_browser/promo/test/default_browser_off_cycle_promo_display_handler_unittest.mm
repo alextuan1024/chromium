@@ -33,9 +33,6 @@
 - (void)showSignin:(ShowSigninCommand*)command {
 }
 
-- (void)showWhatsNewPromo {
-}
-
 - (void)showChoicePromo {
 }
 
@@ -52,14 +49,13 @@
 - (void)showFullscreenSigninPromo {
 }
 
-- (void)showHomeBackgroundCustomizationPromo {
+- (void)showAccountSwitchingPromo {
 }
 
-- (void)showDockingPromo {
+- (void)showDeferredFirstRunPromo {
 }
 
-- (void)showCredentialProviderPromoWithTrigger:
-    (CredentialProviderPromoTrigger)trigger {
+- (void)hideDeferredFirstRunPromo {
 }
 
 @end
@@ -70,8 +66,11 @@ class DefaultBrowserOffCyclePromoDisplayHandlerTest : public PlatformTest {
 };
 
 TEST_F(DefaultBrowserOffCyclePromoDisplayHandlerTest, TestConfig) {
+  FakePromosManagerCommandHandlerForOffCyclePromo* command_handler =
+      [[FakePromosManagerCommandHandlerForOffCyclePromo alloc] init];
   DefaultBrowserOffCyclePromoDisplayHandler* handler =
-      [[DefaultBrowserOffCyclePromoDisplayHandler alloc] init];
+      [[DefaultBrowserOffCyclePromoDisplayHandler alloc]
+          initWithPromosManagerHandler:command_handler];
   PromoConfig config = [handler config];
   EXPECT_EQ(promos_manager::Promo::DefaultBrowserOffCycle, config.identifier);
   EXPECT_EQ(feature_engagement::kIPHiOSDefaultBrowserOffCyclePromoFeature,
@@ -79,11 +78,11 @@ TEST_F(DefaultBrowserOffCyclePromoDisplayHandlerTest, TestConfig) {
 }
 
 TEST_F(DefaultBrowserOffCyclePromoDisplayHandlerTest, TestHandleDisplay) {
-  DefaultBrowserOffCyclePromoDisplayHandler* display_handler =
-      [[DefaultBrowserOffCyclePromoDisplayHandler alloc] init];
   FakePromosManagerCommandHandlerForOffCyclePromo* command_handler =
       [[FakePromosManagerCommandHandlerForOffCyclePromo alloc] init];
-  display_handler.handler = command_handler;
+  DefaultBrowserOffCyclePromoDisplayHandler* display_handler =
+      [[DefaultBrowserOffCyclePromoDisplayHandler alloc]
+          initWithPromosManagerHandler:command_handler];
 
   // Calls method and checks that the fake display handler has been notified.
   [display_handler handleDisplay];

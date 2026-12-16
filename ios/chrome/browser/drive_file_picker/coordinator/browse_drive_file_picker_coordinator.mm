@@ -87,7 +87,7 @@
 }
 
 - (void)dealloc {
-  CHECK(!_mediator, base::NotFatalUntil::M155);
+  CHECK(!_mediator);
 }
 
 #pragma mark - ChromeCoordinator
@@ -130,16 +130,18 @@
 }
 
 - (void)stop {
-  [_mediator disconnect];
-  if (![_viewController isMovingFromParentViewController]) {
-    [_viewController.navigationController popViewControllerAnimated:YES];
-  }
   [self stopChildBrowseCoordinator];
+  [_mediator disconnect];
   _mediator = nil;
-  _viewController.delegate = nil;
-  _viewController.driveFilePickerHandler = nil;
-  _viewController.mutator = nil;
+  DriveFilePickerTableViewController* viewController = _viewController;
   _viewController = nil;
+  viewController.delegate = nil;
+  viewController.driveFilePickerHandler = nil;
+  viewController.mutator = nil;
+  if (![viewController isMovingFromParentViewController] &&
+      viewController.navigationController.topViewController == viewController) {
+    [viewController.navigationController popViewControllerAnimated:YES];
+  }
 }
 
 #pragma mark - DriveFilePickerMediatorDelegate
@@ -215,7 +217,9 @@
 
 #pragma mark - DriveFilePickerTableViewControllerDelegate
 
-- (void)viewControllerDidDisappear:(UIViewController*)viewController {
+- (void)driveFilePickerTableViewControllerDidMoveFromParent:
+    (DriveFilePickerTableViewController*)viewController {
+  CHECK_EQ(viewController, _viewController);
   [self.delegate coordinatorShouldStop:self];
 }
 
@@ -224,8 +228,11 @@
 - (void)coordinatorShouldStop:(ChromeCoordinator*)coordinator {
   CHECK(coordinator == _childBrowseCoordinator);
   [self stopChildBrowseCoordinator];
-  // Inform the mediator that it is back on the top.
-  [_mediator setActive:YES];
+  // Only reactivate when back on top; during a multi-level pop, a child can
+  // stop before this intermediate coordinator's own removal callback runs.
+  if (self.baseNavigationController.topViewController == _viewController) {
+    [_mediator setActive:YES];
+  }
 }
 
 - (void)browseDriveFilePickerCoordinator:
@@ -254,9 +261,11 @@
 #pragma mark - Private
 
 - (void)stopChildBrowseCoordinator {
-  [_childBrowseCoordinator stop];
-  _childBrowseCoordinator.delegate = nil;
+  BrowseDriveFilePickerCoordinator* childBrowseCoordinator =
+      _childBrowseCoordinator;
   _childBrowseCoordinator = nil;
+  childBrowseCoordinator.delegate = nil;
+  [childBrowseCoordinator stop];
 }
 
 @end

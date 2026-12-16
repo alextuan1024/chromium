@@ -17,6 +17,8 @@ import static org.mockito.Mockito.when;
 
 import android.content.Context;
 import android.view.View.OnLongClickListener;
+import android.widget.ListAdapter;
+import android.widget.ListView;
 
 import androidx.test.ext.junit.rules.ActivityScenarioRule;
 
@@ -29,12 +31,12 @@ import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 
 import org.chromium.base.Callback;
-import org.chromium.base.Token;
 import org.chromium.base.supplier.ObservableSuppliers;
 import org.chromium.base.supplier.SettableMonotonicObservableSupplier;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
+import org.chromium.base.test.util.UserActionTester;
 import org.chromium.chrome.browser.feature_engagement.TrackerFactory;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.incognito.IncognitoUtils;
@@ -46,12 +48,15 @@ import org.chromium.chrome.browser.toolbar.R;
 import org.chromium.chrome.browser.toolbar.top.TabSwitcherActionMenuCoordinator.MenuItemType;
 import org.chromium.chrome.browser.toolbar.top.TabSwitcherActionMenuCoordinator.TabGroupExistenceChecker;
 import org.chromium.components.feature_engagement.Tracker;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.ui.base.TestActivity;
 import org.chromium.ui.listmenu.ListMenuButton;
 import org.chromium.ui.listmenu.ListMenuItemProperties;
 import org.chromium.ui.listmenu.ListSectionDividerProperties;
 import org.chromium.ui.modelutil.MVCListAdapter.ListItem;
 import org.chromium.ui.modelutil.MVCListAdapter.ModelList;
+
+import java.util.List;
 
 /** Unit tests for {@link TabSwitcherActionMenuCoordinator}. */
 @RunWith(BaseRobolectricTestRunner.class)
@@ -113,27 +118,35 @@ public class TabSwitcherActionMenuCoordinatorUnitTest {
 
     @Test
     public void testCreateOnLongClickListener() {
-        OnLongClickListener listener =
-                TabSwitcherActionMenuCoordinator.createOnLongClickListener(
-                        mOnItemClickedCallback,
-                        mProfile,
-                        mTabModelSelectorSupplier,
-                        mTabGroupExistenceChecker);
-        assertNotNull(listener);
+        UserActionTester userActionTester = new UserActionTester();
+        try {
+            OnLongClickListener listener =
+                    TabSwitcherActionMenuCoordinator.createOnLongClickListener(
+                            mOnItemClickedCallback,
+                            mProfile,
+                            mTabModelSelectorSupplier,
+                            mTabGroupExistenceChecker);
+            assertNotNull(listener);
 
-        mCoordinator = spy(mCoordinator);
-        ModelList modelList = new ModelList();
-        doReturn(modelList).when(mCoordinator).buildMenuItems();
+            mCoordinator = spy(mCoordinator);
+            ModelList modelList = new ModelList();
+            doReturn(modelList).when(mCoordinator).buildMenuItems();
 
-        listener =
-                TabSwitcherActionMenuCoordinator.createOnLongClickListener(
-                        mCoordinator, mProfile, mOnItemClickedCallback);
-        assertTrue(listener.onLongClick(mAnchorView));
+            listener =
+                    TabSwitcherActionMenuCoordinator.createOnLongClickListener(
+                            mCoordinator, mProfile, mOnItemClickedCallback);
+            assertTrue(listener.onLongClick(mAnchorView));
 
-        verify(mCoordinator).buildMenuItems();
-        verify(mCoordinator)
-                .displayMenu(eq(mAnchorView.getContext()), eq(mAnchorView), eq(modelList), any());
-        verify(mTracker).notifyEvent("tab_switcher_button_long_clicked");
+            verify(mCoordinator).buildMenuItems();
+            verify(mCoordinator)
+                    .displayMenu(
+                            eq(mAnchorView.getContext()), eq(mAnchorView), eq(modelList), any());
+            verify(mTracker).notifyEvent("tab_switcher_button_long_clicked");
+            assertEquals(
+                    List.of("MobileToolbarTabSwitcherLongPress"), userActionTester.getActions());
+        } finally {
+            userActionTester.tearDown();
+        }
     }
 
     @Test
@@ -142,6 +155,29 @@ public class TabSwitcherActionMenuCoordinatorUnitTest {
         mCoordinator.displayMenu(mContext, mAnchorView, modelList, mOnItemClickedCallback);
         assertNotNull(mCoordinator.getContentView());
         assertTrue(mAnchorView.getHost().isMenuShowing());
+    }
+
+    @Test
+    public void testRecordUserActions_NewWindowAndNewIncognitoWindow() {
+        UserActionTester userActionTester = new UserActionTester();
+        try {
+            OnLongClickListener listener =
+                    TabSwitcherActionMenuCoordinator.createOnLongClickListener(
+                            mCoordinator, mProfile, mOnItemClickedCallback);
+
+            showMenuAndClickItem(listener, R.id.new_window_menu_id);
+            assertEquals(1, userActionTester.getActionCount("MobileMenuNewWindow.LongTapMenu"));
+            assertEquals(
+                    0, userActionTester.getActionCount("MobileMenuNewIncognitoWindow.LongTapMenu"));
+            verify(mOnItemClickedCallback).onResult(R.id.new_window_menu_id);
+
+            showMenuAndClickItem(listener, R.id.new_incognito_window_menu_id);
+            assertEquals(
+                    1, userActionTester.getActionCount("MobileMenuNewIncognitoWindow.LongTapMenu"));
+            verify(mOnItemClickedCallback).onResult(R.id.new_incognito_window_menu_id);
+        } finally {
+            userActionTester.tearDown();
+        }
     }
 
     @Test
@@ -279,7 +315,7 @@ public class TabSwitcherActionMenuCoordinatorUnitTest {
     @Test
     @DisableFeatures(ChromeFeatureList.ANDROID_OPEN_INCOGNITO_AS_WINDOW)
     public void testBuildMenuItems_HasOtherTabGroupsTrue_TabInGroup_MovesTabToGroup() {
-        Token groupId = Token.createRandom();
+        TabGroupId groupId = TabGroupId.generateNew();
         when(mTab.getTabGroupId()).thenReturn(groupId);
         when(mTabModelSelector.isIncognitoBrandedModelSelected()).thenReturn(false);
         when(mTabModelSelector.isTabStateInitialized()).thenReturn(true);
@@ -301,7 +337,7 @@ public class TabSwitcherActionMenuCoordinatorUnitTest {
     @Test
     @DisableFeatures(ChromeFeatureList.ANDROID_OPEN_INCOGNITO_AS_WINDOW)
     public void testBuildMenuItems_SingleGroup_TabInGroup_HasOtherTabGroupsFalse_AddsToNewGroup() {
-        Token groupId = Token.createRandom();
+        TabGroupId groupId = TabGroupId.generateNew();
         when(mTab.getTabGroupId()).thenReturn(groupId);
         when(mTabModelSelector.isIncognitoBrandedModelSelected()).thenReturn(false);
         when(mTabModelSelector.isTabStateInitialized()).thenReturn(true);
@@ -415,7 +451,7 @@ public class TabSwitcherActionMenuCoordinatorUnitTest {
 
     @Test
     public void testBuildListItemByMenuItemType_MoveTabToGroup() {
-        when(mTab.getTabGroupId()).thenReturn(Token.createRandom());
+        when(mTab.getTabGroupId()).thenReturn(TabGroupId.generateNew());
 
         ListItem item = mCoordinator.buildListItemByMenuItemType(MenuItemType.ADD_TAB_TO_GROUP);
         assertEquals(
@@ -444,5 +480,20 @@ public class TabSwitcherActionMenuCoordinatorUnitTest {
 
     private static int getMenuItemId(ModelList items, int index) {
         return items.get(index).model.get(ListMenuItemProperties.MENU_ITEM_ID);
+    }
+
+    private void showMenuAndClickItem(OnLongClickListener listener, int menuItemId) {
+        assertTrue(listener.onLongClick(mAnchorView));
+        ListView menuList = mCoordinator.getContentView().findViewById(R.id.menu_list);
+        assertNotNull(menuList);
+
+        ListAdapter adapter = menuList.getAdapter();
+        for (int i = 0; i < adapter.getCount(); i++) {
+            if (adapter.getItemId(i) == menuItemId) {
+                assertTrue(adapter.getView(i, null, menuList).performClick());
+                return;
+            }
+        }
+        throw new AssertionError("Menu item not found: " + menuItemId);
     }
 }

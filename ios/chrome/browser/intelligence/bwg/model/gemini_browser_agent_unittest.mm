@@ -12,6 +12,8 @@
 #import <string_view>
 
 #import "base/apple/foundation_util.h"
+#import "base/check.h"
+#import "base/functional/bind.h"
 #import "base/run_loop.h"
 #import "base/strings/stringprintf.h"
 #import "base/test/metrics/histogram_tester.h"
@@ -20,25 +22,34 @@
 #import "base/test/scoped_feature_list.h"
 #import "base/test/task_environment.h"
 #import "base/test/values_test_util.h"
+#import "base/values.h"
 #import "components/favicon/core/favicon_service.h"
 #import "components/favicon/ios/web_favicon_driver.h"
 #import "components/feature_engagement/public/event_constants.h"
 #import "components/feature_engagement/test/mock_tracker.h"
 #import "components/keyed_service/core/service_access_type.h"
 #import "components/optimization_guide/proto/features/common_quality_data.pb.h"
+#import "components/policy/core/common/management/scoped_management_service_override_for_testing.h"
 #import "components/signin/public/base/consent_level.h"
+#import "components/signin/public/base/signin_metrics.h"
+#import "components/signin/public/identity_manager/account_capabilities_test_mutator.h"
+#import "components/signin/public/identity_manager/account_info.h"
+#import "components/signin/public/identity_manager/identity_test_utils.h"
 #import "components/signin/public/identity_manager/primary_account_change_event.h"
+#import "components/sync_preferences/testing_pref_service_syncable.h"
 #import "ios/chrome/browser/favicon/model/favicon_service_factory.h"
 #import "ios/chrome/browser/feature_engagement/model/tracker_factory.h"
 #import "ios/chrome/browser/fullscreen/coordinator/fullscreen_coordinator.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
 #import "ios/chrome/browser/intelligence/bwg/coordinator/gemini_container_mediator.h"
 #import "ios/chrome/browser/intelligence/bwg/metrics/gemini_metrics.h"
+#import "ios/chrome/browser/intelligence/bwg/model/gemini_capabilities_manager_factory.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_configuration.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_page_context.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_session_handler.h"
+#import "ios/chrome/browser/intelligence/bwg/model/gemini_startup_configuration.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_tab_helper.h"
+#import "ios/chrome/browser/intelligence/bwg/utils/gemini_constants.h"
 #import "ios/chrome/browser/intelligence/bwg/utils/gemini_test_utils.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/intelligence/persist_tab_context/model/persist_tab_context_browser_agent.h"
@@ -46,7 +57,10 @@
 #import "ios/chrome/browser/intelligence/proto_wrappers/page_context_wrapper.h"
 #import "ios/chrome/browser/optimization_guide/model/optimization_guide_service.h"
 #import "ios/chrome/browser/optimization_guide/model/optimization_guide_service_factory.h"
+#import "ios/chrome/browser/policy/model/browser_management_service.h"
+#import "ios/chrome/browser/policy/model/browser_management_service_factory.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state.h"
+#import "ios/chrome/browser/shared/model/application_context/application_context.h"
 #import "ios/chrome/browser/shared/model/browser/browser_list.h"
 #import "ios/chrome/browser/shared/model/browser/browser_list_factory.h"
 #import "ios/chrome/browser/shared/model/browser/test/test_browser.h"
@@ -63,13 +77,20 @@
 #import "ios/chrome/browser/shared/public/commands/snackbar_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/public/snackbar/snackbar_message.h"
+#import "ios/chrome/browser/signin/model/authentication_service.h"
+#import "ios/chrome/browser/signin/model/authentication_service_factory.h"
 #import "ios/chrome/browser/signin/model/fake_system_identity.h"
+#import "ios/chrome/browser/signin/model/fake_system_identity_manager.h"
 #import "ios/chrome/browser/signin/model/identity_manager_factory.h"
 #import "ios/chrome/browser/signin/model/identity_test_environment_browser_state_adaptor.h"
 #import "ios/chrome/browser/signin/model/signin_test_util.h"
 #import "ios/chrome/browser/snapshots/model/fake_snapshot_generator_delegate.h"
 #import "ios/chrome/browser/snapshots/model/snapshot_source_tab_helper.h"
 #import "ios/chrome/browser/snapshots/model/snapshot_tab_helper.h"
+#import "ios/chrome/browser/sync/model/sync_service_factory.h"
+#import "ios/chrome/browser/sync/model/test_sync_service_utils.h"
+#import "ios/chrome/browser/url_loading/model/fake_url_loading_browser_agent.h"
+#import "ios/chrome/browser/url_loading/model/url_loading_notifier_browser_agent.h"
 #import "ios/chrome/browser/web/model/web_view_proxy/web_view_proxy_tab_helper.h"
 #import "ios/chrome/common/app_group/app_group_constants.h"
 #import "ios/chrome/grit/ios_strings.h"
@@ -105,6 +126,23 @@ NSString* const kAutoSubmitPrompt = @"Explain this page";
 // UMA histogram key for Gemini Live dormant reasons.
 constexpr char kLiveDormantReasonHistogram[] = "IOS.Gemini.Live.DormantReason";
 
+// Policy integer values for `prefs::kGeminiActOnWebSettings`.
+constexpr int kGeminiActOnWebSettingsEnabled = 0;
+constexpr int kGeminiActOnWebSettingsDisabled = 1;
+
+// Updates `can_use_model_execution_features` on the primary signed-in account
+// of `identity_manager`. Assumes `identity_manager` is non-null and signed in.
+void SetModelExecutionCapability(signin::IdentityManager* identity_manager,
+                                 bool enabled) {
+  CHECK(identity_manager);
+  AccountInfo account_info = identity_manager->FindExtendedAccountInfo(
+      identity_manager->GetPrimaryAccountInfo(signin::ConsentLevel::kSignin));
+  CHECK(!account_info.IsEmpty());
+  AccountCapabilitiesTestMutator mutator(&account_info);
+  mutator.set_can_use_model_execution_features(enabled);
+  signin::UpdateAccountInfoForAccount(identity_manager, account_info);
+}
+
 // Test web state that allows intercepting TakeSnapshot calls.
 class TestWebState : public web::FakeWebState {
  public:
@@ -138,6 +176,7 @@ std::optional<gemini::EntryPoint> GetLastUpdatePromptActionEntryPoint();
 NSString* GetLastUpdatePromptActionPrompt();
 BOOL GetLastUpdatePromptActionShouldAutoSubmit();
 GeminiConfiguration* GetLastStartGeminiOverlayConfiguration();
+GeminiStartupConfiguration* GetLastStartupConfiguration();
 void ResetGemini();
 }  // namespace ios::provider
 
@@ -147,8 +186,7 @@ class GeminiBrowserAgentTest : public PlatformTest {
   GeminiBrowserAgentTest()
       : web_client_(std::make_unique<web::FakeWebClient>()),
         task_environment_(base::test::TaskEnvironment::TimeSource::MOCK_TIME) {
-    feature_list_.InitWithFeatures(
-        {kPageActionMenu, kPageContextExtractorRefactored}, {});
+    feature_list_.InitAndEnableFeature(kPageActionMenu);
     static_cast<web::FakeWebClient*>(web_client_.Get())
         ->SetJavaScriptFeatures(
             {web::FindInPageJavaScriptFeature::GetInstance(),
@@ -178,8 +216,17 @@ class GeminiBrowserAgentTest : public PlatformTest {
     scene_state_ = [[SceneState alloc] init];
     browser_ = std::make_unique<TestBrowser>(personal_profile_, scene_state_);
     InitFullscreenCoordinatorIfNeeded();
+    UrlLoadingNotifierBrowserAgent::CreateForBrowser(browser_.get());
+    FakeUrlLoadingBrowserAgent::InjectForBrowser(browser_.get());
     PersistTabContextBrowserAgent::CreateForBrowser(browser_.get());
-    GeminiBrowserAgent::CreateForBrowser(browser_.get());
+    GeminiBrowserAgent::CreateForBrowser(
+        browser_.get(),
+        IdentityManagerFactory::GetForProfile(personal_profile_.get()),
+        AuthenticationServiceFactory::GetForProfile(personal_profile_.get()),
+        feature_engagement::TrackerFactory::GetForProfile(
+            personal_profile_.get()),
+        GeminiCapabilitiesManagerFactory::GetForProfile(
+            personal_profile_.get()));
     gemini_browser_agent_ = GeminiBrowserAgent::FromBrowser(browser_.get());
 
     optimization_guide_service_ =
@@ -235,18 +282,10 @@ class GeminiBrowserAgentTest : public PlatformTest {
     web_frames_manager->AddWebFrame(std::move(main_frame));
     web_state->SetWebFramesManager(web::ContentWorld::kIsolatedWorld,
                                    std::move(web_frames_manager));
-
-    // Also set for kPageContentWorld as PageContextExtractor might use it
-    // depending on flags
-    auto page_content_frames_manager =
-        std::make_unique<web::FakeWebFramesManager>();
-    auto main_frame_page_content =
-        web::FakeWebFrame::CreateMainWebFrame(GURL("https://example.com"));
-    main_frame_page_content->set_browser_state(personal_profile_);
-    page_content_frames_manager->AddWebFrame(
-        std::move(main_frame_page_content));
-    web_state->SetWebFramesManager(web::ContentWorld::kPageContentWorld,
-                                   std::move(page_content_frames_manager));
+    // `ChildFrameRegistrar` unconditionally observes both content worlds.
+    web_state->SetWebFramesManager(
+        web::ContentWorld::kPageContentWorld,
+        std::make_unique<web::FakeWebFramesManager>());
 
     browser_->GetWebStateList()->InsertWebState(
         std::move(web_state),
@@ -357,6 +396,9 @@ class GeminiBrowserAgentTest : public PlatformTest {
     web_state->SetLoading(true);
     GeminiTabHelper::CreateForWebState(web_state.get());
     WebViewProxyTabHelper::CreateForWebState(web_state.get());
+    if (activate) {
+      web_state->WasShown();
+    }
     return browser_->GetWebStateList()->InsertWebState(
         std::move(web_state),
         WebStateList::InsertionParams::Automatic().Activate(activate));
@@ -398,11 +440,10 @@ class GeminiBrowserAgentTest : public PlatformTest {
   raw_ptr<feature_engagement::test::MockTracker> mock_tracker_;
   FullscreenCoordinator* fullscreen_coordinator_;
 
-  // Instantiates FullscreenBrowserAgent and starts FullscreenCoordinator if
-  // FullscreenRefactoring feature is enabled and coordinator is not yet
-  // created.
+  // Instantiates `FullscreenBrowserAgent` and starts `FullscreenCoordinator` if
+  // the coordinator is not yet created.
   void InitFullscreenCoordinatorIfNeeded() {
-    if (IsFullscreenRefactoringEnabled() && !fullscreen_coordinator_) {
+    if (!fullscreen_coordinator_) {
       FullscreenBrowserAgent::CreateForBrowser(browser_.get());
       fullscreen_coordinator_ = [[FullscreenCoordinator alloc]
           initWithBaseViewController:nil
@@ -411,17 +452,11 @@ class GeminiBrowserAgentTest : public PlatformTest {
     }
   }
 
-  // Returns whether fullscreen is enabled using FullscreenBrowserAgent if the
-  // refactoring is enabled, or FullscreenController otherwise.
+  // Returns whether fullscreen is enabled using `FullscreenBrowserAgent`.
   bool IsFullscreenEnabled() {
-    if (IsFullscreenRefactoringEnabled()) {
-      FullscreenBrowserAgent* agent =
-          FullscreenBrowserAgent::FromBrowser(browser_.get());
-      return agent && agent->IsEnabled();
-    }
-    FullscreenController* controller =
-        FullscreenController::FromBrowser(browser_.get());
-    return controller && controller->IsEnabled();
+    FullscreenBrowserAgent* agent =
+        FullscreenBrowserAgent::FromBrowser(browser_.get());
+    return agent && agent->IsEnabled();
   }
 };
 
@@ -541,10 +576,16 @@ TEST_F(GeminiBrowserAgentTest, TestActiveWebStateChanged) {
 
   std::unique_ptr<TestBrowser> scoped_browser =
       std::make_unique<TestBrowser>(personal_profile_);
-  if (IsFullscreenRefactoringEnabled()) {
-    FullscreenBrowserAgent::CreateForBrowser(scoped_browser.get());
-  }
-  GeminiBrowserAgent::CreateForBrowser(scoped_browser.get());
+  FullscreenBrowserAgent::CreateForBrowser(scoped_browser.get());
+  UrlLoadingNotifierBrowserAgent::CreateForBrowser(scoped_browser.get());
+  FakeUrlLoadingBrowserAgent::InjectForBrowser(scoped_browser.get());
+  GeminiBrowserAgent::CreateForBrowser(
+      scoped_browser.get(),
+      IdentityManagerFactory::GetForProfile(personal_profile_.get()),
+      AuthenticationServiceFactory::GetForProfile(personal_profile_.get()),
+      feature_engagement::TrackerFactory::GetForProfile(
+          personal_profile_.get()),
+      GeminiCapabilitiesManagerFactory::GetForProfile(personal_profile_.get()));
   GeminiBrowserAgent* agent =
       GeminiBrowserAgent::FromBrowser(scoped_browser.get());
 
@@ -791,7 +832,7 @@ TEST_F(GeminiBrowserAgentTest, TestDismissGeminiFromOtherWindows) {
   base::RunLoop run_loop;
   gemini_browser_agent_->DismissGeminiFromOtherWindows(run_loop.QuitClosure());
   run_loop.Run();
-  [mock_second_handler verify];
+  EXPECT_OCMOCK_VERIFY(mock_second_handler);
   browser_list->RemoveBrowser(second_browser.get());
 }
 
@@ -877,7 +918,7 @@ TEST_F(GeminiBrowserAgentTest, TestSwitchToTextModeOnBackgroundingIfLive) {
 // live but the page is ineligible.
 TEST_F(GeminiBrowserAgentTest, TestDismissOnBackgroundingIfLiveAndIneligible) {
   base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitWithFeatures({kGeminiLive}, {});
+  scoped_feature_list.InitWithFeatures({kGeminiLive}, {kChromeNextIa});
 
   SetIsFloatyInvoked(true);
   web_state_->SetCurrentURL(GURL("chrome://newtab/"));
@@ -922,6 +963,12 @@ TEST_F(GeminiBrowserAgentTest, TestNoSwitchOnBackgroundingIfNotLive) {
 // Tests that OnGeminiAvailabilityChanged is called when Gemini availability
 // changes.
 TEST_F(GeminiBrowserAgentTest, TestOnGeminiAvailabilityChanged) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(kChromeNextIa);
+  // Refresh cached availability for the initial NTP `web_state_` now that
+  // `kChromeNextIa` is disabled so activating an eligible page triggers a
+  // false -> true transition.
+  gemini_browser_agent_->OnPageContextUpdated(web_state_);
   TestGeminiObserver observer;
   gemini_browser_agent_->AddObserver(&observer);
 
@@ -1179,7 +1226,7 @@ TEST_F(GeminiBrowserAgentTest,
   base::test::ScopedFeatureList scoped_feature_list;
   scoped_feature_list.InitWithFeatures(
       {kAssistantContainer, kIOSGeminiBottomSheetMigration, kGeminiLive,
-       kGeminiLiveDormantReasons},
+       kEnableGeminiLiveInBottomSheet, kGeminiLiveDormantReasons},
       {});
   base::HistogramTester histogram_tester;
 
@@ -1407,7 +1454,7 @@ TEST_F(GeminiBrowserAgentTest, TestSwitchFromLiveToChatEligible) {
 TEST_F(GeminiBrowserAgentTest, TestSwitchFromLiveToChatIneligible) {
   base::test::ScopedFeatureList scoped_feature_list;
   scoped_feature_list.InitWithFeatures({kGeminiLive, kGeminiLiveDormantReasons},
-                                       {});
+                                       {kChromeNextIa});
 
   id mock_snackbar_handler = OCMProtocolMock(@protocol(SnackbarCommands));
   [browser_->GetCommandDispatcher()
@@ -1893,6 +1940,7 @@ TEST_F(GeminiBrowserAgentTest,
   gemini_browser_agent_->StartGeminiFlow(base_view_controller,
                                          CreateAutoSubmitStartupState());
   browser_->GetWebStateList()->ActivateWebStateAt(other_index);
+  browser_->GetWebStateList()->GetActiveWebState()->WasShown();
   // The new tab is still loading, so its presentation waits for its own page
   // context.
   gemini_browser_agent_->StartGeminiFlow(base_view_controller,
@@ -2080,4 +2128,229 @@ TEST_F(GeminiBrowserAgentTest, TestSetLastShownViewStateMetrics) {
       ios::provider::GeminiViewState::kCollapsed);
   EXPECT_EQ(1, user_action_tester.GetActionCount(
                    "MobileGeminiFloatyExpandedToCollapsed"));
+}
+
+// Test fixture for the browser actuation capability that `GeminiBrowserAgent`
+// sends to Gemini in the startup configuration.
+class GeminiBrowserAgentActuationTest : public PlatformTest {
+ protected:
+  void SetUp() override {
+    PlatformTest::SetUp();
+    feature_list_.InitWithFeatures({kPageActionMenu, kActorTools, kGeminiActor},
+                                   {});
+    if (!IsGeminiActorEnabled()) {
+      GTEST_SKIP() << "Gemini actor is not supported on this form factor.";
+    }
+
+    TestProfileIOS::Builder profile_builder;
+    profile_builder.AddTestingFactory(
+        AuthenticationServiceFactory::GetInstance(),
+        AuthenticationServiceFactory::GetDefaultFactory());
+    profile_builder.AddTestingFactory(
+        OptimizationGuideServiceFactory::GetInstance(),
+        OptimizationGuideServiceFactory::GetDefaultFactory());
+    profile_builder.AddTestingFactory(SyncServiceFactory::GetInstance(),
+                                      base::BindOnce(&CreateTestSyncService));
+    profile_builder.AddTestingFactory(
+        feature_engagement::TrackerFactory::GetInstance(),
+        base::BindOnce(
+            &std::make_unique<feature_engagement::test::MockTracker>));
+    profile_ =
+        profile_manager_.AddProfileWithBuilder(std::move(profile_builder));
+
+    FakeSystemIdentity* identity = [FakeSystemIdentity fakeIdentity1];
+    FakeSystemIdentityManager::FromSystemIdentityManager(
+        GetApplicationContext()->GetSystemIdentityManager())
+        ->AddIdentity(identity);
+    AuthenticationServiceFactory::GetForProfile(profile_)->SignIn(
+        identity, signin_metrics::AccessPoint::kStartPage);
+    SetModelExecutionCapability(IdentityManagerFactory::GetForProfile(profile_),
+                                true);
+
+    ios::provider::ResetGemini();
+    browser_ = CreateBrowserWithGeminiBrowserAgent();
+  }
+
+  void TearDown() override {
+    other_browser_.reset();
+    browser_.reset();
+    profile_ = nullptr;
+    ios::provider::ResetGemini();
+    profile_manager_.PrepareForDestruction();
+    PlatformTest::TearDown();
+  }
+
+  // Creates a browser with a `GeminiBrowserAgent`, which configures Gemini.
+  std::unique_ptr<TestBrowser> CreateBrowserWithGeminiBrowserAgent() {
+    std::unique_ptr<TestBrowser> browser =
+        std::make_unique<TestBrowser>(profile_);
+    FullscreenBrowserAgent::CreateForBrowser(browser.get());
+    UrlLoadingNotifierBrowserAgent::CreateForBrowser(browser.get());
+    FakeUrlLoadingBrowserAgent::InjectForBrowser(browser.get());
+    GeminiBrowserAgent::CreateForBrowser(
+        browser.get(), IdentityManagerFactory::GetForProfile(profile_),
+        AuthenticationServiceFactory::GetForProfile(profile_),
+        feature_engagement::TrackerFactory::GetForProfile(profile_),
+        GeminiCapabilitiesManagerFactory::GetForProfile(profile_));
+
+    return browser;
+  }
+
+  // Returns whether the last startup configuration sent to Gemini enables
+  // browser actuation.
+  BOOL IsActuationModeEnabled() {
+    return ios::provider::GetLastStartupConfiguration().actuationModeEnabled;
+  }
+
+  web::WebTaskEnvironment task_environment_;
+  IOSChromeScopedTestingLocalState scoped_testing_local_state_;
+  base::test::ScopedFeatureList feature_list_;
+  TestProfileManagerIOS profile_manager_;
+  raw_ptr<TestProfileIOS> profile_ = nullptr;
+  std::unique_ptr<TestBrowser> browser_;
+  std::unique_ptr<TestBrowser> other_browser_;
+};
+
+// Tests that browser actuation is enabled in the startup configuration when
+// enterprise policy allows it.
+TEST_F(GeminiBrowserAgentActuationTest, EnablesActuationModeByDefault) {
+  ASSERT_TRUE(ios::provider::GetLastStartupConfiguration());
+  EXPECT_TRUE(IsActuationModeEnabled());
+}
+
+// Tests that Gemini is configured again when the `GeminiActOnWebSettings`
+// policy changes on a managed profile.
+TEST_F(GeminiBrowserAgentActuationTest, UpdatesActuationModeWhenPolicyChanges) {
+  policy::ScopedManagementServiceOverrideForTesting management_override(
+      policy::BrowserManagementServiceFactory::GetForProfile(profile_),
+      policy::EnterpriseManagementAuthority::CLOUD);
+  profile_->GetTestingPrefService()->SetManagedPref(
+      prefs::kGeminiActOnWebSettings,
+      base::Value(kGeminiActOnWebSettingsDisabled));
+  EXPECT_FALSE(IsActuationModeEnabled());
+
+  profile_->GetTestingPrefService()->SetManagedPref(
+      prefs::kGeminiActOnWebSettings,
+      base::Value(kGeminiActOnWebSettingsEnabled));
+  EXPECT_TRUE(IsActuationModeEnabled());
+}
+
+// Tests that Gemini is configured again when the `GeminiActOnWebAllowedForURLs`
+// policy changes on a managed profile, and that browser actuation stays enabled
+// when only allowlisted URLs can be acted on.
+TEST_F(GeminiBrowserAgentActuationTest,
+       UpdatesActuationModeWhenAllowlistChanges) {
+  policy::ScopedManagementServiceOverrideForTesting management_override(
+      policy::BrowserManagementServiceFactory::GetForProfile(profile_),
+      policy::EnterpriseManagementAuthority::CLOUD);
+  profile_->GetTestingPrefService()->SetManagedPref(
+      prefs::kGeminiActOnWebSettings,
+      base::Value(kGeminiActOnWebSettingsDisabled));
+  profile_->GetPrefs()->SetList(prefs::kGeminiActOnWebAllowedForURLs,
+                                base::ListValue().Append("foo.example.com"));
+  EXPECT_TRUE(IsActuationModeEnabled());
+
+  profile_->GetPrefs()->ClearPref(prefs::kGeminiActOnWebAllowedForURLs);
+  EXPECT_FALSE(IsActuationModeEnabled());
+}
+
+// Tests that browser actuation is disabled for a managed profile until an admin
+// enables the `GeminiActOnWebSettings` policy.
+TEST_F(GeminiBrowserAgentActuationTest,
+       RequiresPolicyEnabledByAdminForManagedProfile) {
+  policy::ScopedManagementServiceOverrideForTesting management_override(
+      policy::BrowserManagementServiceFactory::GetForProfile(profile_),
+      policy::EnterpriseManagementAuthority::CLOUD);
+  other_browser_ = CreateBrowserWithGeminiBrowserAgent();
+  EXPECT_FALSE(IsActuationModeEnabled());
+
+  profile_->GetTestingPrefService()->SetManagedPref(
+      prefs::kGeminiActOnWebSettings,
+      base::Value(kGeminiActOnWebSettingsEnabled));
+  EXPECT_TRUE(IsActuationModeEnabled());
+}
+
+// Tests that browser actuation is disabled without the Gemini actor feature,
+// even when enterprise policy allows it.
+TEST_F(GeminiBrowserAgentActuationTest,
+       DisablesActuationModeWithoutGeminiActorFeature) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(kGeminiActor);
+  other_browser_ = CreateBrowserWithGeminiBrowserAgent();
+
+  ASSERT_TRUE(ios::provider::GetLastStartupConfiguration());
+  EXPECT_FALSE(IsActuationModeEnabled());
+}
+
+// Tests that Gemini is configured again when the primary account's adult
+// model-execution capability changes.
+TEST_F(GeminiBrowserAgentActuationTest,
+       UpdatesActuationModeWhenModelExecutionCapabilityChanges) {
+  signin::IdentityManager* identity_manager =
+      IdentityManagerFactory::GetForProfile(profile_);
+  SetModelExecutionCapability(identity_manager, false);
+  EXPECT_FALSE(IsActuationModeEnabled());
+
+  SetModelExecutionCapability(identity_manager, true);
+  EXPECT_TRUE(IsActuationModeEnabled());
+}
+
+// Tests that Gemini is configured again when the page content sharing setting
+// toggles between disabled and enabled.
+TEST_F(GeminiBrowserAgentActuationTest,
+       UpdatesActuationModeWhenPageContentSettingChanges) {
+  ASSERT_TRUE(IsActuationModeEnabled());
+
+  profile_->GetPrefs()->SetBoolean(prefs::kIOSBWGPageContentSetting, false);
+  EXPECT_FALSE(IsActuationModeEnabled());
+
+  profile_->GetPrefs()->SetBoolean(prefs::kIOSBWGPageContentSetting, true);
+  EXPECT_TRUE(IsActuationModeEnabled());
+}
+
+// Tests that browser actuation starts disabled in the startup configuration
+// when page content sharing is already disabled in settings.
+TEST_F(GeminiBrowserAgentActuationTest,
+       DisablesActuationModeWhenPageContentSettingStartsDisabled) {
+  profile_->GetPrefs()->SetBoolean(prefs::kIOSBWGPageContentSetting, false);
+  ios::provider::ResetGemini();
+  ASSERT_FALSE(ios::provider::GetLastStartupConfiguration());
+
+  other_browser_ = CreateBrowserWithGeminiBrowserAgent();
+
+  ASSERT_TRUE(ios::provider::GetLastStartupConfiguration());
+  EXPECT_FALSE(IsActuationModeEnabled());
+}
+
+// Tests that Gemini is configured again when `kGeminiEnabledByPolicy` toggles
+// between disallowed and allowed.
+TEST_F(GeminiBrowserAgentActuationTest,
+       UpdatesActuationModeWhenGeminiPolicyChanges) {
+  ASSERT_TRUE(IsActuationModeEnabled());
+
+  profile_->GetPrefs()->SetInteger(
+      prefs::kGeminiEnabledByPolicy,
+      static_cast<int>(gemini::SettingsPolicy::kNotAllowed));
+  EXPECT_FALSE(IsActuationModeEnabled());
+
+  profile_->GetPrefs()->SetInteger(
+      prefs::kGeminiEnabledByPolicy,
+      static_cast<int>(gemini::SettingsPolicy::kAllowed));
+  EXPECT_TRUE(IsActuationModeEnabled());
+}
+
+// Tests that browser actuation starts disabled in the startup configuration
+// when Gemini is disabled by enterprise policy (`kGeminiEnabledByPolicy`).
+TEST_F(GeminiBrowserAgentActuationTest,
+       DisablesActuationModeWhenGeminiPolicyStartsDisabled) {
+  profile_->GetPrefs()->SetInteger(
+      prefs::kGeminiEnabledByPolicy,
+      static_cast<int>(gemini::SettingsPolicy::kNotAllowed));
+  ios::provider::ResetGemini();
+  ASSERT_FALSE(ios::provider::GetLastStartupConfiguration());
+
+  other_browser_ = CreateBrowserWithGeminiBrowserAgent();
+
+  ASSERT_TRUE(ios::provider::GetLastStartupConfiguration());
+  EXPECT_FALSE(IsActuationModeEnabled());
 }

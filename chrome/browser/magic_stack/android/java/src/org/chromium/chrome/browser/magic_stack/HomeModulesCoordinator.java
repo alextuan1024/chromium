@@ -7,7 +7,6 @@ package org.chromium.chrome.browser.magic_stack;
 import static org.chromium.build.NullUtil.assumeNonNull;
 
 import android.app.Activity;
-import android.os.SystemClock;
 import android.view.View;
 import android.view.ViewGroup;
 
@@ -20,17 +19,19 @@ import androidx.recyclerview.widget.SnapHelper;
 import org.chromium.base.Callback;
 import org.chromium.base.CallbackController;
 import org.chromium.base.ResettersForTesting;
-import org.chromium.base.supplier.MonotonicObservableSupplier;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.magic_stack.ModuleRegistry.OnViewCreatedCallback;
 import org.chromium.chrome.browser.ntp.NewTabPageUtils;
 import org.chromium.chrome.browser.ntp.NewTabPageUtils.PaddingStyle;
+import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.components.browser_ui.styles.SemanticColorUtils;
 import org.chromium.components.browser_ui.widget.displaystyle.DisplayStyleObserver;
 import org.chromium.components.browser_ui.widget.displaystyle.UiConfig;
+import org.chromium.components.prefs.PrefChangeRegistrar;
+import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.ui.base.DeviceFormFactor;
 import org.chromium.ui.modelutil.MVCListAdapter.ModelList;
 import org.chromium.ui.modelutil.PropertyModel;
@@ -44,10 +45,11 @@ import java.util.Set;
 public class HomeModulesCoordinator implements ModuleDelegate, OnViewCreatedCallback {
     public static int MAXIMUM_MODULE_SIZE = 5;
     private final ModuleDelegateHost mModuleDelegateHost;
+    private final Profile mProfile;
     private HomeModulesMediator mMediator;
     private final HomeModulesRecyclerView mRecyclerView;
-    private final MonotonicObservableSupplier<Profile> mProfileSupplier;
     private final ModuleRegistry mModuleRegistry;
+    private final PrefChangeRegistrar mPrefChangeRegistrar;
 
     private ModelList mModel;
     private HomeModulesContextMenuManager mHomeModulesContextMenuManager;
@@ -65,7 +67,6 @@ public class HomeModulesCoordinator implements ModuleDelegate, OnViewCreatedCall
     /** It is non-null for tablets. */
     private @Nullable DisplayStyleObserver mDisplayStyleObserver;
 
-    private @Nullable Callback<Profile> mOnProfileAvailableObserver;
     private boolean mHasHomeModulesBeenScrolled;
     private RecyclerView.@Nullable OnScrollListener mOnScrollListener;
     private CallbackController mCallbackController;
@@ -76,7 +77,7 @@ public class HomeModulesCoordinator implements ModuleDelegate, OnViewCreatedCall
      * @param parentView The parent view which holds the magic stack's RecyclerView.
      * @param homeModulesConfigManager The manager class which handles the enabling states of
      *     modules.
-     * @param profileSupplier The supplier of the profile in use.
+     * @param profile The profile of the magic stack.
      * @param moduleRegistry The instance of {@link ModuleRegistry}.
      */
     public HomeModulesCoordinator(
@@ -84,7 +85,7 @@ public class HomeModulesCoordinator implements ModuleDelegate, OnViewCreatedCall
             ModuleDelegateHost moduleDelegateHost,
             ViewGroup parentView,
             HomeModulesConfigManager homeModulesConfigManager,
-            MonotonicObservableSupplier<Profile> profileSupplier,
+            Profile profile,
             ModuleRegistry moduleRegistry) {
         mModuleDelegateHost = moduleDelegateHost;
         mHomeModulesConfigManager = homeModulesConfigManager;
@@ -97,17 +98,19 @@ public class HomeModulesCoordinator implements ModuleDelegate, OnViewCreatedCall
 
                     @Override
                     public void allCardsConfigChanged(boolean isEnabled) {
-                        mRecyclerView.setVisibility(isEnabled ? View.VISIBLE : View.GONE);
+                        HomeModulesCoordinator.this.allCardsConfigChanged(isEnabled);
                     }
                 };
         mHomeModulesConfigManager.addListener(mHomeModulesStateListener);
+        // The magic stack is only shown on the NTP of a regular profile.
+        assert !profile.isOffTheRecord();
+        mProfile = profile;
         mModuleRegistry = moduleRegistry;
 
         assert mModuleRegistry != null;
 
         mCallbackController = new CallbackController();
         mHomeModulesContextMenuManager = new HomeModulesContextMenuManager(this);
-        mProfileSupplier = profileSupplier;
 
         mModel = new ModelList();
         mRecyclerView = parentView.findViewById(R.id.home_modules_recycler_view);
@@ -133,11 +136,14 @@ public class HomeModulesCoordinator implements ModuleDelegate, OnViewCreatedCall
 
         mMediator =
                 new HomeModulesMediator(
-                        mProfileSupplier,
+                        profile,
                         mModel,
                         moduleRegistry,
                         mModuleDelegateHost,
                         mHomeModulesConfigManager);
+
+        mPrefChangeRegistrar = UserPrefs.get(profile).createPrefChangeRegistrar();
+        mPrefChangeRegistrar.addObserver(Pref.NTP_MODULES_VISIBLE, this::onCardsPolicyChanged);
     }
 
     // Creates an Adapter and attaches it to the recyclerview if it hasn't yet.
@@ -250,25 +256,7 @@ public class HomeModulesCoordinator implements ModuleDelegate, OnViewCreatedCall
      */
     public void show(Callback<Boolean> onHomeModulesShownCallback) {
         Runnable callback = createOnModuleChangedCallback(onHomeModulesShownCallback);
-
-        if (mOnProfileAvailableObserver != null) {
-            // If the magic stack is waiting for the profile and show() is called again, early
-            // return here since showing is working in progress.
-            return;
-        }
-
-        var profile = mProfileSupplier.get();
-        if (profile != null) {
-            mMediator.showModules(callback, this, /* useCachedSegmentationRanking= */ false);
-        } else {
-            long waitForProfileStartTimeMs = SystemClock.elapsedRealtime();
-            mOnProfileAvailableObserver =
-                    (p) -> {
-                        onProfileAvailable(callback, waitForProfileStartTimeMs);
-                    };
-
-            mProfileSupplier.addSyncObserverAndPostIfNonNull(mOnProfileAvailableObserver);
-        }
+        mMediator.showModules(callback, this, /* useCachedSegmentationRanking= */ false);
     }
 
     @VisibleForTesting
@@ -291,20 +279,17 @@ public class HomeModulesCoordinator implements ModuleDelegate, OnViewCreatedCall
         return callback;
     }
 
-    private void onProfileAvailable(
-            Runnable onHomeModulesChangedCallback, long waitForProfileStartTimeMs) {
-        long delay = SystemClock.elapsedRealtime() - waitForProfileStartTimeMs;
-        mMediator.showModules(
-                onHomeModulesChangedCallback, this, /* useCachedSegmentationRanking= */ false);
+    /** Reacts when all the home modules are turned on or off. */
+    private void allCardsConfigChanged(boolean isEnabled) {
+        if (areCardsManagedByPolicy()) return;
 
-        assumeNonNull(mOnProfileAvailableObserver);
-        mProfileSupplier.removeObserver(mOnProfileAvailableObserver);
-        mOnProfileAvailableObserver = null;
-        HomeModulesMetricsUtils.recordProfileReadyDelay(delay);
+        mRecyclerView.setVisibility(isEnabled ? View.VISIBLE : View.GONE);
     }
 
     /** Reacts when the home modules' specific module type is disabled or enabled. */
     void onModuleConfigChanged(@ModuleType int moduleType, boolean isEnabled) {
+        if (areCardsManagedByPolicy()) return;
+
         // Updates the enabled module list.
         mMediator.onModuleConfigChanged(moduleType, isEnabled);
 
@@ -322,6 +307,25 @@ public class HomeModulesCoordinator implements ModuleDelegate, OnViewCreatedCall
                 }
             }
         }
+    }
+
+    // TODO(b/582312549): Remove this method once CrossDeviceSettingImporter supports the
+    // NTPCardsVisible policy.
+    /**
+     * Returns whether the NTPCardsVisible policy manages the cards, in which case the user's card
+     * prefs don't apply, e.g. when they're changed by Synced Set Up. When the policy is removed,
+     * the user's prefs apply once the NTP is recreated.
+     */
+    private boolean areCardsManagedByPolicy() {
+        return HomeModulesUtils.areCardsManagedByPolicy(UserPrefs.get(mProfile));
+    }
+
+    /** Hides the magic stack when the NTPCardsVisible policy disables the cards. */
+    @VisibleForTesting
+    void onCardsPolicyChanged() {
+        if (!HomeModulesUtils.areCardsDisabledByPolicy(UserPrefs.get(mProfile))) return;
+
+        mMediator.hide();
     }
 
     /** Asks all of the modules being shown to reload their data if necessary. */
@@ -411,6 +415,11 @@ public class HomeModulesCoordinator implements ModuleDelegate, OnViewCreatedCall
     }
 
     @Override
+    public Profile getProfile() {
+        return mProfile;
+    }
+
+    @Override
     public void prepareBuildAndShow() {
         maybeSetUpAdapter();
         mRecyclerView.addOnScrollListener(assumeNonNull(mOnScrollListener));
@@ -463,6 +472,7 @@ public class HomeModulesCoordinator implements ModuleDelegate, OnViewCreatedCall
 
     @SuppressWarnings("NullAway") // Restrict non-@Nullable assumptions to before destroy().
     public void destroy() {
+        mPrefChangeRegistrar.destroy();
         hide();
         if (mUiConfig != null) {
             assumeNonNull(mDisplayStyleObserver);

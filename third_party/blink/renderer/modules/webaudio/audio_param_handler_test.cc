@@ -4,11 +4,13 @@
 
 #include "third_party/blink/renderer/modules/webaudio/audio_param_handler.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
 #include <memory>
 
+#include "base/containers/span.h"
 #include "base/synchronization/lock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
@@ -17,6 +19,7 @@
 #include "third_party/blink/renderer/modules/webaudio/offline_audio_context.h"
 #include "third_party/blink/renderer/modules/webaudio/oscillator_node.h"
 #include "third_party/blink/renderer/modules/webaudio/testing/fake_audio_thread.h"
+#include "third_party/blink/renderer/platform/audio/denormal_disabler.h"
 #include "third_party/blink/renderer/platform/bindings/exception_state.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/heap/thread_state.h"
@@ -309,9 +312,8 @@ TEST(AudioParamHandlerTest, SetTargetFollowedByRampAfterEventAtSameTime) {
   }
 
   base::AutoLock locker(handler.events_lock_);
-  for (wtf_size_t i = 1; i < handler.events_.size(); ++i) {
-    EXPECT_LE(handler.events_[i - 1]->Time(), handler.events_[i]->Time());
-  }
+  EXPECT_TRUE(std::ranges::is_sorted(handler.events_, {},
+                                     [](const auto& e) { return e->Time(); }));
 }
 
 // Like SetTargetFollowedByRampAfterEventAtSameTime, but the time of the current
@@ -357,8 +359,626 @@ TEST(AudioParamHandlerTest, SetTargetFollowedByRampAtSameTime) {
   EXPECT_FLOAT_EQ(values[kRenderQuantumFrames - 1], 400);
 
   base::AutoLock locker(handler.events_lock_);
-  for (wtf_size_t i = 1; i < handler.events_.size(); ++i) {
-    EXPECT_LE(handler.events_[i - 1]->Time(), handler.events_[i]->Time());
+  EXPECT_TRUE(std::ranges::is_sorted(handler.events_, {},
+                                     [](const auto& e) { return e->Time(); }));
+}
+
+TEST(AudioParamHandlerTest, SetValueCurveWithTinyDuration) {
+  test::TaskEnvironment task_environment;
+  auto page = std::make_unique<DummyPageHolder>();
+
+  DummyExceptionStateForTesting exception_state;
+  OfflineAudioContext* context = OfflineAudioContext::Create(
+      page->GetFrame().DomWindow(), 1, 128, 48000, exception_state);
+  ASSERT_FALSE(exception_state.HadException());
+
+  OscillatorNode* osc = context->createOscillator(exception_state);
+  ASSERT_FALSE(exception_state.HadException());
+
+  AudioParamHandler& handler = osc->frequency()->Handler();
+  // Use 6 points and a normalized duration > DBL_MIN so that
+  // (curve.size() - 1) / duration overflows double to +Infinity while
+  // surviving DenormalDisabler (FTZ/DAZ) on the audio thread.
+  const Vector<float> curve = {100.0f, 140.0f, 180.0f, 220.0f, 260.0f, 300.0f};
+  constexpr double kTinyDuration = 2.3e-308;
+  constexpr double kCancelTime = 2.25e-308;
+  ASSERT_GT(kTinyDuration, std::numeric_limits<double>::min());
+  ASSERT_GT(kCancelTime, std::numeric_limits<double>::min());
+  ASSERT_LT(kCancelTime, kTinyDuration);
+  ASSERT_TRUE(std::isinf((curve.size() - 1) / kTinyDuration));
+
+  handler.SetValueCurveAtTime(curve, 0.0, kTinyDuration, exception_state);
+  ASSERT_FALSE(exception_state.HadException());
+
+  // Verify CancelAndHoldAtTime within a tiny-duration curve does not produce
+  // NaN or overflow when interpolating the hold value, and actually evaluates
+  // to the expected interpolated value on the audio thread.
+  handler.CancelAndHoldAtTime(kCancelTime, exception_state);
+  ASSERT_FALSE(exception_state.HadException());
+
+  FakeAudioThread audio_thread(ThreadType::kRealtimeAudioWorkletThread);
+  constexpr float kExpectedHoldValue =
+      static_cast<float>(100.0 + 200.0 * (kCancelTime / kTinyDuration));
+  audio_thread.RunOnAudioThreadWithContext(
+      context,
+      CrossThreadBindOnce(
+          [](AudioParam* param, float expected_hold_value) {
+            DenormalDisabler denormal_disabler;
+            AudioParamHandler& h = param->Handler();
+            h.SetAutomationRate(V8AutomationRate::Enum::kARate);
+            std::array<float, 128> values{};
+            h.CalculateSampleAccurateValues(values);
+            EXPECT_FLOAT_EQ(values[0], 100.0f);
+            EXPECT_NEAR(values[1], expected_hold_value, 1e-3f);
+            EXPECT_NEAR(values[127], expected_hold_value, 1e-3f);
+          },
+          WrapCrossThreadPersistent(osc->frequency()), kExpectedHoldValue));
+
+  // Re-schedule the tiny-duration curve and verify both k-rate and a-rate
+  // evaluation produce finite curve values rather than NaN from 0 * inf.
+  handler.CancelScheduledValues(0.0, exception_state);
+  ASSERT_FALSE(exception_state.HadException());
+  handler.SetValueCurveAtTime(curve, 0.0, kTinyDuration, exception_state);
+  ASSERT_FALSE(exception_state.HadException());
+
+  handler.SetAutomationRate(V8AutomationRate::Enum::kKRate);
+  audio_thread.RunOnAudioThreadWithContext(
+      context, CrossThreadBindOnce(
+                   [](AudioParam* param) {
+                     DenormalDisabler denormal_disabler;
+                     AudioParamHandler& h = param->Handler();
+                     EXPECT_FLOAT_EQ(h.FinalValue(), 100.0f);
+                     EXPECT_FLOAT_EQ(h.Value(), 100.0f);
+
+                     h.SetAutomationRate(V8AutomationRate::Enum::kARate);
+                     std::array<float, 128> values{};
+                     h.CalculateSampleAccurateValues(values);
+                     EXPECT_FLOAT_EQ(values[0], 100.0f);
+                     EXPECT_FLOAT_EQ(values[1], 300.0f);
+                     EXPECT_FLOAT_EQ(values[127], 300.0f);
+                   },
+                   WrapCrossThreadPersistent(osc->frequency())));
+}
+
+TEST(AudioParamHandlerTest, CancelAndHoldBeforeExistingCancelAndHold) {
+  test::TaskEnvironment task_environment;
+  auto page = std::make_unique<DummyPageHolder>();
+
+  DummyExceptionStateForTesting exception_state;
+  constexpr float kSampleRate = 8000.0f;
+  OfflineAudioContext* context = OfflineAudioContext::Create(
+      page->GetFrame().DomWindow(), 1, 128, kSampleRate, exception_state);
+  ASSERT_FALSE(exception_state.HadException());
+
+  FakeAudioThread audio_thread(ThreadType::kRealtimeAudioWorkletThread);
+  auto calculate_values = [&](AudioParam* param) {
+    std::array<float, 128> values{};
+    audio_thread.RunOnAudioThreadWithContext(
+        context, CrossThreadBindOnce(
+                     [](AudioParam* p, base::span<float> out) {
+                       p->Handler().CalculateSampleAccurateValues(out);
+                     },
+                     WrapCrossThreadPersistent(param), base::span(values)));
+    return values;
+  };
+
+  // Case 1: Linear ramp cancelled twice, followed by a new ramp starting from
+  // the earlier held value.
+  {
+    OscillatorNode* osc = context->createOscillator(exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+    AudioParam* param = osc->frequency();
+
+    // Ramp from 0.0 at t = 0 to 100.0 at t = 0.01 (frame 80).
+    param->setValueAtTime(0.0f, 0.0, exception_state);
+    param->linearRampToValueAtTime(100.0f, 0.01, exception_state);
+    // Cancel at t = 0.005 (frame 40, value 50), then cancel earlier at
+    // t = 0.0025 (frame 20, value 25), followed by a new ramp starting after.
+    param->cancelAndHoldAtTime(0.005, exception_state);
+    param->cancelAndHoldAtTime(0.0025, exception_state);
+    param->linearRampToValueAtTime(125.0f, 0.0075, exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+
+    const std::array<float, 128> values = calculate_values(param);
+
+    // At frame 10 (t = 0.00125), the first ramp is halfway to the held value.
+    EXPECT_NEAR(values[10], 12.5f, 1e-4f);
+    // At frame 20 (t = 0.0025), the ramp is cancelled and held at 25.0, then
+    // the subsequent ramp progresses from 25.0 (frame 20) to 125.0 (frame 60).
+    EXPECT_NEAR(values[20], 25.0f, 1e-4f);
+    EXPECT_NEAR(values[40], 75.0f, 1e-4f);
+    EXPECT_NEAR(values[60], 125.0f, 1e-4f);
+    EXPECT_NEAR(values[100], 125.0f, 1e-4f);
+  }
+
+  // Case 2: Exponential ramp cancelled twice with no following event, covering
+  // exponential ramp preservation and constant-value holding in
+  // ProcessCancelValues().
+  {
+    OscillatorNode* osc = context->createOscillator(exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+    AudioParam* param = osc->frequency();
+
+    // Exponential ramp from 10.0 at t = 0 to 160.0 at t = 0.01 (frame 80):
+    // v(t) = 10 * 16^(t / 0.01) = 10 * 2^(4 * t / 0.01).
+    param->setValueAtTime(10.0f, 0.0, exception_state);
+    param->exponentialRampToValueAtTime(160.0f, 0.01, exception_state);
+    // Cancel at t = 0.005 (frame 40, value 40), then cancel earlier at
+    // t = 0.0025 (frame 20, value 20) with no subsequent event.
+    param->cancelAndHoldAtTime(0.005, exception_state);
+    param->cancelAndHoldAtTime(0.0025, exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+
+    const std::array<float, 128> values = calculate_values(param);
+
+    // At frame 10 (t = 0.00125), v = 10 * 2^0.5.
+    EXPECT_NEAR(values[0], 10.0f, 1e-4f);
+    EXPECT_NEAR(values[10], 10.0f * std::sqrt(2.0f), 1e-4f);
+    // From frame 20 (t = 0.0025) onward, the cancelled ramp value 20.0 holds.
+    EXPECT_NEAR(values[20], 20.0f, 1e-4f);
+    EXPECT_NEAR(values[40], 20.0f, 1e-4f);
+    EXPECT_NEAR(values[100], 20.0f, 1e-4f);
+    EXPECT_NEAR(values[127], 20.0f, 1e-4f);
+  }
+
+  // Case 3: Cancelling before a kCancelValues event whose saved_event_ is null
+  // (created by cancelling a setTargetAtTime and inserting an earlier
+  // setValueAtTime before it).
+  {
+    OscillatorNode* osc = context->createOscillator(exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+    AudioParam* param = osc->frequency();
+
+    param->setTargetAtTime(100.0f, 0.0, 0.01, exception_state);
+    param->cancelAndHoldAtTime(0.005, exception_state);
+    param->setValueAtTime(50.0f, 0.0025, exception_state);
+    param->cancelAndHoldAtTime(0.00375, exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+
+    const std::array<float, 128> values = calculate_values(param);
+
+    // From frame 20 (t = 0.0025) onward, the setValueAtTime value holds.
+    EXPECT_FLOAT_EQ(values[20], 50.0f);
+    EXPECT_FLOAT_EQ(values[30], 50.0f);
+    EXPECT_FLOAT_EQ(values[40], 50.0f);
+    EXPECT_FLOAT_EQ(values[127], 50.0f);
+  }
+}
+
+TEST(AudioParamHandlerTest, CancelAndHoldAfterRenderPreservesResolvedEndpoint) {
+  test::TaskEnvironment task_environment;
+  auto page = std::make_unique<DummyPageHolder>();
+
+  constexpr float kSampleRate = 8000.0f;
+  constexpr unsigned kRenderQuantumFrames = 128;
+  DummyExceptionStateForTesting exception_state;
+  OfflineAudioContext* context = OfflineAudioContext::Create(
+      page->GetFrame().DomWindow(), 1, kRenderQuantumFrames, kSampleRate,
+      exception_state);
+  ASSERT_FALSE(exception_state.HadException());
+
+  // Case 1: Linear ramp cancelled at t = 0.005, rendered (resolving the
+  // kCancelValues endpoint to (50, 0.005)), followed by an earlier
+  // setValueAtTime(40, 0.0025) and a second cancelAndHoldAtTime(0.00375).
+  {
+    OscillatorNode* osc = context->createOscillator(exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+    AudioParamHandler& handler = osc->frequency()->Handler();
+
+    handler.SetValueAtTime(0.0f, 0.0, exception_state);
+    handler.LinearRampToValueAtTime(100.0f, 0.01, 0.0f, 0.0, exception_state);
+    handler.CancelAndHoldAtTime(0.005, exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+
+    // Render frames [0, 16) (t = 0..0.002s), resolving the cancelled value
+    // (50.0 at t = 0.005).
+    std::array<float, 16> prefix{};
+    float last_value = handler.ValuesForFrameRange(
+        0, 16, 0.0f, prefix, kSampleRate, kSampleRate, handler.MinValue(),
+        handler.MaxValue(), kRenderQuantumFrames);
+
+    // Insert an event before the resolved cancel, then cancel earlier at
+    // t = 0.00375 (frame 30). The ramp from (40, 0.0025) to (50, 0.005)
+    // reaches 42.5 at frame 25 (t = 0.003125) and holds 45.0 from frame 30.
+    handler.SetValueAtTime(40.0f, 0.0025, exception_state);
+    handler.CancelAndHoldAtTime(0.00375, exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+
+    std::array<float, 112> suffix{};
+    handler.ValuesForFrameRange(16, 128, last_value, suffix, kSampleRate,
+                                kSampleRate, handler.MinValue(),
+                                handler.MaxValue(), kRenderQuantumFrames);
+
+    EXPECT_NEAR(suffix[20 - 16], 40.0f, 1e-4f);
+    EXPECT_NEAR(suffix[25 - 16], 42.5f, 1e-4f);
+    EXPECT_NEAR(suffix[30 - 16], 45.0f, 1e-4f);
+    EXPECT_NEAR(suffix[40 - 16], 45.0f, 1e-4f);
+    EXPECT_NEAR(suffix[127 - 16], 45.0f, 1e-4f);
+  }
+
+  // Case 2: Exponential ramp rendered between two cancels with no inserted
+  // event.
+  {
+    OscillatorNode* osc = context->createOscillator(exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+    AudioParamHandler& handler = osc->frequency()->Handler();
+
+    handler.SetValueAtTime(10.0f, 0.0, exception_state);
+    handler.ExponentialRampToValueAtTime(160.0f, 0.01, 10.0f, 0.0,
+                                         exception_state);
+    handler.CancelAndHoldAtTime(0.005, exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+
+    // Render frames [0, 16) (resolving the endpoint to (40.0, 0.005)), then
+    // cancel earlier at t = 0.0025 (frame 20, value 20.0).
+    std::array<float, 16> prefix{};
+    float last_value = handler.ValuesForFrameRange(
+        0, 16, 10.0f, prefix, kSampleRate, kSampleRate, handler.MinValue(),
+        handler.MaxValue(), kRenderQuantumFrames);
+
+    handler.CancelAndHoldAtTime(0.0025, exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+
+    std::array<float, 112> suffix{};
+    handler.ValuesForFrameRange(16, 128, last_value, suffix, kSampleRate,
+                                kSampleRate, handler.MinValue(),
+                                handler.MaxValue(), kRenderQuantumFrames);
+
+    EXPECT_NEAR(suffix[20 - 16], 20.0f, 1e-4f);
+    EXPECT_NEAR(suffix[40 - 16], 20.0f, 1e-4f);
+    EXPECT_NEAR(suffix[127 - 16], 20.0f, 1e-4f);
+  }
+
+  // Case 3: Exponential ramp cancelled, rendered (resolving to (40, 0.005)),
+  // followed by setValueAtTime(10, 0.0025) and cancelAndHoldAtTime(0.00375).
+  {
+    OscillatorNode* osc = context->createOscillator(exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+    AudioParamHandler& handler = osc->frequency()->Handler();
+
+    handler.SetValueAtTime(10.0f, 0.0, exception_state);
+    handler.ExponentialRampToValueAtTime(160.0f, 0.01, 10.0f, 0.0,
+                                         exception_state);
+    handler.CancelAndHoldAtTime(0.005, exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+
+    std::array<float, 16> prefix{};
+    float last_value = handler.ValuesForFrameRange(
+        0, 16, 10.0f, prefix, kSampleRate, kSampleRate, handler.MinValue(),
+        handler.MaxValue(), kRenderQuantumFrames);
+
+    // Ramp from (10, 0.0025) to resolved (40, 0.005):
+    // v(0.003125) = 10 * 4^(1/4) = 10 * sqrt(2), v(0.00375) = 10 * 4^(1/2) =
+    // 20.
+    handler.SetValueAtTime(10.0f, 0.0025, exception_state);
+    handler.CancelAndHoldAtTime(0.00375, exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+
+    std::array<float, 112> suffix{};
+    handler.ValuesForFrameRange(16, 128, last_value, suffix, kSampleRate,
+                                kSampleRate, handler.MinValue(),
+                                handler.MaxValue(), kRenderQuantumFrames);
+
+    EXPECT_NEAR(suffix[20 - 16], 10.0f, 1e-4f);
+    EXPECT_NEAR(suffix[25 - 16], 10.0f * std::sqrt(2.0f), 1e-4f);
+    EXPECT_NEAR(suffix[30 - 16], 20.0f, 1e-4f);
+    EXPECT_NEAR(suffix[40 - 16], 20.0f, 1e-4f);
+    EXPECT_NEAR(suffix[127 - 16], 20.0f, 1e-4f);
+  }
+
+  // Case 4: Exponential ramp starting from 0 resolves to 0 on the first
+  // cancel; inserting a positive setValueAtTime before an earlier second
+  // cancel propagates the positive value (matching ProcessExponentialRamp for
+  // a zero endpoint) rather than jumping to 0.
+  {
+    OscillatorNode* osc = context->createOscillator(exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+    AudioParamHandler& handler = osc->frequency()->Handler();
+
+    handler.SetValueAtTime(0.0f, 0.0, exception_state);
+    handler.ExponentialRampToValueAtTime(160.0f, 0.01, 0.0f, 0.0,
+                                         exception_state);
+    handler.CancelAndHoldAtTime(0.005, exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+
+    std::array<float, 16> prefix{};
+    float last_value = handler.ValuesForFrameRange(
+        0, 16, 0.0f, prefix, kSampleRate, kSampleRate, handler.MinValue(),
+        handler.MaxValue(), kRenderQuantumFrames);
+
+    handler.SetValueAtTime(40.0f, 0.0025, exception_state);
+    handler.CancelAndHoldAtTime(0.00375, exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+
+    std::array<float, 112> suffix{};
+    handler.ValuesForFrameRange(16, 128, last_value, suffix, kSampleRate,
+                                kSampleRate, handler.MinValue(),
+                                handler.MaxValue(), kRenderQuantumFrames);
+
+    EXPECT_FLOAT_EQ(suffix[20 - 16], 40.0f);
+    EXPECT_FLOAT_EQ(suffix[25 - 16], 40.0f);
+    EXPECT_FLOAT_EQ(suffix[30 - 16], 40.0f);
+    EXPECT_FLOAT_EQ(suffix[127 - 16], 40.0f);
+  }
+}
+
+TEST(AudioParamHandlerTest,
+     CancelAndHoldRealtimeRaceDoesNotExtrapolatePastAppliedCancel) {
+  test::TaskEnvironment task_environment;
+  auto page = std::make_unique<DummyPageHolder>();
+
+  constexpr float kSampleRate = 48000.0f;
+  constexpr unsigned kRenderQuantumFrames = 128;
+  DummyExceptionStateForTesting exception_state;
+  OfflineAudioContext* context = OfflineAudioContext::Create(
+      page->GetFrame().DomWindow(), 1, kRenderQuantumFrames * 2, kSampleRate,
+      exception_state);
+  ASSERT_FALSE(exception_state.HadException());
+
+  // First cancel occurs midway through quantum 0 (frame 64).
+  constexpr double kFirstCancelTime = 64.0 / kSampleRate;
+
+  // Case 1: Linear ramp. Quantum 0 applies the cancel at frame 64, holding
+  // `expected_held_value` through the end of quantum 0. Before
+  // CurrentSampleFrame advances, the main thread calls cancelAndHoldAtTime(0).
+  // In quantum 1, the new cancel is clamped past kFirstCancelTime and must
+  // keep holding `expected_held_value` instead of stepping up along the ramp.
+  {
+    OscillatorNode* osc = context->createOscillator(exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+    AudioParamHandler& handler = osc->frequency()->Handler();
+
+    handler.SetValueAtTime(0.0f, 0.0, exception_state);
+    handler.LinearRampToValueAtTime(100.0f, 0.1, 0.0f, 0.0, exception_state);
+    handler.CancelAndHoldAtTime(kFirstCancelTime, exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+
+    const float expected_held_value =
+        static_cast<float>(100.0 * (kFirstCancelTime / 0.1));
+
+    // Audio thread renders quantum 0 ([0, 128)), applying kFirstCancelTime.
+    std::array<float, kRenderQuantumFrames> q0{};
+    const float q0_last = handler.ValuesForFrameRange(
+        0, kRenderQuantumFrames, 0.0f, q0, kSampleRate, kSampleRate,
+        handler.MinValue(), handler.MaxValue(), kRenderQuantumFrames);
+    EXPECT_NEAR(q0[64], expected_held_value, 1e-4f);
+    EXPECT_NEAR(q0[127], expected_held_value, 1e-4f);
+
+    // Main thread calls cancelAndHoldAtTime(currentTime) while CurrentTime is
+    // still 0 (before AdvanceCurrentSampleFrame runs at the end of quantum 0).
+    handler.CancelAndHoldAtTime(0.0, exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+
+    // Audio thread renders quantum 1 ([128, 256)). ClampNewEventsToCurrentTime
+    // clamps the new cancel to 128 / 48000 (> kFirstCancelTime).
+    std::array<float, kRenderQuantumFrames> q1{};
+    handler.ValuesForFrameRange(kRenderQuantumFrames, kRenderQuantumFrames * 2,
+                                q0_last, q1, kSampleRate, kSampleRate,
+                                handler.MinValue(), handler.MaxValue(),
+                                kRenderQuantumFrames);
+    EXPECT_NEAR(q1[0], expected_held_value, 1e-4f);
+    EXPECT_NEAR(q1[64], expected_held_value, 1e-4f);
+    EXPECT_NEAR(q1[127], expected_held_value, 1e-4f);
+  }
+
+  // Case 2: Exponential ramp under the same realtime race.
+  {
+    OscillatorNode* osc = context->createOscillator(exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+    AudioParamHandler& handler = osc->frequency()->Handler();
+
+    handler.SetValueAtTime(10.0f, 0.0, exception_state);
+    handler.ExponentialRampToValueAtTime(160.0f, 0.1, 10.0f, 0.0,
+                                         exception_state);
+    handler.CancelAndHoldAtTime(kFirstCancelTime, exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+
+    const float expected_held_value =
+        static_cast<float>(10.0 * std::pow(16.0, kFirstCancelTime / 0.1));
+
+    std::array<float, kRenderQuantumFrames> q0{};
+    const float q0_last = handler.ValuesForFrameRange(
+        0, kRenderQuantumFrames, 10.0f, q0, kSampleRate, kSampleRate,
+        handler.MinValue(), handler.MaxValue(), kRenderQuantumFrames);
+    EXPECT_NEAR(q0[64], expected_held_value, 1e-4f);
+    EXPECT_NEAR(q0[127], expected_held_value, 1e-4f);
+
+    handler.CancelAndHoldAtTime(0.0, exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+
+    std::array<float, kRenderQuantumFrames> q1{};
+    handler.ValuesForFrameRange(kRenderQuantumFrames, kRenderQuantumFrames * 2,
+                                q0_last, q1, kSampleRate, kSampleRate,
+                                handler.MinValue(), handler.MaxValue(),
+                                kRenderQuantumFrames);
+    EXPECT_NEAR(q1[0], expected_held_value, 1e-4f);
+    EXPECT_NEAR(q1[64], expected_held_value, 1e-4f);
+    EXPECT_NEAR(q1[127], expected_held_value, 1e-4f);
+  }
+
+  // Case 3: Linear ramp under the same realtime race, followed by a new ramp
+  // scheduled after the second cancel. Quantum 1 should start smoothly from
+  // `expected_held_value` at the start of quantum 1.
+  {
+    OscillatorNode* osc = context->createOscillator(exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+    AudioParamHandler& handler = osc->frequency()->Handler();
+
+    handler.SetValueAtTime(0.0f, 0.0, exception_state);
+    handler.LinearRampToValueAtTime(100.0f, 0.1, 0.0f, 0.0, exception_state);
+    handler.CancelAndHoldAtTime(kFirstCancelTime, exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+
+    const float expected_held_value =
+        static_cast<float>(100.0 * (kFirstCancelTime / 0.1));
+
+    std::array<float, kRenderQuantumFrames> q0{};
+    const float q0_last = handler.ValuesForFrameRange(
+        0, kRenderQuantumFrames, 0.0f, q0, kSampleRate, kSampleRate,
+        handler.MinValue(), handler.MaxValue(), kRenderQuantumFrames);
+    EXPECT_NEAR(q0[127], expected_held_value, 1e-4f);
+
+    const double q2_start_time =
+        (kRenderQuantumFrames * 2) / double{kSampleRate};
+    handler.CancelAndHoldAtTime(0.0, exception_state);
+    handler.LinearRampToValueAtTime(expected_held_value + 10.0f, q2_start_time,
+                                    0.0f, 0.0, exception_state);
+    ASSERT_FALSE(exception_state.HadException());
+
+    std::array<float, kRenderQuantumFrames> q1{};
+    handler.ValuesForFrameRange(kRenderQuantumFrames, kRenderQuantumFrames * 2,
+                                q0_last, q1, kSampleRate, kSampleRate,
+                                handler.MinValue(), handler.MaxValue(),
+                                kRenderQuantumFrames);
+    EXPECT_NEAR(q1[0], expected_held_value, 1e-4f);
+    EXPECT_NEAR(q1[64], expected_held_value + 5.0f, 1e-3f);
+    EXPECT_NEAR(q1[127], expected_held_value + 10.0f * (127.0f / 128.0f),
+                1e-3f);
+  }
+}
+
+// Verify that SetTarget, LinearRamp, and ExponentialRamp clamp the sample
+// evaluation time when `current_frame / sample_rate` is slightly before `time1`
+// while `time1 * sample_rate` still rounds to `current_frame`.
+TEST(AudioParamHandlerTest, EvaluationTimeClampingOnSubFrameEvents) {
+  test::TaskEnvironment task_environment;
+  auto page = std::make_unique<DummyPageHolder>();
+
+  constexpr float kSampleRate = 48000;
+  constexpr unsigned kRenderQuantumFrames = 128;
+  DummyExceptionStateForTesting exception_state;
+  auto* context = OfflineAudioContext::Create(page->GetFrame().DomWindow(), 1,
+                                              1, kSampleRate, exception_state);
+  ASSERT_FALSE(exception_state.HadException());
+
+  constexpr size_t kFrame = 2944;
+  constexpr auto kFrameAsDouble = static_cast<double>(kFrame);
+  constexpr double kSubnormalTimeConstant = 1.0e-320;
+  constexpr double kFrameTime = kFrameAsDouble / kSampleRate;
+  const double time1 =
+      std::nextafter(kFrameTime, std::numeric_limits<double>::infinity());
+  const double time2 =
+      std::nextafter(time1, std::numeric_limits<double>::infinity());
+  constexpr double kRampEndTime = (kFrameAsDouble + 4) / kSampleRate;
+  ASSERT_GT(time1, kFrameTime);
+  ASSERT_EQ(time1 * kSampleRate, kFrameAsDouble);
+  ASSERT_GT(time2 * kSampleRate, kFrameAsDouble);
+  ASSERT_EQ(kRampEndTime * kSampleRate, kFrameAsDouble + 4);
+  static_assert(kSubnormalTimeConstant > 0.0);
+  static_assert(kSubnormalTimeConstant < std::numeric_limits<double>::min());
+
+  auto Render = [&](auto schedule) {
+    std::array<float, kRenderQuantumFrames> values{};
+    OscillatorNode* osc = context->createOscillator(exception_state);
+    if (exception_state.HadException() || !osc) {
+      ADD_FAILURE() << "Failed to create OscillatorNode";
+      return values;
+    }
+    AudioParamHandler& handler = osc->frequency()->Handler();
+    schedule(handler);
+    if (exception_state.HadException()) {
+      ADD_FAILURE() << "Unexpected exception while scheduling events";
+      return values;
+    }
+
+    DenormalDisabler denormal_disabler;
+    handler.ValuesForFrameRange(kFrame, kFrame + kRenderQuantumFrames, 0,
+                                values, kSampleRate, kSampleRate,
+                                handler.MinValue(), handler.MaxValue(),
+                                kRenderQuantumFrames);
+    return values;
+  };
+
+  // Case 1: SetTarget with a subnormal time constant must not evaluate a
+  // negative elapsed time or divide 0.0 / 0.0 under `DenormalDisabler`.
+  {
+    const std::array<float, kRenderQuantumFrames> values =
+        Render([&](AudioParamHandler& handler) {
+          handler.SetValueAtTime(200, time1, exception_state);
+          handler.SetTargetAtTime(300, time1, kSubnormalTimeConstant,
+                                  exception_state);
+        });
+    EXPECT_FLOAT_EQ(values[0], 200.0f);
+    EXPECT_FLOAT_EQ(values[1], 300.0f);
+  }
+
+  // Case 2: SetTarget followed by a 4-frame LinearRamp covers both
+  // `ProcessSetTargetFollowedByRamp()` under `DenormalDisabler` and the x86
+  // SIMD path of `ProcessLinearRamp()`.
+  {
+    const std::array<float, kRenderQuantumFrames> values =
+        Render([&](AudioParamHandler& handler) {
+          handler.SetValueAtTime(0.0f, time1, exception_state);
+          handler.SetTargetAtTime(300, time1, kSubnormalTimeConstant,
+                                  exception_state);
+          handler.LinearRampToValueAtTime(1.0f, kRampEndTime, 0, 0,
+                                          exception_state);
+        });
+    EXPECT_FLOAT_EQ(values[0], 0.0f);
+    EXPECT_NEAR(values[1], 0.25f, 1e-6f);
+    EXPECT_NEAR(values[2], 0.5f, 1e-6f);
+    EXPECT_NEAR(values[3], 0.75f, 1e-6f);
+    EXPECT_FLOAT_EQ(values[4], 1.0f);
+  }
+
+  // Case 3: LinearRamp across [`time1`, `time2`] (serial path) must not
+  // extrapolate backwards at `kFrame`.
+  {
+    const std::array<float, kRenderQuantumFrames> values =
+        Render([&](AudioParamHandler& handler) {
+          handler.SetValueAtTime(100, time1, exception_state);
+          handler.LinearRampToValueAtTime(400, time2, 0, 0, exception_state);
+        });
+    EXPECT_FLOAT_EQ(values[0], 100.0f);
+    EXPECT_FLOAT_EQ(values[1], 400.0f);
+  }
+
+  // Case 4: ExponentialRamp across [`time1`, `time2`] must not extrapolate
+  // backwards at `kFrame`.
+  {
+    const std::array<float, kRenderQuantumFrames> values =
+        Render([&](AudioParamHandler& handler) {
+          handler.SetValueAtTime(100, time1, exception_state);
+          handler.ExponentialRampToValueAtTime(400, time2, 0, 0,
+                                               exception_state);
+        });
+    EXPECT_FLOAT_EQ(values[0], 100.0f);
+    EXPECT_FLOAT_EQ(values[1], 400.0f);
+  }
+
+  // Case 5: A degenerate ExponentialRamp (`value1 * value2 <= 0`) must advance
+  // `current_frame` so a following LinearRamp in the same quantum does not
+  // enter with a stale `current_frame` and jump backwards at the SIMD-to-tail
+  // boundary.
+  {
+    constexpr double kExpEndOffset = 20.5;
+    constexpr double kLinearEndOffset = 56.0;
+    constexpr double kExpEndTime =
+        (kFrameAsDouble + kExpEndOffset) / kSampleRate;
+    constexpr double kLinearEndTime =
+        (kFrameAsDouble + kLinearEndOffset) / kSampleRate;
+    // 35 linear-ramp frames (frames 21..55): 32 x86 SIMD + 3 scalar tail.
+    ASSERT_EQ(std::ceil(kExpEndTime * kSampleRate), kFrameAsDouble + 21.0);
+    ASSERT_EQ(kLinearEndTime * kSampleRate, kFrameAsDouble + kLinearEndOffset);
+
+    const std::array<float, kRenderQuantumFrames> values =
+        Render([&](AudioParamHandler& handler) {
+          handler.SetValueAtTime(0.0f, kFrameTime, exception_state);
+          handler.ExponentialRampToValueAtTime(0.001f, kExpEndTime, 0, 0,
+                                               exception_state);
+          handler.LinearRampToValueAtTime(1.0f, kLinearEndTime, 0, 0,
+                                          exception_state);
+        });
+    auto ExpectedLinearValue = [](double frame_offset) {
+      return static_cast<float>(
+          0.001 + (1.0 - 0.001) * ((frame_offset - kExpEndOffset) /
+                                   (kLinearEndOffset - kExpEndOffset)));
+    };
+    EXPECT_FLOAT_EQ(values[20], 0.0f);
+    EXPECT_NEAR(values[21], ExpectedLinearValue(21.0), 1e-5f);
+    EXPECT_NEAR(values[52], ExpectedLinearValue(52.0), 1e-5f);
+    EXPECT_NEAR(values[53], ExpectedLinearValue(53.0), 1e-5f);
+    EXPECT_FLOAT_EQ(values[56], 1.0f);
   }
 }
 

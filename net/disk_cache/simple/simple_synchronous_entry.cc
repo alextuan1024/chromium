@@ -4,6 +4,8 @@
 
 #include "net/disk_cache/simple/simple_synchronous_entry.h"
 
+#include <stddef.h>
+
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -11,6 +13,8 @@
 #include <limits>
 #include <optional>
 
+#include "base/check.h"
+#include "base/check_op.h"
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
 #include "base/feature_list.h"
@@ -21,6 +25,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/metrics/field_trial_params.h"
 #include "base/metrics/histogram_macros_local.h"
+#include "base/notreached.h"
 #include "base/numerics/checked_math.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/strings/string_view_util.h"
@@ -28,6 +33,7 @@
 #include "base/time/time.h"
 #include "base/timer/elapsed_timer.h"
 #include "crypto/hash.h"
+#include "net/base/cache_type.h"
 #include "net/base/hash_value.h"
 #include "net/base/io_buffer.h"
 #include "net/base/net_errors.h"
@@ -107,6 +113,30 @@ SimpleFileTracker::SubFile SubFileForFileIndex(int file_index) {
 int FileIndexForSubFile(SimpleFileTracker::SubFile sub_file) {
   DCHECK_NE(SimpleFileTracker::SubFile::FILE_SPARSE, sub_file);
   return sub_file == SimpleFileTracker::SubFile::FILE_0 ? 0 : 1;
+}
+
+bool WriteZeroEOF(CacheFile* file, int64_t offset) {
+  constexpr std::array<uint8_t, sizeof(SimpleFileEOF)> kZeroEof = {};
+  return file->WriteAndCheck(offset, kZeroEof);
+}
+
+SimpleFileEOF MakeEOFRecord(
+    int stream_index,
+    const SimpleEntryStat& entry_stat,
+    const SimpleSynchronousEntry::CRCRecord& crc_record) {
+  SimpleFileEOF eof_record;
+  eof_record.stream_size =
+      stream_index == 0 ? static_cast<uint32_t>(entry_stat.data_size(0)) : 0;
+  eof_record.final_magic_number = kSimpleFinalMagicNumber;
+  eof_record.flags = 0;
+  if (crc_record.has_crc32) {
+    eof_record.flags |= SimpleFileEOF::FLAG_HAS_CRC32;
+  }
+  if (stream_index == 0) {
+    eof_record.flags |= SimpleFileEOF::FLAG_HAS_KEY_SHA256;
+  }
+  eof_record.data_crc32 = crc_record.data_crc32;
+  return eof_record;
 }
 
 }  // namespace
@@ -228,6 +258,59 @@ BASE_FEATURE(kSimpleCachePrefetchExperiment,
              "SimpleCachePrefetchExperiment2",
              base::FEATURE_DISABLED_BY_DEFAULT);
 
+// When enabled, generated code caches stop supporting stream 2 (`_1`) and
+// sparse (`_s`) data, so SimpleCache never opens or deletes those files for
+// them.
+BASE_FEATURE(kSimpleCacheCodeCacheSkipStream2AndSparse,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
+// When enabled, shader caches stop supporting stream 2 (`_1`) and sparse
+// (`_s`) data, and app caches stop supporting sparse data. App caches keep
+// stream 2, which CacheStorage and ServiceWorker use.
+BASE_FEATURE(kSimpleCacheAppShaderSkipUnusedStreams,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
+bool SimpleCacheSupportsStream2(net::CacheType cache_type) {
+  switch (cache_type) {
+    case net::GENERATED_BYTE_CODE_CACHE:
+    case net::GENERATED_NATIVE_CODE_CACHE:
+    case net::GENERATED_WEBUI_BYTE_CODE_CACHE:
+      return !base::FeatureList::IsEnabled(
+          kSimpleCacheCodeCacheSkipStream2AndSparse);
+    case net::SHADER_CACHE:
+      return !base::FeatureList::IsEnabled(
+          kSimpleCacheAppShaderSkipUnusedStreams);
+    case net::DISK_CACHE:
+      // HTTP cache no longer uses stream 2 (replaced by generated code caches),
+      // but upgraded profiles may still have leftover `_1` files on disk.
+      return true;
+    case net::MEMORY_CACHE:
+    case net::REMOVED_MEDIA_CACHE:
+    case net::APP_CACHE:
+      return true;
+  }
+  NOTREACHED();
+}
+
+bool SimpleCacheSupportsSparse(net::CacheType cache_type) {
+  switch (cache_type) {
+    case net::GENERATED_BYTE_CODE_CACHE:
+    case net::GENERATED_NATIVE_CODE_CACHE:
+    case net::GENERATED_WEBUI_BYTE_CODE_CACHE:
+      return !base::FeatureList::IsEnabled(
+          kSimpleCacheCodeCacheSkipStream2AndSparse);
+    case net::APP_CACHE:
+    case net::SHADER_CACHE:
+      return !base::FeatureList::IsEnabled(
+          kSimpleCacheAppShaderSkipUnusedStreams);
+    case net::DISK_CACHE:
+    case net::MEMORY_CACHE:
+    case net::REMOVED_MEDIA_CACHE:
+      return true;
+  }
+  NOTREACHED();
+}
+
 const char kSimpleCachePrefetchDiskCacheOnlyParam[] = "PrefetchDiskCacheOnly";
 // If enabled, limits the SimpleCachePrefetchExperiment to the DISK_CACHE cache
 // type (HTTP Cache).
@@ -308,14 +391,6 @@ int64_t SimpleEntryStat::GetEOFOffsetInFile(size_t key_length,
       stream_index == 0 ? sizeof(net::SHA256HashValue) : 0;
   return additional_offset +
          GetOffsetInFile(key_length, data_size_[stream_index], stream_index);
-}
-
-int64_t SimpleEntryStat::GetLastEOFOffsetInFile(size_t key_length,
-                                                int stream_index) const {
-  if (stream_index == 1) {
-    return GetEOFOffsetInFile(key_length, 0);
-  }
-  return GetEOFOffsetInFile(key_length, stream_index);
 }
 
 int64_t SimpleEntryStat::GetFileSize(size_t key_length, int file_index) const {
@@ -539,7 +614,7 @@ int SimpleSynchronousEntry::DeleteEntryFilesInternal(
     BackendFileOperations* file_operations) {
   base::TimeTicks start = base::TimeTicks::Now();
   const bool deleted_well =
-      DeleteFilesForEntryHash(path, entry_hash, file_operations);
+      DeleteFilesForEntryHash(path, cache_type, entry_hash, file_operations);
   SIMPLE_CACHE_UMA(TIMES, "DiskDoomLatency", cache_type,
                    base::TimeTicks::Now() - start);
   return deleted_well ? net::OK : net::ERR_FAILED;
@@ -582,7 +657,8 @@ int SimpleSynchronousEntry::DoomInternal(BackendFileOperations* file_operations,
       FilePath new_name =
           path_.AppendASCII(GetSparseFilenameFromEntryFileKey(entry_file_key_));
       ok = file_operations->ReplaceFile(old_name, new_name, &out_error) && ok;
-    } else if (sparse_file_may_be_unchecked) {
+    } else if (sparse_file_may_be_unchecked &&
+               SimpleCacheSupportsSparse(cache_type_)) {
       FilePath to_delete =
           path_.AppendASCII(GetSparseFilenameFromEntryFileKey(orig_key));
       ok = file_operations->DeleteFile(to_delete,
@@ -606,12 +682,13 @@ int SimpleSynchronousEntry::DoomInternal(BackendFileOperations* file_operations,
 // static
 int SimpleSynchronousEntry::TruncateEntryFiles(
     const base::FilePath& path,
+    net::CacheType cache_type,
     uint64_t entry_hash,
     std::unique_ptr<UnboundBackendFileOperations> unbound_file_operations) {
   auto file_operations = unbound_file_operations->Bind(
       base::SequencedTaskRunner::GetCurrentDefault());
-  const bool deleted_well =
-      TruncateFilesForEntryHash(path, entry_hash, file_operations.get());
+  const bool deleted_well = TruncateFilesForEntryHash(
+      path, cache_type, entry_hash, file_operations.get());
   return deleted_well ? net::OK : net::ERR_FAILED;
 }
 
@@ -621,6 +698,7 @@ void SimpleSynchronousEntry::ReadData(const ReadRequest& in_entry_op,
                                       ReadResult* out_result) {
   DCHECK(initialized_);
   DCHECK_NE(0, in_entry_op.index);
+  CHECK(in_entry_op.index != 2 || SimpleCacheSupportsStream2(cache_type_));
   BackendFileOperations* file_operations = nullptr;
   ScopedFileOperationsBinding binding(this, &file_operations);
   int file_index = GetFileIndexFromStreamIndex(in_entry_op.index);
@@ -680,6 +758,7 @@ void SimpleSynchronousEntry::WriteData(const WriteRequest& in_entry_op,
   base::ElapsedTimer write_time;
   DCHECK(initialized_);
   DCHECK_NE(0, in_entry_op.index);
+  CHECK(in_entry_op.index != 2 || SimpleCacheSupportsStream2(cache_type_));
   int index = in_entry_op.index;
   int file_index = GetFileIndexFromStreamIndex(index);
   if (header_and_key_check_needed_[file_index] &&
@@ -697,9 +776,12 @@ void SimpleSynchronousEntry::WriteData(const WriteRequest& in_entry_op,
   bool truncate = in_entry_op.truncate;
   bool doomed = in_entry_op.doomed;
   size_t key_size = key_->size();
-  const int64_t file_offset = out_entry_stat->GetOffsetInFile(
-      key_size, in_entry_op.offset, in_entry_op.index);
-  bool extending_by_write = offset + buf_len > out_entry_stat->data_size(index);
+
+  auto fail_write = [&](SyncWriteResult reason) {
+    RecordWriteResult(cache_type_, reason);
+    DoomInternal(file_operations);
+    out_write_result->result = net::ERR_CACHE_WRITE_FAILURE;
+  };
 
   if (empty_file_omitted_[file_index]) {
     // Don't create a new file if the entry has been doomed, to avoid it being
@@ -714,15 +796,11 @@ void SimpleSynchronousEntry::WriteData(const WriteRequest& in_entry_op,
     }
     base::File::Error error;
     if (!MaybeCreateFile(file_operations, file_index, FILE_REQUIRED, &error)) {
-      RecordWriteResult(cache_type_, SYNC_WRITE_RESULT_LAZY_CREATE_FAILURE);
-      DoomInternal(file_operations);
-      out_write_result->result = net::ERR_CACHE_WRITE_FAILURE;
+      fail_write(SYNC_WRITE_RESULT_LAZY_CREATE_FAILURE);
       return;
     }
     if (!InitializeCreatedFile(file_operations, file_index)) {
-      RecordWriteResult(cache_type_, SYNC_WRITE_RESULT_LAZY_INITIALIZE_FAILURE);
-      DoomInternal(file_operations);
-      out_write_result->result = net::ERR_CACHE_WRITE_FAILURE;
+      fail_write(SYNC_WRITE_RESULT_LAZY_INITIALIZE_FAILURE);
       return;
     }
   }
@@ -738,40 +816,76 @@ void SimpleSynchronousEntry::WriteData(const WriteRequest& in_entry_op,
     return;
   }
 
-  if (extending_by_write) {
-    // The EOF record and the eventual stream afterward need to be zeroed out.
-    const int64_t file_eof_offset =
-        out_entry_stat->GetEOFOffsetInFile(key_size, index);
-    if (!file->SetLength(file_eof_offset)) {
-      RecordWriteResult(cache_type_, SYNC_WRITE_RESULT_PRETRUNCATE_FAILURE);
-      DoomInternal(file_operations);
-      out_write_result->result = net::ERR_CACHE_WRITE_FAILURE;
+  const int64_t old_data_size = out_entry_stat->data_size(index);
+  int64_t write_end = 0;
+  int64_t header_size = 0;
+  if (offset < 0 || buf_len < 0 || old_data_size < 0 ||
+      !base::CheckAdd(offset, buf_len).AssignIfValid(&write_end) ||
+      !base::CheckAdd(sizeof(SimpleFileHeader), key_size)
+           .AssignIfValid(&header_size)) {
+    fail_write(SYNC_WRITE_RESULT_WRITE_FAILURE);
+    return;
+  }
+
+  const int64_t new_data_size =
+      truncate ? write_end : std::max(old_data_size, write_end);
+  constexpr int64_t kEofSize = sizeof(SimpleFileEOF);
+  int64_t target_length = 0;
+  if (!base::CheckAdd(header_size, new_data_size, kEofSize)
+           .AssignIfValid(&target_length)) {
+    fail_write(SYNC_WRITE_RESULT_WRITE_FAILURE);
+    return;
+  }
+
+  const int64_t file_offset = base::CheckAdd(header_size, offset).ValueOrDie();
+  const int64_t keep_limit =
+      base::CheckAdd(header_size, std::min(old_data_size, new_data_size))
+          .ValueOrDie();
+  const int64_t keep_limit_with_eof =
+      base::CheckAdd(keep_limit, kEofSize).ValueOrDie();
+
+  if (has_committed_footer_[file_index]) {
+    // Resize only to `keep_limit_with_eof` (not `target_length`): on file 0
+    // this truncates away old stream 1 EOF / stream 0 / SHA-256 bytes so they
+    // cannot remain in a write gap when growing; on file 1 when growing,
+    // `keep_limit_with_eof` equals the current length so this only clears the
+    // footer. Growing writes then extend to `target_length` below.
+    const SyncWriteResult resize_result = ClearCommittedFooterAndResize(
+        file.get(), file_index, keep_limit_with_eof);
+    if (resize_result != SYNC_WRITE_RESULT_SUCCESS) {
+      fail_write(resize_result);
+      return;
+    }
+  } else if (new_data_size < old_data_size) {
+    // Shrinking an uncommitted file: write a zeroed EOF slot at the new end
+    // before truncating.
+    if (!WriteZeroEOF(file.get(), keep_limit)) {
+      fail_write(SYNC_WRITE_RESULT_WRITE_FAILURE);
+      return;
+    }
+    if (!file->SetLength(target_length)) {
+      fail_write(SYNC_WRITE_RESULT_TRUNCATE_FAILURE);
       return;
     }
   }
+
+  if (new_data_size > old_data_size) {
+    // Extend before writing so the trailing EOF slot (and any gap before
+    // `offset`) is zero-filled before writing payload data.
+    if (!file->SetLength(target_length)) {
+      fail_write(SYNC_WRITE_RESULT_PRETRUNCATE_FAILURE);
+      return;
+    }
+  }
+
   if (buf_len > 0) {
     if (!file->WriteAndCheck(
             file_offset, in_buf->first(base::checked_cast<size_t>(buf_len)))) {
-      RecordWriteResult(cache_type_, SYNC_WRITE_RESULT_WRITE_FAILURE);
-      DoomInternal(file_operations);
-      out_write_result->result = net::ERR_CACHE_WRITE_FAILURE;
+      fail_write(SYNC_WRITE_RESULT_WRITE_FAILURE);
       return;
     }
   }
-  if (!truncate && (buf_len > 0 || !extending_by_write)) {
-    out_entry_stat->set_data_size(
-        index, std::max(out_entry_stat->data_size(index), offset + buf_len));
-  } else {
-    out_entry_stat->set_data_size(index, offset + buf_len);
-    const int64_t file_eof_offset =
-        out_entry_stat->GetLastEOFOffsetInFile(key_size, index);
-    if (!file->SetLength(file_eof_offset)) {
-      RecordWriteResult(cache_type_, SYNC_WRITE_RESULT_TRUNCATE_FAILURE);
-      DoomInternal(file_operations);
-      out_write_result->result = net::ERR_CACHE_WRITE_FAILURE;
-      return;
-    }
-  }
+  out_entry_stat->set_data_size(index, new_data_size);
 
   if (in_entry_op.request_update_crc && buf_len > 0) {
     out_write_result->updated_crc32 = simple_util::IncrementalCrc32(
@@ -792,6 +906,7 @@ void SimpleSynchronousEntry::ReadSparseData(const SparseRequest& in_entry_op,
                                             base::Time* out_last_used,
                                             int* out_result) {
   DCHECK(initialized_);
+  CHECK(SimpleCacheSupportsSparse(cache_type_));
   BackendFileOperations* file_operations = nullptr;
   ScopedFileOperationsBinding binding(this, &file_operations);
   uint64_t offset = in_entry_op.sparse_offset;
@@ -874,6 +989,7 @@ void SimpleSynchronousEntry::WriteSparseData(const SparseRequest& in_entry_op,
                                              SimpleEntryStat* out_entry_stat,
                                              int* out_result) {
   DCHECK(initialized_);
+  CHECK(SimpleCacheSupportsSparse(cache_type_));
   BackendFileOperations* file_operations = nullptr;
   ScopedFileOperationsBinding binding(this, &file_operations);
   uint64_t offset = in_entry_op.sparse_offset;
@@ -997,6 +1113,7 @@ void SimpleSynchronousEntry::WriteSparseData(const SparseRequest& in_entry_op,
 void SimpleSynchronousEntry::GetAvailableRange(const SparseRequest& in_entry_op,
                                                RangeResult* out_result) {
   DCHECK(initialized_);
+  CHECK(SimpleCacheSupportsSparse(cache_type_));
   uint64_t offset = in_entry_op.sparse_offset;
   size_t len = in_entry_op.buf_len;
 
@@ -1107,6 +1224,153 @@ int SimpleSynchronousEntry::PreReadStreamPayload(
   return net::OK;
 }
 
+SyncWriteResult SimpleSynchronousEntry::ClearCommittedFooterAndResize(
+    CacheFile* file,
+    int file_index,
+    int64_t new_length) {
+  constexpr int64_t kEofSize = sizeof(SimpleFileEOF);
+  CHECK(has_committed_footer_[file_index]);
+  CHECK_GE(new_length, kEofSize);
+  const int64_t current_len = file->GetLength();
+  if (current_len < kEofSize) {
+    return SYNC_WRITE_RESULT_WRITE_FAILURE;
+  }
+  if (!WriteZeroEOF(file, current_len - kEofSize)) {
+    return SYNC_WRITE_RESULT_WRITE_FAILURE;
+  }
+  if (new_length < current_len) {
+    if (!WriteZeroEOF(file, new_length - kEofSize)) {
+      return SYNC_WRITE_RESULT_WRITE_FAILURE;
+    }
+  }
+  if (new_length != current_len) {
+    if (!file->SetLength(new_length)) {
+      return SYNC_WRITE_RESULT_TRUNCATE_FAILURE;
+    }
+  }
+  has_committed_footer_[file_index] = false;
+  return SYNC_WRITE_RESULT_SUCCESS;
+}
+
+bool SimpleSynchronousEntry::CommitStreamsForClose(
+    BackendFileOperations* file_operations,
+    const SimpleEntryStat& entry_stat,
+    std::vector<CRCRecord>& crc32s_to_write,
+    net::GrowableIOBuffer* stream_0_data,
+    SimpleEntryCloseResults* out_results) {
+  static_assert(kSimpleEntryStreamCount == 3);
+  static_assert(kSimpleEntryNormalFileCount == 2);
+  constexpr int64_t kEofSize = sizeof(SimpleFileEOF);
+  const std::string& key = *key_;
+
+  std::array<CRCRecord*, kSimpleEntryStreamCount> records_by_stream = {};
+  for (CRCRecord& record : crc32s_to_write) {
+    CHECK_GE(record.index, 0);
+    CHECK_LT(record.index, kSimpleEntryStreamCount);
+    CHECK(!records_by_stream[record.index]);
+    records_by_stream[record.index] = &record;
+  }
+
+  CHECK(!empty_file_omitted_[0]);
+  const bool writing_stream_0 = records_by_stream[0] != nullptr;
+  const bool writing_stream_1 = records_by_stream[1] != nullptr;
+  const bool writing_stream_2 =
+      !empty_file_omitted_[1] && records_by_stream[2] != nullptr;
+  if (writing_stream_1) {
+    CHECK(writing_stream_0);
+  }
+
+  // Commit file 0 (clear/resize to final size with a zeroed trailing EOF slot,
+  // then write stream 1 EOF, stream 0 data, and stream 0 trailer) before
+  // committing stream 2 (file 1).
+  if (writing_stream_0) {
+    SimpleFileTracker::FileHandle file_0 =
+        file_tracker_->Acquire(file_operations, this, SubFileForFileIndex(0));
+    const int64_t eof_0_offset = entry_stat.GetEOFOffsetInFile(key.size(), 0);
+    int64_t final_file_0_size = 0;
+    if (!file_0.IsOK() || eof_0_offset < 0 ||
+        !base::CheckAdd(eof_0_offset, kEofSize)
+             .AssignIfValid(&final_file_0_size)) {
+      return false;
+    }
+    if (has_committed_footer_[0]) {
+      if (ClearCommittedFooterAndResize(file_0.get(), 0, final_file_0_size) !=
+          SYNC_WRITE_RESULT_SUCCESS) {
+        return false;
+      }
+    } else if (!file_0->SetLength(final_file_0_size)) {
+      return false;
+    }
+
+    // 1. Stream 1 EOF (only reachable once stream 0 writes its EOF record).
+    if (writing_stream_1) {
+      const SimpleFileEOF eof_1 =
+          MakeEOFRecord(1, entry_stat, *records_by_stream[1]);
+      const int64_t eof_1_offset = entry_stat.GetEOFOffsetInFile(key.size(), 1);
+      if (!file_0->WriteAndCheck(eof_1_offset,
+                                 base::byte_span_from_ref(eof_1))) {
+        DVLOG(1) << "Could not write stream 1 eof record.";
+        return false;
+      }
+    }
+
+    // 2. Stream 0 data, followed by fused SHA-256 + SimpleFileEOF trailer.
+    CRCRecord& s0_record = *records_by_stream[0];
+    const int64_t stream_0_offset =
+        entry_stat.GetOffsetInFile(key.size(), 0, 0);
+    CHECK_LE(entry_stat.data_size(0), std::numeric_limits<int>::max());
+    const auto s0_span =
+        stream_0_data->first(static_cast<size_t>(entry_stat.data_size(0)));
+    if (!file_0->WriteAndCheck(stream_0_offset, s0_span)) {
+      DVLOG(1) << "Could not write stream 0 data.";
+      return false;
+    }
+    if (!s0_record.has_crc32) {
+      s0_record.data_crc32 = simple_util::Crc32(s0_span);
+      s0_record.has_crc32 = true;
+    }
+
+    const SimpleFileEOF eof_0 = MakeEOFRecord(0, entry_stat, s0_record);
+    const auto eof_0_bytes = base::byte_span_from_ref(eof_0);
+    const auto hash_value = crypto::hash::Sha256(key);
+    static_assert(sizeof(hash_value) == sizeof(net::SHA256HashValue));
+    out_results->estimated_trailer_prefetch_size =
+        entry_stat.data_size(0) + sizeof(hash_value) + sizeof(SimpleFileEOF);
+
+    std::array<uint8_t, sizeof(hash_value) + sizeof(SimpleFileEOF)> trailer;
+    base::span(trailer).first<sizeof(hash_value)>().copy_from(hash_value);
+    base::span(trailer).subspan<sizeof(hash_value)>().copy_from(eof_0_bytes);
+    const int64_t hash_offset = stream_0_offset + entry_stat.data_size(0);
+    CHECK_EQ(eof_0_offset,
+             hash_offset + static_cast<int64_t>(sizeof(hash_value)));
+    if (!file_0->WriteAndCheck(hash_offset, trailer)) {
+      DVLOG(1) << "Could not write stream 0 trailer.";
+      return false;
+    }
+    has_committed_footer_[0] = true;
+  }
+
+  // 3. Stream 2 EOF.
+  if (writing_stream_2) {
+    CHECK(!has_committed_footer_[1]);
+    SimpleFileTracker::FileHandle file_1 =
+        file_tracker_->Acquire(file_operations, this, SubFileForFileIndex(1));
+    if (!file_1.IsOK()) {
+      return false;
+    }
+    const SimpleFileEOF eof_2 =
+        MakeEOFRecord(2, entry_stat, *records_by_stream[2]);
+    const int64_t eof_2_offset = entry_stat.GetEOFOffsetInFile(key.size(), 2);
+    if (!file_1->WriteAndCheck(eof_2_offset, base::byte_span_from_ref(eof_2))) {
+      DVLOG(1) << "Could not write stream 2 eof record.";
+      return false;
+    }
+    has_committed_footer_[1] = true;
+  }
+
+  return true;
+}
+
 void SimpleSynchronousEntry::Close(
     const SimpleEntryStat& entry_stat,
     std::unique_ptr<std::vector<CRCRecord>> crc32s_to_write,
@@ -1119,86 +1383,15 @@ void SimpleSynchronousEntry::Close(
   unbound_file_operations_ = nullptr;
   base::ElapsedTimer close_time;
   DCHECK(stream_0_data);
-  const std::string& key = *key_;
 
-  for (auto& crc_record : *crc32s_to_write) {
-    const int stream_index = crc_record.index;
-    const int file_index = GetFileIndexFromStreamIndex(stream_index);
-    if (empty_file_omitted_[file_index])
-      continue;
-
-    SimpleFileTracker::FileHandle file = file_tracker_->Acquire(
-        file_operations.get(), this, SubFileForFileIndex(file_index));
-    if (!file.IsOK()) {
-      RecordCloseResult(cache_type_, CLOSE_RESULT_WRITE_FAILURE);
-      DoomInternal(file_operations.get());
-      break;
-    }
-
-    if (stream_index == 0) {
-      // Write stream 0 data.
-      int64_t stream_0_offset = entry_stat.GetOffsetInFile(key.size(), 0, 0);
-      // Stream 0 data must be within int range.
-      CHECK_LE(entry_stat.data_size(0), std::numeric_limits<int>::max());
-      if (!file->WriteAndCheck(stream_0_offset,
-                               stream_0_data->first(static_cast<size_t>(
-                                   entry_stat.data_size(0))))) {
-        RecordCloseResult(cache_type_, CLOSE_RESULT_WRITE_FAILURE);
-        DVLOG(1) << "Could not write stream 0 data.";
-        DoomInternal(file_operations.get());
-      }
-      auto hash_value = crypto::hash::Sha256(key);
-      if (!file->WriteAndCheck(stream_0_offset + entry_stat.data_size(0),
-                               hash_value)) {
-        RecordCloseResult(cache_type_, CLOSE_RESULT_WRITE_FAILURE);
-        DVLOG(1) << "Could not write stream 0 data.";
-        DoomInternal(file_operations.get());
-      }
-
-      // Re-compute stream 0 CRC if the data got changed (we may be here even
-      // if it didn't change if stream 0's position on disk got changed due to
-      // stream 1 write).
-      if (!crc_record.has_crc32) {
-        crc_record.data_crc32 = simple_util::Crc32(
-            stream_0_data->first(static_cast<size_t>(entry_stat.data_size(0))));
-        crc_record.has_crc32 = true;
-      }
-
-      out_results->estimated_trailer_prefetch_size =
-          entry_stat.data_size(0) + sizeof(hash_value) + sizeof(SimpleFileEOF);
-    }
-
-    SimpleFileEOF eof_record;
-    eof_record.stream_size =
-        stream_index == 0
-            ? static_cast<uint32_t>(entry_stat.data_size(stream_index))
-            : 0;
-    eof_record.final_magic_number = kSimpleFinalMagicNumber;
-    eof_record.flags = 0;
-    if (crc_record.has_crc32)
-      eof_record.flags |= SimpleFileEOF::FLAG_HAS_CRC32;
-    if (stream_index == 0)
-      eof_record.flags |= SimpleFileEOF::FLAG_HAS_KEY_SHA256;
-    eof_record.data_crc32 = crc_record.data_crc32;
-    int64_t eof_offset =
-        entry_stat.GetEOFOffsetInFile(key.size(), stream_index);
-    // If stream 0 changed size, the file needs to be resized, otherwise the
-    // next open will yield wrong stream sizes. On stream 1 and stream 2 proper
-    // resizing of the file is handled in SimpleSynchronousEntry::WriteData().
-    if (stream_index == 0 && !file->SetLength(eof_offset)) {
-      RecordCloseResult(cache_type_, CLOSE_RESULT_WRITE_FAILURE);
-      DVLOG(1) << "Could not truncate stream 0 file.";
-      DoomInternal(file_operations.get());
-      break;
-    }
-    if (!file->WriteAndCheck(eof_offset,
-                             base::byte_span_from_ref(eof_record))) {
-      RecordCloseResult(cache_type_, CLOSE_RESULT_WRITE_FAILURE);
-      DVLOG(1) << "Could not write eof record.";
-      DoomInternal(file_operations.get());
-      break;
-    }
+  if (!CommitStreamsForClose(file_operations.get(), entry_stat,
+                             *crc32s_to_write, stream_0_data, out_results)) {
+    RecordCloseResult(cache_type_, CLOSE_RESULT_WRITE_FAILURE);
+    DoomInternal(file_operations.get());
   }
+
+  // Check to see if there is a problem with file keys which suggests we should
+  // delete them to avoid trouble.
   for (int i = 0; i < kSimpleEntryNormalFileCount; ++i) {
     if (empty_file_omitted_[i])
       continue;
@@ -1206,9 +1399,21 @@ void SimpleSynchronousEntry::Close(
     if (header_and_key_check_needed_[i]) {
       SimpleFileTracker::FileHandle file = file_tracker_->Acquire(
           file_operations.get(), this, SubFileForFileIndex(i));
-      if (!file.IsOK() || !CheckHeaderAndKey(file.get(), i))
+      if (!file.IsOK() || !CheckHeaderAndKey(file.get(), i)) {
         DoomInternal(file_operations.get());
+      }
     }
+  }
+
+  // Now close the files. This is done as a separate loop to ensure that if
+  // DoomInternal() got called above all files get cleaned up.
+  // SimpleFileTracker will keep the hash + doom generation combination marked
+  // as in use until everything is closed.
+  for (int i = 0; i < kSimpleEntryNormalFileCount; ++i) {
+    if (empty_file_omitted_[i]) {
+      continue;
+    }
+
     CloseFile(file_operations.get(), i);
   }
 
@@ -1252,6 +1457,14 @@ bool SimpleSynchronousEntry::MaybeOpenFile(
     int file_index,
     base::File::Error* out_error) {
   DCHECK(out_error);
+
+  // Cache types without stream 2 never have a `_1` file, so skip opening it.
+  if (CanOmitEmptyFile(file_index) &&
+      !SimpleCacheSupportsStream2(cache_type_)) {
+    empty_file_omitted_[file_index] = true;
+    *out_error = base::File::FILE_OK;
+    return true;
+  }
 
   FilePath filename = GetFilenameFromFileIndex(file_index);
   int flags = base::File::FLAG_OPEN | base::File::FLAG_READ |
@@ -1403,6 +1616,7 @@ void SimpleSynchronousEntry::CloseFile(BackendFileOperations* file_operations,
     }
     file_tracker_->Close(this, SubFileForFileIndex(index));
   }
+  has_committed_footer_[index] = false;
 }
 
 void SimpleSynchronousEntry::CloseFiles() {
@@ -1451,8 +1665,24 @@ bool SimpleSynchronousEntry::CheckHeaderAndKey(CacheFile* file,
     return false;
   }
 
-  size_t expected_header_size = GetHeaderSize(header->key_length);
+  if (key_.has_value() && header->key_length != key_->size()) {
+    RecordSyncOpenResult(cache_type_, OPEN_ENTRY_KEY_MISMATCH);
+    return false;
+  }
+
+  size_t expected_header_size = 0;
+  if (!base::CheckAdd(sizeof(SimpleFileHeader), header->key_length)
+           .AssignIfValid(&expected_header_size)) {
+    RecordSyncOpenResult(cache_type_, OPEN_ENTRY_CANT_READ_KEY);
+    return false;
+  }
   if (header_data.size() < expected_header_size) {
+    const int64_t file_length = file->GetLength();
+    if (file_length < 0 ||
+        static_cast<uint64_t>(file_length) < expected_header_size) {
+      RecordSyncOpenResult(cache_type_, OPEN_ENTRY_CANT_READ_KEY);
+      return false;
+    }
     size_t old_size = header_data.size();
     size_t bytes_to_read = expected_header_size - old_size;
     // This resize will invalidate iterators, since it is enlarging header_data.
@@ -1576,6 +1806,11 @@ int SimpleSynchronousEntry::InitializeForOpen(
     DeleteFileForEntryHash(path_, entry_file_key_.entry_hash,
                            stream2_file_index, file_operations);
     empty_file_omitted_[stream2_file_index] = true;
+    header_and_key_check_needed_[stream2_file_index] = false;
+  }
+
+  for (int i = 0; i < kSimpleEntryNormalFileCount; ++i) {
+    has_committed_footer_[i] = !empty_file_omitted_[i];
   }
 
   RecordSyncOpenResult(cache_type_, OPEN_ENTRY_SUCCESS);
@@ -1599,14 +1834,37 @@ bool SimpleSynchronousEntry::InitializeCreatedFile(
   header.key_length = key.size();
   header.key_hash = base::PersistentHash(key);
 
-  if (!file->WriteAndCheck(0, base::byte_span_from_ref(header))) {
+  int64_t initial_file_length = 0;
+  if (!base::CheckAdd<int64_t>(sizeof(header), key.size(),
+                               sizeof(SimpleFileEOF))
+           .AssignIfValid(&initial_file_length)) {
     return false;
   }
 
-  if (!file->WriteAndCheck(sizeof(header), base::as_byte_span(key))) {
-    return false;
+  constexpr int64_t kMaxInlineInitBytes = 512;
+  if (initial_file_length <= kMaxInlineInitBytes) {
+    // Assume this single small write either completes in full or does not
+    // occur, avoiding an extra SetLength() syscall on the common create path.
+    std::array<uint8_t, kMaxInlineInitBytes> init_buf = {};
+    const auto write_span =
+        base::span(init_buf).first(static_cast<size_t>(initial_file_length));
+    write_span.first<sizeof(header)>().copy_from(
+        base::byte_span_from_ref(header));
+    write_span.subspan(sizeof(header), key.size())
+        .copy_from(base::as_byte_span(key));
+    if (!file->WriteAndCheck(0, write_span)) {
+      return false;
+    }
+  } else {
+    if (!file->SetLength(initial_file_length) ||
+        !file->WriteAndCheck(0, base::byte_span_from_ref(header)) ||
+        !file->WriteAndCheck(sizeof(header), base::as_byte_span(key))) {
+      return false;
+    }
   }
 
+  header_and_key_check_needed_[file_index] = false;
+  has_committed_footer_[file_index] = false;
   return true;
 }
 
@@ -1848,39 +2106,55 @@ bool SimpleSynchronousEntry::DeleteFileForEntryHash(
 // static
 bool SimpleSynchronousEntry::DeleteFilesForEntryHash(
     const FilePath& path,
+    net::CacheType cache_type,
     const uint64_t entry_hash,
     BackendFileOperations* file_operations) {
+  const bool supports_stream2 = SimpleCacheSupportsStream2(cache_type);
+  const bool supports_sparse = SimpleCacheSupportsSparse(cache_type);
   bool result = true;
   for (int i = 0; i < kSimpleEntryNormalFileCount; ++i) {
+    if (!supports_stream2 && CanOmitEmptyFile(i)) {
+      continue;
+    }
     if (!DeleteFileForEntryHash(path, entry_hash, i, file_operations) &&
         !CanOmitEmptyFile(i)) {
       result = false;
     }
   }
-  FilePath to_delete = path.AppendASCII(GetSparseFilenameFromEntryFileKey(
-      SimpleFileTracker::EntryFileKey(entry_hash)));
-  file_operations->DeleteFile(
-      to_delete,
-      BackendFileOperations::DeleteFileMode::kEnsureImmediateAvailability);
+  if (supports_sparse) {
+    FilePath to_delete = path.AppendASCII(GetSparseFilenameFromEntryFileKey(
+        SimpleFileTracker::EntryFileKey(entry_hash)));
+    file_operations->DeleteFile(
+        to_delete,
+        BackendFileOperations::DeleteFileMode::kEnsureImmediateAvailability);
+  }
   return result;
 }
 
 // static
 bool SimpleSynchronousEntry::TruncateFilesForEntryHash(
     const FilePath& path,
+    net::CacheType cache_type,
     const uint64_t entry_hash,
     BackendFileOperations* file_operations) {
+  const bool supports_stream2 = SimpleCacheSupportsStream2(cache_type);
+  const bool supports_sparse = SimpleCacheSupportsSparse(cache_type);
   SimpleFileTracker::EntryFileKey file_key(entry_hash);
   bool result = true;
   for (int i = 0; i < kSimpleEntryNormalFileCount; ++i) {
+    if (!supports_stream2 && CanOmitEmptyFile(i)) {
+      continue;
+    }
     FilePath filename_to_truncate =
         path.AppendASCII(GetFilenameFromEntryFileKeyAndFileIndex(file_key, i));
     if (!TruncatePath(filename_to_truncate, file_operations))
       result = false;
   }
-  FilePath to_delete =
-      path.AppendASCII(GetSparseFilenameFromEntryFileKey(file_key));
-  TruncatePath(to_delete, file_operations);
+  if (supports_sparse) {
+    FilePath to_delete =
+        path.AppendASCII(GetSparseFilenameFromEntryFileKey(file_key));
+    TruncatePath(to_delete, file_operations);
+  }
   return result;
 }
 
@@ -1903,6 +2177,12 @@ bool SimpleSynchronousEntry::OpenSparseFileIfExists(
     BackendFileOperations* file_operations,
     uint64_t* out_sparse_data_size) {
   DCHECK(!sparse_file_open());
+
+  // Cache types without sparse data never have a `_s` file.
+  if (!SimpleCacheSupportsSparse(cache_type_)) {
+    *out_sparse_data_size = 0u;
+    return true;
+  }
 
   FilePath filename =
       path_.AppendASCII(GetSparseFilenameFromEntryFileKey(entry_file_key_));
@@ -2014,8 +2294,18 @@ bool SimpleSynchronousEntry::ScanSparseFile(CacheFile* sparse_file,
     return false;
   }
 
-  size_t expected_header_size = GetHeaderSize(header.key_length);
-  if (expected_header_size > static_cast<size_t>(sparse_file->GetLength())) {
+  if (key_.has_value() && header.key_length != key_->size()) {
+    return false;
+  }
+
+  size_t expected_header_size = 0;
+  if (!base::CheckAdd(sizeof(SimpleFileHeader), header.key_length)
+           .AssignIfValid(&expected_header_size)) {
+    return false;
+  }
+  const int64_t file_length = sparse_file->GetLength();
+  if (file_length < 0 ||
+      static_cast<uint64_t>(file_length) < expected_header_size) {
     return false;
   }
 

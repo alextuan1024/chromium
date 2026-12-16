@@ -238,12 +238,14 @@ public class MessagesMetrics {
                 return "PasswordSavedConfirmation";
             case MessageIdentifier.EMAIL_VERIFIED:
                 return "EmailVerified";
-            case MessageIdentifier.RESURRECT_CHURNED_USERS:
-                return "ResurrectChurnedUsers";
             case MessageIdentifier.EMAIL_VERIFICATION_ERROR:
                 return "EmailVerificationError";
             case MessageIdentifier.EMAIL_VERIFICATION_LOADING:
                 return "EmailVerificationLoading";
+            case MessageIdentifier.IN_APP_UPDATE:
+                return "InAppUpdate";
+            case MessageIdentifier.ACTOR_NOTIFICATION_OPT_IN:
+                return "ActorNotificationOptIn";
             default:
                 return "Unknown";
         }

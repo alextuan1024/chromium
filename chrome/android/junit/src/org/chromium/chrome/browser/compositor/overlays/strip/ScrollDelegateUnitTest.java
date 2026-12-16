@@ -11,6 +11,7 @@ import static org.mockito.Mockito.when;
 
 import android.content.Context;
 
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -18,6 +19,7 @@ import org.junit.runner.RunWith;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
+import org.mockito.quality.Strictness;
 import org.robolectric.RuntimeEnvironment;
 
 import org.chromium.base.Token;
@@ -31,7 +33,8 @@ import org.chromium.ui.dragdrop.DragDropGlobalState;
 /** Tests for {@link ScrollDelegate}. */
 @RunWith(BaseRobolectricTestRunner.class)
 public class ScrollDelegateUnitTest {
-    @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
+    @Rule
+    public final MockitoRule mMockitoRule = MockitoJUnit.rule().strictness(Strictness.STRICT_STUBS);
 
     private static final float STRIP_WIDTH = 150.f;
     private static final float LEFT_MARGIN = 5.f;
@@ -49,7 +52,7 @@ public class ScrollDelegateUnitTest {
 
     private static final long TIMESTAMP = 0;
 
-    private final Context mContext = RuntimeEnvironment.systemContext;
+    private final Context mContext = RuntimeEnvironment.getApplication();
     private ScrollDelegate mScrollDelegate;
 
     @Mock private StripLayoutGroupTitle mGroupTitle;
@@ -65,6 +68,11 @@ public class ScrollDelegateUnitTest {
     public void setup() {
         mScrollDelegate = new ScrollDelegate(mContext);
         mScrollDelegate.setScrollOffsetLimitForTesting(TEST_SCROLL_OFFSET_LIMIT);
+    }
+
+    @After
+    public void tearDown() {
+        DragDropGlobalState.clearForTesting();
     }
 
     @Test
@@ -140,9 +148,7 @@ public class ScrollDelegateUnitTest {
     public void testUpdateScrollOffsetLimits() {
         // Setup mocks.
         mViews = new StripLayoutView[] {mGroupTitle, mTab1, mTab2, mTab3, mTab4};
-        for (StripLayoutView view : mViews) {
-            when(view.getWidth()).thenReturn(VIEW_WIDTH);
-        }
+        when(mGroupTitle.getWidth()).thenReturn(VIEW_WIDTH);
         // Tab 2 has a trailing margin.
         when(mTab2.getTrailingMargin()).thenReturn(TRAILING_MARGIN_WIDTH);
         // Tabs 3 and 4 will be ignored.
@@ -175,9 +181,7 @@ public class ScrollDelegateUnitTest {
     public void testUpdateScrollOffsetLimits_CollapsedGroup() {
         // Setup mocks.
         mViews = new StripLayoutView[] {mGroupTitle, mTab1, mTab2, mTab3, mTab4};
-        for (StripLayoutView view : mViews) {
-            when(view.getWidth()).thenReturn(VIEW_WIDTH);
-        }
+        when(mGroupTitle.getWidth()).thenReturn(VIEW_WIDTH);
         when(mGroupTitle.isCollapsed()).thenReturn(true);
         // Tab 2 has a trailing margin.
         when(mTab2.getTrailingMargin()).thenReturn(TRAILING_MARGIN_WIDTH);
@@ -215,6 +219,54 @@ public class ScrollDelegateUnitTest {
                 expectedScrollOffsetLimit,
                 mScrollDelegate.getScrollOffsetLimitForTesting(),
                 /* delta= */ 0);
+    }
+
+    @Test
+    public void testUpdateScrollOffsetLimits_SplitTabsUseHalfWidth() {
+        float cachedTabWidth = 228.f;
+        float overlap = StripLayoutUtils.TAB_OVERLAP_WIDTH_DP;
+        when(mTab1.isSplit()).thenReturn(true);
+        when(mTab2.isSplit()).thenReturn(true);
+
+        mViews = new StripLayoutView[] {mTab1, mTab2, mTab3};
+        // stripWidth = 250 - 5 - 5 = 240.
+        // totalViewWidth = (splitHalfWidth - overlap) * 2 + (cachedTabWidth - overlap) + overlap
+        //                = (228 - 28) + (228 - 28) + 28 = 428.
+        // expectedScrollOffsetLimit = 240 - 428 = -188.
+        mScrollDelegate.updateScrollOffsetLimits(
+                mViews,
+                /* width= */ 250.f,
+                LEFT_MARGIN,
+                RIGHT_MARGIN,
+                cachedTabWidth,
+                overlap,
+                overlap);
+        assertEquals(
+                /* message= */ "Split View should occupy one tab width in scroll limits.",
+                -188.f,
+                mScrollDelegate.getScrollOffsetLimitForTesting(),
+                /* delta= */ 0.001f);
+    }
+
+    @Test
+    public void testUpdateScrollOffsetLimits_PinnedTabUsesRealWidth() {
+        float cachedTabWidth = 108.f;
+        float overlap = StripLayoutUtils.TAB_OVERLAP_WIDTH_DP;
+        when(mTab1.getIsPinned()).thenReturn(true);
+        // Simulate a newly pinned tab still animating from 108dp down to PINNED_TAB_WIDTH_DP.
+        when(mTab1.getWidth()).thenReturn(108.f);
+
+        mViews = new StripLayoutView[] {mTab1, mTab2};
+        // stripWidth = 150 - 5 - 5 = 140.
+        // totalViewWidth = (108 - 28) + (108 - 28) + 28 = 188.
+        // expectedScrollOffsetLimit = 140 - 188 = -48.
+        mScrollDelegate.updateScrollOffsetLimits(
+                mViews, STRIP_WIDTH, LEFT_MARGIN, RIGHT_MARGIN, cachedTabWidth, overlap, overlap);
+        assertEquals(
+                /* message= */ "Pinned tab should use live width while resizing.",
+                -48.f,
+                mScrollDelegate.getScrollOffsetLimitForTesting(),
+                /* delta= */ 0.001f);
     }
 
     @Test

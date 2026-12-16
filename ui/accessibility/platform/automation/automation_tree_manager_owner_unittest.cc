@@ -7,11 +7,21 @@
 #include <algorithm>
 #include <iterator>
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <utility>
+#include <vector>
 
+#include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/test/bind.h"
+#include "base/test/gmock_expected_support.h"
+#include "base/test/gtest_util.h"
 #include "base/test/task_environment.h"
+#include "base/values.h"
 #include "gin/array_buffer.h"
 #include "gin/public/context_holder.h"
 #include "gin/public/isolate_holder.h"
@@ -19,7 +29,9 @@
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/accessibility/ax_enum_util.h"
+#include "ui/accessibility/ax_node_id_forward.h"
 #include "ui/accessibility/ax_tree_id.h"
+#include "ui/accessibility/platform/automation/automation_api_util.h"
 #include "ui/accessibility/platform/automation/automation_v8_bindings.h"
 #include "ui/accessibility/platform/automation/automation_v8_router.h"
 #include "ui/gfx/geometry/rect.h"
@@ -60,6 +72,12 @@ class FakeAutomationTreeManagerOwner : public AutomationTreeManagerOwner {
 // fail the test if GetContext() is called.
 class FakeAutomationV8Router : public AutomationV8Router {
  public:
+  using TreeChangeCallback =
+      base::RepeatingCallback<void(int observer_id,
+                                   const AXTreeID& tree_id,
+                                   int node_id,
+                                   std::string_view change_type)>;
+
   FakeAutomationV8Router() {
     if (!gin::IsolateHolder::Initialized()) {
 #ifdef V8_USE_EXTERNAL_STARTUP_DATA
@@ -132,7 +150,7 @@ class FakeAutomationV8Router : public AutomationV8Router {
   void DispatchEvent(const std::string& event_name,
                      const base::ListValue& event_args) const override {
     if (!notify_event_ && !notify_tree_destroyed_ &&
-        !notify_get_text_location_) {
+        !notify_get_text_location_ && !notify_tree_change_) {
       return;
     }
 
@@ -140,17 +158,16 @@ class FakeAutomationV8Router : public AutomationV8Router {
         event_name == "automationInternal.onAccessibilityEvent") {
       const base::DictValue* dict = event_args[0].GetIfDict();
       ASSERT_TRUE(dict);
-      const std::string* event_type_string = dict->FindString("eventType");
-      ASSERT_TRUE(event_type_string);
-      notify_event_.Run(*event_type_string);
+      ASSERT_OK_AND_ASSIGN(std::string_view event_type_string,
+                           dict->FindStr("eventType"));
+      notify_event_.Run(event_type_string);
     }
 
     if (notify_tree_destroyed_ &&
         event_name == "automationInternal.onAccessibilityTreeDestroyed") {
-      const std::string* tree_id_str = event_args[0].GetIfString();
-      ASSERT_TRUE(tree_id_str);
-      AXTreeID tree_id = AXTreeID::FromString(*tree_id_str);
-      notify_tree_destroyed_.Run(tree_id);
+      ASSERT_OK_AND_ASSIGN(std::string_view tree_id_str,
+                           event_args[0].GetIfStr());
+      notify_tree_destroyed_.Run(AXTreeID::FromString(tree_id_str));
     }
 
     if (notify_get_text_location_ &&
@@ -158,9 +175,8 @@ class FakeAutomationV8Router : public AutomationV8Router {
       const base::DictValue* params = event_args[0].GetIfDict();
       ASSERT_TRUE(params);
       AXActionData data;
-      const std::string* tree_id = params->FindString("treeID");
-      ASSERT_TRUE(tree_id);
-      data.target_tree_id = AXTreeID::FromString(*tree_id);
+      ASSERT_OK_AND_ASSIGN(std::string_view tree_id, params->FindStr("treeID"));
+      data.target_tree_id = AXTreeID::FromString(tree_id);
       std::optional<int> node_id = params->FindInt("nodeID");
       ASSERT_TRUE(node_id);
       data.target_node_id = *node_id;
@@ -182,11 +198,26 @@ class FakeAutomationV8Router : public AutomationV8Router {
 
       notify_get_text_location_.Run(data, rect);
     }
+
+    if (notify_tree_change_ &&
+        event_name == "automationInternal.onTreeChange") {
+      ASSERT_EQ(4U, event_args.size());
+      std::optional<int> observer_id = event_args[0].GetIfInt();
+      ASSERT_TRUE(observer_id);
+      ASSERT_OK_AND_ASSIGN(std::string_view tree_id_str,
+                           event_args[1].GetIfStr());
+      std::optional<int> node_id = event_args[2].GetIfInt();
+      ASSERT_TRUE(node_id);
+      ASSERT_OK_AND_ASSIGN(std::string_view change_type,
+                           event_args[3].GetIfStr());
+      notify_tree_change_.Run(*observer_id, AXTreeID::FromString(tree_id_str),
+                              *node_id, change_type);
+    }
   }
 
   // For tests.
   void AddEventCallback(
-      base::RepeatingCallback<void(const std::string&)> callback) {
+      base::RepeatingCallback<void(std::string_view)> callback) {
     notify_event_ = std::move(callback);
   }
 
@@ -203,14 +234,20 @@ class FakeAutomationV8Router : public AutomationV8Router {
     notify_get_text_location_ = std::move(callback);
   }
 
+  // For tests.
+  void AddTreeChangeCallback(TreeChangeCallback callback) {
+    notify_tree_change_ = std::move(callback);
+  }
+
  private:
   std::unique_ptr<gin::IsolateHolder> isolate_holder_;
   std::unique_ptr<gin::ContextHolder> context_holder_;
-  base::RepeatingCallback<void(const std::string&)> notify_event_;
+  base::RepeatingCallback<void(std::string_view)> notify_event_;
   base::RepeatingCallback<void(const AXTreeID&)> notify_tree_destroyed_;
   base::RepeatingCallback<void(const AXActionData&,
                                const std::optional<gfx::Rect>&)>
       notify_get_text_location_;
+  TreeChangeCallback notify_tree_change_;
 };
 
 // Tests for AutomationTreeManagerOwner.
@@ -279,7 +316,7 @@ class AutomationTreeManagerOwnerTest : public testing::Test {
   }
 
   void AddEventCallback(
-      base::RepeatingCallback<void(const std::string&)> callback) {
+      base::RepeatingCallback<void(std::string_view)> callback) {
     router_->AddEventCallback(std::move(callback));
   }
 
@@ -292,6 +329,48 @@ class AutomationTreeManagerOwnerTest : public testing::Test {
       base::RepeatingCallback<void(const AXActionData&,
                                    const std::optional<gfx::Rect>&)> callback) {
     router_->AddGetTextLocationResultCallback(std::move(callback));
+  }
+
+  void AddTreeChangeCallback(
+      FakeAutomationV8Router::TreeChangeCallback callback) {
+    router_->AddTreeChangeCallback(std::move(callback));
+  }
+
+  void AddTreeChangeObserver(int observer_id, TreeChangeObserverFilter filter) {
+    tree_manager_owner_->AddTreeChangeObserver(observer_id, filter);
+  }
+
+  void RemoveTreeChangeObserver(int observer_id) {
+    tree_manager_owner_->RemoveTreeChangeObserver(observer_id);
+  }
+
+  bool SendTreeChangeEvent(ax::mojom::Mutation change_type,
+                           AXTree* tree,
+                           AXNode* node) {
+    return tree_manager_owner_->SendTreeChangeEvent(change_type, tree, node);
+  }
+
+  static constexpr AXNodeID kRootNodeId = 1;
+  static constexpr AXNodeID kButtonNodeId = 2;
+
+  // Creates a two-node tree with root `kRootNodeId` (`kRootWebArea`) and child
+  // `kButtonNodeId` (`kButton`).
+  AXTreeID CreateSimpleTreeWithButton() {
+    AXTreeID tree_id = AXTreeID::CreateNewAXTreeID();
+    std::vector<AXTreeUpdate> updates(1);
+    AXTreeUpdate& tree_update = updates[0];
+    tree_update.has_tree_data = true;
+    tree_update.root_id = kRootNodeId;
+    tree_update.tree_data.tree_id = tree_id;
+    AXNodeData& root = tree_update.nodes.emplace_back();
+    root.id = kRootNodeId;
+    root.role = ax::mojom::Role::kRootWebArea;
+    root.child_ids = {kButtonNodeId};
+    AXNodeData& button = tree_update.nodes.emplace_back();
+    button.id = kButtonNodeId;
+    button.role = ax::mojom::Role::kButton;
+    SendAccessibilityEvents(tree_id, updates, gfx::Point(), {});
+    return tree_id;
   }
 
  private:
@@ -884,7 +963,7 @@ TEST_F(AutomationTreeManagerOwnerTest, FireEventsWithListeners) {
   // generated event string.
   std::vector<std::string> events;
   AddEventCallback(base::BindLambdaForTesting(
-      [&](const std::string& event) { events.push_back(event); }));
+      [&](std::string_view event) { events.emplace_back(event); }));
 
   std::vector<AXEvent> ax_events;
   SendAccessibilityEvents(updates[0].tree_data.tree_id, updates, gfx::Point(),
@@ -1042,6 +1121,140 @@ TEST_F(AutomationTreeManagerOwnerTest, UnserializeFailureClearsCachedTree) {
   SendAccessibilityEvents(tree_id, updates, gfx::Point(), events);
   EXPECT_TRUE(GetTreeIDToTreeMap().empty());
 #endif
+}
+
+TEST_F(AutomationTreeManagerOwnerTest,
+       SendTreeChangeEventRemoveActiveAndEarlierObservers) {
+  const AXTreeID tree_id = CreateSimpleTreeWithButton();
+  AutomationAXTreeWrapper* wrapper = GetTreeIDToTreeMap()[tree_id].get();
+  ASSERT_TRUE(wrapper);
+  AXTree* tree = wrapper->ax_tree();
+  AXNode* button = tree->GetFromId(kButtonNodeId);
+  ASSERT_TRUE(button);
+
+  AddTreeChangeObserver(1, TreeChangeObserverFilter::kAllTreeChanges);
+  AddTreeChangeObserver(2, TreeChangeObserverFilter::kAllTreeChanges);
+  AddTreeChangeObserver(3, TreeChangeObserverFilter::kAllTreeChanges);
+  AddTreeChangeObserver(4, TreeChangeObserverFilter::kAllTreeChanges);
+
+  std::vector<int> notified_observers;
+  AddTreeChangeCallback(base::BindLambdaForTesting(
+      [&](int observer_id, const AXTreeID& dispatched_tree_id, int node_id,
+          std::string_view change_type) {
+        EXPECT_EQ(tree_id, dispatched_tree_id);
+        EXPECT_EQ(kButtonNodeId, node_id);
+        EXPECT_EQ("nodeChanged", change_type);
+        notified_observers.push_back(observer_id);
+        if (observer_id == 2) {
+          // Remove both an already-notified observer (`1`) and the currently
+          // firing observer (`2`). Remaining observers (`3` and `4`) must not
+          // be skipped due to vector left-shifts.
+          RemoveTreeChangeObserver(1);
+          RemoveTreeChangeObserver(2);
+        }
+      }));
+
+  EXPECT_TRUE(
+      SendTreeChangeEvent(ax::mojom::Mutation::kNodeChanged, tree, button));
+  EXPECT_THAT(notified_observers, testing::ElementsAre(1, 2, 3, 4));
+
+  notified_observers.clear();
+  EXPECT_TRUE(
+      SendTreeChangeEvent(ax::mojom::Mutation::kNodeChanged, tree, button));
+  EXPECT_THAT(notified_observers, testing::ElementsAre(3, 4));
+}
+
+TEST_F(AutomationTreeManagerOwnerTest,
+       SendTreeChangeEventReEntrantAdditionDefersToNextDispatch) {
+  const AXTreeID tree_id = CreateSimpleTreeWithButton();
+  AutomationAXTreeWrapper* wrapper = GetTreeIDToTreeMap()[tree_id].get();
+  ASSERT_TRUE(wrapper);
+  AXTree* tree = wrapper->ax_tree();
+  AXNode* button = tree->GetFromId(kButtonNodeId);
+  ASSERT_TRUE(button);
+
+  AddTreeChangeObserver(1, TreeChangeObserverFilter::kAllTreeChanges);
+  AddTreeChangeObserver(2, TreeChangeObserverFilter::kAllTreeChanges);
+
+  bool allow_reentrant_additions = true;
+  int next_dynamic_id = 100;
+  std::vector<int> notified_observers;
+  AddTreeChangeCallback(base::BindLambdaForTesting(
+      [&](int observer_id, const AXTreeID& dispatched_tree_id, int node_id,
+          std::string_view change_type) {
+        notified_observers.push_back(observer_id);
+        if (!allow_reentrant_additions) {
+          return;
+        }
+        // Append enough observers to force multiple `std::vector` buffer
+        // reallocations, and also add on any dynamically added observer to
+        // ensure an in-flight dispatch cannot loop unboundedly.
+        const int count_to_add = (observer_id == 1) ? 32 : 1;
+        for (int i = 0; i < count_to_add; ++i) {
+          AddTreeChangeObserver(next_dynamic_id++,
+                                TreeChangeObserverFilter::kAllTreeChanges);
+        }
+      }));
+
+  EXPECT_TRUE(
+      SendTreeChangeEvent(ax::mojom::Mutation::kNodeChanged, tree, button));
+  EXPECT_THAT(notified_observers, testing::ElementsAre(1, 2));
+  EXPECT_EQ(133, next_dynamic_id);
+
+  allow_reentrant_additions = false;
+  notified_observers.clear();
+  EXPECT_TRUE(
+      SendTreeChangeEvent(ax::mojom::Mutation::kNodeChanged, tree, button));
+  ASSERT_EQ(35U, notified_observers.size());
+  EXPECT_EQ(1, notified_observers[0]);
+  EXPECT_EQ(2, notified_observers[1]);
+  EXPECT_EQ(100, notified_observers[2]);
+  EXPECT_EQ(132, notified_observers.back());
+}
+
+TEST_F(AutomationTreeManagerOwnerTest,
+       SendTreeChangeEventDuringUnserializeReEntrantMutation) {
+  const AXTreeID tree_id = CreateSimpleTreeWithButton();
+
+  AddTreeChangeObserver(1, TreeChangeObserverFilter::kAllTreeChanges);
+  AddTreeChangeObserver(2, TreeChangeObserverFilter::kAllTreeChanges);
+  AddTreeChangeObserver(3, TreeChangeObserverFilter::kAllTreeChanges);
+
+  bool mutated = false;
+  std::vector<std::tuple<int, int, std::string>> delivered_events;
+  AddTreeChangeCallback(base::BindLambdaForTesting(
+      [&](int observer_id, const AXTreeID& dispatched_tree_id, int node_id,
+          std::string_view change_type) {
+        EXPECT_EQ(tree_id, dispatched_tree_id);
+        delivered_events.emplace_back(observer_id, node_id, change_type);
+        if (observer_id == 1 && !mutated) {
+          mutated = true;
+          RemoveTreeChangeObserver(1);
+          RemoveTreeChangeObserver(2);
+          AddTreeChangeObserver(4, TreeChangeObserverFilter::kAllTreeChanges);
+        }
+      }));
+
+  std::vector<AXTreeUpdate> updates(1);
+  updates[0].root_id = kRootNodeId;
+  AXNodeData& updated_button = updates[0].nodes.emplace_back();
+  updated_button.id = kButtonNodeId;
+  updated_button.role = ax::mojom::Role::kSwitch;
+  SendAccessibilityEvents(tree_id, updates, gfx::Point(), {});
+
+  EXPECT_THAT(delivered_events,
+              testing::ElementsAre(
+                  std::tuple(1, kButtonNodeId, std::string("nodeChanged")),
+                  std::tuple(3, kButtonNodeId, std::string("nodeChanged")),
+                  std::tuple(3, kRootNodeId, std::string("subtreeUpdateEnd")),
+                  std::tuple(4, kRootNodeId, std::string("subtreeUpdateEnd"))));
+}
+
+TEST_F(AutomationTreeManagerOwnerTest,
+       AddTreeChangeObserverRejectsDuplicateId) {
+  AddTreeChangeObserver(1, TreeChangeObserverFilter::kAllTreeChanges);
+  EXPECT_CHECK_DEATH(AddTreeChangeObserver(
+      1, TreeChangeObserverFilter::kLiveRegionTreeChanges));
 }
 
 }  // namespace ui

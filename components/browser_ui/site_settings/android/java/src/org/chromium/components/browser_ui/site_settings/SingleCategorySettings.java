@@ -158,7 +158,6 @@ public class SingleCategorySettings extends BaseSiteSettingsFragment
     // e.g. Location/Popups/All sites (if blank).
     public static final String EXTRA_CATEGORY = "category";
     public static final String EXTRA_TITLE = "title";
-    public static final String POLICY = "policy";
 
     @SuppressWarnings("NullAway.Init")
     private SettingsNavigation mSettingsNavigation;
@@ -898,10 +897,7 @@ public class SingleCategorySettings extends BaseSiteSettingsFragment
         int setting = ContentSetting.DEFAULT;
         switch (mGlobalToggleLayout) {
             case GlobalToggleLayout.COOKIE_TOGGLE:
-                setting =
-                        getCookieControlsMode() == CookieControlsMode.OFF
-                                ? ContentSetting.BLOCK
-                                : ContentSetting.ALLOW;
+                setting = ContentSetting.ALLOW;
                 break;
             case GlobalToggleLayout.TRI_STATE_TOGGLE:
             case GlobalToggleLayout.BINARY_TOGGLE:

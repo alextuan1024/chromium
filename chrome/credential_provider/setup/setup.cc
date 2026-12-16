@@ -23,7 +23,6 @@
 #include "base/process/memory.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
-#include "base/win/atl.h"
 #include "base/win/process_startup_helper.h"
 #include "base/win/scoped_com_initializer.h"
 #include "base/win/scoped_handle.h"
@@ -131,7 +130,8 @@ int APIENTRY wWinMain(HINSTANCE hInstance,
   base::win::RegisterInvalidParamHandler();
   base::win::SetupCRT(*base::CommandLine::ForCurrentProcess());
 
-  credential_provider::ConfigureGcpInstallerCrashReporting(*cmdline);
+  const HRESULT crash_reporting_hr =
+      credential_provider::ConfigureGcpInstallerCrashReporting(*cmdline);
 
   // If the program is being run to either enable or disable stats, do that
   // and exit.
@@ -211,6 +211,14 @@ int APIENTRY wWinMain(HINSTANCE hInstance,
         LOGFN(ERROR) << "DeleteFileAfterReboot hr=" << putHR(last_error_hr);
       }
     }
+  } else if (FAILED(crash_reporting_hr)) {
+    // Only installs are stopped: an uninstall or a stats change goes ahead
+    // without crash reporting.
+    LOGFN(ERROR) << "Not installing: the crash directory could not be created "
+                 << "or secured. Only directories owned by SYSTEM or "
+                 << "Administrators are accepted. hr="
+                 << putHR(crash_reporting_hr);
+    hr = crash_reporting_hr;
   } else {
     hr = credential_provider::DoInstall(gcp_setup_exe_path,
                                         TEXT(CHROME_VERSION_STRING), nullptr);
@@ -231,5 +239,6 @@ int APIENTRY wWinMain(HINSTANCE hInstance,
                 << ". " << time_string;
   }
 
-  return 0;
+  // Report a failed install to the caller, such as Google Update.
+  return (!is_uninstall && FAILED(hr)) ? -1 : 0;
 }

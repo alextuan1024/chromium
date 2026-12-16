@@ -138,7 +138,7 @@ class ScopedClipboard {
   void Release() {
     CHECK(opened_);
     // Impersonate the anonymous token during the call to CloseClipboard
-    // This prevents Windows 8+ capturing the broker's access token which
+    // This prevents Windows capturing the broker's access token which
     // could be accessed by lower-privileges chrome processes leading to
     // a risk of EoP
     AnonymousImpersonator impersonator;
@@ -1171,7 +1171,9 @@ void ClipboardWin::WriteURLs(base::span<const ClipboardUrlInfo> url_infos) {
 }
 
 void ClipboardWin::WriteWebSmartPaste() {
-  CHECK_NE(clipboard_owner_->hwnd(), nullptr, base::NotFatalUntil::M163);
+  // TODO(crbug.com/586645271): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK_NE(clipboard_owner_->hwnd(), nullptr);
   ::SetClipboardData(
       ClipboardFormatType::WebKitSmartPasteType().ToFormatEtc().cfFormat,
       nullptr);
@@ -1477,7 +1479,9 @@ SkBitmap ClipboardWin::ReadBitmapInternal(ClipboardBuffer buffer,
 
 void ClipboardWin::WriteToClipboard(ClipboardFormatType format, HANDLE handle) {
   UINT cf_format = format.ToFormatEtc().cfFormat;
-  CHECK_NE(clipboard_owner_->hwnd(), nullptr, base::NotFatalUntil::M163);
+  // TODO(crbug.com/587612996): CHECK-exclusion: Convert to a CHECK once we
+  // are confident it won't be triggered.
+  DCHECK_NE(clipboard_owner_->hwnd(), nullptr);
   if (handle && !::SetClipboardData(cf_format, handle)) {
     // TODO(crbug.com/583027040): CHECK-exclusion: Convert to a CHECK once we
     // are confident it won't be triggered.

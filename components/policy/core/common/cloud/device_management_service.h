@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/memory/scoped_refptr.h"
@@ -42,12 +43,17 @@ class NetworkNameCache;
 
 // Used in the Enterprise.DMServerRequestSuccess histogram, shows how many
 // retries we had to do to execute the DeviceManagementRequestJob.
+//
+// These values are persisted to logs. Entries should not be renumbered and
+// numeric values should never be reused.
+// LINT.IfChange(EnterpriseDMServerRequestSuccess)
 enum class DMServerRequestSuccess {
   // No retries happened, the request succeeded for the first try.
   kRequestNoRetry = 0,
 
-  // 1..kMaxRetries: number of retries. kMaxRetries is the maximum number of
-  // retries allowed, defined in the .cc file.
+  // 1..(2 * DeviceManagementService::kMaxRetries): total number of retries
+  // across connection errors and configuration-requested retries (each capped
+  // at DeviceManagementService::kMaxRetries).
 
   // The request failed (too many retries or non-retryable error).
   kRequestFailed = 10,
@@ -56,6 +62,24 @@ enum class DMServerRequestSuccess {
 
   kMaxValue = kRequestError,
 };
+// LINT.ThenChange(//tools/metrics/histograms/enums.xml:EnterpriseDMServerRequestSuccess)
+
+// Used in the Enterprise.DMServerConfigRetryResult histogram to record the
+// final outcome of a job that performed at least one configuration-requested
+// retry (e.g. HTTP 429).
+//
+// These values are persisted to logs. Entries should not be renumbered and
+// numeric values should never be reused.
+// LINT.IfChange(EnterpriseDMServerConfigRetryResult)
+enum class DMServerConfigRetryResult {
+  kFailed = 0,
+  kSucceededAfter1Retry = 1,
+  kSucceededAfter2Retries = 2,
+  kSucceededAfter3Retries = 3,
+
+  kMaxValue = kSucceededAfter3Retries,
+};
+// LINT.ThenChange(//tools/metrics/histograms/metadata/enterprise/enums.xml:EnterpriseDMServerConfigRetryResult)
 
 // The device management service is responsible for everything related to
 // communication with the device management server. It creates the backends
@@ -91,8 +115,11 @@ class POLICY_EXPORT DeviceManagementService {
   static constexpr int kTosHasNotBeenAccepted = 906;
   static constexpr int kIllegalAccountForPackagedEDULicense = 907;
 
-  // Number of times to retry on ERR_NETWORK_CHANGED errors.
-  static const int kMaxRetries = 3;
+  // Maximum number of retries per retry category (connection errors and
+  // configuration-requested retries). If changed, update
+  // EnterpriseDMServerRequestSuccess in tools/metrics/histograms/enums.xml and
+  // DMServerConfigRetryResult / EnterpriseDMServerConfigRetryResult.
+  static constexpr int kMaxRetries = 3;
 
   // Obtains the parameters used to contact the server.
   // This allows creating the DeviceManagementService early and getting these
@@ -255,6 +282,11 @@ class POLICY_EXPORT DeviceManagementService {
     // The content type of the payload.
     virtual std::string GetContentType() = 0;
 
+    // Returns whether `mime_type` is an expected response MIME type for this
+    // job when fetched via a proxy.
+    virtual bool IsExpectedResponseMimeType(
+        std::string_view mime_type) const = 0;
+
     // Whether the request will forward user cookies or not.
     virtual bool AreCookiesUsed() = 0;
 
@@ -279,6 +311,11 @@ class POLICY_EXPORT DeviceManagementService {
     // Note this method will not be called on a net_error, because the
     // assumption is that this configuration is deciding to retry based on a
     // server response, and there is no server response in that case.
+    // Jobs returning a non-NO_RETRY RetryMethod with ShouldRecordUma() == true
+    // record Enterprise.DMServerConfigRetryResult.<JobType> and
+    // Enterprise.DMServerRetryResponseCode.<JobType>; add the job type to
+    // EnterpriseDMServerRetryRequest in
+    // tools/metrics/histograms/metadata/enterprise/histograms.xml.
     virtual Job::RetryMethod ShouldRetry(int response_code,
                                          const std::string& response_body) = 0;
 
@@ -295,6 +332,37 @@ class POLICY_EXPORT DeviceManagementService {
                                    const std::string& response_body) = 0;
 
     virtual std::optional<base::TimeDelta> GetTimeoutDuration() = 0;
+
+    // Priority tier for queued DMServer requests per scope. Lower numeric
+    // values are dispatched first.
+    enum class QueuePriority {
+      // Registration, token renewal/unregistration, and policy fetches.
+      kHigh = 0,
+      // Status reports, remote commands, browser public key and client/device
+      // certificate provisioning/uploads, attestation challenges, API auth
+      // code fetches, and interactive shared-scope ChromeOS calls.
+      kMedium = 1,
+      // Background invalidation token/ID updates, policy validation reports,
+      // promotion eligibility, and EUICC info uploads.
+      kLow = 2,
+    };
+
+    // Per-scope queueing metadata returned by `GetQueueingInfo()` for requests
+    // serialized by `DeviceManagementService`. `scope_key` identifies the
+    // contended browser or profile scope (for example, `c:<client_id>` or
+    // `p:<profile_id>`), and `priority` determines dispatch order among
+    // waiting jobs in that scope.
+    struct QueueingInfo {
+      std::string scope_key;
+      QueuePriority priority;
+    };
+
+    // Returns queueing metadata if this job should be serialized in its
+    // browser or profile scope queue (all scoped DMServer requests), or
+    // `std::nullopt` if it should bypass the queue (such as separate-endpoint
+    // reporting uploads, ephemeral-ID pre-enrollment/account-check requests,
+    // or unscoped jobs).
+    virtual std::optional<QueueingInfo> GetQueueingInfo() const;
   };
 
   explicit DeviceManagementService(
@@ -354,12 +422,49 @@ class POLICY_EXPORT DeviceManagementService {
   // initialized.
   void StartQueuedJobs();
 
+  struct ScopeQueue;
+
+  // Enqueues non-null `job` in its scope queue or starts it immediately if
+  // uncontended. Retains a `base::WeakPtr<JobImpl>` while `job` is active or
+  // queued.
+  void EnqueueOrStartJob(JobImpl* job);
+  // Re-enters non-null `job` into its scope queue when a retry timer fires.
+  // Retains a `base::WeakPtr<JobImpl>` while `job` is active or queued.
+  void OnJobRetryReady(JobImpl* job);
+  // Grants the scope lease to non-null `job`, records queue wait time, and
+  // starts it. Retains a `base::WeakPtr<JobImpl>` until the lease is released
+  // or evicted.
+  void GrantScopeLeaseAndStart(const std::string& scope_key,
+                               ScopeQueue& scope_queue,
+                               JobImpl* job,
+                               base::TimeDelta wait_time);
+  // Releases the active lease for `scope_key` and schedules the next queued
+  // job.
+  void ReleaseScopeLease(const std::string& scope_key,
+                         uint64_t lease_id,
+                         JobConfiguration::JobType job_type);
+  // Removes a canceled pending non-null `job` from `scope_key`'s queue. Does
+  // not retain `job`.
+  void RemovePendingQueuedJob(const std::string& scope_key, JobImpl* job);
+  // Evicts a timed-out lease holder for `scope_key` without canceling the job.
+  void OnScopeWatchdogTimeout(const std::string& scope_key, uint64_t lease_id);
+  // Starts the highest-priority pending job for `scope_key` if the slot is
+  // free.
+  void PumpScopeQueue(const std::string& scope_key);
+
   // A Configuration implementation that is used to obtain various parameters
   // used to talk to the device management server.
   std::unique_ptr<Configuration> configuration_;
 
   // Jobs that are added, but not started yet.
   JobQueue queued_jobs_;
+
+  // Per-scope priority queues for scoped DMServer requests.
+  std::map<std::string, std::unique_ptr<ScopeQueue>> scope_queues_;
+  // Pre-incremented when granting leases so valid lease IDs start at 1;
+  // 0 denotes no active lease.
+  uint64_t next_lease_id_ = 0;
+  uint64_t next_sequence_number_ = 0;
 
   // If this service is initialized, incoming requests get started instantly.
   // If it is not initialized, incoming requests are queued.
@@ -398,6 +503,7 @@ class POLICY_EXPORT JobConfigurationBase
       const std::string& response_body) override;
   std::optional<base::TimeDelta> GetTimeoutDuration() override;
   std::string GetContentType() override;
+  bool IsExpectedResponseMimeType(std::string_view mime_type) const override;
   bool AreCookiesUsed() override;
 
   void set_use_cookies(bool use_cookies) { use_cookies_ = use_cookies; }
@@ -418,6 +524,8 @@ class POLICY_EXPORT JobConfigurationBase
 
   // Derived classes should return the base URL for the request.
   virtual GURL GetURL(int last_error) const = 0;
+
+  JobType type() const { return type_; }
 
   // Timeout for job request
   std::optional<base::TimeDelta> timeout_;

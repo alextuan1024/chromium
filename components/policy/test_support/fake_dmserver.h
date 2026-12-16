@@ -7,12 +7,12 @@
 
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/command_line.h"
-#include "base/containers/unique_ptr_adapters.h"
+#include "base/files/file.h"
 #include "base/files/file_path.h"
 #include "base/functional/callback.h"
 #include "base/memory/scoped_refptr.h"
@@ -20,12 +20,11 @@
 #include "base/sequence_checker.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/values.h"
-#include "chromecast/cast_core/grpc/grpc_server.h"
-#include "chromecast/cast_core/grpc/grpc_unary_handler.h"
+#include "build/build_config.h"
 #include "components/policy/test_support/client_storage.h"
 #include "components/policy/test_support/embedded_policy_test_server.h"
 #include "components/policy/test_support/policy_invalidator.h"
-#include "components/policy/test_support/remote_commands_service.castcore.pb.h"
+#include "components/policy/test_support/remote_commands_grpc_server.h"
 #include "components/policy/test_support/request_handler_for_admin.h"
 #include "net/test/embedded_test_server/http_request.h"
 
@@ -109,37 +108,34 @@ enum class ParseFlagsResult {
   kError,
 };
 
-void InitLogging(const std::optional<std::string>& log_path,
+void InitLogging(const std::optional<base::FilePath>& log_path,
                  bool log_to_console,
                  int min_log_level);
 void PrintHelp();
 
 struct FakeServerConfig {
-  std::string policy_blob_path;
-  std::string client_state_path;
+  base::FilePath policy_blob_path;
+  base::FilePath client_state_path;
   std::string grpc_unix_socket_uri;
-  std::optional<std::string> log_path;
-  base::ScopedFD startup_pipe;
+  std::optional<base::FilePath> log_path;
+  base::File startup_pipe;
   bool log_to_console = false;
   int min_log_level = 0;
   int port = 0;
-  // std::nullopt disables the FakeFcmServer.
+  // std::nullopt disables the fake FCM/GCM server.
   std::optional<int> fcm_port;
 };
 
 ParseFlagsResult ParseFlags(const base::CommandLine& command_line,
                             FakeServerConfig& config);
 
-// TODO(b/293451778): Move this to its own file.
-class RemoteCommandsWaitOperation;
-
 // Cloud policy test server for device management, FCM push invalidations, and
 // gRPC remote commands.
 //
 // Threading model:
 // - The main sequence owns server lifecycle, request handling, gRPC requests,
-//   FakeFcmServer, and PolicyInvalidator. Destruction stops the HTTP server
-//   first so no HTTP tasks can be posted during teardown.
+//   gcm::FakeGCMServer, and PolicyInvalidator. Destruction stops the HTTP
+//   server first so no HTTP tasks can be posted during teardown.
 // - EmbeddedTestServer invokes HandleRequest() on its internal IO thread, which
 //   returns an async HttpResponse wrapper that hops to `main_task_runner_` and
 //   replies back on the IO thread.
@@ -148,8 +144,8 @@ class RemoteCommandsWaitOperation;
 class FakeDMServer : public policy::EmbeddedPolicyTestServer,
                      public policy::RequestHandlerForAdmin::Delegate {
  public:
-  FakeDMServer(const std::string& policy_blob_path,
-               const std::string& client_state_path,
+  FakeDMServer(const base::FilePath& policy_blob_path,
+               const base::FilePath& client_state_path,
                const std::string& grpc_unix_socket_path,
                scoped_refptr<base::SequencedTaskRunner> debounce_task_runner,
                base::OnceClosure shutdown_cb = base::DoNothing());
@@ -158,19 +154,24 @@ class FakeDMServer : public policy::EmbeddedPolicyTestServer,
   // Starts the EmbeddedPolicyTestServer on a different thread other than the
   // fake_dmserver_main thread, note that the EmbeddedPolicyTestServer will
   // shut down on its own when the destructor is called.
-  // Starts the gRPC server on the same thread as the fake_dmserver_main thread.
-  // Starts the FakeFcmServer; an FCM port conflict logs a warning and starts
-  // without FCM. Returns true if the HTTP server starts, and false otherwise.
-  // If `port` or `fcm_port` is 0, the server listens on a random port. If
-  // `fcm_port` is std::nullopt, the FakeFcmServer does not start.
+  // On ChromeOS, starts the gRPC server on the same thread as the
+  // fake_dmserver_main thread.
+  // Starts `gcm::FakeGCMServer`; an FCM port conflict logs a warning and
+  // starts without FCM. Creates the directories of the policy blob file and of
+  // the client state file, and writes a policy blob file with no policies if
+  // there is none. Returns true if the files are ready and the HTTP server
+  // starts, and false otherwise. If `port` or `fcm_port` is 0, the server
+  // listens on a random port. If `fcm_port` is `std::nullopt`,
+  // `gcm::FakeGCMServer` does not start.
   bool StartFakeServer(int port = 0, std::optional<int> fcm_port = 0);
 
-  // Returns the FakeFcmServer.
-  FakeFcmServer* fcm_server() { return policy_invalidator_.fcm_server(); }
+  // Returns the listening FCM/MCS port, or 0 if FCM is disabled or failed to
+  // start.
+  int GetFcmPort() const { return policy_invalidator_.GetFcmPort(); }
 
   // Writes server connection info as JSON to `startup_pipe` (see
-  // WriteURLToPipe() for fields). Returns true on success.
-  bool WriteURLToPipe(base::ScopedFD&& startup_pipe);
+  // WriteURLsToPipe() for fields). Returns true on success.
+  bool WriteURLsToPipe(base::File startup_pipe);
 
   // Overrides the EmbeddedPolicyTestServer request handler.
   std::unique_ptr<net::test_server::HttpResponse> HandleRequest(
@@ -194,6 +195,7 @@ class FakeDMServer : public policy::EmbeddedPolicyTestServer,
       net::test_server::HttpRequest request);
 
   // policy::RequestHandlerForAdmin::Delegate:
+  base::FilePath GetPoliciesFilePath() const override;
   std::optional<bool> TriggerPolicyInvalidation() override;
   std::string GetPoliciesJson() const override;
   bool UpdatePoliciesJson(const std::string& json_content) override;
@@ -237,8 +239,8 @@ class FakeDMServer : public policy::EmbeddedPolicyTestServer,
   bool ParsePolicyBlobs(const base::DictValue* dict);
 
   // Reads and sets the values in the policy blob file, it will return true if
-  // the policy blob file doesn't exist yet or all the values are read
-  // correctly, and false otherwise.
+  // all the values are read correctly, and false otherwise. A file that does
+  // not exist is the same as an empty dict.
   bool ReadPolicyBlobFile();
 
   // Sets the values of the policy `blob` in the server state. Returns false if
@@ -266,58 +268,16 @@ class FakeDMServer : public policy::EmbeddedPolicyTestServer,
   static std::optional<policy::ClientStorage::ClientInfo> GetClientFromValue(
       const base::Value& v);
 
-  // Starts the gRPC server on the same thread as the fake_dmserver_main thread.
-  void StartGrpcServer();
-
-  // Shuts down the the gRPC server.
-  void ShutdownGrpcServer(base::OnceClosure);
+  // Resolves `path` to an absolute path if non-empty, returning `path`
+  // unchanged on failure.
+  static base::FilePath ResolveAbsolutePath(const base::FilePath& path);
 
   // Resets the gRPC server and shuts down the fake_dmserver_main.
   void OnShutdownGrpcServerDone(base::OnceClosure);
 
-  // Triggers Shutting down the fake_dmserver_main and the grpc server.
+  // Triggers shutting down the fake_dmserver_main. On ChromeOS, this stops the
+  // gRPC server first.
   void TriggerShutdown();
-
-  // Writes the remote command result to the reactor, it will be triggered
-  // from RemoteCommandsWaitOperation::OnRemoteCommandResultAvailable.
-  void OnWaitRemoteCommandResultDone(
-      remote_commands::RemoteCommandsServiceHandler::WaitRemoteCommandResult::
-          Reactor*,
-      int64_t,
-      RemoteCommandsWaitOperation*,
-      bool);
-  // Writes the ack to the reactor, it will be triggered
-  // from RemoteCommandsWaitOperation::OnRemoteCommandAcked.
-  void OnWaitRemoteCommandAckDone(
-      remote_commands::RemoteCommandsServiceHandler::WaitRemoteCommandAcked::
-          Reactor*,
-      int64_t,
-      RemoteCommandsWaitOperation*,
-      bool);
-
-  // Handles the RemoteCommandsService gRPC request SendRemoteCommand.
-  void HandleSendRemoteCommand(
-      remote_commands::SendRemoteCommandRequest request,
-      remote_commands::RemoteCommandsServiceHandler::SendRemoteCommand::Reactor*
-          reactor);
-
-  // Handles the RemoteCommandsService gRPC request WaitRemoteCommandResult. If
-  // the result isn't available withing 10 seconds, the grpc call will be
-  // cancelled.
-  void HandleWaitRemoteCommandResult(
-      remote_commands::WaitRemoteCommandResultRequest request,
-      remote_commands::RemoteCommandsServiceHandler::WaitRemoteCommandResult::
-          Reactor* reactor);
-  // Handles the RemoteCommandsService gRPC request WaitRemoteCommandAcked. If
-  // the result isn't available withing 10 seconds, the grpc call will be
-  // cancelled.
-  void HandleWaitRemoteCommandAcked(
-      remote_commands::WaitRemoteCommandAckedRequest request,
-      remote_commands::RemoteCommandsServiceHandler::WaitRemoteCommandAcked::
-          Reactor* reactor);
-
-  // Erase the wait operation from the waiters_ set.
-  void EraseWaitOperation(RemoteCommandsWaitOperation*);
 
   const base::FilePath policy_blob_path_;
   const base::FilePath client_state_path_;
@@ -328,21 +288,36 @@ class FakeDMServer : public policy::EmbeddedPolicyTestServer,
   // Sequence checker for fake_dmserver main IO thread.
   SEQUENCE_CHECKER(fake_dmserver_main_sequence_checker_);
 
-  std::optional<cast::utils::GrpcServer> grpc_server_;
+  std::unique_ptr<RemoteCommandsGrpcServer> grpc_server_;
   // Callback to reset the grpc server then shut down the fake_dmserver main.
   base::OnceClosure shut_down_server_;
-
-  // Stores the wait operations to be erased later when the remote command
-  // result is available.
-  std::set<std::unique_ptr<RemoteCommandsWaitOperation>,
-           base::UniquePtrComparator>
-      waiters_;
 
   PolicyInvalidator policy_invalidator_;
 
   base::WeakPtr<FakeDMServer> main_weak_ptr_;
   base::WeakPtrFactory<FakeDMServer> weak_ptr_factory_{this};
 };
+
+namespace internal {
+
+// Platform-specific filename of the `protoc` binary.
+extern const base::FilePath::CharType kProtocBinaryName[];
+
+// Launches `cmd` with `input` piped to stdin and stdout redirected to
+// `output_path`. Returns true if the process exits with code 0.
+bool RunCommandWithInputToFile(const base::CommandLine& cmd,
+                               std::string_view input,
+                               const base::FilePath& output_path);
+
+#if BUILDFLAG(IS_POSIX)
+inline constexpr char kStartupPipeSwitch[] = "startup-pipe";
+
+// Parses the file descriptor number from `--startup-pipe` in `command_line` and
+// returns the corresponding `base::File`.
+base::File ParseStartupPipe(const base::CommandLine& command_line);
+#endif
+
+}  // namespace internal
 
 }  // namespace fakedms
 

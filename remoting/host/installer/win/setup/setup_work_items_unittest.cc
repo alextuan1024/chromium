@@ -9,20 +9,26 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 
+#include "base/base_paths_win.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
+#include "base/process/process_info.h"
 #include "base/strings/strcat.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/test/scoped_path_override.h"
 #include "base/test/test_reg_util_win.h"
 #include "base/unguessable_token.h"
 #include "base/win/scoped_handle.h"
 #include "chrome/installer/util/work_item_list.h"
 #include "remoting/host/installer/win/setup/file_util.h"
 #include "remoting/host/installer/win/setup/installer_constants.h"
+#include "remoting/host/installer/win/setup/service_util.h"
 #include "remoting/host/installer/win/setup/service_work_items.h"
+#include "remoting/host/win/config_dir_security.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace remoting::installer {
@@ -57,6 +63,12 @@ class FakeServiceManager : public ServiceManager {
     binary_path_name_ = binary_path_name;
     return true;
   }
+
+  ServiceAutoStartQueryResult IsServiceAutoStart() const override {
+    return ServiceAutoStartQueryResult::kNotInstalled;
+  }
+
+  bool SetServiceAutoStart() override { return true; }
 
   bool StartService() override {
     if (!start_succeeds_) {
@@ -104,9 +116,17 @@ class FakeServiceManager : public ServiceManager {
 class SetupWorkItemsTest : public testing::Test {
  protected:
   void SetUp() override {
+    if (!base::IsCurrentProcessElevated()) {
+      GTEST_SKIP() << "Requires an elevated token to set BA owner.";
+    }
     ASSERT_NO_FATAL_FAILURE(
         registry_override_manager_.OverrideRegistry(HKEY_LOCAL_MACHINE));
     ASSERT_TRUE(temp_dir_.CreateUniqueTempDir());
+    // The configuration directory must be below `%ProgramData%`, so redirect
+    // it to the temporary directory.
+    program_data_override_.emplace(base::DIR_COMMON_APP_DATA,
+                                   temp_dir_.GetPath(), /*is_absolute=*/true,
+                                   /*create=*/false);
     source_dir_ = temp_dir_.GetPath().Append(L"source");
     install_dir_ = temp_dir_.GetPath().Append(L"install");
     config_dir_ = temp_dir_.GetPath().Append(L"config");
@@ -122,22 +142,26 @@ class SetupWorkItemsTest : public testing::Test {
     }
 
     SetServiceManagerForTesting(&fake_service_manager_);
-    SetMoveFileExCallbackForTesting(base::BindRepeating(
+    auto move_cb = base::BindRepeating(
         [](const wchar_t* existing, const wchar_t* new_name, DWORD flags) {
           if (flags & MOVEFILE_DELAY_UNTIL_REBOOT) {
             return TRUE;
           }
           return ::MoveFileExW(existing, new_name, flags);
-        }));
+        });
+    SetMoveFileExCallbackForTesting(move_cb);
+    SetConfigDirMoveFileExCallbackForTesting(std::move(move_cb));
   }
 
   void TearDown() override {
     SetServiceManagerForTesting(nullptr);
     SetMoveFileExCallbackForTesting(MoveFileExCallback());
+    SetConfigDirMoveFileExCallbackForTesting({});
   }
 
   registry_util::RegistryOverrideManager registry_override_manager_;
   base::ScopedTempDir temp_dir_;
+  std::optional<base::ScopedPathOverride> program_data_override_;
   base::FilePath source_dir_;
   base::FilePath install_dir_;
   base::FilePath config_dir_;

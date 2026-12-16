@@ -404,8 +404,9 @@ public class StatusView extends LinearLayout {
      *
      * @param listener Instance of View.OnClickListener or null.
      */
-    void setStatusClickListener(View.OnClickListener listener) {
+    void setStatusClickListener(View.@Nullable OnClickListener listener) {
         setOnClickListener(listener);
+        setClickable(listener != null);
     }
 
     /** Configure accessibility descriptions. */
@@ -509,7 +510,6 @@ public class StatusView extends LinearLayout {
         mIconView.setContentDescription(description);
         setImportantForAccessibility(importantForAccessibility);
         setFocusable(descriptionRes != 0);
-        setClickable(descriptionRes != 0);
         setLongClickable(descriptionRes != 0);
     }
 
@@ -628,6 +628,7 @@ public class StatusView extends LinearLayout {
      * @return The width of the status icon including start/end margins.
      */
     int getStatusIconWidth() {
+        if (getVisibility() == GONE) return 0;
         ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) getLayoutParams();
         return lp.getMarginStart() + getMeasuredWidth() + lp.getMarginEnd();
     }

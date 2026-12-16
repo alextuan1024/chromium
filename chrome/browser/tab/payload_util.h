@@ -20,7 +20,7 @@ namespace tabs {
 // On Android, the key used for encryption is stored in the app's bundle and may
 // be returned by the OS if the app is resumed. Explicitly closing the app, or
 // an update to the app will invalidate the key and cause the stored data to be
-// lost see CipherFactory.java for details.
+// lost see SessionStateCryptor.java for details.
 
 // Generates a new key for sealing OTR payloads.
 std::vector<uint8_t> GenerateKeyForOtrPayloads();
@@ -37,8 +37,8 @@ std::optional<std::vector<uint8_t>> SealPayload(
 
 // Opens a payload with `key` and the additional metadata `storage_id`. The
 // nonce is expected to be appended to the encrypted payload. Returns
-// std::nullopt if the decryption fails or the `encrypted_payload` is too short
-// to contain the nonce.
+// std::nullopt if `key` has an invalid length, the decryption fails, or
+// `encrypted_payload` is too short to contain the nonce.
 std::optional<std::vector<uint8_t>> OpenPayload(
     base::span<const uint8_t> key,
     base::span<const uint8_t> encrypted_payload,

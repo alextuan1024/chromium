@@ -48,6 +48,7 @@ import org.chromium.chrome.browser.ui.android.webid.AccountSelectionProperties.I
 import org.chromium.chrome.browser.ui.android.webid.AccountSelectionProperties.IdpSignInProperties;
 import org.chromium.chrome.browser.ui.android.webid.AccountSelectionProperties.ItemProperties;
 import org.chromium.chrome.browser.ui.android.webid.AccountSelectionProperties.LoginButtonProperties;
+import org.chromium.chrome.browser.ui.android.webid.AccountSelectionProperties.ShowIdpPickerProperties;
 import org.chromium.chrome.browser.ui.android.webid.data.Account;
 import org.chromium.chrome.browser.ui.android.webid.data.IdentityProviderData;
 import org.chromium.chrome.browser.ui.android.webid.data.IdentityProviderMetadata;
@@ -69,7 +70,6 @@ import org.chromium.url.GURL;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 /**
@@ -411,6 +411,27 @@ class AccountSelectionViewBinder {
                 });
     }
 
+    /**
+     * Called whenever the "Use a different account" row that opens the active-mode IDP picker is
+     * bound.
+     */
+    static void bindShowIdpPickerView(PropertyModel model, View view, PropertyKey key) {
+        if (key != ShowIdpPickerProperties.ON_CLICK_LISTENER) {
+            assert false : "Unhandled update to property:" + key;
+            return;
+        }
+        Context context = view.getContext();
+        ImageView startIconView = view.findViewById(R.id.start_icon);
+        setDefaultLoginImage(context, RpMode.ACTIVE, startIconView);
+        TextView subject = view.findViewById(R.id.title);
+        String buttonText = context.getString(R.string.account_selection_add_account);
+        subject.setText(buttonText);
+        // Opens the in-sheet IDP picker rather than an IDP login tab.
+        subject.setContentDescription(buttonText);
+        Runnable onClickListener = model.get(ShowIdpPickerProperties.ON_CLICK_LISTENER);
+        view.setOnClickListener(clickedView -> onClickListener.run());
+    }
+
     static void setDefaultLoginImage(
             Context context, @RpMode.EnumType int rpMode, ImageView iconView) {
         TintedDrawable plusIcon =
@@ -424,8 +445,8 @@ class AccountSelectionViewBinder {
     }
 
     static SpanApplier.@Nullable SpanInfo createLink(
-            Context context, String tag, GURL url, Consumer<Context> clickCallback) {
-        if (GURL.isEmptyOrInvalid(url)) return null;
+            Context context, String tag, GURL url, @Nullable Consumer<Context> clickCallback) {
+        if (GURL.isEmptyOrInvalid(url) || clickCallback == null) return null;
 
         String startTag = "<" + tag + ">";
         String endTag = "</" + tag + ">";
@@ -469,24 +490,29 @@ class AccountSelectionViewBinder {
      */
     private static @Nullable SpannableString getIdpLinksText(
             Context context, DataSharingConsentProperties.Properties properties) {
+        if (properties.mIdpAccountManagementClickCallback == null
+                && properties.mIdpPrivacyPolicyClickCallback == null
+                && properties.mIdpTermsOfServiceClickCallback == null) {
+            return null;
+        }
         SpanApplier.SpanInfo accountManagementSpan =
-                createIdpLink(
+                createLink(
                         context,
                         "link_idp_account",
                         properties.mIdpAccountManagementUrl,
-                        properties.mIdpLinkClickCallback);
+                        properties.mIdpAccountManagementClickCallback);
         SpanApplier.SpanInfo privacyPolicySpan =
-                createIdpLink(
+                createLink(
                         context,
                         "link_idp_privacy_policy",
                         properties.mIdpPrivacyPolicyUrl,
-                        properties.mIdpLinkClickCallback);
+                        properties.mIdpPrivacyPolicyClickCallback);
         SpanApplier.SpanInfo termsOfServiceSpan =
-                createIdpLink(
+                createLink(
                         context,
                         "link_idp_terms_of_service",
                         properties.mIdpTermsOfServiceUrl,
-                        properties.mIdpLinkClickCallback);
+                        properties.mIdpTermsOfServiceClickCallback);
 
         @StringRes int textId;
         if (accountManagementSpan != null) {
@@ -521,16 +547,6 @@ class AccountSelectionViewBinder {
         return SpanApplier.applySpans(
                 context.getString(textId, properties.mIdpForDisplay),
                 spans.toArray(new SpanApplier.SpanInfo[0]));
-    }
-
-    /** Returns a link for `url` that calls `clickCallback` with it, or null if `url` is empty. */
-    private static SpanApplier.@Nullable SpanInfo createIdpLink(
-            Context context, String tag, GURL url, BiConsumer<Context, GURL> clickCallback) {
-        return createLink(
-                context,
-                tag,
-                url,
-                (Context clickContext) -> clickCallback.accept(clickContext, url));
     }
 
     /**

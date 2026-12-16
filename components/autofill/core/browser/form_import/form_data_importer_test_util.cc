@@ -31,6 +31,7 @@
 #include "components/autofill/core/common/form_field_data.h"
 #include "components/autofill/core/common/language_code.h"
 #include "url/gurl.h"
+#include "url/origin.h"
 
 namespace autofill {
 
@@ -78,7 +79,9 @@ FormData ConstructFormDataFromTypeValuePairs(
     TypeValuePairsSpan type_value_pairs,
     std::string_view url) {
   FormData form;
-  form.set_url(GURL(url));
+  const GURL gurl(url);
+  form.set_url(gurl);
+  form.set_main_frame_origin(url::Origin::Create(gurl));
 
   for (const auto& [type, value] : type_value_pairs) {
     const auto& [name, label] = GetLabelAndNameForType(type);
@@ -96,8 +99,7 @@ std::unique_ptr<FormStructure> ConstructFormStructureFromFormData(
     GeoIpCountryCode geo_country) {
   auto form_structure = std::make_unique<FormStructure>(form);
   const RegexPredictions regex_predictions = DetermineRegexTypes(
-      geo_country, LanguageCode(""), form_structure->ToFormData(), nullptr,
-      /*ignore_small_forms=*/true);
+      geo_country, LanguageCode(""), form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(geo_country, LanguageCode(""),
                                                nullptr);

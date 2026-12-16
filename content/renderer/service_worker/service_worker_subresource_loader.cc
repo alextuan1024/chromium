@@ -41,7 +41,6 @@
 #include "services/network/public/mojom/early_hints.mojom.h"
 #include "services/network/public/mojom/service_worker_router_info.mojom.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
-#include "third_party/blink/public/common/blob/blob_utils.h"
 #include "third_party/blink/public/common/loader/resource_type_util.h"
 #include "third_party/blink/public/common/service_worker/service_worker_loader_helpers.h"
 #include "third_party/blink/public/common/service_worker/service_worker_type_converters.h"
@@ -259,9 +258,9 @@ class ServiceWorkerSubresourceLoader::CachedMetadataReader
 };
 
 // A ServiceWorkerStreamCallback implementation which waits for completion of
-// a stream response for subresource loading. It calls
-// ServiceWorkerSubresourceLoader::CommitCompleted() upon completion of the
-// response.
+// a stream response for subresource loading. It notifies
+// ServiceWorkerSubresourceLoader::OnBodyReadingComplete() upon completion or
+// abort of the stream.
 class ServiceWorkerSubresourceLoader::StreamWaiter
     : public blink::mojom::ServiceWorkerStreamCallback {
  public:
@@ -278,8 +277,14 @@ class ServiceWorkerSubresourceLoader::StreamWaiter
   StreamWaiter& operator=(const StreamWaiter&) = delete;
 
   // mojom::ServiceWorkerStreamCallback implementations:
-  void OnCompleted() override { owner_->OnBodyReadingComplete(net::OK); }
-  void OnAborted() override { owner_->OnBodyReadingComplete(net::ERR_ABORTED); }
+  void OnCompleted() override {
+    // Destroys `this`.
+    owner_->OnBodyReadingComplete(net::OK);
+  }
+  void OnAborted() override {
+    // Destroys `this`.
+    owner_->OnBodyReadingComplete(net::ERR_ABORTED);
+  }
 
  private:
   raw_ptr<ServiceWorkerSubresourceLoader> owner_;
@@ -383,7 +388,6 @@ ServiceWorkerSubresourceLoader::ServiceWorkerSubresourceLoader(
       redirect_limit_(net::URLRequest::kMaxRedirects),
       url_loader_client_(std::move(client)),
       url_loader_receiver_(this, std::move(receiver)),
-      body_as_blob_size_(blink::BlobUtils::kUnknownSize),
       controller_connector_(std::move(controller_connector)),
       fetch_request_restarted_(false),
       body_reading_complete_(false),
@@ -1034,11 +1038,10 @@ void ServiceWorkerSubresourceLoader::StartResponse(
     DCHECK(response->blob->blob.is_valid());
 
     body_as_blob_.Bind(std::move(response->blob->blob));
-    body_as_blob_size_ = response->blob->size;
 
     // Start reading the body blob immediately. This will allow the body to
     // start buffering in the pipe while the side data is read.
-    int error = StartBlobReading(&data_pipe);
+    int error = StartBlobReading(response->blob->size, &data_pipe);
     if (error != net::OK) {
       CommitCompleted(error, "Failed to read blob body");
       return;
@@ -1442,6 +1445,7 @@ void ServiceWorkerSubresourceLoader::SetPriority(net::RequestPriority priority,
 }
 
 int ServiceWorkerSubresourceLoader::StartBlobReading(
+    uint64_t blob_size,
     mojo::ScopedDataPipeConsumerHandle* body_pipe) {
   TRACE_EVENT("ServiceWorker",
               "ServiceWorkerSubresourceLoader::StartBlobReading",
@@ -1451,7 +1455,7 @@ int ServiceWorkerSubresourceLoader::StartBlobReading(
   DCHECK(!body_reading_complete_);
 
   return blink::ServiceWorkerLoaderHelpers::ReadBlobResponseBody(
-      &body_as_blob_, body_as_blob_size_,
+      &body_as_blob_, blob_size,
       base::BindOnce(&ServiceWorkerSubresourceLoader::OnBodyReadingComplete,
                      weak_factory_.GetWeakPtr()),
       body_pipe);
@@ -1473,12 +1477,13 @@ void ServiceWorkerSubresourceLoader::OnCachedMetadataReadingComplete(
   DCHECK(data_pipe.is_valid());
   CommitResponseBody(response_head_, std::move(data_pipe), std::move(metadata));
 
-  // If the blob reading completed before the side data reading, then we
-  // must manually finalize the blob reading now.
+  // Errors in OnBodyReadingComplete() immediately commit and destroy
+  // `cached_metadata_reader_`, so reaching here with `body_reading_complete_`
+  // true guarantees body reading succeeded with `net::OK`.
   if (body_reading_complete_) {
-    OnBodyReadingComplete(net::OK);
+    CHECK(!stream_waiter_);
+    CommitCompleted(net::OK, "Body reading completed");
   }
-  // Otherwise we asyncly continue in `OnBodyReadingComplete()`.
 }
 
 void ServiceWorkerSubresourceLoader::OnBodyReadingComplete(int net_error) {
@@ -1486,11 +1491,16 @@ void ServiceWorkerSubresourceLoader::OnBodyReadingComplete(int net_error) {
               "ServiceWorkerSubresourceLoader::OnBodyReadingComplete",
               perfetto::Flow::ProcessScoped(
                   request_id_, kServiceWorkerSubresourceLoaderScope));
+  CHECK(!body_reading_complete_);
   body_reading_complete_ = true;
-  // If the side data has not completed reading yet, then we need to delay
-  // calling CommitCompleted.  This method will be called again from
-  // OnCachedMetadataReadingComplete(). Only delay for successful reads, though.
-  // Abort immediately on error.
+  // Destroy `stream_waiter_` before potentially returning early so a subsequent
+  // callback pipe disconnect (e.g. from GC in the service worker) cannot invoke
+  // OnAborted() while waiting for cached metadata reading to finish.
+  stream_waiter_.reset();
+  // CommitResponseBody() (OnReceiveResponse) is not sent until
+  // OnCachedMetadataReadingComplete(), so completing with `net::OK` early would
+  // violate URLLoaderClient ordering. Errors do not require OnReceiveResponse
+  // and commit immediately to cancel unused cached metadata reading.
   if (!cached_metadata_reading_complete_ && net_error == net::OK) {
     return;
   }
@@ -1651,9 +1661,6 @@ void ServiceWorkerSubresourceLoader::DidCacheStorageMatch(
       "ServiceWorker.StaticRouter.Subresource.CacheLookupDuration",
       cache_lookup_time);
   if (!result.has_value()) {
-    base::UmaHistogramEnumeration(
-        "ServiceWorker.StaticRouter.Subresource.CacheStorageError",
-        result.error());
     OnFallback(std::nullopt, std::move(timing), /*errors=*/nullptr);
     return;
   }

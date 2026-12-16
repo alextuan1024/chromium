@@ -12,6 +12,8 @@
 #include "base/i18n/test/scoped_rtl_for_testing.h"
 #include "base/test/metrics/user_action_tester.h"
 #include "build/build_config.h"
+#include "chrome/browser/ui/color/chrome_color_id.h"
+#include "chrome/browser/ui/tabs/tab_group_data.h"
 #include "chrome/browser/ui/views/tabs/common/horizontal_tab_style_views.h"
 #include "chrome/browser/ui/views/tabs/common/tab_group_unfocus_button.h"
 #include "chrome/browser/ui/views/tabs/fake_base_tab_strip_controller.h"
@@ -22,13 +24,23 @@
 #include "chrome/test/views/chrome_views_test_base.h"
 #include "components/tab_groups/tab_group_id.h"
 #include "components/tabs/public/tab_group.h"
+#include "third_party/skia/include/core/SkBitmap.h"
+#include "ui/base/models/image_model.h"
+#include "ui/color/color_provider.h"
+#include "ui/color/color_variant.h"
 #include "ui/events/base_event_utils.h"
 #include "ui/events/event.h"
 #include "ui/gfx/canvas.h"
 #include "ui/gfx/geometry/skia_conversions.h"
+#include "ui/gfx/image/image_skia.h"
 #include "ui/views/accessibility/view_accessibility.h"
+#include "ui/views/background.h"
+#include "ui/views/controls/image_view.h"
+#include "ui/views/controls/label.h"
 #include "ui/views/focus/focus_search.h"
 #include "ui/views/test/button_test_api.h"
+#include "ui/views/vector_icons.h"
+#include "ui/views/view_utils.h"
 #include "ui/views/widget/widget.h"
 
 class TabGroupViewsTest : public ChromeViewsTestBase {
@@ -698,4 +710,142 @@ TEST_F(TabGroupViewsTest, CollapsedHeaderTrailingSeparatorVisibility) {
   // When focus mode is active, the trailing separator is hidden.
   tab_strip_controller_->EnterFocusMode(id_);
   EXPECT_EQ(header->GetSeparatorOpacitiesForTesting().right, 0.0f);
+}
+
+TEST_F(TabGroupViewsTest, AgentIconShownInTitledAndUntitledHeader) {
+  TabGroupHeader* header = group_views_->header();
+  const views::ImageView* icon = header->sync_icon_for_testing();
+  ASSERT_NE(nullptr, icon);
+
+  SetGroupTitle(u"Agent");
+  const int width_without_icon = title_chip()->width();
+  EXPECT_FALSE(icon->GetVisible());
+
+  SkBitmap bitmap;
+  bitmap.allocN32Pixels(24, 24);
+  bitmap.eraseColor(SK_ColorBLUE);
+  const ui::ImageModel agent_icon =
+      ui::ImageModel::FromImageSkia(gfx::ImageSkia::CreateFrom1xBitmap(bitmap));
+
+  tabs::TabGroupData data;
+  data.agent_icon = agent_icon;
+  header->ApplyTabGroupDataForTesting(data);
+
+  EXPECT_TRUE(icon->GetVisible());
+  EXPECT_EQ(gfx::Size(16, 16), icon->GetImageBounds().size());
+  EXPECT_GT(title_chip()->width(), width_without_icon);
+  EXPECT_LT(icon->bounds().right(), title_label()->x());
+
+  // Untitled group headers center the agent icon inside the chip.
+  SetGroupTitle(u"");
+  EXPECT_TRUE(icon->GetVisible());
+  EXPECT_EQ(title_chip()->GetLocalBounds().CenterPoint(),
+            icon->bounds().CenterPoint());
+
+  // Vector icons (such as the agent placeholder icon) are recolored for
+  // contrast against the header chip.
+  SetGroupTitle(u"Agent");
+  data.agent_icon =
+      ui::ImageModel::FromVectorIcon(views::kCloseIcon, ui::kColorIcon);
+  header->ApplyTabGroupDataForTesting(data);
+  EXPECT_TRUE(icon->GetVisible());
+  EXPECT_TRUE(icon->GetImageModel().IsVectorIcon());
+  EXPECT_EQ(gfx::Size(16, 16), icon->GetImageModel().Size());
+  auto* label = views::AsViewClass<views::Label>(title_label());
+  ASSERT_NE(nullptr, label);
+  const ui::ColorProvider* cp = header->GetColorProvider();
+  ASSERT_NE(nullptr, cp);
+  EXPECT_NE(ui::ColorVariant(ui::kColorIcon),
+            icon->GetImageModel().GetVectorIcon().color());
+  EXPECT_EQ(label->GetEnabledColor(),
+            icon->GetImageModel().GetVectorIcon().color().ResolveToSkColor(cp));
+
+  // Ephemeral Focus Mode groups omit the agent icon even when set in data.
+  TabGroup* const tab_group = tab_strip_controller_->GetTabGroup(id_);
+  ASSERT_NE(nullptr, tab_group);
+  tab_group->SetIsEphemeral(true);
+  group_views_->OnGroupVisualsChanged();
+  EXPECT_FALSE(icon->GetVisible());
+  tab_group->SetIsEphemeral(false);
+  group_views_->OnGroupVisualsChanged();
+  EXPECT_TRUE(icon->GetVisible());
+
+  // Clearing the agent icon hides the header icon and restores chip width.
+  data.agent_icon = ui::ImageModel();
+  header->ApplyTabGroupDataForTesting(data);
+  EXPECT_FALSE(icon->GetVisible());
+  EXPECT_EQ(width_without_icon, title_chip()->width());
+}
+
+TEST_F(TabGroupViewsTest, AgentGroupUsesBlueGradientBackground) {
+  TabGroupHeader* header = group_views_->header();
+  SetGroupTitle(u"Q4 Launch");
+
+  SkBitmap icon_bitmap;
+  icon_bitmap.allocN32Pixels(16, 16);
+  icon_bitmap.eraseColor(SK_ColorBLACK);
+  tabs::TabGroupData data;
+  data.agent_icon = ui::ImageModel::FromImageSkia(
+      gfx::ImageSkia::CreateFrom1xBitmap(icon_bitmap));
+  header->ApplyTabGroupDataForTesting(data);
+
+  ASSERT_NE(nullptr, title_chip()->background());
+  const ui::ColorProvider* cp = header->GetColorProvider();
+  ASSERT_NE(nullptr, cp);
+  const SkColor start_color =
+      cp->GetColor(kColorTabGroupAgentHeaderBackgroundGradientStart);
+  const SkColor end_color =
+      cp->GetColor(kColorTabGroupAgentHeaderBackgroundGradientEnd);
+  auto* label = views::AsViewClass<views::Label>(title_label());
+  ASSERT_NE(nullptr, label);
+  EXPECT_EQ(cp->GetColor(kColorTabGroupAgentHeaderForeground),
+            label->GetEnabledColor());
+
+  {
+    gfx::Canvas canvas(title_chip()->size(), 1.0f, /*is_opaque=*/false);
+    title_chip()->background()->Paint(&canvas, title_chip());
+    const SkBitmap bitmap = canvas.GetBitmap();
+    EXPECT_EQ(start_color, bitmap.getColor(8, 3));
+    EXPECT_EQ(end_color, bitmap.getColor(title_chip()->width() - 8,
+                                         title_chip()->height() - 3));
+  }
+
+  // Untitled agent group chips also render with the blue gradient.
+  SetGroupTitle(u"");
+  ASSERT_NE(nullptr, title_chip()->background());
+  {
+    gfx::Canvas canvas(title_chip()->size(), 1.0f, /*is_opaque=*/false);
+    title_chip()->background()->Paint(&canvas, title_chip());
+    const SkBitmap bitmap = canvas.GetBitmap();
+    EXPECT_EQ(start_color, bitmap.getColor(4, 1));
+    EXPECT_EQ(end_color, bitmap.getColor(title_chip()->width() - 5,
+                                         title_chip()->height() - 2));
+  }
+
+  // Focus mode unfocus chip matches the agent group's blue palette.
+  SetGroupTitle(u"Q4 Launch");
+  tab_strip_controller_->EnterFocusMode(id_);
+  group_views_->OnGroupVisualsChanged();
+  TabGroupUnfocusButton* unfocus_button = header->unfocus_chip_for_testing();
+  ASSERT_NE(nullptr, unfocus_button);
+  ASSERT_TRUE(unfocus_button->GetVisible());
+  ASSERT_NE(nullptr, unfocus_button->background());
+  EXPECT_EQ(start_color,
+            unfocus_button->background()->color().ResolveToSkColor(cp));
+
+  // Clearing the agent icon restores solid backgrounds on both the title chip
+  // and the unfocus chip.
+  data.agent_icon = ui::ImageModel();
+  header->ApplyTabGroupDataForTesting(data);
+  {
+    gfx::Canvas canvas(title_chip()->size(), 1.0f, /*is_opaque=*/false);
+    title_chip()->background()->Paint(&canvas, title_chip());
+    const SkBitmap bitmap = canvas.GetBitmap();
+    EXPECT_EQ(
+        bitmap.getColor(8, 3),
+        bitmap.getColor(title_chip()->width() - 8, title_chip()->height() - 3));
+    EXPECT_NE(start_color, bitmap.getColor(8, 3));
+  }
+  EXPECT_NE(start_color,
+            unfocus_button->background()->color().ResolveToSkColor(cp));
 }

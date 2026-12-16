@@ -7,16 +7,26 @@
 #include <memory>
 #include <utility>
 
+#include "base/check_deref.h"
+#include "base/feature_list.h"
 #include "base/notreached.h"
 #include "build/build_config.h"
 #include "chrome/browser/ttc/core/features.h"
+#include "chrome/browser/ttc/core/hold_to_speak_controller.h"
+#include "chrome/browser/ttc/core/hotl/hotl_sound_player.h"
 #include "chrome/browser/ttc/core/overlay_controller.h"
 #include "chrome/browser/ttc/core/session_view_delegate.h"
+#include "chrome/browser/ttc/core/warning_codes.h"
+#include "chrome/browser/ui/actions/chrome_action_id.h"
 #include "chrome/browser/ui/toasts/api/toast_id.h"
 #include "chrome/browser/ui/toasts/toast_controller.h"
+#include "chrome/browser/ui/toolbar/pinned_toolbar/pinned_toolbar_actions_model.h"
+#include "chrome/browser/voice/hotkeys/application_hotkey_registration_delegate.h"
+#include "components/actor/core/journal_details_builder.h"
+#include "components/ttc/app/public/session_journal.h"
+#include "content/public/browser/web_contents.h"
 
 #if BUILDFLAG(IS_CHROMEOS)
-#include "ash/constants/ash_features.h"
 #include "chrome/browser/ttc/core/mic_privacy_indicator_chromeos.h"
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
@@ -26,7 +36,6 @@ ToastId GetToastIdForError(ErrorCode error) {
   switch (error) {
     case ErrorCode::kUnknown:
     case ErrorCode::kRateLimited:
-    case ErrorCode::kSafetyBlocked:
     case ErrorCode::kInternalBackendError:
     case ErrorCode::kSessionExpired:
     case ErrorCode::kOptimizationGuideUnavailable:
@@ -34,6 +43,9 @@ ToastId GetToastIdForError(ErrorCode error) {
     case ErrorCode::kAudioUnknownError:
     case ErrorCode::kSetupTimeout:
       return ToastId::kTtcGenericError;
+
+    case ErrorCode::kSafetyBlocked:
+      return ToastId::kTtcSafetyBlockedError;
 
     case ErrorCode::kAudioNoMicrophoneDetected:
     case ErrorCode::kAudioMicrophoneInUse:
@@ -49,10 +61,31 @@ ToastId GetToastIdForError(ErrorCode error) {
   NOTREACHED();
 }
 
+ToastId GetToastIdForWarning(WarningCode warning) {
+  switch (warning) {
+    case WarningCode::kSpeakerMuted:
+      return ToastId::kTtcSpeakerMuted;
+    case WarningCode::kSpeakerVolumeLow:
+      return ToastId::kTtcSpeakerVolumeLow;
+    case WarningCode::kPageRestricted:
+      return ToastId::kTtcPageRestricted;
+    case WarningCode::kSystemMicrophoneMuted:
+      return ToastId::kTtcMicrophoneMuted;
+  }
+  NOTREACHED();
+}
+
 SessionViewImpl::SessionViewImpl(SessionViewDelegate& delegate)
     : SessionView(delegate) {
   overlay_controller_ =
       std::make_unique<OverlayController>(*delegate.GetProfile(), *this);
+  if (base::FeatureList::IsEnabled(kTtcHoldToSpeak)) {
+    hold_to_speak_controller_ = std::make_unique<HoldToSpeakController>(
+        delegate,
+        std::make_unique<voice::ApplicationHotkeyRegistrationDelegate>(
+            *delegate.GetProfile()),
+        *overlay_controller_);
+  }
 #if BUILDFLAG(IS_CHROMEOS)
   mic_privacy_indicator_ = std::make_unique<MicPrivacyIndicator>();
 #endif  // BUILDFLAG(IS_CHROMEOS)
@@ -62,6 +95,10 @@ SessionViewImpl::~SessionViewImpl() = default;
 
 void SessionViewImpl::OnError(ErrorCode error) {
   ShowToast(GetToastIdForError(error));
+}
+
+void SessionViewImpl::OnWarning(WarningCode warning) {
+  ShowToast(GetToastIdForWarning(warning));
 }
 
 void SessionViewImpl::OnUserAudioLevelUpdate(float audio_level) {
@@ -74,25 +111,32 @@ void SessionViewImpl::OnMicCaptureChanged(bool capturing) {
 #endif  // BUILDFLAG(IS_CHROMEOS)
 }
 
-void SessionViewImpl::OnSystemMicMuteChanged(bool muted, bool at_stream_start) {
-  if (!muted) {
-    return;
-  }
-#if BUILDFLAG(IS_CHROMEOS)
-  // Without the video conference tray, ChromeOS notifies the user itself when
-  // a stream opens muted. The tray's own nudge never sees TTC's stream.
-  if (at_stream_start && !ash::features::IsVideoConferenceEnabled()) {
-    return;
-  }
-#endif  // BUILDFLAG(IS_CHROMEOS)
-  ShowToast(ToastId::kTtcMicrophoneMuted);
-}
-
 void SessionViewImpl::OnPointerLocationsReported(
     base::span<const gfx::Point> points) {
-  if (kTtcGetPointerShowMark.Get()) {
-    overlay_controller_->ShowPointerMarks(points);
+  // `points` are relative to these contents.
+  if (content::WebContents* contents =
+          delegate().GetVoiceFocusedWebContents()) {
+    overlay_controller_->ShowPointerMarks(*contents, points);
   }
+}
+
+void SessionViewImpl::OnHotlConfirmationRequested(
+    const HotlConfirmationArgs& args) {
+  const bool shown = overlay_controller_->ShowConfirmation(args);
+  delegate().GetJournal().Log(
+      "TtcHotlPromptShown",
+      actor::JournalDetailsBuilder().Add("shown", shown).Build());
+  if (shown) {
+    PlayHotlAttentionChime();
+    delegate().GetJournal().Log("TtcHotlChimePlayed", {});
+  } else {
+    delegate().AnswerHotlConfirmationAsync(/*approved=*/false);
+  }
+}
+
+void SessionViewImpl::OnHotlConfirmationEnded() {
+  overlay_controller_->HideConfirmation();
+  delegate().GetJournal().Log("TtcHotlPromptHidden", {});
 }
 
 void SessionViewImpl::EndSessionAsync() {
@@ -106,6 +150,28 @@ base::CallbackListSubscription SessionViewImpl::RegisterAudioLevelCallback(
 
 void SessionViewImpl::ToggleMicMuted() {
   delegate().SetMicMuted(!delegate().IsMicMuted());
+}
+
+bool SessionViewImpl::CanSaveDebugTrace() const {
+  return delegate().CanSaveDebugTrace();
+}
+
+void SessionViewImpl::SaveDebugTrace() {
+  delegate().SaveDebugTrace();
+}
+
+void SessionViewImpl::AnswerHotlConfirmationAsync(bool approved) {
+  delegate().AnswerHotlConfirmationAsync(approved);
+}
+
+bool SessionViewImpl::IsPinnedToToolbar() const {
+  return CHECK_DEREF(PinnedToolbarActionsModel::Get(delegate().GetProfile()))
+      .Contains(kActionTtcToolbar);
+}
+
+void SessionViewImpl::SetPinnedToToolbar(bool pinned) {
+  CHECK_DEREF(PinnedToolbarActionsModel::Get(delegate().GetProfile()))
+      .UpdatePinnedState(kActionTtcToolbar, pinned);
 }
 
 void SessionViewImpl::OnUiStateChanged(UiState state) {

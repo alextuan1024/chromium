@@ -125,6 +125,7 @@ bool ShouldConsiderDecoyRequestForStatus(PreloadingEligibility eligibility) {
     case PreloadingEligibility::kSameSiteCrossOriginPrefetchRequiredProxy:
     case PreloadingEligibility::kSchemeIsNotHttps:
     case PreloadingEligibility::kCrossOrigin:
+    case PreloadingEligibility::kBlockedByConnectionAllowlist:
       // These statuses don't relate to any user state, so don't send a decoy
       // request.
       return false;
@@ -228,31 +229,6 @@ void RecordRedirectResult(PrefetchRedirectResult result) {
   UMA_HISTOGRAM_ENUMERATION("PrefetchProxy.Redirect.Result", result);
 }
 
-void RecordRedirectNetworkContextTransition(
-    bool previous_requires_isolated_network_context,
-    bool redirect_requires_isolated_network_context) {
-  PrefetchRedirectNetworkContextTransition transition;
-  if (!previous_requires_isolated_network_context &&
-      !redirect_requires_isolated_network_context) {
-    transition = PrefetchRedirectNetworkContextTransition::kDefaultToDefault;
-  }
-  if (!previous_requires_isolated_network_context &&
-      redirect_requires_isolated_network_context) {
-    transition = PrefetchRedirectNetworkContextTransition::kDefaultToIsolated;
-  }
-  if (previous_requires_isolated_network_context &&
-      !redirect_requires_isolated_network_context) {
-    transition = PrefetchRedirectNetworkContextTransition::kIsolatedToDefault;
-  }
-  if (previous_requires_isolated_network_context &&
-      redirect_requires_isolated_network_context) {
-    transition = PrefetchRedirectNetworkContextTransition::kIsolatedToIsolated;
-  }
-
-  UMA_HISTOGRAM_ENUMERATION(
-      "PrefetchProxy.Redirect.NetworkContextStateTransition", transition);
-}
-
 bool IsReferrerPolicySufficientlyStrict(
     const network::mojom::ReferrerPolicy& referrer_policy) {
   // https://github.com/WICG/nav-speculation/blob/main/prefetch.bs#L606
@@ -274,7 +250,6 @@ bool IsReferrerPolicySufficientlyStrict(
 }
 
 bool IsAllowedByConnectionAllowlist(const PrefetchRequest& request,
-                                    const GURL& url,
                                     bool is_redirect) {
   // The connection allowlist base feature is the kill switch for the feature.
   // It is checked first. Then connection allowlist also requires origin trial
@@ -312,12 +287,17 @@ bool IsAllowedByConnectionAllowlist(const PrefetchRequest& request,
   std::optional<base::UnguessableToken> reporting_source =
       rfh->GetReportingSource();
 
+  // Always use the initial URL, even for redirects: a redirect is decided only
+  // by the `redirects` directive, and a violation report must not expose the
+  // redirect target URL (which can contain cross-origin path and query).
+  const GURL& initial_url = request.key().url();
+
   // Perform functional checks only after confirming the feature is active for
   // this initiator.
-  if (is_redirect && !IsRedirectAllowedByConnectionAllowlist(
-                         policies, url, network_context,
-                         network_anonymization_key, reporting_source)) {
-    return false;
+  if (is_redirect) {
+    return IsRedirectAllowedByConnectionAllowlist(
+        policies, initial_url, network_context, network_anonymization_key,
+        reporting_source);
   }
 
   // The feature currently does not impact fenced frames.
@@ -328,7 +308,7 @@ bool IsAllowedByConnectionAllowlist(const PrefetchRequest& request,
   }
 
   return ConnectionAllowlistAllowsUrlAndReportIfNeeded(
-      policies, url, network_context, network_anonymization_key,
+      policies, initial_url, network_context, network_anonymization_key,
       reporting_source);
 }
 
@@ -405,6 +385,37 @@ base::WeakPtr<PrefetchContainer> PrefetchService::AddPrefetchRequestInternal(
     std::unique_ptr<PrePrefetchContainer> pre_prefetch_container) {
   CHECK(prefetch_request);
   CHECK_EQ(prefetch_request->browser_context(), GetBrowserContext());
+
+  // Force the off-the-main-thread code path for testing. This is done before
+  // conflict resolution (e.g. `Action`) below, so conflict resolution is
+  // applied to PrePrefetch-initiated prefetches consistently upon promotion to
+  // `PrefetchContainer`, both:
+  // - In production code at `AddPrefetchRequestFromPrePrefetch()`, and
+  // - In the force-OMT testing path here.
+  //
+  // `AddPrefetchRequestInternal()` is called again below with non-null
+  // `pre_prefetch_container`, so it is not intercepted again by
+  // `ShouldForceOffTheMainThreadForTesting()`.
+  //
+  // TODO(crbug.com/577560692): Currently the force-OMT path initiates
+  // PrePrefetch network requests before conflict resolution below; eventually
+  // General OMT Prefetch will apply unified deduplication before sending
+  // network requests across all cases including the force-OMT path.
+  if (ShouldForceOffTheMainThreadForTesting(  // IN-TEST
+          *prefetch_request, pre_prefetch_container.get())) {
+    std::unique_ptr<PrePrefetchContainer> forced_pre_prefetch_container =
+        PostStartPrePrefetchAndWaitForTesting(  // IN-TEST
+            std::move(prefetch_request));
+    // While theoretically `forced_pre_prefetch_container` can be null here, we
+    // `CHECK()` here just to simplify the tests, assuming such theoretical
+    // failures don't occur on the existing tests.
+    CHECK(forced_pre_prefetch_container);
+    std::unique_ptr<const PrefetchRequest> prefetch_request_of_pre_prefetch =
+        forced_pre_prefetch_container->TakePrefetchRequestOnUIThread();
+    return AddPrefetchRequestInternal(
+        std::move(prefetch_request_of_pre_prefetch),
+        std::move(forced_pre_prefetch_container));
+  }
 
   enum class Action {
     kTakeOldWithMigration,
@@ -498,8 +509,43 @@ base::WeakPtr<PrefetchContainer> PrefetchService::AddPrefetchRequestInternal(
   }
 }
 
-base::WeakPtr<PrefetchContainer>
-PrefetchService::CreatePrefetchContainerFromPrePrefetchForTesting(  // IN-TEST
+// static
+bool PrefetchService::ShouldForceOffTheMainThreadForTesting(  // IN-TEST
+    const PrefetchRequest& prefetch_request,
+    const PrePrefetchContainer* pre_prefetch_container) {
+  if (!base::FeatureList::IsEnabled(
+          features::kPrefetchOffTheMainThreadForceForTesting)) {
+    return false;
+  }
+
+  // If `pre_prefetch_container` is non-null, it's already from the
+  // off-the-main-thread path and thus don't force the off-the-main-thread
+  // path again.
+  if (pre_prefetch_container) {
+    return false;
+  }
+
+  const auto origin = url::Origin::Create(prefetch_request.key().url());
+
+  // Currently off-the-main-thread prefetch is only for same-site requests.
+  if (prefetch_request.IsCrossSiteRequest(origin)) {
+    return false;
+  }
+
+  // Also don't trigger off-the-main-thread prefetch if still we need a
+  // proxy. This mirrors the condition for
+  // `PreloadingEligibility::kSameSiteCrossOriginPrefetchRequiredProxy`.
+  if (prefetch_request.IsProxyRequiredForURL(origin) &&
+      !ShouldPrefetchBypassProxyForTestHost(
+          prefetch_request.key().url().GetHost())) {
+    return false;
+  }
+
+  return true;
+}
+
+std::unique_ptr<PrePrefetchContainer>
+PrefetchService::PostStartPrePrefetchAndWaitForTesting(  // IN-TEST
     std::unique_ptr<const PrefetchRequest> prefetch_request) {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
   CHECK(base::FeatureList::IsEnabled(
@@ -552,56 +598,12 @@ PrefetchService::CreatePrefetchContainerFromPrePrefetchForTesting(  // IN-TEST
       static_cast<PrePrefetchHandleImpl&>(*pre_prefetch_handle)
           .TakePrePrefetchContainerOnUIThread();
   CHECK(pre_prefetch_container);
-  std::unique_ptr<const PrefetchRequest> prefetch_request_of_pre_prefetch =
-      pre_prefetch_container->TakePrefetchRequestOnUIThread();
-  return CreatePrefetchContainer(std::move(prefetch_request_of_pre_prefetch),
-                                 std::move(pre_prefetch_container));
+  return pre_prefetch_container;
 }
 
 base::WeakPtr<PrefetchContainer> PrefetchService::CreatePrefetchContainer(
     std::unique_ptr<const PrefetchRequest> prefetch_request,
     std::unique_ptr<PrePrefetchContainer> pre_prefetch_container) {
-  if (base::FeatureList::IsEnabled(
-          features::kPrefetchOffTheMainThreadForceForTesting)) {
-    const bool is_eligible_for_force_pre_prefetch = [&]() {
-      // If `pre_prefetch_container` is non-null, it's already from the
-      // off-the-main-thread path and thus don't force the off-the-main-thread
-      // path again.
-      if (pre_prefetch_container) {
-        return false;
-      }
-
-      const auto origin = url::Origin::Create(prefetch_request->key().url());
-
-      // Currently off-the-main-thread prefetch is only for same-site requests.
-      if (prefetch_request->IsCrossSiteRequest(origin)) {
-        return false;
-      }
-
-      // Also don't trigger off-the-main-thread prefetch if still we need a
-      // proxy. This mirrors the condition for
-      // `PreloadingEligibility::kSameSiteCrossOriginPrefetchRequiredProxy`.
-      if (prefetch_request->IsProxyRequiredForURL(origin) &&
-          !ShouldPrefetchBypassProxyForTestHost(
-              prefetch_request->key().url().GetHost())) {
-        return false;
-      }
-
-      return true;
-    }();
-
-    if (is_eligible_for_force_pre_prefetch) {
-      base::WeakPtr<PrefetchContainer> prefetch_container =
-          CreatePrefetchContainerFromPrePrefetchForTesting(  // IN-TEST
-              std::move(prefetch_request));
-      // While theoretically `prefetch_container` can be null here, we `CHECK()`
-      // here just to simplify the tests, assuming such theoretical failures
-      // don't occur on the existing tests.
-      CHECK(prefetch_container);
-      return prefetch_container;
-    }
-  }
-
   auto owned_prefetch_container = PrefetchContainer::Create(
       base::PassKey<PrefetchService>(), std::move(prefetch_request),
       std::move(pre_prefetch_container));
@@ -751,6 +753,15 @@ struct PrefetchService::CheckEligibilityParams final {
   // request.
   bool is_redirect;
 
+  // Whether this is eligibility check for the first redirect. The
+  // Connection-Allowlist redirect check is done only for the first redirect,
+  // as in `NavigationRequest` and `network::cors::CorsURLLoader`: once the
+  // first redirect is allowed, subsequent redirects are allowed as well, and
+  // checking again would only duplicate reports.
+  // TODO(crbug.com/568991236): Migrate this first-redirect check to Connection
+  // Allowlist side.
+  bool is_first_redirect = false;
+
   // TODO(crbug.com/432783906): Add a `CHECK()` to ensure `callback` is always
   // called. However, there are some cases where `callback` is not called (e.g.
   // when `PrefetchService` is destroyed during eligibility check, which a valid
@@ -898,8 +909,8 @@ PrefetchService::CheckEligibilityOfPrefetch(CheckEligibilityParams params) {
   // checks provide a PrefetchStatus related to the check.
 
   // Prefetch to an URL not allowed by connection allowlist is not eligible.
-  if (!IsAllowedByConnectionAllowlist(params.request(), params.url,
-                                      params.is_redirect)) {
+  if ((!params.is_redirect || params.is_first_redirect) &&
+      !IsAllowedByConnectionAllowlist(params.request(), params.is_redirect)) {
     return std::move(params).Finish(
         PreloadingEligibility::kBlockedByConnectionAllowlist);
   }
@@ -1346,13 +1357,22 @@ void PrefetchService::OnGotEligibilityForRedirect(
                            ? PrefetchRedirectResult::kSuccessRedirectFollowed
                            : PrefetchRedirectResult::kFailedIneligible);
 
-  // If the redirect is ineligible, the prefetch may change into a decoy.
-  const bool is_decoy =
-      params.IsProxyRequired() &&
-      ShouldConsiderDecoyRequestForStatus(eligibility) &&
-      PrefetchServiceSendDecoyRequestForIneligblePrefetch(
-          delegate_ ? delegate_->DisableDecoysBasedOnUserSettings() : false);
-  prefetch_container->SetIsDecoy(prefetch_container->IsDecoy() || is_decoy);
+  // If the redirect is ineligible because of user state, the prefetch may
+  // change into a decoy, or continue as a decoy if an earlier hop already made
+  // it a decoy. A decoy exists only to hide user state, so an ineligibility
+  // that does not relate to user state (e.g. `kBlockedByConnectionAllowlist`)
+  // stops the prefetch even if it is already a decoy.
+  const bool can_continue_as_decoy =
+      (prefetch_container->IsDecoy() &&
+       (!base::FeatureList::IsEnabled(
+            features::kPrefetchStopDecoyOnNonUserStateIneligibleRedirect) ||
+        ShouldConsiderDecoyRequestForStatus(eligibility))) ||
+      (ShouldConsiderDecoyRequestForStatus(eligibility) &&
+       params.IsProxyRequired() &&
+       PrefetchServiceSendDecoyRequestForIneligblePrefetch(
+           delegate_ ? delegate_->DisableDecoysBasedOnUserSettings() : false));
+  prefetch_container->SetIsDecoy(prefetch_container->IsDecoy() ||
+                                 can_continue_as_decoy);
 
   // Inform the prefetch container of the result of the eligibility check
   prefetch_container->OnEligibilityCheckComplete(eligibility);
@@ -1360,9 +1380,9 @@ void PrefetchService::OnGotEligibilityForRedirect(
   auto streaming_url_loader = prefetch_container->GetStreamingURLLoader();
   CHECK(streaming_url_loader);
 
-  // If the redirect is not eligible and the prefetch is not a decoy, then stop
-  // the prefetch.
-  if (!eligible && !prefetch_container->IsDecoy()) {
+  // If the redirect is not eligible and the prefetch cannot continue as a
+  // decoy, then stop the prefetch.
+  if (!eligible && !can_continue_as_decoy) {
     CHECK(scheduler_->IsInActiveSet(*prefetch_container));
 
     // Remove first as it requires that `PrefetchContainer` is available.
@@ -1887,15 +1907,13 @@ void PrefetchService::OnPrefetchRedirect(
       {.prefetch_container_internal = prefetch_container,
        .url = redirect_info.new_url,
        .is_redirect = true,
+       // Because `AddRedirectHop()` is already called,
+       // `GetRedirectChainSize()` is 2 for the initial redirect (the initial
+       // URL and a redirected URL).
+       .is_first_redirect = prefetch_container->GetRedirectChainSize() == 2u,
        .callback = base::BindOnce(&PrefetchService::OnGotEligibilityForRedirect,
                                   weak_method_factory_.GetWeakPtr(),
                                   redirect_info, std::move(redirect_head))});
-
-  RecordRedirectNetworkContextTransition(
-      prefetch_container
-          ->IsIsolatedNetworkContextRequiredForPreviousRedirectHop(),
-      prefetch_container->request().IsIsolatedNetworkContextRequired(
-          redirect_info.new_url));
 
   if (GetInjectedEligibilityCheckForTesting()) {
     GetInjectedEligibilityCheckForTesting().Run(  // IN-TEST
@@ -1940,6 +1958,30 @@ void PrefetchService::OnDeterminedHead(
       }
     }
   }
+
+  // When `PrefetchDataPipeTee` is bypassed, nothing drains the Network Service
+  // data pipe until a consumer attaches, so `OnPrefetchCompletedOrFailed()`
+  // can remain blocked by backpressure if no navigation consumes it. Release
+  // the scheduler active slot once head is determined so later prefetches are
+  // not blocked.
+  //
+  // Note that:
+  //
+  // - For `LoadState::kDeterminedHead`, this intentionally deviates from
+  //   `PrefetchScheduler`'s usual invariant that `active_set_` tracks active
+  //   network loads until completion: the underlying Network Service
+  //   `URLLoader` and data pipe stay open until a navigation consumes the body
+  //   or the container is destroyed (bounded by `ttl`, `PrefetchHandle`
+  //   release, or loader timeout).
+  // - `OnDeterminedHead()` is notified for both `LoadState::kDeterminedHead`
+  //   and `LoadState::kFailedDeterminedHead`; releasing the slot in either
+  //   state is safe because `OnPrefetchCompletedOrFailed()` returns early when
+  //   `!IsInActiveSet()`. (`IsInActiveSet()` is already false if removed
+  //   earlier, e.g. on redirect failure.)
+  if (prefetch_container.ShouldBypassDataPipeTee() &&
+      scheduler_->IsInActiveSet(prefetch_container)) {
+    RemoveFromSchedulerAndProgressAsync(prefetch_container);
+  }
 }
 
 void PrefetchService::OnPrefetchCompletedOrFailed(
@@ -1949,13 +1991,14 @@ void PrefetchService::OnPrefetchCompletedOrFailed(
               "completion_status.error_code",
               prefetch_container.GetCompletionStatus()->error_code);
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  CHECK(scheduler_->IsInActiveSet(prefetch_container));
+  if (!scheduler_->IsInActiveSet(prefetch_container)) {
+    // Already released in `OnDeterminedHead()`.
+    CHECK(prefetch_container.ShouldBypassDataPipeTee());
+    return;
+  }
 
   RemoveFromSchedulerAndProgressAsync(prefetch_container);
 }
-
-void PrefetchService::OnPrefetchStale(
-    const PrefetchContainer& prefetch_container) {}
 
 void PrefetchService::DumpPrefetchesForDebug() const {
 #if DCHECK_IS_ON()

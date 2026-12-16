@@ -4,9 +4,9 @@
 
 #include "third_party/blink/renderer/platform/loader/fetch/url_loader/request_conversion.h"
 
+#include <string>
 #include <string_view>
 
-#include "base/feature_list.h"
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "mojo/public/cpp/system/data_pipe.h"
@@ -15,7 +15,6 @@
 #include "net/filter/source_stream_type.h"
 #include "net/http/http_request_headers.h"
 #include "net/http/http_util.h"
-#include "services/network/public/cpp/features.h"
 #include "services/network/public/cpp/is_potentially_trustworthy.h"
 #include "services/network/public/cpp/optional_trust_token_params.h"
 #include "services/network/public/cpp/resource_request.h"
@@ -41,7 +40,6 @@
 #include "third_party/blink/renderer/platform/loader/fetch/resource_request.h"
 #include "third_party/blink/renderer/platform/loader/fetch/trust_token_params_conversion.h"
 #include "third_party/blink/renderer/platform/network/encoded_form_data.h"
-#include "third_party/blink/renderer/platform/network/http_names.h"
 #include "third_party/blink/renderer/platform/network/wrapped_data_pipe_getter.h"
 
 namespace blink {
@@ -264,18 +262,11 @@ void PopulateResourceRequest(const ResourceRequestHead& src,
   dest->url = GURL(src.Url());
   dest->site_for_cookies = src.SiteForCookies();
   dest->upgrade_if_insecure = src.UpgradeIfInsecure();
-  if (base::FeatureList::IsEnabled(network::features::kSafeRevalidation)) {
-    if (src.IsRevalidating()) {
-      if (!src.RevalidationEtag().IsNull()) {
-        dest->revalidation_etag = src.RevalidationEtag().Latin1();
-      }
-      if (!src.RevalidationLastModified().IsNull()) {
-        dest->revalidation_last_modified =
-            src.RevalidationLastModified().Latin1();
-      }
-    }
-  } else {
-    dest->is_revalidating = src.IsRevalidating();
+  if (!src.RevalidationEtag().IsNull()) {
+    dest->revalidation_etag = src.RevalidationEtag().Latin1();
+  }
+  if (!src.RevalidationLastModified().IsNull()) {
+    dest->revalidation_last_modified = src.RevalidationLastModified().Latin1();
   }
   if (src.RequestorOrigin()->ToString() == "null") {
     // "file:" origin is treated like an opaque unique origin when
@@ -324,6 +315,11 @@ void PopulateResourceRequest(const ResourceRequestHead& src,
   if (!src.GetEventSourceLastEventId().empty()) {
     dest->cors_exempt_headers.SetHeader("Last-Event-ID",
                                         src.GetEventSourceLastEventId().Utf8());
+  }
+  // The context User-Agent is encoded as UTF-8, like the User-Agent of a
+  // navigation request, which the browser sends as is.
+  if (!src.ContentUserAgent().IsNull()) {
+    dest->content_user_agent = TrimLWSAndCRLF(src.ContentUserAgent().Utf8());
   }
 
   // TODO(yhirano): Remove this WrappedResourceRequest.

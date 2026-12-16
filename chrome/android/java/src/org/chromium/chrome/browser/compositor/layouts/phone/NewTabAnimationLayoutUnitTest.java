@@ -15,6 +15,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -35,6 +36,7 @@ import android.widget.FrameLayout;
 
 import androidx.test.ext.junit.rules.ActivityScenarioRule;
 
+import org.jni_zero.JniRawPtr;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -191,10 +193,10 @@ public class NewTabAnimationLayoutUnitTest {
                         invocation -> {
                             mSceneLayer = (SceneLayer) invocation.getArguments()[0];
                             mSceneLayer.setNativePtr(FAKE_NATIVE_ADDRESS_1);
-                            return FAKE_NATIVE_ADDRESS_1;
+                            return JniRawPtr.createForTesting(FAKE_NATIVE_ADDRESS_1);
                         })
                 .when(mStaticTabSceneLayerJni)
-                .init(any());
+                .init(any(), eq(true));
         doCallback(/* index= */ 0, (Long nativePointer) -> mSceneLayer.setNativePtr(0L))
                 .when(mSceneLayerJni)
                 .destroy(anyLong());
@@ -231,10 +233,10 @@ public class NewTabAnimationLayoutUnitTest {
         doAnswer(
                         invocation -> {
                             var args = invocation.getArguments();
-                            return new LayoutTab((Integer) args[0], (Boolean) args[1], -1, -1);
+                            return new LayoutTab((Integer) args[0], -1, -1);
                         })
                 .when(mUpdateHost)
-                .createLayoutTab(anyInt(), anyBoolean());
+                .createLayoutTab(anyInt());
         // Mock TopInsetProvider to trigger observer callback when addObserver is called
         doAnswer(
                         invocation -> {
@@ -266,10 +268,7 @@ public class NewTabAnimationLayoutUnitTest {
         bottomBar.addView(bottomBarTabSwitcherButton);
         mAnimationHostView.addView(toolbar);
         mAnimationHostView.addView(bottomBar);
-        mAnimationHostView.measure(
-                View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY));
-        mAnimationHostView.layout(0, 0, 1080, 1920);
+        RobolectricUtil.measureAndLayout(mAnimationHostView, 1080, 1920);
         mNewTabAnimationLayout =
                 spy(
                         new NewTabAnimationLayout(
@@ -304,10 +303,10 @@ public class NewTabAnimationLayoutUnitTest {
                 ViewportMode.USE_PREVIOUS_BROWSER_CONTROLS_STATE,
                 mNewTabAnimationLayout.getViewportMode());
         assertTrue(mNewTabAnimationLayout.handlesTabCreating());
-        assertFalse(mNewTabAnimationLayout.handlesTabClosing());
         assertThat(mNewTabAnimationLayout.getEventFilter())
                 .isInstanceOf(BlackHoleEventFilter.class);
         assertThat(mNewTabAnimationLayout.getSceneLayer()).isInstanceOf(StaticTabSceneLayer.class);
+        verify(mStaticTabSceneLayerJni).init(any(), eq(true));
         assertEquals(LayoutType.SIMPLE_ANIMATION, mNewTabAnimationLayout.getLayoutType());
     }
 

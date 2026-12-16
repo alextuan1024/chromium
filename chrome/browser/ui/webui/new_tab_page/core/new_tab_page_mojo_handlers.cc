@@ -19,12 +19,15 @@
 #include "chrome/browser/new_tab_page/modules/file_suggestion/drive_suggestion_handler.h"
 #include "chrome/browser/new_tab_page/modules/v2/calendar/google_calendar_page_handler.h"
 #include "chrome/browser/new_tab_page/modules/v2/most_relevant_tab_resumption/most_relevant_tab_resumption_page_handler.h"
+#include "chrome/browser/new_tab_page/modules/widget_platform/widget_platform_page_handler.h"
+#include "chrome/browser/new_tab_page/modules/widget_platform/widgets/recently_closed/recently_closed_page_handler.h"
 #include "chrome/browser/new_tab_page/new_tab_page_util.h"
 #include "chrome/browser/page_image_service/image_service_factory.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/search/background/ntp_custom_background_service_factory.h"
 #include "chrome/browser/search_provider_logos/logo_service_factory.h"
 #include "chrome/browser/segmentation_platform/segmentation_platform_service_factory.h"
+#include "chrome/browser/sessions/tab_restore_service_factory.h"
 #include "chrome/browser/sync/sync_service_factory.h"
 #include "chrome/browser/themes/theme_service_factory.h"
 #include "chrome/browser/ui/search/ntp_user_data_logger.h"
@@ -55,9 +58,11 @@
 #include "content/public/browser/web_contents.h"
 
 #if !BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/new_tab_page/modules/chrome_shortcuts/chrome_shortcuts_page_handler.h"
 #include "chrome/browser/new_tab_page/modules/file_suggestion/microsoft_files_page_handler.h"
 #include "chrome/browser/new_tab_page/modules/v2/calendar/outlook_calendar_page_handler.h"
 #include "chrome/browser/new_tab_page/modules/v2/tab_groups/tab_groups_page_handler.h"
+#include "chrome/browser/ui/webui/launchpad/launchpad_page_handler.h"
 #include "chrome/browser/ui/webui/new_tab_page/ntp_promo/ntp_promo_handler.h"
 #include "components/user_education/webui/help_bubble_handler.h"  // nogncheck
 #endif  // !BUILDFLAG(IS_ANDROID)
@@ -178,6 +183,27 @@ void NewTabPageMojoHandlers::Bind(
 }
 
 void NewTabPageMojoHandlers::Bind(
+    mojo::PendingReceiver<ntp::widget_platform::mojom::PageHandlerFactory>
+        pending_receiver) {
+  if (!ntp::IsWidgetPlatformEnabled(profile_->GetPrefs())) {
+    return;
+  }
+  if (widget_platform_page_factory_receiver_.is_bound()) {
+    widget_platform_page_factory_receiver_.reset();
+  }
+  widget_platform_page_factory_receiver_.Bind(std::move(pending_receiver));
+}
+
+void NewTabPageMojoHandlers::Bind(
+    mojo::PendingReceiver<ntp::recently_closed::mojom::PageHandlerFactory>
+        pending_receiver) {
+  if (recently_closed_page_factory_receiver_.is_bound()) {
+    recently_closed_page_factory_receiver_.reset();
+  }
+  recently_closed_page_factory_receiver_.Bind(std::move(pending_receiver));
+}
+
+void NewTabPageMojoHandlers::Bind(
     mojo::PendingReceiver<file_suggestion::mojom::DriveSuggestionHandler>
         pending_receiver) {
   drive_handler_ = std::make_unique<DriveSuggestionHandler>(
@@ -226,12 +252,28 @@ void NewTabPageMojoHandlers::Bind(
 
 #if !BUILDFLAG(IS_ANDROID)
 void NewTabPageMojoHandlers::Bind(
+    mojo::PendingReceiver<ntp::chrome_shortcuts::mojom::PageHandler>
+        pending_receiver) {
+  chrome_shortcuts_handler_ = std::make_unique<ChromeShortcutsPageHandler>(
+      std::move(pending_receiver), web_contents_);
+}
+
+void NewTabPageMojoHandlers::Bind(
     mojo::PendingReceiver<ntp_promo::mojom::NtpPromoHandlerFactory>
         pending_receiver) {
   if (ntp_promo_handler_factory_receiver_.is_bound()) {
     ntp_promo_handler_factory_receiver_.reset();
   }
   ntp_promo_handler_factory_receiver_.Bind(std::move(pending_receiver));
+}
+
+void NewTabPageMojoHandlers::Bind(
+    mojo::PendingReceiver<launchpad::mojom::PageHandlerFactory>
+        pending_receiver) {
+  if (launchpad_page_factory_receiver_.is_bound()) {
+    launchpad_page_factory_receiver_.reset();
+  }
+  launchpad_page_factory_receiver_.Bind(std::move(pending_receiver));
 }
 
 void NewTabPageMojoHandlers::Bind(
@@ -334,7 +376,7 @@ void NewTabPageMojoHandlers::CreatePageHandler(
       base::BindRepeating(&NewTabPageMojoHandlers::ClearContextualSessionHandle,
                           base::Unretained(this)));
   if (omnibox::IsDynamicAimFulfillmentEnabledForRealbox()) {
-    composebox_handler_->OptInToDynamicAimFulfillment();
+    composebox_handler_->EnableDynamicAimFulfillment();
   }
 }
 
@@ -390,6 +432,13 @@ void NewTabPageMojoHandlers::CreateHelpBubbleHandler(
 }
 
 #if !BUILDFLAG(IS_ANDROID)
+void NewTabPageMojoHandlers::CreatePageHandler(
+    mojo::PendingRemote<launchpad::mojom::Page> pending_page,
+    mojo::PendingReceiver<launchpad::mojom::PageHandler> pending_page_handler) {
+  launchpad_handler_ = std::make_unique<LaunchpadPageHandler>(
+      std::move(pending_page_handler), std::move(pending_page), web_contents_);
+}
+
 void NewTabPageMojoHandlers::CreateNtpPromoHandler(
     mojo::PendingRemote<ntp_promo::mojom::NtpPromoClient> client,
     mojo::PendingReceiver<ntp_promo::mojom::NtpPromoHandler> handler) {
@@ -412,4 +461,28 @@ void NewTabPageMojoHandlers::CreateBrowserCommandHandler(
   promo_browser_command_handler_ = std::make_unique<BrowserCommandHandler>(
       std::move(pending_handler), profile_, supported_commands, web_contents_);
 #endif
+}
+
+void NewTabPageMojoHandlers::CreatePageHandler(
+    mojo::PendingRemote<ntp::widget_platform::mojom::Page> pending_page,
+    mojo::PendingReceiver<ntp::widget_platform::mojom::PageHandler>
+        pending_page_handler) {
+  widget_platform_page_handler_ = std::make_unique<WidgetPlatformPageHandler>(
+      std::move(pending_page_handler), std::move(pending_page),
+      profile_->GetPrefs(), module_id_details_,
+      base::BindRepeating(
+          [](Profile* profile) {
+            return ntp::MakeLegacyModuleIds(ntp::IsManagedProfile(profile),
+                                            profile);
+          },
+          base::Unretained(profile_)));
+}
+
+void NewTabPageMojoHandlers::CreatePageHandler(
+    mojo::PendingRemote<ntp::recently_closed::mojom::Page> pending_page,
+    mojo::PendingReceiver<ntp::recently_closed::mojom::PageHandler>
+        pending_page_handler) {
+  recently_closed_handler_ = std::make_unique<RecentlyClosedPageHandler>(
+      std::move(pending_page_handler), std::move(pending_page),
+      TabRestoreServiceFactory::GetForProfile(profile_));
 }

@@ -46,8 +46,8 @@
 #include "third_party/blink/renderer/core/testing/dummy_page_holder.h"
 #include "third_party/blink/renderer/platform/graphics/accelerated_static_bitmap_image.h"
 #include "third_party/blink/renderer/platform/graphics/gpu/shared_gpu_context.h"
+#include "third_party/blink/renderer/platform/graphics/image_orientation_enum.h"
 #include "third_party/blink/renderer/platform/graphics/skia/skia_utils.h"
-#include "third_party/blink/renderer/platform/graphics/test/fake_gles2_interface.h"
 #include "third_party/blink/renderer/platform/graphics/test/fake_web_graphics_context_3d_provider.h"
 #include "third_party/blink/renderer/platform/graphics/test/gpu_test_utils.h"
 #include "third_party/blink/renderer/platform/graphics/unaccelerated_static_bitmap_image.h"
@@ -62,6 +62,7 @@
 #include "third_party/skia/include/core/SkImage.h"
 #include "third_party/skia/include/core/SkPixelRef.h"
 #include "third_party/skia/include/core/SkSurface.h"
+#include "ui/gfx/geometry/size_f.h"
 
 namespace blink {
 
@@ -409,6 +410,15 @@ TEST_F(ImageBitmapTest, ImageAlphaState) {
   }
 
   ASSERT_EQ(pixels[0], expected);
+}
+
+// Tests that `ElementSize()` returns an empty size after `close()`.
+TEST_F(ImageBitmapTest, ElementSizeAfterClose) {
+  auto* image_bitmap = MakeGarbageCollected<ImageBitmap>(
+      UnacceleratedStaticBitmapImage::Create(image_));
+  image_bitmap->close();
+  EXPECT_EQ(image_bitmap->ElementSize(gfx::SizeF(), kRespectImageOrientation),
+            gfx::SizeF());
 }
 
 }  // namespace blink

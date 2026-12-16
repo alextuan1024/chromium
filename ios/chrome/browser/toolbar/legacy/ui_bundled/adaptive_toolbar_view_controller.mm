@@ -8,7 +8,6 @@
 #import "base/notreached.h"
 #import "base/time/time.h"
 #import "ios/chrome/browser/fullscreen/public/fullscreen_metrics.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_animator.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/ntp/shared/metrics/home_metrics.h"
 #import "ios/chrome/browser/shared/public/commands/browser_coordinator_commands.h"
@@ -140,6 +139,15 @@ const base::TimeDelta kProgressBarEndAnimationDuration =
   // Needed so spotlightView can have correct frame.
   [self.view.tabGridButton setNeedsLayout];
   [self.view.tabGridButton layoutIfNeeded];
+}
+
+- (void)setControlButtonsHiddenForVerticalSidebar:(BOOL)hidden {
+  // Loading the view here would make the new buttons take the named layout
+  // guides from the sidebar's buttons, then drop them.
+  CHECK(self.isViewLoaded);
+  for (LegacyToolbarButton* button in self.view.allButtons) {
+    button.forceHidden = hidden;
+  }
 }
 
 - (void)disconnect {
@@ -399,23 +407,6 @@ const base::TimeDelta kProgressBarEndAnimationDuration =
   self.view.collapsedToolbarButton.hidden = progress > 0.05;
 }
 
-- (void)updateForFullscreenEnabled:(BOOL)enabled {
-  if (!enabled) {
-    [self updateForFullscreenProgress:kFullscreenProgressFullyExpanded];
-  }
-}
-
-- (void)animateFullscreenWithAnimator:(FullscreenAnimator*)animator {
-  CGFloat finalProgress = animator.finalProgress;
-  // Using the animator doesn't work as the animation doesn't trigger a relayout
-  // of the constraints (see crbug.com/978462, crbug.com/950994).
-  [UIView animateWithDuration:animator.duration
-                   animations:^{
-                     [self updateForFullscreenProgress:finalProgress];
-                     [self.view layoutIfNeeded];
-                   }];
-}
-
 #pragma mark - Protected
 
 - (void)stopProgressBar {
@@ -633,8 +624,8 @@ const base::TimeDelta kProgressBarEndAnimationDuration =
 
 // Exits fullscreen.
 - (void)exitFullscreen {
-  [self.adaptiveDelegate
-      exitFullscreen:FullscreenModeTransitionTrigger::kForcedByUser];
+  [self.adaptiveDelegate exitFullscreen:FullscreenModeTransitionTrigger::
+                                            kUserTappedCollapsedToolbar];
 }
 
 // Modifies the UI based on the UITraits that changed on the device.

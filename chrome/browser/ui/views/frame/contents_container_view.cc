@@ -10,6 +10,7 @@
 
 #include "base/i18n/rtl.h"
 #include "chrome/browser/actor/ui/actor_overlay_web_view.h"
+#include "chrome/browser/agents/agent_service_factory.h"
 #include "chrome/browser/devtools/devtools_contents_resizing_strategy.h"
 #include "chrome/browser/enterprise/data_protection/data_protection_overlay_view.h"
 #include "chrome/browser/glic/browser_ui/context_sharing_border_view.h"
@@ -20,11 +21,13 @@
 #include "chrome/browser/ui/read_anything/read_anything_immersive_overlay_view.h"
 #include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/view_ids.h"
+#include "chrome/browser/ui/views/agents/agent_actuation_overlay_view.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/contents_capture_border_view.h"
 #include "chrome/browser/ui/views/frame/contents_container_outline.h"
 #include "chrome/browser/ui/views/frame/contents_separator.h"
 #include "chrome/browser/ui/views/frame/contents_web_view.h"
+#include "chrome/browser/ui/views/frame/multi_contents_background_view.h"
 #include "chrome/browser/ui/views/frame/multi_contents_view_mini_toolbar.h"
 #include "chrome/browser/ui/views/frame/scrim_view.h"
 #include "chrome/browser/ui/views/frame/tab_modal_dialog_host.h"
@@ -124,6 +127,15 @@ ContentsContainerView::ContentsContainerView(BrowserView* browser_view)
   read_anything_immersive_overlay_view_ =
       AddChildView(std::move(read_anything_immersive_overlay_view));
 
+  if (base::FeatureList::IsEnabled(features::kAgents) &&
+      browser_view->browser() &&
+      agents::AgentServiceFactory::GetForProfile(browser_view->GetProfile())) {
+    agent_actuation_overlay_view_ =
+        AddChildView(std::make_unique<agents::AgentActuationOverlayView>(
+            browser_view->browser(), contents_view_));
+    agent_actuation_overlay_view_->InsertBeforeInFocusList(contents_view_);
+  }
+
   contents_scrim_view_ = AddChildView(std::make_unique<ScrimView>());
   contents_scrim_view_->layer()->SetName(
       "ContentsContainerView:ContentsScrimView");
@@ -170,6 +182,12 @@ ContentsContainerView::ContentsContainerView(BrowserView* browser_view)
 
 ContentsContainerView::~ContentsContainerView() {
   indigo_overlay_view_ = nullptr;
+  // Destroy agent_actuation_overlay_view_ before contents_view_ so any active
+  // input-event block and focus-behavior override are released cleanly.
+  if (agent_actuation_overlay_view_) {
+    auto agent_overlay = RemoveChildViewT(agent_actuation_overlay_view_);
+    agent_actuation_overlay_view_ = nullptr;
+  }
   // read_anything_immersive_overlay_view_ holds a raw_ptr to
   // contents_view_. We need to make sure we destroy
   // read_anything_immersive_overlay_view_ first to avoid a dangling pointer.
@@ -181,6 +199,10 @@ ContentsContainerView::~ContentsContainerView() {
 
 std::vector<views::View*> ContentsContainerView::GetAccessiblePanes() {
   std::vector<views::View*> accessible_panes;
+  if (agent_actuation_overlay_view_ &&
+      agent_actuation_overlay_view_->GetVisible()) {
+    accessible_panes.push_back(agent_actuation_overlay_view_);
+  }
   if (contents_view_->GetVisible()) {
     accessible_panes.push_back(contents_view_);
   }
@@ -226,13 +248,13 @@ void ContentsContainerView::UpdateBorderAndOverlay(bool is_in_split,
     }
   }
 
-#if BUILDFLAG(IS_CHROMEOS)
+#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
   if (split_changed) {
     // Ensures correct window rounded corners after updating contents rounded
     // corners in UpdateBorderRoundedCorners().
     GetWidget()->non_client_view()->frame_view()->UpdateWindowRoundedCorners();
   }
-#endif  //  BUILDFLAG(IS_CHROMEOS)
+#endif  // BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
 }
 
 void ContentsContainerView::SetBorderRoundedCornersFrom(
@@ -240,7 +262,7 @@ void ContentsContainerView::SetBorderRoundedCornersFrom(
   // Update devtools rounded corners. Note, devtools exists behind the contents
   // view so all devtools corners are rounded.
   devtools_web_view_->holder()->SetNativeViewCornerRadii(corner_radii);
-  devtools_scrim_view_->SetRoundedCorners(corner_radii);
+  devtools_scrim_view_->SetRoundedCorners(GetLayerRoundedCorners(corner_radii));
 
   const bool devtools_in_upper_left =
       devtools_web_view_->GetVisible() &&
@@ -277,7 +299,7 @@ void ContentsContainerView::SetBorderRoundedCornersFrom(
 
   contents_view_->SetBackgroundRadii(radii);
   contents_view_->holder()->SetNativeViewCornerRadii(radii);
-  contents_scrim_view_->SetRoundedCorners(corner_radii);
+  contents_scrim_view_->SetRoundedCorners(GetLayerRoundedCorners(corner_radii));
 
   if (new_tab_footer_view_) {
     new_tab_footer_view_->SetBackgroundRadii(content_lower_rounded_corners);
@@ -304,6 +326,10 @@ void ContentsContainerView::SetBorderRoundedCornersFrom(
   if (glic_border_) {
     glic_border_->SetRoundedCorners(content_rounded_corners);
   }
+
+  if (agent_actuation_overlay_view_) {
+    agent_actuation_overlay_view_->SetRoundedCorners(content_rounded_corners);
+  }
 }
 
 void ContentsContainerView::UpdateBorderRoundedCorners() {
@@ -314,6 +340,9 @@ void ContentsContainerView::ChildVisibilityChanged(View* child) {
   if ((child == new_tab_footer_view_ || child == devtools_web_view_) &&
       !rounded_corner_radii_.IsEmpty()) {
     UpdateBorderRoundedCorners();
+  }
+  if (child == agent_actuation_overlay_view_) {
+    InvalidateLayout();
   }
 }
 
@@ -555,6 +584,13 @@ views::ProposedLayout ContentsContainerView::CalculateProposedLayout(
         non_devtools_contents_bounds, size_bounds);
   }
 
+  if (agent_actuation_overlay_view_) {
+    layouts.child_layouts.emplace_back(
+        agent_actuation_overlay_view_.get(),
+        agent_actuation_overlay_view_->GetVisible(), contents_rect,
+        size_bounds);
+  }
+
   if (ai_overlay_dialog_view_) {
     // TODO(b/490458384): Look into whether the view can be transparent to hit
     // testing (in transparent parts) - otherwise autosize it to the inner web
@@ -602,21 +638,26 @@ views::ProposedLayout ContentsContainerView::CalculateProposedLayout(
   }
 
   if (mini_toolbar_) {
-    // |mini_toolbar_| should be offset in the bottom right corner, overlapping
-    // the outline. Shrink the available space by corner radius to ensure we
-    // have space to draw it at the corners.
-    views::SizeBounds available_space(width, height);
-    available_space.Enlarge(-ContentsContainerOutline::kCornerRadius,
-                            -ContentsContainerOutline::kCornerRadius);
-    gfx::Size mini_toolbar_size =
-        mini_toolbar_->GetPreferredSize(available_space);
-    const int offset_x = width - mini_toolbar_size.width();
-    const int offset_y = height - mini_toolbar_size.height();
-    const gfx::Rect mini_toolbar_rect =
-        gfx::Rect(offset_x, offset_y, mini_toolbar_size.width(),
-                  mini_toolbar_size.height());
-    layouts.child_layouts.emplace_back(
-        mini_toolbar_.get(), mini_toolbar_->GetVisible(), mini_toolbar_rect);
+    if (mini_toolbar_->GetVisible()) {
+      // |mini_toolbar_| should be offset in the bottom right corner,
+      // overlapping the outline. Shrink the available space by corner radius to
+      // ensure we have space to draw it at the corners.
+      views::SizeBounds available_space(width, height);
+      available_space.Enlarge(-ContentsContainerOutline::kCornerRadius,
+                              -ContentsContainerOutline::kCornerRadius);
+      gfx::Size mini_toolbar_size =
+          mini_toolbar_->GetPreferredSize(available_space);
+      const int offset_x = width - mini_toolbar_size.width();
+      const int offset_y = height - mini_toolbar_size.height();
+      const gfx::Rect mini_toolbar_rect =
+          gfx::Rect(offset_x, offset_y, mini_toolbar_size.width(),
+                    mini_toolbar_size.height());
+      layouts.child_layouts.emplace_back(mini_toolbar_.get(), true,
+                                         mini_toolbar_rect);
+    } else {
+      layouts.child_layouts.emplace_back(mini_toolbar_.get(), false,
+                                         gfx::Rect());
+    }
   }
 
   if (container_outline_) {

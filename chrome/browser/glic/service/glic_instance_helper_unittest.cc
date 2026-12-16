@@ -28,6 +28,7 @@ class FakeGlicInstance : public GlicInstanceHelper::Instance {
   }
   std::optional<int> task_id() const override { return std::nullopt; }
   bool IsShowing() const override { return false; }
+  bool HasActiveWebTab() const override { return false; }
 
  private:
   InstanceId id_;
@@ -235,17 +236,6 @@ TEST_F(GlicInstanceHelperTest, LogsWebHandoffBluebirdOutcome) {
   }
   histogram_tester_.ExpectUniqueSample(
       "Glic.Instance.AutoOpenedPanel.FirstAction.WebHandoff",
-      DaisyChainFirstAction::kInputSubmitted, 1);
-}
-
-TEST_F(GlicInstanceHelperTest, LogsAutoOpenPdfOutcome) {
-  {
-    GlicInstanceHelper helper(&mock_tab_);
-    helper.SetIsDaisyChained(DaisyChainSource::kAutoOpenPdf);
-    helper.OnDaisyChainAction(DaisyChainFirstAction::kInputSubmitted);
-  }
-  histogram_tester_.ExpectUniqueSample(
-      "Glic.Instance.AutoOpenedPanel.FirstAction.AutoOpenPdf",
       DaisyChainFirstAction::kInputSubmitted, 1);
 }
 

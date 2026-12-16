@@ -11,6 +11,7 @@
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/i18n/case_conversion.h"
+#include "chrome/browser/ui/browser_element_identifiers.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/chrome_pages.h"
 #include "chrome/browser/ui/extensions/extension_action_view_model.h"
@@ -24,6 +25,7 @@
 #include "chrome/browser/ui/views/extensions/extensions_container_views.h"
 #include "chrome/browser/ui/views/extensions/extensions_menu_item_view.h"
 #include "chrome/grit/generated_resources.h"
+#include "components/strings/grit/components_strings.h"
 #include "components/vector_icons/vector_icons.h"
 #include "extensions/common/extension_features.h"
 #include "ui/base/l10n/l10n_util.h"
@@ -34,14 +36,20 @@
 #include "ui/gfx/geometry/insets.h"
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/border.h"
+#include "ui/views/bubble/bubble_frame_view.h"
+#include "ui/views/controls/button/image_button.h"
+#include "ui/views/controls/button/image_button_factory.h"
+#include "ui/views/controls/highlight_path_generator.h"
 #include "ui/views/controls/label.h"
 #include "ui/views/controls/scroll_view.h"
 #include "ui/views/controls/separator.h"
 #include "ui/views/layout/box_layout.h"
 #include "ui/views/layout/flex_layout.h"
+#include "ui/views/layout/flex_layout_view.h"
 #include "ui/views/style/typography.h"
 #include "ui/views/view_class_properties.h"
 #include "ui/views/view_utils.h"
+#include "ui/views/widget/widget.h"
 
 namespace {
 // If true, allows more than one instance of the ExtensionsMenuView, which may
@@ -70,16 +78,20 @@ ExtensionMenuItemView* GetAsMenuItemView(views::View* view) {
 
 }  // namespace
 
+DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(ExtensionsMenuView, kBackButtonElementId);
+
 ExtensionsMenuView::ExtensionsMenuView(
     views::BubbleAnchor anchor,
     BrowserWindowInterface* browser,
     ExtensionsContainer* extensions_container,
-    ExtensionsContainerViews* extensions_container_views)
+    ExtensionsContainerViews* extensions_container_views,
+    base::RepeatingClosure on_back_button_clicked)
     : BubbleDialogDelegateView(anchor,
                                extensions_container_views
                                    ? extensions_container_views->GetPopupArrow()
                                    : views::BubbleBorder::Arrow::TOP_RIGHT),
       browser_(browser),
+      dismissal_tracker_(browser),
       extensions_container_(CHECK_DEREF(extensions_container)),
       extensions_container_views_(extensions_container_views),
       toolbar_model_(ToolbarActionsModel::Get(browser_->GetProfile())),
@@ -104,6 +116,7 @@ ExtensionsMenuView::ExtensionsMenuView(
   }
   set_margins(gfx::Insets(0));
 
+  SetProperty(views::kElementIdentifierKey, kExtensionsMenuBubbleElementId);
   SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
   SetShowCloseButton(true);
   SetTitle(IDS_EXTENSIONS_MENU_TITLE);
@@ -131,9 +144,64 @@ ExtensionsMenuView::ExtensionsMenuView(
   SetLayoutManager(std::make_unique<views::BoxLayout>(
       views::BoxLayout::Orientation::kVertical));
   Populate();
+
+  if (on_back_button_clicked) {
+    ChromeLayoutProvider* const chrome_layout_provider =
+        ChromeLayoutProvider::Get();
+    const int icon_size = chrome_layout_provider->GetDistanceMetric(
+        DISTANCE_EXTENSIONS_MENU_BUTTON_ICON_SIZE);
+    const int horizontal_spacing = chrome_layout_provider->GetDistanceMetric(
+        DISTANCE_RELATED_LABEL_HORIZONTAL_LIST);
+
+    auto title_view = std::make_unique<views::FlexLayoutView>();
+    title_view->SetCrossAxisAlignment(views::LayoutAlignment::kCenter);
+
+    auto back_button = views::CreateVectorImageButtonWithNativeTheme(
+        base::BindRepeating(
+            [](base::WeakPtr<ExtensionsMenuView> view,
+               base::RepeatingClosure callback) {
+              if (!view) {
+                return;
+              }
+              views::Widget* const widget = view->GetWidget();
+              if (!widget || widget->IsClosed()) {
+                return;
+              }
+              widget->CloseWithReason(
+                  views::Widget::ClosedReason::kCloseButtonClicked);
+              callback.Run();
+            },
+            weak_factory_.GetWeakPtr(), std::move(on_back_button_clicked)),
+        features::IsRoundedIconsEnabled() ? vector_icons::kArrowBackIcon
+                                          : vector_icons::kArrowBackOldIcon,
+        icon_size);
+    back_button->SetProperty(views::kElementIdentifierKey,
+                             kBackButtonElementId);
+    back_button->SetTooltipText(l10n_util::GetStringUTF16(IDS_ACCNAME_BACK));
+    back_button->SetAccessibleName(l10n_util::GetStringUTF16(IDS_ACCNAME_BACK));
+    back_button->SetProperty(views::kMarginsKey,
+                             gfx::Insets::TLBR(0, 0, 0, horizontal_spacing));
+    views::InstallCircleHighlightPathGenerator(back_button.get());
+    title_view->AddChildView(std::move(back_button));
+
+    auto title_label = views::BubbleFrameView::CreateDefaultTitleLabel(
+        l10n_util::GetStringUTF16(IDS_EXTENSIONS_MENU_TITLE));
+    title_label->SetTextStyle(views::style::STYLE_HEADLINE_4);
+    title_label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+    title_label->SetProperty(
+        views::kFlexBehaviorKey,
+        views::FlexSpecification(views::LayoutOrientation::kHorizontal,
+                                 views::MinimumFlexSizeRule::kScaleToZero,
+                                 views::MaximumFlexSizeRule::kUnbounded)
+            .WithWeight(1));
+    title_view->AddChildView(std::move(title_label));
+
+    SetTitleView(std::move(title_view));
+  }
 }
 
 ExtensionsMenuView::~ExtensionsMenuView() {
+  dismissal_tracker_.Reset();
   if (!g_allow_testing_dialogs) {
     CHECK_EQ(g_extensions_dialog, this, base::NotFatalUntil::M162);
   }
@@ -473,8 +541,8 @@ void ExtensionsMenuView::OnToolbarActionRemoved(
   CHECK(iter != extensions_menu_items_.end());
   ExtensionMenuItemView* const view = *iter;
   CHECK(Contains(view), base::NotFatalUntil::M162);
-  view->parent()->RemoveChildViewT(view);
   extensions_menu_items_.erase(iter);
+  view->parent()->RemoveChildViewT(view);
 
   UpdateSectionVisibility();
 
@@ -503,9 +571,14 @@ void ExtensionsMenuView::OnToolbarPinnedActionsChanged() {
   }
 }
 
-base::flat_set<raw_ptr<ExtensionMenuItemView, DanglingUntriaged>>
+base::flat_set<ExtensionMenuItemView*>
 ExtensionsMenuView::extensions_menu_items_for_testing() {
-  return extensions_menu_items_;
+  base::flat_set<ExtensionMenuItemView*> items;
+  items.reserve(extensions_menu_items_.size());
+  for (ExtensionMenuItemView* item : extensions_menu_items_) {
+    items.insert(item);
+  }
+  return items;
 }
 
 views::Button* ExtensionsMenuView::manage_extensions_button_for_testing() {
@@ -522,7 +595,17 @@ views::Widget* ExtensionsMenuView::ShowBubble(
     views::BubbleAnchor anchor,
     BrowserWindowInterface* browser,
     ExtensionsContainer* extensions_container,
-    ExtensionsContainerViews* extensions_container_views) {
+    ExtensionsContainerViews* extensions_container_views,
+    base::RepeatingClosure on_back_button_clicked) {
+  // `Widget::Close()` / `CloseWithReason()` (called by `Hide()` or the back
+  // button) marks the widget closed (`IsClosed() == true`) while tearing it
+  // down asynchronously, leaving `g_extensions_dialog` set until
+  // `~ExtensionsMenuView()` runs. Finish closing synchronously so
+  // `g_extensions_dialog` is cleared before opening the new menu.
+  if (g_extensions_dialog && g_extensions_dialog->GetWidget() &&
+      g_extensions_dialog->GetWidget()->IsClosed()) {
+    g_extensions_dialog->GetWidget()->CloseNow();
+  }
   CHECK(!g_extensions_dialog, base::NotFatalUntil::M162);
   // Experiment `kExtensionsMenuAccessControl` is introducing a new menu. Check
   // `ExtensionsMenuView` is only constructed when the experiment is disabled.
@@ -530,9 +613,11 @@ views::Widget* ExtensionsMenuView::ShowBubble(
             extensions_features::kExtensionsMenuAccessControl),
         base::NotFatalUntil::M162);
   g_extensions_dialog = new ExtensionsMenuView(
-      anchor, browser, extensions_container, extensions_container_views);
+      anchor, browser, extensions_container, extensions_container_views,
+      std::move(on_back_button_clicked));
   views::Widget* widget =
       views::BubbleDialogDelegateView::CreateBubble(g_extensions_dialog);
+  g_extensions_dialog->dismissal_tracker_.Observe(widget);
   widget->Show();
   return widget;
 }

@@ -14,6 +14,7 @@ import 'chrome://resources/cr_elements/cr_progress/cr_progress.js';
 // <if expr="not is_android">
 import {ColorChangeUpdater} from '//resources/cr_components/color_change_listener/colors_css_updater.js';
 // </if>
+import {assertNotReachedCase} from '//resources/js/assert.js';
 import {loadTimeData} from '//resources/js/load_time_data.js';
 import {getRequiredElement} from 'chrome://resources/js/util.js';
 
@@ -23,18 +24,31 @@ import type {BrowserProxy, OverlayState} from './glic_overlay.mojom-webui.js';
 type ProviderChangePanelType =
     ErrorPanelType.kPendingProviderChangeGeminiToGeic|
     ErrorPanelType.kPendingProviderChangeGeicToGemini|
-    ErrorPanelType.kPendingProviderChangeGeicToOtherGeic|
+    ErrorPanelType.kPendingProviderChangeGeicToOtherGeic|ErrorPanelType
+        .kPendingProviderChangeGeminiToGeicUserInitiated|ErrorPanelType
+        .kPendingProviderChangeGeicToGeminiUserInitiated|
     ErrorPanelType.kProviderSwitchNoticeGeminiToGeic|
     ErrorPanelType.kProviderSwitchNoticeGeicToGemini|
-    ErrorPanelType.kProviderSwitchNoticeGeicToOtherGeic;
+    ErrorPanelType.kProviderSwitchNoticeGeicToOtherGeic|
+    ErrorPanelType.kPendingProviderChangeGeminiToGeicPriorUser|
+    ErrorPanelType.kAssistantChoice;
+
+// The buttons a provider change panel shows.
+enum ProviderChangePanelActions {
+  // Relaunch Chrome to apply a pending provider change.
+  RELAUNCH,
+  // Continue from the provider switch notice.
+  CONTINUE,
+  // Switch to Gemini Enterprise, or not now.
+  ASSISTANT_CHOICE,
+}
 
 interface ProviderChangePanel {
   header: string;
   // Each entry is shown as a separate paragraph. glic_overlay.html has three
   // paragraph elements (providerChangeBody1-3), so a body has at most three.
   body: string[];
-  // Whether to show the continue button instead of the relaunch button.
-  showContinueButton: boolean;
+  actions: ProviderChangePanelActions;
 }
 
 const PROVIDER_CHANGE_PANELS:
@@ -42,7 +56,23 @@ const PROVIDER_CHANGE_PANELS:
       [ErrorPanelType.kPendingProviderChangeGeminiToGeic]: {
         header: 'relaunchRequiredGeminiToGeicNoticeHeader',
         body: ['relaunchRequiredGeminiToGeicNotice'],
-        showContinueButton: false,
+        actions: ProviderChangePanelActions.RELAUNCH,
+      },
+      // The provider switch notice's copy, followed by a relaunch prompt.
+      [ErrorPanelType.kPendingProviderChangeGeminiToGeicPriorUser]: {
+        header: 'providerSwitchNoticeGeminiToGeicHeader',
+        body: [
+          'providerSwitchNoticeGeminiToGeic1',
+          'providerSwitchNoticeGeminiToGeic2',
+          'relaunchRequiredGeminiToGeicPriorUserNotice',
+        ],
+        actions: ProviderChangePanelActions.RELAUNCH,
+      },
+      // The user chose Gemini Enterprise in the assistant choice prompt.
+      [ErrorPanelType.kPendingProviderChangeGeminiToGeicUserInitiated]: {
+        header: 'relaunchRequiredGeminiToGeicUserInitiatedHeader',
+        body: ['relaunchRequiredGeminiToGeicUserInitiated'],
+        actions: ProviderChangePanelActions.RELAUNCH,
       },
       [ErrorPanelType.kPendingProviderChangeGeicToGemini]: {
         header: 'relaunchRequiredGeicToGeminiNoticeHeader',
@@ -51,27 +81,47 @@ const PROVIDER_CHANGE_PANELS:
           'relaunchRequiredGeicToGeminiNotice2',
           'relaunchRequiredGeicToGeminiNotice3',
         ],
-        showContinueButton: false,
+        actions: ProviderChangePanelActions.RELAUNCH,
+      },
+      // The user chose consumer Gemini in the assistant choice prompt.
+      [ErrorPanelType.kPendingProviderChangeGeicToGeminiUserInitiated]: {
+        header: 'relaunchRequiredGeicToGeminiUserInitiatedHeader',
+        body: ['relaunchRequiredGeicToGeminiUserInitiated'],
+        actions: ProviderChangePanelActions.RELAUNCH,
       },
       [ErrorPanelType.kPendingProviderChangeGeicToOtherGeic]: {
         header: 'relaunchRequiredGeicToOtherGeicNoticeHeader',
-        body: ['relaunchRequiredGeicToOtherGeicNotice'],
-        showContinueButton: false,
+        body: [
+          'relaunchRequiredGeicToOtherGeicNotice',
+          'relaunchRequiredGeicToOtherGeicNotice2',
+        ],
+        actions: ProviderChangePanelActions.RELAUNCH,
       },
       [ErrorPanelType.kProviderSwitchNoticeGeminiToGeic]: {
         header: 'providerSwitchNoticeGeminiToGeicHeader',
-        body: ['providerSwitchNoticeGeminiToGeic'],
-        showContinueButton: true,
+        body: [
+          'providerSwitchNoticeGeminiToGeic1',
+          'providerSwitchNoticeGeminiToGeic2',
+        ],
+        actions: ProviderChangePanelActions.CONTINUE,
       },
       [ErrorPanelType.kProviderSwitchNoticeGeicToGemini]: {
         header: 'providerSwitchNoticeGeicToGeminiHeader',
-        body: ['providerSwitchNoticeGeicToGemini'],
-        showContinueButton: true,
+        body: [
+          'providerSwitchNoticeGeicToGemini1',
+          'providerSwitchNoticeGeicToGemini2',
+        ],
+        actions: ProviderChangePanelActions.CONTINUE,
       },
       [ErrorPanelType.kProviderSwitchNoticeGeicToOtherGeic]: {
         header: 'providerSwitchNoticeGeicToOtherGeicHeader',
         body: ['providerSwitchNoticeGeicToOtherGeic'],
-        showContinueButton: true,
+        actions: ProviderChangePanelActions.CONTINUE,
+      },
+      [ErrorPanelType.kAssistantChoice]: {
+        header: 'assistantChoiceHeader',
+        body: ['assistantChoice1', 'assistantChoice2'],
+        actions: ProviderChangePanelActions.ASSISTANT_CHOICE,
       },
     };
 
@@ -84,6 +134,7 @@ interface PageElementTypes {
   ineligibleAccountPanel: HTMLElement;
   disabledByAdminPanel: HTMLElement;
   signInPanel: HTMLElement;
+  geicSignInPanel: HTMLElement;
   locationMismatchPanel: HTMLElement;
   providerChangePanel: HTMLElement;
   providerChangeHeadline: HTMLElement;
@@ -94,12 +145,16 @@ interface PageElementTypes {
   reload: HTMLElement;
   showError: HTMLElement;
   signInButton: HTMLElement;
+  geicSignInButton: HTMLElement;
   profilePickerButton: HTMLElement;
   ineligibleAccountHelpButton: HTMLElement;
   locationMismatchHelpButton: HTMLElement;
   disabledByAdminCloseButton: HTMLElement;
   relaunchButton: HTMLElement;
   continueButton: HTMLElement;
+  assistantChoiceButtons: HTMLElement;
+  assistantChoiceAcceptButton: HTMLElement;
+  assistantChoiceDeclineButton: HTMLElement;
 }
 
 const $: PageElementTypes = new Proxy({}, {
@@ -157,7 +212,7 @@ export class GlicOverlayElement extends HTMLElement {
   }
 
   private showProviderChangePanel(type: ProviderChangePanelType): void {
-    const {header, body, showContinueButton} = PROVIDER_CHANGE_PANELS[type];
+    const {header, body, actions} = PROVIDER_CHANGE_PANELS[type];
     $.providerChangeHeadline.textContent = loadTimeData.getString(header);
     const paragraphs = [
       $.providerChangeBody1,
@@ -169,12 +224,32 @@ export class GlicOverlayElement extends HTMLElement {
       paragraph.textContent = key ? loadTimeData.getString(key) : '';
       paragraph.hidden = !key;
     });
-    $.relaunchButton.hidden = showContinueButton;
-    $.continueButton.hidden = !showContinueButton;
+    $.relaunchButton.hidden = actions !== ProviderChangePanelActions.RELAUNCH;
+    $.continueButton.hidden = actions !== ProviderChangePanelActions.CONTINUE;
+    $.assistantChoiceButtons.hidden =
+        actions !== ProviderChangePanelActions.ASSISTANT_CHOICE;
+    // E.g. after "Switch to Gemini Enterprise", whose button is now hidden,
+    // move focus to the panel so that the new panel is announced.
+    const focusWasHidden =
+        [$.relaunchButton, $.continueButton, $.assistantChoiceButtons].some(
+            control =>
+                control.hidden && control.contains(document.activeElement));
     this.showPanel($.providerChangePanel);
-    if (!$.providerChangePanel.contains(document.activeElement)) {
+    if (focusWasHidden ||
+        !$.providerChangePanel.contains(document.activeElement)) {
       $.providerChangePanel.focus();
     }
+  }
+
+  private showSignInPanel(): void {
+    if (loadTimeData.getBoolean('usesGeicSignIn')) {
+      this.showPanel($.geicSignInPanel);
+      if (!$.geicSignInPanel.contains(document.activeElement)) {
+        $.geicSignInPanel.focus();
+      }
+      return;
+    }
+    this.showPanel($.signInPanel);
   }
 
   private showError(errorType: ErrorPanelType): void {
@@ -202,25 +277,25 @@ export class GlicOverlayElement extends HTMLElement {
         this.showPanel($.disabledByAdminPanel);
         break;
       case ErrorPanelType.kSignIn:
-        this.showPanel($.signInPanel);
+        this.showSignInPanel();
         break;
       case ErrorPanelType.kLocationMismatch:
         this.showPanel($.locationMismatchPanel);
         break;
       case ErrorPanelType.kPendingProviderChangeGeminiToGeic:
+      case ErrorPanelType.kPendingProviderChangeGeminiToGeicPriorUser:
       case ErrorPanelType.kPendingProviderChangeGeicToGemini:
       case ErrorPanelType.kPendingProviderChangeGeicToOtherGeic:
       case ErrorPanelType.kProviderSwitchNoticeGeminiToGeic:
       case ErrorPanelType.kProviderSwitchNoticeGeicToGemini:
       case ErrorPanelType.kProviderSwitchNoticeGeicToOtherGeic:
+      case ErrorPanelType.kAssistantChoice:
+      case ErrorPanelType.kPendingProviderChangeGeminiToGeicUserInitiated:
+      case ErrorPanelType.kPendingProviderChangeGeicToGeminiUserInitiated:
         this.showProviderChangePanel(errorType);
         break;
-      default: {
-        const _exhaustiveCheck: never = errorType;
-        console.error(`Unhandled error panel type: ${_exhaustiveCheck}`);
-        this.showPanel($.errorPanel);
-        break;
-      }
+      default:
+        assertNotReachedCase(errorType);
     }
   }
 
@@ -258,6 +333,10 @@ export class GlicOverlayElement extends HTMLElement {
       this.browserProxy.handler.onSignInClicked();
     });
 
+    $.geicSignInButton.addEventListener('click', () => {
+      this.browserProxy.handler.onSignInClicked();
+    });
+
     $.profilePickerButton.addEventListener('click', () => {
       this.browserProxy.handler.onProfilePickerClicked();
     });
@@ -284,6 +363,14 @@ export class GlicOverlayElement extends HTMLElement {
 
     $.continueButton.addEventListener('click', () => {
       this.browserProxy.handler.onProviderSwitchNoticeContinueClicked();
+    });
+
+    $.assistantChoiceAcceptButton.addEventListener('click', () => {
+      this.browserProxy.handler.onAssistantChoiceAcceptClicked();
+    });
+
+    $.assistantChoiceDeclineButton.addEventListener('click', () => {
+      this.browserProxy.handler.onAssistantChoiceDeclineClicked();
     });
   }
 }

@@ -21,7 +21,7 @@
 #include "chrome/browser/ui/views/webid/account_selection_bubble_view.h"
 #include "chrome/browser/ui/views/webid/fedcm_modal_dialog_view.h"
 #include "chrome/browser/ui/webid/account_selection_view.h"
-#include "chrome/browser/ui/webid/identity_dialog_controller.h"
+#include "chrome/browser/ui/webid/chrome_dialog_controller.h"
 #include "chrome/browser/ui/webid/identity_ui_utils.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents_observer.h"
@@ -52,10 +52,10 @@ class AccountSelectionViewBase;
 // which creates the AccountSelectionBubbleView dialog to display the FedCM
 // account chooser to the user.
 // The lifetime of this class is conceptually scoped to the intersection of:
-//  * IdentityDialogController, which represents the request from blink.
+//  * ChromeDialogController, which represents the request from blink.
 //  * tabs::TabInterface, which represents the tab in which the UI is shown.
 // If either goes away, then this class should be destroyed. This class is owned
-// as a unique_ptr by IdentityDialogController which ensures that the lifetime
+// as a unique_ptr by ChromeDialogController which ensures that the lifetime
 // is scoped to that of content::webid::RequestHandler. However, the lifetime
 // must be manually scoped to the tabs::TabInterface. This is done by:
 //  * Registering callbacks on tabs::TabInterface for relevant changes.
@@ -178,8 +178,8 @@ class FedCmAccountSelectionView : public AccountSelectionView,
   content::WebContents* ShowModalDialog(
       const GURL& url,
       blink::mojom::RpMode rp_mode,
-      content::IdentityRequestDialogController::ShownModalAsyncCallback
-          on_shown_async) override;
+      content::webid::DialogController::ShownModalAsyncCallback on_shown_async)
+      override;
   void CloseModalDialog() override;
   void PrimaryMainFrameWasResized(bool width_changed) override;
 
@@ -217,11 +217,10 @@ class FedCmAccountSelectionView : public AccountSelectionView,
       const content::IdentityRequestAccount& account) const;
 
   // Called when the user clicks the RP's "privacy policy" or "terms of service"
-  // link, or one of the identity provider's links (`LinkType::IDP_LINK`).
-  void OnLinkClicked(
-      content::IdentityRequestDialogController::LinkType link_type,
-      const GURL& url,
-      const ui::Event& event);
+  // link, or one of the identity provider's links.
+  void OnLinkClicked(content::webid::DialogController::LinkType link_type,
+                     const GURL& url,
+                     const ui::Event& event);
 
   // Called when the user clicks "back" button.
   void OnBackButtonClicked();
@@ -525,7 +524,7 @@ class FedCmAccountSelectionView : public AccountSelectionView,
   void OnOcclusionStateChanged(bool occluded) override;
 
   // This should be called exactly once when the dialog is dismissed.
-  using DismissReason = content::IdentityRequestDialogController::DismissReason;
+  using DismissReason = content::webid::DialogController::DismissReason;
   void LogDialogDismissal(DismissReason dismiss_reason);
 
   // Closes the existing dialog widget and resets `account_selection_view_`
@@ -563,7 +562,7 @@ class FedCmAccountSelectionView : public AccountSelectionView,
   // This method calculates whether the dialog should be visible. This method
   // always updates the dialog position if the dialog should be visible. If the
   // dialog should be visible, and it is not, this method makes the dialog
-  // visible and focuses the dialog.
+  // visible.
   // All control flows that want to show the dialog must go through this method.
   // This ensures the complex logic to determine visibility is centralized.
   void UpdateDialogVisibilityAndPosition();
@@ -703,7 +702,7 @@ class FedCmAccountSelectionView : public AccountSelectionView,
       pip_occlusion_observation_;
 
   // The tab hosting the associated UI.
-  // This class is owned by IdentityDialogController and thus can outlive the
+  // This class is owned by ChromeDialogController and thus can outlive the
   // associated UI. Any uses of tab_ must be preceded by a nullptr check.
   raw_ptr<tabs::TabInterface> tab_;
 

@@ -10,19 +10,31 @@ import static org.chromium.build.NullUtil.assumeNonNull;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.Resources;
+import android.graphics.Bitmap;
+import android.graphics.drawable.Drawable;
+import android.net.Uri;
 import android.view.View.OnClickListener;
 
 import androidx.annotation.IntDef;
+import androidx.annotation.Px;
 
 import org.chromium.base.CallbackController;
+import org.chromium.base.IntentUtils;
 import org.chromium.base.metrics.RecordHistogram;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.enterprise.util.ManagedBrowserUtils;
+import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.incognito.IncognitoUtils;
 import org.chromium.chrome.browser.multiwindow.MultiInstanceManager.NewWindowAppSource;
 import org.chromium.chrome.browser.multiwindow.MultiInstanceOrchestratorFactory;
+import org.chromium.chrome.browser.password_manager.GmsUpdateLauncher;
 import org.chromium.chrome.browser.profiles.Profile;
+import org.chromium.chrome.browser.profiles.ProfileAttributesStorage;
+import org.chromium.chrome.browser.profiles.ProfileAttributesStorage.ProfileSummary;
+import org.chromium.chrome.browser.profiles.ProfileManager;
+import org.chromium.chrome.browser.profiles.ProfileTokenUtils;
 import org.chromium.chrome.browser.settings.SettingsNavigationFactory;
 import org.chromium.chrome.browser.signin.services.DisplayableProfileData;
 import org.chromium.chrome.browser.signin.services.IdentityServicesProvider;
@@ -30,7 +42,9 @@ import org.chromium.chrome.browser.signin.services.ProfileDataCache;
 import org.chromium.chrome.browser.signin.services.SigninManager;
 import org.chromium.chrome.browser.signin.services.SigninManager.SignInStateObserver;
 import org.chromium.chrome.browser.signin.services.SigninMetricsUtils;
+import org.chromium.chrome.browser.subscription_eligibility.SubscriptionEligibilityServiceFactory;
 import org.chromium.chrome.browser.sync.SyncServiceFactory;
+import org.chromium.chrome.browser.sync.SyncSettingsUtils;
 import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.tabmodel.TabCreator;
 import org.chromium.chrome.browser.tabmodel.TabCreatorUtil;
@@ -41,7 +55,9 @@ import org.chromium.chrome.browser.toolbar.account_menu.AccountMenuProperties.Er
 import org.chromium.chrome.browser.toolbar.account_menu.AccountMenuProperties.IdentityCardProperties;
 import org.chromium.chrome.browser.toolbar.account_menu.AccountMenuProperties.ItemType;
 import org.chromium.chrome.browser.toolbar.account_menu.AccountMenuProperties.MenuItemProperties;
+import org.chromium.chrome.browser.toolbar.account_menu.AccountMenuProperties.ProfileRowProperties;
 import org.chromium.chrome.browser.toolbar.account_menu.AccountMenuProperties.PromoCardProperties;
+import org.chromium.chrome.browser.toolbar.account_menu.AccountMenuProperties.SectionHeaderProperties;
 import org.chromium.chrome.browser.ui.signin.BottomSheetSigninAndHistorySyncConfig;
 import org.chromium.chrome.browser.ui.signin.BottomSheetSigninAndHistorySyncConfig.NoAccountSigninMode;
 import org.chromium.chrome.browser.ui.signin.BottomSheetSigninAndHistorySyncConfig.WithAccountSigninMode;
@@ -52,7 +68,9 @@ import org.chromium.chrome.browser.ui.signin.account_picker.AccountPickerBottomS
 import org.chromium.chrome.browser.ui.signin.history_sync.HistorySyncConfig;
 import org.chromium.components.browser_ui.settings.SettingsNavigation;
 import org.chromium.components.browser_ui.settings.SettingsNavigation.SettingsFragment;
+import org.chromium.components.browser_ui.util.AvatarGenerator;
 import org.chromium.components.embedder_support.util.UrlConstants;
+import org.chromium.components.signin.AccountManagerFacadeProvider;
 import org.chromium.components.signin.SigninFeatureMap;
 import org.chromium.components.signin.SigninFeatures;
 import org.chromium.components.signin.base.AccountInfo;
@@ -62,6 +80,7 @@ import org.chromium.components.signin.metrics.SigninPromoAction;
 import org.chromium.components.sync.SyncService;
 import org.chromium.components.sync.SyncService.SyncStateChangedListener;
 import org.chromium.components.sync.UserActionableError;
+import org.chromium.components.trusted_vault.TrustedVaultUserActionTriggerForUMA;
 import org.chromium.google_apis.gaia.CoreAccountId;
 import org.chromium.ui.base.WindowAndroid;
 import org.chromium.ui.modelutil.MVCListAdapter.ListItem;
@@ -70,6 +89,10 @@ import org.chromium.ui.modelutil.PropertyModel;
 
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
+import java.text.Collator;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 
 /** Mediator managing business logic and menu items for the Account Menu popup. */
 @NullMarked
@@ -146,6 +169,34 @@ public class AccountMenuMediator
     private final Runnable mDismissCallback;
     private @Nullable CallbackController mCallbackController = new CallbackController();
     private @Nullable ProfileDataCache mProfileDataCache;
+    private @Nullable ProfileAttributesStorage mObservedProfileAttributesStorage;
+    private final ProfileAttributesStorage.Observer mProfileAttributesStorageObserver =
+            new ProfileAttributesStorage.Observer() {
+                @Override
+                public void onProfileAdded(String profilePath) {
+                    updateMenuItems(/* recordShownMetrics= */ false);
+                }
+
+                @Override
+                public void onProfileWasRemoved(String profilePath) {
+                    updateMenuItems(/* recordShownMetrics= */ false);
+                }
+
+                @Override
+                public void onProfileNameChanged(String profilePath) {
+                    updateMenuItems(/* recordShownMetrics= */ false);
+                }
+
+                @Override
+                public void onProfileAvatarChanged(String profilePath) {
+                    updateMenuItems(/* recordShownMetrics= */ false);
+                }
+
+                @Override
+                public void onProfileIsOmittedChanged(String profilePath) {
+                    updateMenuItems(/* recordShownMetrics= */ false);
+                }
+            };
     private final SigninManager mSigninManager;
     private final IdentityManager mIdentityManager;
     private final SyncService mSyncService;
@@ -172,6 +223,10 @@ public class AccountMenuMediator
                 assertNonNull(IdentityServicesProvider.get().getIdentityManager(mProfile));
         mSyncService = assertNonNull(SyncServiceFactory.getForProfile(mProfile));
         mSyncService.addSyncStateChangedListener(this);
+        if (ChromeFeatureList.sAndroidMultiprofile.isEnabled()) {
+            mObservedProfileAttributesStorage = ProfileAttributesStorage.get();
+            mObservedProfileAttributesStorage.addObserver(mProfileAttributesStorageObserver);
+        }
 
         updateMenuItems(/* recordShownMetrics= */ false);
     }
@@ -236,10 +291,19 @@ public class AccountMenuMediator
             mModelList.add(
                     createIncognitoItem(/* isSectionTop= */ true, /* isSectionBottom= */ true));
         }
+
+        if (ChromeFeatureList.sAndroidMultiprofile.isEnabled()) {
+            addBrowseAsSection();
+            mModelList.add(createAddProfileItem());
+        }
     }
 
     /** Cleans up observers and resources. */
     public void destroy() {
+        if (mObservedProfileAttributesStorage != null) {
+            mObservedProfileAttributesStorage.removeObserver(mProfileAttributesStorageObserver);
+            mObservedProfileAttributesStorage = null;
+        }
         mSyncService.removeSyncStateChangedListener(this);
         mSigninManager.removeSignInStateObserver(this);
         if (mCallbackController != null) {
@@ -272,7 +336,7 @@ public class AccountMenuMediator
 
         final @Event int shownEvent;
         if (accountInfo != null) {
-            addIdentityCard(mIdentityManager, accountInfo);
+            addIdentityCard(accountInfo);
             maybeAddErrorCard(accountInfo);
             boolean hasIdentityError =
                     mSyncService.getUserActionableError() != UserActionableError.NONE;
@@ -296,36 +360,68 @@ public class AccountMenuMediator
         }
     }
 
-    private void addIdentityCard(IdentityManager identityManager, AccountInfo accountInfo) {
+    private void addIdentityCard(AccountInfo accountInfo) {
         if (mProfileDataCache == null) {
-            mProfileDataCache =
-                    ProfileDataCache.create(
-                            mContext, identityManager, R.dimen.account_menu_avatar_size);
+            mProfileDataCache = createProfileDataCache();
             mProfileDataCache.addObserver(this);
         }
         DisplayableProfileData profileData = mProfileDataCache.getById(accountInfo.getId());
-        if (!SigninFeatureMap.isEnabled(SigninFeatures.SIGNIN_BUTTON_PROFILE_MENU_REFINEMENTS)) {
-            mModelList.add(
-                    new ListItem(
-                            ItemType.IDENTITY_CARD,
-                            IdentityCardProperties.createModel(profileData)));
-            return;
-        }
-        boolean isProfileManaged = ManagedBrowserUtils.isProfileManaged(mProfile);
-        mModelList.add(
-                new ListItem(
-                        ItemType.IDENTITY_CARD,
-                        IdentityCardProperties.createModel(
+        boolean hasRefinements =
+                SigninFeatureMap.isEnabled(SigninFeatures.SIGNIN_BUTTON_PROFILE_MENU_REFINEMENTS);
+        boolean isProfileManaged = hasRefinements && ManagedBrowserUtils.isProfileManaged(mProfile);
+        PropertyModel model =
+                hasRefinements
+                        ? IdentityCardProperties.createModel(
                                 profileData,
                                 isProfileManaged,
-                                isProfileManaged ? createManagedHeaderClickListener() : null)));
-        if (!isProfileManaged && mCallbackController != null) {
+                                isProfileManaged ? createManagedHeaderClickListener() : null)
+                        : IdentityCardProperties.createModel(profileData);
+        // Lets the card make room for the AI tier ring.
+        if (mProfileDataCache.isAiTierRingEnabled()) {
+            model.set(
+                    IdentityCardProperties.AI_TIER_RING_PADDING,
+                    mProfileDataCache.getAiTierRingPadding());
+        }
+        mModelList.add(new ListItem(ItemType.IDENTITY_CARD, model));
+        if (hasRefinements && !isProfileManaged && mCallbackController != null) {
             CoreAccountId accountId = accountInfo.getId();
             mSigninManager.isAccountManaged(
                     accountInfo,
                     mCallbackController.makeCancelable(
                             isManaged -> updateAccountManagedHeader(accountId, isManaged)));
         }
+    }
+
+    /**
+     * Creates the cache of the identity card's avatar. With the AI tier ring, the images are larger
+     * than the avatar to leave room for the ring, which is hidden while there is an identity error.
+     */
+    private ProfileDataCache createProfileDataCache() {
+        // TODO(crbug.com/576944682): Keep only the ring path after flag cleanup.
+        if (!SigninFeatureMap.getInstance().isAiTierRingFollowupEnabled()) {
+            return ProfileDataCache.create(
+                    mContext, mIdentityManager, R.dimen.account_menu_avatar_size);
+        }
+        Resources resources = mContext.getResources();
+        @Px
+        int ringThickness = resources.getDimensionPixelSize(R.dimen.ai_tier_ring_thickness_large);
+        // The cache shrinks the avatar by the ring and its spacing on each side. Adding them in
+        // pixels, rather than using a dimen with the image size in dp, keeps the avatar exactly as
+        // large as without the ring at every density.
+        @Px
+        int imageSize =
+                resources.getDimensionPixelSize(R.dimen.account_menu_avatar_size)
+                        + 2
+                                * (ringThickness
+                                        + resources.getDimensionPixelSize(
+                                                R.dimen.ai_tier_ring_spacing));
+        return ProfileDataCache.createWithAiTierRing(
+                mContext,
+                mIdentityManager,
+                SubscriptionEligibilityServiceFactory.getForProfile(mProfile),
+                mSyncService,
+                imageSize,
+                ringThickness);
     }
 
     private void maybeAddErrorCard(AccountInfo accountInfo) {
@@ -338,7 +434,64 @@ public class AccountMenuMediator
             mModelList.add(
                     new ListItem(
                             ItemType.ERROR_CARD,
-                            ErrorCardProperties.createModel(error, accountInfo, () -> {})));
+                            ErrorCardProperties.createModel(
+                                    error,
+                                    accountInfo,
+                                    () -> {
+                                        mDismissCallback.run();
+                                        onErrorCardClicked(error);
+                                    })));
+        }
+    }
+
+    private void onErrorCardClicked(@UserActionableError int error) {
+        @Nullable AccountInfo primaryAccountInfo = mIdentityManager.getPrimaryAccountInfo();
+        var activity = mWindowAndroid.getActivity().get();
+        if (primaryAccountInfo == null || activity == null) {
+            return;
+        }
+
+        // TODO(crbug.com/555648510): Move the switch block inside SyncSettingUtils.
+        switch (error) {
+            case UserActionableError.SIGN_IN_NEEDS_UPDATE:
+                AccountManagerFacadeProvider.getInstance()
+                        .updateCredentials(primaryAccountInfo.getId(), activity, null);
+                return;
+            case UserActionableError.NEEDS_PASSPHRASE:
+                // TODO(crbug.com/555648510): Create passphrase modal dialog and use here.
+                return;
+            case UserActionableError.NEEDS_CLIENT_UPGRADE:
+                // Opens the client in play store for update.
+                Intent intent = new Intent(Intent.ACTION_VIEW);
+                intent.setData(Uri.parse("market://details?id=" + mContext.getPackageName()));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                IntentUtils.safeStartActivity(mContext, intent);
+                return;
+            case UserActionableError.NEEDS_TRUSTED_VAULT_KEY_FOR_EVERYTHING:
+            case UserActionableError.NEEDS_TRUSTED_VAULT_KEY_FOR_PASSWORDS:
+                SyncSettingsUtils.openTrustedVaultKeyRetrievalDialog(
+                        mContext,
+                        primaryAccountInfo,
+                        TrustedVaultUserActionTriggerForUMA.ACCOUNT_MENU);
+                return;
+            case UserActionableError.TRUSTED_VAULT_RECOVERABILITY_DEGRADED_FOR_EVERYTHING:
+            case UserActionableError.TRUSTED_VAULT_RECOVERABILITY_DEGRADED_FOR_PASSWORDS:
+                SyncSettingsUtils.openTrustedVaultRecoverabilityDegradedDialog(
+                        mContext,
+                        primaryAccountInfo,
+                        TrustedVaultUserActionTriggerForUMA.ACCOUNT_MENU);
+                return;
+            case UserActionableError.NEEDS_UPM_BACKEND_UPGRADE:
+                GmsUpdateLauncher.launch(mContext);
+                return;
+            case UserActionableError.BOOKMARKS_LIMIT_EXCEEDED:
+                // TODO(crbug.com/555648510): Need access to SettingsCustomTabLauncher.
+                return;
+            case UserActionableError.DEVICE_MANAGEMENT_ERROR:
+                SyncSettingsUtils.openDeviceManagementResolution(mContext, mSyncService);
+                return;
+            case UserActionableError.NONE:
+                assert false;
         }
     }
 
@@ -448,7 +601,7 @@ public class AccountMenuMediator
                 MultiInstanceOrchestratorFactory.getInstance()
                         .createNewWindow(
                                 activity,
-                                /* isIncognito= */ true,
+                                mProfile.getOrCreatePrimaryOtrProfile(),
                                 /* additionalIntentExtras= */ null,
                                 /* startActivityOptions= */ null,
                                 NewWindowAppSource.ACCOUNT_MENU);
@@ -536,5 +689,139 @@ public class AccountMenuMediator
     /** Records an account menu event: the menu being shown, or an item being selected in it. */
     private static void recordEvent(@Event int event) {
         RecordHistogram.recordEnumeratedHistogram("Signin.AccountMenu.Event", event, Event.COUNT);
+    }
+
+    /** Returns the "Add Chrome profile" item that creates a new profile. */
+    private ListItem createAddProfileItem() {
+        return new ListItem(
+                ItemType.MENU_ITEM,
+                MenuItemProperties.createModel(
+                        R.string.account_menu_add_chrome_profile,
+                        R.drawable.ic_add_24dp,
+                        v -> {
+                            // TODO(crbug.com/581216152): Record metrics for the "Add" item.
+                            mDismissCallback.run();
+                            createAndOpenNewProfile();
+                        },
+                        /* isSectionTop= */ true,
+                        /* isSectionBottom= */ true));
+    }
+
+    /** Creates a new profile and opens it in a new window. */
+    private void createAndOpenNewProfile() {
+        if (mCallbackController == null) {
+            return;
+        }
+        // Only called with AndroidMultiprofile enabled, in which case the storage is observed.
+        String name = assumeNonNull(mObservedProfileAttributesStorage).chooseNameForNewProfile();
+        assert !name.isEmpty();
+        ProfileManager.createMultiProfileAsync(
+                name, mCallbackController.makeCancelable(this::openWindowForProfile));
+    }
+
+    /**
+     * Adds the "Other Chrome profiles" section with a header, then a row for each profile in {@link
+     * ProfileAttributesStorage} other than the current one, showing its name and avatar.
+     */
+    private void addBrowseAsSection() {
+        String currentProfileBaseName = mProfile.getBaseName();
+        // Only called with AndroidMultiprofile enabled, in which case the storage is observed.
+        List<ProfileSummary> summaries =
+                assumeNonNull(mObservedProfileAttributesStorage).getSummariesForAllProfiles();
+        // Native returns the profiles in hash map order. Sort them by the name shown, then by
+        // directory for profiles with the same name.
+        summaries.sort(
+                Comparator.comparing(ProfileSummary::getName, Collator.getInstance())
+                        .thenComparing(ProfileSummary::getBaseName));
+        int iconSizePx =
+                mContext.getResources().getDimensionPixelSize(R.dimen.account_menu_item_icon_size);
+        List<ListItem> profileRows = new ArrayList<>();
+        for (ProfileSummary summary : summaries) {
+            if (summary.getBaseName().equals(currentProfileBaseName)) {
+                continue;
+            }
+            @Nullable Bitmap avatarBitmap = summary.getAvatar();
+            @Nullable Drawable avatar =
+                    avatarBitmap != null
+                            ? AvatarGenerator.makeRoundAvatar(
+                                    mContext.getResources(), avatarBitmap, iconSizePx)
+                            : null;
+            profileRows.add(
+                    new ListItem(
+                            ItemType.PROFILE_ROW,
+                            ProfileRowProperties.createModel(
+                                    summary.getName(),
+                                    avatar,
+                                    v -> {
+                                        mDismissCallback.run();
+                                        switchToProfile(summary.getProfileToken());
+                                    },
+                                    /* isSectionTop= */ profileRows.isEmpty(),
+                                    /* isSectionBottom= */ false)));
+        }
+
+        if (profileRows.isEmpty()) {
+            return;
+        }
+        profileRows
+                .get(profileRows.size() - 1)
+                .model
+                .set(ProfileRowProperties.IS_SECTION_BOTTOM, true);
+        addBrowseAsHeader();
+        mModelList.addAll(profileRows);
+    }
+
+    private void addBrowseAsHeader() {
+        String header = mContext.getString(R.string.profile_menu_profiles_list_title);
+        mModelList.add(
+                new ListItem(ItemType.SECTION_HEADER, SectionHeaderProperties.createModel(header)));
+    }
+
+    /**
+     * Loads the profile identified by {@code profileToken} and focuses an existing window for it,
+     * or opens a new window if none is open.
+     */
+    private void switchToProfile(String profileToken) {
+        if (mCallbackController == null) {
+            return;
+        }
+        ProfileTokenUtils.resolveProfileToken(
+                profileToken,
+                mCallbackController.makeCancelable(this::switchOrCreateProfileWindow));
+    }
+
+    /**
+     * Focuses an existing window for {@code profile} or opens a new one if {@code profile} and the
+     * host activity are available.
+     */
+    private void switchOrCreateProfileWindow(@Nullable Profile profile) {
+        if (profile == null || profile.shutdownStarted()) {
+            return;
+        }
+        Activity activity = mWindowAndroid.getActivity().get();
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            return;
+        }
+        MultiInstanceOrchestratorFactory.getInstance()
+                .focusExistingWindowOrCreateNewForProfile(
+                        activity, profile, NewWindowAppSource.ACCOUNT_MENU);
+    }
+
+    /** Opens {@code profile} in a new window if it and the host activity are available. */
+    private void openWindowForProfile(@Nullable Profile profile) {
+        if (profile == null) {
+            return;
+        }
+        Activity activity = mWindowAndroid.getActivity().get();
+        if (activity == null) {
+            return;
+        }
+        MultiInstanceOrchestratorFactory.getInstance()
+                .createNewWindow(
+                        activity,
+                        profile,
+                        /* additionalIntentExtras= */ null,
+                        /* startActivityOptions= */ null,
+                        NewWindowAppSource.ACCOUNT_MENU);
     }
 }

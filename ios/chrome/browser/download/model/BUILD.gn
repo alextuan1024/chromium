@@ -19,8 +19,6 @@ source_set("model") {
     "document_download_tab_helper.mm",
     "document_download_tab_helper_metrics.h",
     "document_download_tab_helper_metrics.mm",
-    "download_directory_util.h",
-    "download_directory_util.mm",
     "download_file_service.h",
     "download_file_service.mm",
     "download_file_service_factory.h",
@@ -49,6 +47,8 @@ source_set("model") {
     "download_record_service_impl.mm",
     "download_record_store.h",
     "download_record_store.mm",
+    "download_task_util.h",
+    "download_task_util.mm",
     "external_app_util.h",
     "external_app_util.mm",
     "installation_notifier+Testing.h",
@@ -65,7 +65,10 @@ source_set("model") {
     "vcard_tab_helper_delegate.h",
   ]
 
-  public_deps = [ ":mime_types" ]
+  public_deps = [
+    ":download_directory_util",
+    ":mime_types",
+  ]
 
   deps = [
     "//base",
@@ -110,15 +113,29 @@ source_set("model") {
     "//ios/web/common",
     "//ios/web/public",
     "//ios/web/public/download",
+    "//net",
     "//sql",
     "//ui/base",
   ]
 
   frameworks = [
+    "Contacts.framework",
     "UIKit.framework",
     "PassKit.framework",
     "QuartzCore.framework",
     "QuickLook.framework",
+  ]
+}
+
+source_set("download_directory_util") {
+  sources = [
+    "download_directory_util.h",
+    "download_directory_util.mm",
+  ]
+
+  deps = [
+    "//base",
+    "//ios/web/common",
   ]
 }
 
@@ -149,6 +166,8 @@ source_set("unit_tests") {
     "download_record_database_unittest.mm",
     "download_record_service_impl_unittest.mm",
     "download_record_store_unittest.mm",
+    "download_tab_helper_test_util.h",
+    "download_tab_helper_test_util.mm",
     "google_drive_app_util_unittest.mm",
     "installation_notifier_unittest.mm",
     "pass_kit_tab_helper_unittest.mm",
@@ -162,11 +181,10 @@ source_set("unit_tests") {
     "//components/prefs:test_support",
     "//components/sync:test_support",
     "//ios/chrome/browser/download/model",
+    "//ios/chrome/browser/download/model/auto_deletion",
     "//ios/chrome/browser/download/ui:features",
     "//ios/chrome/browser/drive/model:drive_tab_helper",
     "//ios/chrome/browser/drive/model:policy",
-    "//ios/chrome/browser/fullscreen/ui_bundled:internal",
-    "//ios/chrome/browser/fullscreen/ui_bundled/test",
     "//ios/chrome/browser/shared/model/application_context",
     "//ios/chrome/browser/shared/model/browser",
     "//ios/chrome/browser/shared/model/browser/test:test_support",
@@ -195,7 +213,9 @@ source_set("unit_tests") {
     "//sql",
     "//testing/gtest",
     "//third_party/ocmock",
+    "//url",
   ]
+  frameworks = [ "Contacts.framework" ]
 }
 
 source_set("test_support") {
@@ -218,6 +238,9 @@ source_set("eg_app_support+eg2") {
     ":model",
     "//base",
     "//base/test:test_support",
+    "//components/prefs",
+    "//ios/chrome/browser/shared/model/application_context",
+    "//ios/chrome/browser/shared/model/prefs:pref_names",
     "//ios/chrome/test/app:test_support",
   ]
 }

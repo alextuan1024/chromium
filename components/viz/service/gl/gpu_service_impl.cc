@@ -86,8 +86,8 @@
 
 #if BUILDFLAG(IS_ANDROID)
 #include "base/android/android_info.h"
-#include "base/android/scudo_features.h"
 #include "base/android/scudo_purge_coordinator.h"
+#include "base/metrics/histogram_functions.h"
 #include "components/viz/service/gl/throw_uncaught_exception.h"
 #include "media/base/android/media_codec_util.h"
 #endif
@@ -142,6 +142,10 @@ namespace {
 // crbug.com/1350257
 constexpr char kGpuInitializationEventCategory[] = "latency";
 constexpr char kGpuInitializationEvent[] = "GpuInitialization";
+
+#if BUILDFLAG(IS_ANDROID)
+constexpr base::TimeDelta kBackgroundStatelessMetricDelay = base::Seconds(30);
+#endif
 
 bool IsAcceleratedJpegDecodeSupported() {
 #if BUILDFLAG(IS_CHROMEOS)
@@ -308,10 +312,9 @@ GpuServiceImpl::GpuServiceImpl(
 #if BUILDFLAG(IS_ANDROID)
   if (!in_host_process()) {
     scudo_purge_coordinator_ =
-        base::android::ScudoPurgeCoordinator::CreateIfEnabled();
-    if (scudo_purge_coordinator_) {
-      scudo_purge_coordinator_->Start();
-    }
+        std::make_unique<base::android::ScudoPurgeCoordinator>(
+            base::android::ScudoPurgeCoordinator::Configuration());
+    scudo_purge_coordinator_->Start();
   }
 #endif
 }
@@ -693,12 +696,14 @@ void GpuServiceImpl::BindWebNNContextProvider(
     mojo::PendingReceiver<webnn::mojom::WebNNContextProvider> pending_receiver,
     int client_id,
     uint64_t client_tracing_id,
-    bool is_incognito) {
+    bool is_incognito,
+    bool are_third_party_cookies_blocked) {
   if (!main_runner_->BelongsToCurrentThread()) {
     main_runner_->PostTask(
         FROM_HERE, base::BindOnce(&GpuServiceImpl::BindWebNNContextProvider,
                                   weak_ptr_, std::move(pending_receiver),
-                                  client_id, client_tracing_id, is_incognito));
+                                  client_id, client_tracing_id, is_incognito,
+                                  are_third_party_cookies_blocked));
     return;
   }
 
@@ -706,7 +711,10 @@ void GpuServiceImpl::BindWebNNContextProvider(
 
   webnn_context_provider_->BindWebNNContextProvider(
       std::move(pending_receiver),
-      {is_incognito, client_id, client_tracing_id});
+      {.is_incognito = is_incognito,
+       .are_third_party_cookies_blocked = are_third_party_cookies_blocked,
+       .client_id = client_id,
+       .client_tracing_id = client_tracing_id});
 }
 
 void GpuServiceImpl::CreateWebNNContextProviderIfNeeded() {
@@ -1189,8 +1197,31 @@ void GpuServiceImpl::OnBackgroundedOnMainThread() {
   if (scudo_purge_coordinator_) {
     scudo_purge_coordinator_->OnBackgrounded();
   }
+  if (!in_host_process()) {
+    RecordBackgroundStatelessMetric(
+        "GPU.Android.Background.IsStateless.Immediate");
+    background_stateless_metric_timer_.Start(
+        FROM_HERE, kBackgroundStatelessMetricDelay,
+        base::BindOnce(&GpuServiceImpl::RecordBackgroundStatelessMetric,
+                       weak_ptr_,
+                       "GPU.Android.Background.IsStateless.Delayed"));
+  }
 #endif
 }
+
+#if BUILDFLAG(IS_ANDROID)
+void GpuServiceImpl::RecordBackgroundStatelessMetric(
+    const char* histogram_name) {
+  CHECK(main_runner_->BelongsToCurrentThread());
+  const bool has_stateful_client =
+      gpu_channel_manager_->HasActiveStatefulContext() ||
+      (webnn_context_provider_ &&
+       webnn_context_provider_->HasActiveContexts()) ||
+      shared_image_manager()->HasStatefulSharedImages();
+
+  base::UmaHistogramBoolean(histogram_name, !has_stateful_client);
+}
+#endif  // BUILDFLAG(IS_ANDROID)
 
 void GpuServiceImpl::OnForegrounded() {
   DCHECK(io_runner_->BelongsToCurrentThread());
@@ -1215,6 +1246,7 @@ void GpuServiceImpl::OnForegroundedOnMainThread() {
   gpu_channel_manager_->OnApplicationForegounded();
   base::allocator::PartitionAllocSupport::Get()->OnForegrounded();
 #if BUILDFLAG(IS_ANDROID)
+  background_stateless_metric_timer_.Stop();
   if (scudo_purge_coordinator_) {
     scudo_purge_coordinator_->OnForegrounded();
   }
@@ -1419,7 +1451,7 @@ gpu::SharedImageManager* GpuServiceImpl::CreateSharedImageManager(
 
 gpu::Scheduler* GpuServiceImpl::CreateScheduler(
     gpu::SyncPointManager* sync_point_manager) {
-  owned_scheduler_ = std::make_unique<gpu::Scheduler>(sync_point_manager);
+  owned_scheduler_ = gpu::Scheduler::Create(sync_point_manager);
   return owned_scheduler_.get();
 }
 
@@ -1467,7 +1499,8 @@ void GpuServiceImpl::GetDawnInfoOnMain(bool collect_metrics,
   // record, skewing the results.
   {
     SCOPED_UMA_HISTOGRAM_TIMER("GPU.Dawn.InfoCollectionTimeMS");
-    gpu::CollectDawnInfo(gpu_preferences_, collect_metrics, &dawn_info_list);
+    gpu::CollectDawnInfo(gpu_preferences_, gpu_feature_info_, collect_metrics,
+                         &dawn_info_list);
   }
 
   if (watchdog_thread_) {

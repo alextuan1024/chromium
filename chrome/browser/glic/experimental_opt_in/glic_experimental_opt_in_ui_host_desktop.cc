@@ -9,6 +9,7 @@
 
 #include "base/callback_list.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/metrics/histogram_functions.h"
@@ -17,6 +18,7 @@
 #include "base/time/tick_clock.h"
 #include "base/time/time.h"
 #include "chrome/browser/glic/browser_ui/glic_modal.h"
+#include "chrome/browser/glic/common/glic_navigation.h"
 #include "chrome/browser/glic/experimental_opt_in/glic_experimental_opt_in_ui.h"
 #include "chrome/browser/glic/experimental_opt_in/glic_experimental_opt_in_ui_host.h"
 #include "chrome/browser/glic/public/features.h"
@@ -28,6 +30,7 @@
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
+#include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/browser/ui/tabs/public/tab_dialog_manager.h"
 #include "chrome/common/chrome_features.h"
 #include "chrome/common/webui_url_constants.h"
@@ -37,11 +40,13 @@
 #include "ui/base/base_window.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/mojom/window_open_disposition.mojom.h"
+#include "ui/base/page_transition_types.h"
 #include "ui/gfx/geometry/size.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/view_utils.h"
 #include "ui/views/widget/widget.h"
 #include "url/gurl.h"
+#include "url/origin.h"
 
 namespace glic {
 
@@ -134,13 +139,8 @@ class GlicExperimentalOptInUIHostDesktop : public GlicExperimentalOptInUIHost {
         gfx::Size(kGlicExperimentalOptInDefaultWidth, kMaxDialogHeight);
     params.size_to_content = true;
     params.suppress_first_auto_resize = true;
-    const bool a11y_fix =
-        base::FeatureList::IsEnabled(features::kGlicOptInDialogA11yFix);
-    params.focus_web_view_on_open = a11y_fix;
-    if (a11y_fix) {
-      params.accessible_title =
-          l10n_util::GetStringUTF16(IDS_GLIC_EXPERIMENTAL_OPT_IN_TITLE);
-    }
+    params.accessible_title =
+        l10n_util::GetStringUTF16(IDS_GLIC_EXPERIMENTAL_OPT_IN_TITLE);
     params.on_closed =
         base::BindOnce(&GlicExperimentalOptInUIHostDesktop::OnModalClosed,
                        weak_ptr_factory_.GetWeakPtr());
@@ -180,12 +180,16 @@ class GlicExperimentalOptInUIHostDesktop : public GlicExperimentalOptInUIHost {
   }
 
   void OpenLinkInNewTab(const GURL& url) override {
-    if (!tab_interface_) {
+    if (!tab_interface_ || !url.SchemeIsHTTPOrHTTPS()) {
       return;
     }
     if (auto* browser_window = tab_interface_->GetBrowserWindowInterface()) {
-      browser_window->OpenGURL(
-          url, ui::mojom::WindowOpenDisposition::kNewForegroundTab);
+      auto params = std::make_unique<NavigateParams>(browser_window, url,
+                                                     ui::PAGE_TRANSITION_LINK);
+      params->disposition = ui::mojom::WindowOpenDisposition::kNewForegroundTab;
+      params->is_renderer_initiated = true;
+      params->initiator_origin = url::Origin();
+      glic::NavigateAsync(std::move(params), base::DoNothing());
     }
   }
 

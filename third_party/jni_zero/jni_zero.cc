@@ -11,6 +11,7 @@
 #include <cassert>
 #include <type_traits>
 
+#include "third_party/jni_zero/default_conversions.h"
 #include "third_party/jni_zero/generate_jni/JniPtrImpl_jni.h"
 #include "third_party/jni_zero/generate_jni/JniRawPtrImpl_jni.h"
 #include "third_party/jni_zero/generate_jni/JniUniquePtrImpl_jni.h"
@@ -84,11 +85,57 @@ ScopedJavaLocalRef<jstring> CreationContextToJava(
   return AdoptRef(env, env->NewStringUTF(creation_context));
 }
 
+JNIEnv* AttachCurrentThreadImpl(JavaVMAttachArgs* args) {
+  JNI_ZERO_DCHECK(g_jvm);
+  JNIEnv* env = nullptr;
+#if defined(JNI_ZERO_IS_ROBOLECTRIC)
+  jint ret = g_jvm->AttachCurrentThread(reinterpret_cast<void**>(&env), args);
+#else
+  jint ret = g_jvm->AttachCurrentThread(&env, args);
+#endif
+  JNI_ZERO_CHECK(ret == JNI_OK);
+  return env;
+}
+
+JNIEnv* AttachCurrentThreadWithNameImpl(const char* name) {
+  JavaVMAttachArgs args{
+      .version = JNI_VERSION_1_2,
+      // SAFETY: `JavaVMAttachArgs::name` is `char*` in `<jni.h>` for C
+      // compatibility; `AttachCurrentThread()` only reads the string.
+      .name = const_cast<char*>(name),
+      .group = nullptr,
+  };
+  return AttachCurrentThreadImpl(&args);
+}
+
+// Tracks whether the current thread has verified/completed JVM attachment so
+// subsequent `AttachCurrentThread()` calls can skip slow `JavaVM::GetEnv()`
+// while still preserving the OS thread name on first attachment.
+constinit thread_local bool g_did_attach = false;
+
+JNI_ZERO_NEVER_INLINE JNIEnv* AttachCurrentThreadSlow() {
+  JNI_ZERO_DCHECK(g_jvm);
+  JNIEnv* env = nullptr;
+  g_jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_2);
+  if (!env) {
+    // 16 is the maximum size for thread names on Android.
+    std::array<char, 16> thread_name;
+    int err = prctl(PR_GET_NAME, thread_name.data());
+    if (err < 0) {
+      JNI_ZERO_ELOG("prctl(PR_GET_NAME)");
+      env = AttachCurrentThreadImpl(nullptr);
+    } else {
+      env = AttachCurrentThreadWithNameImpl(thread_name.data());
+    }
+  }
+  g_did_attach = true;
+  return env;
+}
+
 }  // namespace
 
-void JNI_JniZero_SetJniClassLoader(
-    JNIEnv* env,
-    const jni_zero::JavaRef<jobject>& classLoader) {
+void JNI_JniZero_SetJniClassLoader(JNIEnv* env,
+                                   jni_zero::JavaRef<jobject> classLoader) {
   SetClassLoader(env, classLoader);
 }
 
@@ -99,56 +146,54 @@ LeakedJavaGlobalRef<jstring> g_empty_string = nullptr;
 LeakedJavaGlobalRef<jobject> g_empty_list = nullptr;
 LeakedJavaGlobalRef<jobject> g_empty_map = nullptr;
 
-JNIEnv* AttachCurrentThread() {
-  JNI_ZERO_DCHECK(g_jvm);
-  JNIEnv* env = nullptr;
-  jint ret = g_jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_2);
-  if (ret == JNI_EDETACHED || !env) {
-    JavaVMAttachArgs args;
-    args.version = JNI_VERSION_1_2;
-    args.group = nullptr;
+namespace internal {
 
-    // 16 is the maximum size for thread names on Android.
-    std::array<char, 16> thread_name;
-    int err = prctl(PR_GET_NAME, thread_name.data());
-    if (err < 0) {
-      JNI_ZERO_ELOG("prctl(PR_GET_NAME)");
-      args.name = nullptr;
-    } else {
-      args.name = thread_name.data();
-    }
-
-#if defined(JNI_ZERO_IS_ROBOLECTRIC)
-    ret = g_jvm->AttachCurrentThread(reinterpret_cast<void**>(&env), &args);
-#else
-    ret = g_jvm->AttachCurrentThread(&env, &args);
-#endif
-    JNI_ZERO_CHECK(ret == JNI_OK);
+#if JNI_ZERO_DCHECK_IS_ON()
+JNI_ZERO_NEVER_INLINE void ValidateThreadEnv(JNIEnv* env) noexcept {
+  JNI_ZERO_DCHECK(env);
+  if (g_jvm) {
+    JNIEnv* current_env = nullptr;
+    g_jvm->GetEnv(reinterpret_cast<void**>(&current_env), JNI_VERSION_1_2);
+    JNI_ZERO_DCHECK(env == current_env);
   }
-  return env;
 }
+#endif
+
+// Why `[[gnu::const]]` + `uintptr_t` + `JNI_ZERO_NEVER_INLINE`:
+// - Marking `GetThreadEnvRaw()` `[[gnu::const]]` (LLVM `memory(none)`) lets the
+//   optimizer CSE repeated `GetThreadEnv()` / `AttachCurrentThread()` calls
+//   across opaque JNI/C++ calls, hoist them out of loops, and dead-code-
+//   eliminate them when unused or replaced via `AssumeThreadEnv()`. Safe
+//   because `AttachCurrentThread()` is `[[nodiscard]]` and production threads
+//   only call `DetachCurrentThread()` at thread exit.
+// - LLVM's GVN refuses to propagate pointer equality (`GetThreadEnv() == env`)
+//   between dynamic `ptr` SSA values due to pointer-provenance rules, whereas
+//   integer equality (`uintptr_t`) propagates freely and InstCombine folds the
+//   resulting `inttoptr(ptrtoint(env))` back to `env`.
+// - `JNI_ZERO_NEVER_INLINE` keeps ThinLTO from inlining the non-const attach
+//   calls before GVN eliminates `GetThreadEnvRaw()`, and avoids duplicating the
+//   multi-instruction Android TLSDESC sequence at every un-assumed call site.
+[[gnu::const]] JNI_ZERO_NEVER_INLINE uintptr_t GetThreadEnvRaw() noexcept {
+  if (!g_did_attach) [[unlikely]] {
+    return reinterpret_cast<uintptr_t>(AttachCurrentThreadSlow());
+  }
+  return reinterpret_cast<uintptr_t>(AttachCurrentThreadImpl(nullptr));
+}
+
+}  // namespace internal
 
 JNIEnv* AttachCurrentThreadWithName(const std::string& thread_name) {
-  JNI_ZERO_DCHECK(g_jvm);
-  JavaVMAttachArgs args;
-  args.version = JNI_VERSION_1_2;
-  args.name = const_cast<char*>(thread_name.c_str());
-  args.group = nullptr;
-  JNIEnv* env = nullptr;
-#if defined(JNI_ZERO_IS_ROBOLECTRIC)
-  jint ret = g_jvm->AttachCurrentThread(reinterpret_cast<void**>(&env), &args);
-#else
-  jint ret = g_jvm->AttachCurrentThread(&env, &args);
-#endif
-  JNI_ZERO_CHECK(ret == JNI_OK);
+  JNIEnv* env = AttachCurrentThreadWithNameImpl(thread_name.c_str());
+  g_did_attach = true;
   return env;
 }
 
-void DetachFromVM() {
-  // Ignore the return value, if the thread is not attached, DetachCurrentThread
-  // will fail. But it is ok as the native thread may never be attached.
-  if (g_jvm) {
-    g_jvm->DetachCurrentThread();
+void DetachCurrentThread() {
+  // Ignore errors: `DetachCurrentThread()` fails when the native thread was
+  // never attached. Only touch TLS when actually detaching to avoid emulated
+  // TLS allocations on unattached threads for Android API < 29.
+  if (g_jvm && g_jvm->DetachCurrentThread() == JNI_OK) {
+    g_did_attach = false;
   }
 }
 
@@ -158,7 +203,9 @@ void InitVM(JavaVM* vm) {
     return;
   }
   g_jvm = vm;
-  JNIEnv* env = AttachCurrentThread();
+  // Call non-const `AttachCurrentThreadSlow()` directly so the compiler cannot
+  // reorder `[[gnu::const]]` `GetThreadEnvRaw()` above `g_jvm = vm`.
+  JNIEnv* env = AttachCurrentThreadSlow();
 #if defined(JNI_ZERO_MULTIPLEXING_ENABLED)
   JniZeroJni::crashIfMultiplexingMisaligned(env, kJniZeroHashWhole,
                                             kJniZeroHashPriority);
@@ -195,10 +242,6 @@ void InitVM(JavaVM* vm) {
 
 void DisableJvmForTesting() {
   g_jvm = nullptr;
-}
-
-bool IsVMInitialized() {
-  return g_jvm != nullptr;
 }
 
 JavaVM* GetVM() {
@@ -238,7 +281,7 @@ void SetClassResolver(jclass (*resolver)(JNIEnv*, const char*)) {
   g_class_resolver = resolver;
 }
 
-void SetClassLoader(JNIEnv* env, const JavaRef<jobject>& class_loader) {
+void SetClassLoader(JNIEnv* env, JavaRef<jobject> class_loader) {
   JNI_ZERO_DCHECK(class_loader);
   // g_class_loader is used by codegen to resolve classes. Rather than
   // introduce a lock when resolving classes, leak the old ref.
@@ -381,21 +424,83 @@ jclass GetClassInternal(JNIEnv* env, const char* class_name) {
   return env->FindClass(slash_name.c_str());
 }
 
+namespace {
+
+jclass CacheGlobalClassRef(JNIEnv* env,
+                           jclass local_clazz,
+                           std::atomic<jclass>* atomic_class_id) {
+  jclass global_ref = static_cast<jclass>(env->NewGlobalRef(local_clazz));
+  jclass expected = nullptr;
+  if (atomic_class_id->compare_exchange_strong(expected, global_ref,
+                                               std::memory_order_acq_rel)) {
+    // Intentionally leak the global ref since it is stored as a raw pointer in
+    // |atomic_class_id|.
+    return global_ref;
+  }
+  env->DeleteGlobalRef(global_ref);
+  return expected;
+}
+
+}  // namespace
+
 jclass LazyGetClass(JNIEnv* env,
                     const char* class_name,
                     std::atomic<jclass>* atomic_class_id) {
   jclass ret = atomic_class_id->load(std::memory_order_acquire);
   if (ret == nullptr) {
     auto local_ref = jni_zero::AdoptRef(env, GetClassInternal(env, class_name));
-    jclass global_ref = static_cast<jclass>(env->NewGlobalRef(local_ref.obj()));
-    if (atomic_class_id->compare_exchange_strong(ret, global_ref,
-                                                 std::memory_order_acq_rel)) {
-      // We intentionally leak the global ref since we are now storing it as a
-      // raw pointer in |atomic_class_id|.
-      ret = global_ref;
-    } else {
-      env->DeleteGlobalRef(global_ref);
-    }
+    ret = CacheGlobalClassRef(env, local_ref.obj(), atomic_class_id);
+  }
+  return ret;
+}
+
+// Derives the `dimensions`-deep array jclass for `element_class` by allocating
+// 0-length arrays and querying GetObjectClass(). The allocation overhead is
+// negligible (and typically cached), and this is simpler than deriving the
+// array descriptor string and calling FindClass().
+ScopedJavaLocalRef<jclass> GetArrayClassForElementClass(JNIEnv* env,
+                                                        jclass element_class,
+                                                        size_t dimensions) {
+  JNI_ZERO_DCHECK(dimensions >= 1);
+  ScopedJavaLocalRef<jclass> local_clazz;
+  jclass cur_clazz = element_class;
+  for (size_t i = 0; i < dimensions; ++i) {
+    auto empty_arr =
+        jni_zero::AdoptRef(env, env->NewObjectArray(0, cur_clazz, nullptr));
+    CheckException(env);
+    local_clazz = jni_zero::AdoptRef(env, env->GetObjectClass(empty_arr.obj()));
+    cur_clazz = local_clazz.obj();
+  }
+  return local_clazz;
+}
+
+jclass GetArrayClassForElementClass(JNIEnv* env,
+                                    jclass element_class,
+                                    std::atomic<jclass>* atomic_class_id,
+                                    size_t dimensions) {
+  auto local_clazz =
+      GetArrayClassForElementClass(env, element_class, dimensions);
+  return CacheGlobalClassRef(env, local_clazz.obj(), atomic_class_id);
+}
+
+jclass GetBuiltinClass(JNIEnv* env, BuiltinClass which) {
+  // LINT.IfChange(BuiltinClass)
+  static constexpr std::array<const char*,
+                              static_cast<size_t>(BuiltinClass::kCount)>
+      kDescriptors = {
+          "java/lang/Class", "[Z", "[B", "[C", "[S", "[I", "[J", "[F", "[D",
+      };
+  // LINT.ThenChange(//third_party/jni_zero/default_conversions.h:BuiltinClass)
+  static std::array<std::atomic<jclass>,
+                    static_cast<size_t>(BuiltinClass::kCount)>
+      cached{};
+  size_t idx = static_cast<size_t>(which);
+  jclass ret = cached[idx].load(std::memory_order_acquire);
+  if (!ret) {
+    auto local_clazz =
+        jni_zero::AdoptRef(env, env->FindClass(kDescriptors[idx]));
+    CheckException(env);
+    ret = CacheGlobalClassRef(env, local_clazz.obj(), &cached[idx]);
   }
   return ret;
 }
@@ -429,7 +534,7 @@ ScopedJavaLocalRef<jobject> CreateJavaJniRawPtr(JNIEnv* env,
       env, WrapRawPtr(ptr), CreationContextToJava(env, creation_context));
 }
 
-void ReleaseJavaJniPtr(JNIEnv* env, const JavaRef<jobject>& obj) {
+void ReleaseJavaJniPtr(JNIEnv* env, JavaRef<jobject> obj) {
   if (obj.is_null()) {
     return;
   }
@@ -446,7 +551,7 @@ void ReleaseJavaJniPtr(JNIEnv* env, const JavaRef<jobject>& obj) {
   }
 }
 
-jlong GetJavaJniPtrRawValue(JNIEnv* env, const JavaRef<jobject>& obj) {
+jlong GetJavaJniPtrRawValue(JNIEnv* env, JavaRef<jobject> obj) {
   if (obj.is_null()) {
     return 0;
   }

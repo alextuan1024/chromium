@@ -47,7 +47,6 @@
 #include "chrome/browser/ui/views/autofill/popup/popup_base_view.h"
 #include "chrome/browser/ui/views/autofill/popup/popup_bnpl_footnote_view.h"
 #include "chrome/browser/ui/views/autofill/popup/popup_centered_text_view.h"
-#include "chrome/browser/ui/views/autofill/popup/popup_footer_with_link_view.h"
 #include "chrome/browser/ui/views/autofill/popup/popup_interactive_row_view.h"
 #include "chrome/browser/ui/views/autofill/popup/popup_loading_view.h"
 #include "chrome/browser/ui/views/autofill/popup/popup_notice_view.h"
@@ -352,7 +351,6 @@ class PopupRowContainerBuilder {
       case FillingProduct::kIdentityCredential:
       case FillingProduct::kOneTimePassword:
       case FillingProduct::kPasskey:
-      case FillingProduct::kAtMemory:
         return true;
       case FillingProduct::kAutocomplete:
       case FillingProduct::kDataList:
@@ -501,9 +499,7 @@ bool PopupViewViews::Show(
   MaybeAnnouncePasswordRecoveryPopup();
   MaybeAnnounceLoadingState();
   MaybeAnnounceA11yOverride();
-  if (!MaybeA11yFocusInformationalSuggestion()) {
-    return false;
-  }
+  MaybeA11yFocusInformationalSuggestion();
 
   return !CanActivate() || (GetWidget() && GetWidget()->IsActive());
 }
@@ -588,10 +584,6 @@ bool PopupViewViews::HandleKeyPressEvent(
 
   if (controller_->GetMainFillingProduct() == FillingProduct::kCompose) {
     return HandleKeyPressEventForCompose(event);
-  }
-
-  if (controller_->GetMainFillingProduct() == FillingProduct::kAtMemory) {
-    return HandleKeyPressEventForAtMemory(event);
   }
 
   const bool kHasShiftModifier =
@@ -759,46 +751,6 @@ bool PopupViewViews::HandleKeyPressEventForCompose(
   }
 }
 
-bool PopupViewViews::HandleKeyPressEventForAtMemory(
-    const input::NativeWebKeyboardEvent& event) {
-  CHECK_EQ(controller_->GetMainFillingProduct(), FillingProduct::kAtMemory);
-
-  switch (event.windows_key_code) {
-    case ui::VKEY_ESCAPE:
-      controller_->Hide(SuggestionHidingReason::kUserAborted);
-      return true;
-    case ui::VKEY_RETURN: {
-      if (GetSelectedCell()) {
-        return AcceptSelectedContentOrCreditCardCell(
-            AutofillMetrics::SuggestionAcceptedMethod::kKeyboard);
-      }
-      if (search_bar_) {
-        controller_->SetFilter(
-            AutofillPopupController::StringFilter(search_bar_->GetText()),
-            AutofillPopupController::FilterSource::kSearchSubmitted);
-        return true;
-      }
-      return false;
-    }
-    case ui::VKEY_UP:
-      if (GetSelectedCell()) {
-        SelectPreviousRow();
-        return true;
-      }
-      return false;
-    case ui::VKEY_DOWN:
-      if (!rows_.empty()) {
-        SelectNextRow(PopupCellSelectionSource::kKeyboard);
-      }
-      return GetSelectedCell().has_value();
-    case ui::VKEY_LEFT:
-    case ui::VKEY_RIGHT:
-      return HandlePopupHorizontalNavigation(event);
-    default:
-      return false;
-  }
-}
-
 bool PopupViewViews::HandlePopupHorizontalNavigation(
     const input::NativeWebKeyboardEvent& event) {
   if (event.windows_key_code == ui::VKEY_LEFT) {
@@ -856,7 +808,9 @@ void PopupViewViews::SelectPreviousRow() {
 }
 
 void PopupViewViews::SelectNextRow(PopupCellSelectionSource source) {
-  CHECK(!rows_.empty(), base::NotFatalUntil::M162);
+  // TODO(crbug.com/591317335): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(!rows_.empty());
   std::optional<CellIndex> old_index = GetSelectedCell();
 
   size_t new_row = old_index ? old_index->first + 1u : 0u;
@@ -964,29 +918,26 @@ bool PopupViewViews::RemoveSelectedCell() {
   return true;
 }
 
-void PopupViewViews::OnSuggestionsChanged(bool prefer_prev_arrow_side) {
+bool PopupViewViews::OnSuggestionsChanged(bool prefer_prev_arrow_side) {
   // New suggestions invalidate this scheduling (if it's running), cancel it.
   open_sub_popup_timer_.Stop();
   SetRowWithOpenSubPopup(std::nullopt);
 
   CreateSuggestionViews();
 
-  if (search_bar_) {
-    search_bar_->SetLoading(controller_ && controller_->IsSearching());
-  }
-
   // Updating bounds and redrawing popup can cause the popup to hide.
   if (!DoUpdateBoundsAndRedrawPopup(prefer_prev_arrow_side)) {
-    return;
+    return false;
   }
 
   MaybeAnnouncePasswordRecoveryPopup();
   MaybeAnnounceLoadingState();
   MaybeAnnounceA11yOverride();
-  if (!MaybeA11yFocusInformationalSuggestion()) {
-    return;
-  }
+  MaybeA11yFocusInformationalSuggestion();
   ShowIPHFeaturePromos();
+  // Check `controller_` in case the IPH promo above hid the popup (which clears
+  // `controller_` before destroying the view).
+  return controller_ != nullptr;
 }
 
 bool PopupViewViews::OverlapsWithPictureInPictureWindow() const {
@@ -1103,12 +1054,8 @@ void PopupViewViews::SetSelectedCell(
   }
 
   if (old_index) {
-    if (!TrackAndRun(this, [this, old_index]() {
-          GetPopupInteractiveRowViewAt(old_index->first)
-              .SetSelectedCell(std::nullopt);
-        })) {
-      return;
-    }
+    GetPopupInteractiveRowViewAt(old_index->first)
+        .SetSelectedCell(std::nullopt);
   }
 
   // New selected cell invalidates this scheduling (if it's running), cancel it.
@@ -1125,21 +1072,14 @@ void PopupViewViews::SetSelectedCell(
       // Since cell selection is based on virtual focus and not real focus,
       // we need to manually unfocus the settings link when updating virtual
       // focus.
-      if (!TrackAndRun(footnote,
-                       [footnote]() { footnote->UnfocusSettingsLink(); })) {
-        return;
-      }
+      footnote->UnfocusSettingsLink();
     }
     has_keyboard_focus_ = true;
 
     row_with_selected_cell_ = cell_index->first;
     PopupInteractiveRowView& new_selected_row =
         GetPopupInteractiveRowViewAt(cell_index->first);
-    if (!TrackAndRun(&new_selected_row, [&new_selected_row, cell_index]() {
-          new_selected_row.SetSelectedCell(cell_index->second);
-        })) {
-      return;
-    }
+    new_selected_row.SetSelectedCell(cell_index->second);
     new_selected_row.ScrollViewToVisible();
 
     if (!controller_) {
@@ -1313,23 +1253,10 @@ void PopupViewViews::InitViews() {
       views::BoxLayout::Orientation::kVertical));
 
   if (search_bar_config_) {
-    const bool is_at_memory =
-        controller_ &&
-        controller_->GetMainFillingProduct() == FillingProduct::kAtMemory;
-    base::span<const std::u16string> placeholders =
-        search_bar_config_->placeholders;
-    CHECK(!placeholders.empty());
     search_bar_ = AddChildView(std::make_unique<PopupSearchBarView>(
-        placeholders.front(), search_bar_config_->initial_value,
-        /*rotating_placeholders=*/base::ToVector(placeholders.subspan(1u)),
-        *this,
-        /*show_search_icon_sparkle=*/is_at_memory,
-        /*debounce_delay=*/
-        is_at_memory ? base::TimeDelta()
-                     : PopupSearchBarView::kInputChangeCallbackDelay));
+        search_bar_config_->placeholder, *this));
     search_bar_->SetProperty(views::kMarginsKey,
                              gfx::Insets::VH(GetContentsVerticalPadding(), 0));
-    search_bar_->SetLoading(controller_ && controller_->IsSearching());
     AddChildView(std::make_unique<PopupSeparatorView>(/*vertical_padding=*/0));
   }
 
@@ -1413,11 +1340,6 @@ void PopupViewViews::CreateSuggestionViews() {
           body_builder.AddRow(std::make_unique<PopupLoadingView>(
               suggestions[current_line_number]
                   .expected_number_of_suggestions.value_or(1)));
-          break;
-        }
-        case SuggestionType::kAtMemoryFetching: {
-          body_builder.AddRow(std::make_unique<PopupCenteredTextView>(
-              suggestions[current_line_number].main_text.value));
           break;
         }
         case SuggestionType::kAutofillAiPrivateInferenceNotice: {
@@ -1514,14 +1436,6 @@ void PopupViewViews::CreateSuggestionViews() {
       footer_builder.AddRow(std::make_unique<PopupBnplFootnoteView>(
           controller(), /*a11y_selection_delegate=*/*this,
           base::BindRepeating(&DefaultA11yAnnouncer)));
-    } else if (suggestions[current_line_number].type ==
-               SuggestionType::kAtMemoryAiDisclosure) {
-      footer_builder.AddRow(CreateAtMemoryAiDisclosureView(
-          controller(), /*a11y_selection_delegate=*/*this));
-    } else if (suggestions[current_line_number].type ==
-               SuggestionType::kAtMemoryShortcutSettingsPromo) {
-      footer_builder.AddRow(CreateAtMemoryShortcutSettingsPromoView(
-          controller(), /*a11y_selection_delegate=*/*this));
     } else if (suggestions[current_line_number].type ==
                SuggestionType::kPersonalContextNotice) {
       footer_builder.AddRow(CreatePersonalContextNoticeView(
@@ -1734,18 +1648,9 @@ bool PopupViewViews::DoUpdateBoundsAndRedrawPopup(bool prefer_prev_arrow_side) {
       element_bounds, max_bounds_for_popup, preferred_size,
       preferred_popup_sides);
 
-  if (OverlapsWithAnotherPrompt(popup_bounds)) {
-    controller_->Hide(SuggestionHidingReason::kOverlappingWithAnotherPrompt);
-    return false;
-  }
-
-  // The pip surface is given the most preference while rendering. So, the
-  // autofill popup should not be shown when the picture in picture window
-  // hides the autofill form behind it.
-  // For more details on how this can happen, see crbug.com/40060742.
-  if (BoundsOverlapWithPictureInPictureWindow(popup_bounds)) {
-    controller_->Hide(
-        SuggestionHidingReason::kOverlappingWithPictureInPictureWindow);
+  if (std::optional<SuggestionHidingReason> hiding_reason =
+          GetOverlappingPromptHidingReason(popup_bounds)) {
+    controller_->Hide(*hiding_reason);
     return false;
   }
 
@@ -1834,19 +1739,12 @@ bool PopupViewViews::IsFooterScrollable() const {
 }
 
 int PopupViewViews::GetPopupMinWidth() const {
-  if (controller_ &&
-      controller_->GetMainFillingProduct() == FillingProduct::kAtMemory) {
-    return kAtMemoryPopupWidth;
-  }
   return kAutofillPopupMinWidth;
 }
 
 int PopupViewViews::GetPopupMaxWidth() const {
   if (!controller_) {
     return kAutofillPopupMaxWidth;
-  }
-  if (controller_->GetMainFillingProduct() == FillingProduct::kAtMemory) {
-    return kAtMemoryPopupWidth;
   }
   if (parent_ &&
       controller_->GetMainFillingProduct() == FillingProduct::kAutofillAi) {
@@ -1909,6 +1807,11 @@ void PopupViewViews::SetRowWithOpenSubPopup(
     }
   }
 
+  // Closing the previous sub-popup may have hidden this popup as well.
+  if (!controller_) {
+    return;
+  }
+
   // Open a sub-popup on the new cell if provided.
   if (row_index) {
     // Any open sub-popup change invalidates a pending close timer for an
@@ -1949,23 +1852,17 @@ bool PopupViewViews::SelectParentPopupContentCell() {
   return true;
 }
 
-bool PopupViewViews::MaybeA11yFocusInformationalSuggestion() {
+void PopupViewViews::MaybeA11yFocusInformationalSuggestion() {
   if (rows_.size() != 1) {
-    return true;
+    return;
   }
 
   if (auto* warning_view = std::get_if<raw_ptr<PopupWarningView>>(&rows_[0]);
       warning_view && *warning_view) {
-    PopupWarningView* view_ptr = *warning_view;
-    return TrackAndRun(
-        view_ptr, [this, view_ptr]() { NotifyAXSelection(*view_ptr); },
-        [view_ptr]() {
-          view_ptr->NotifyAccessibilityEventDeprecated(ax::mojom::Event::kFocus,
-                                                       true);
-        });
+    NotifyAXSelection(**warning_view);
+    (*warning_view)
+        ->NotifyAccessibilityEventDeprecated(ax::mojom::Event::kFocus, true);
   }
-
-  return true;
 }
 
 base::WeakPtr<AutofillPopupView> PopupViewViews::GetWeakPtr() {

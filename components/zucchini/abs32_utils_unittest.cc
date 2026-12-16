@@ -4,14 +4,18 @@
 
 #include "components/zucchini/abs32_utils.h"
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include <algorithm>
+#include <deque>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "base/numerics/safe_conversions.h"
 #include "components/zucchini/address_translator.h"
+#include "components/zucchini/buffer_view.h"
 #include "components/zucchini/image_utils.h"
 #include "components/zucchini/test_utils.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -98,7 +102,7 @@ TEST(Abs32UtilsTest, AbsoluteAddress64) {
   ConstBufferView image64(data64.data(), data64.size());
   MutableBufferView mutable_image64(data64.data(), data64.size());
 
-  AbsoluteAddress addr64(kBit64, 0x0000006400000000ULL);
+  AbsoluteAddress addr64(kBit64, 0x0000006400000000U);
   EXPECT_TRUE(addr64.Read(0x0U, image64));
   EXPECT_EQ(0x00000000U, addr64.ToRva());
   EXPECT_TRUE(addr64.Read(0x8U, image64));
@@ -137,7 +141,7 @@ TEST(Abs32UtilsTest, AbsoluteAddress64) {
 TEST(Abs32UtilsTest, AbsoluteAddress64Overflow) {
   {
     // Counterpart to AbsoluteAddress632verflow test.
-    AbsoluteAddress addr64(kBit64, 0xFFFFFFFFC0000000ULL);
+    AbsoluteAddress addr64(kBit64, 0xFFFFFFFFC0000000U);
     EXPECT_TRUE(addr64.FromRva(0x00000000U));
     EXPECT_TRUE(addr64.FromRva(0x11223344U));
     EXPECT_TRUE(addr64.FromRva(0x3FFFFFFFU));
@@ -170,20 +174,20 @@ TEST(Abs32UtilsTest, AbsoluteAddress64Overflow) {
     EXPECT_EQ(0x3FFFFFFFU, AddrValueToRva(0xFFFFFFFFU, &addr64));
   }
   {
-    AbsoluteAddress addr64(kBit64, 0xC000000000000000ULL);
-    EXPECT_TRUE(addr64.FromRva(0x00000000ULL));
-    EXPECT_TRUE(addr64.FromRva(0x11223344ULL));
-    EXPECT_TRUE(addr64.FromRva(0x3FFFFFFFULL));
-    EXPECT_TRUE(addr64.FromRva(0x40000000ULL));
-    EXPECT_TRUE(addr64.FromRva(0x40000001ULL));
-    EXPECT_FALSE(addr64.FromRva(0x80000000ULL));
-    EXPECT_FALSE(addr64.FromRva(0xFFFFFFFFULL));
+    AbsoluteAddress addr64(kBit64, 0xC000000000000000U);
+    EXPECT_TRUE(addr64.FromRva(0x00000000U));
+    EXPECT_TRUE(addr64.FromRva(0x11223344U));
+    EXPECT_TRUE(addr64.FromRva(0x3FFFFFFFU));
+    EXPECT_TRUE(addr64.FromRva(0x40000000U));
+    EXPECT_TRUE(addr64.FromRva(0x40000001U));
+    EXPECT_FALSE(addr64.FromRva(0x80000000U));
+    EXPECT_FALSE(addr64.FromRva(0xFFFFFFFFU));
 
-    EXPECT_EQ(0x00000000U, AddrValueToRva(0xC000000000000000ULL, &addr64));
-    EXPECT_EQ(kInvalidRva, AddrValueToRva(0xBFFFFFFFFFFFFFFFULL, &addr64));
-    EXPECT_EQ(kInvalidRva, AddrValueToRva(0x0000000000000000ULL, &addr64));
-    EXPECT_EQ(0x3FFFFFFFU, AddrValueToRva(0xC00000003FFFFFFFULL, &addr64));
-    EXPECT_EQ(kInvalidRva, AddrValueToRva(0xFFFFFFFFFFFFFFFFULL, &addr64));
+    EXPECT_EQ(0x00000000U, AddrValueToRva(0xC000000000000000U, &addr64));
+    EXPECT_EQ(kInvalidRva, AddrValueToRva(0xBFFFFFFFFFFFFFFFU, &addr64));
+    EXPECT_EQ(kInvalidRva, AddrValueToRva(0x0000000000000000U, &addr64));
+    EXPECT_EQ(0x3FFFFFFFU, AddrValueToRva(0xC00000003FFFFFFFU, &addr64));
+    EXPECT_EQ(kInvalidRva, AddrValueToRva(0xFFFFFFFFFFFFFFFFU, &addr64));
   }
 }
 
@@ -323,8 +327,9 @@ TEST(Abs32UtilsTest, Win32Read64) {
 
   std::vector<Reference> refs;
   std::optional<Reference> ref;
-  for (ref = reader.GetNext(); ref.has_value(); ref = reader.GetNext())
+  for (ref = reader.GetNext(); ref.has_value(); ref = reader.GetNext()) {
     refs.push_back(ref.value());
+  }
   EXPECT_EQ(expected_refs, refs);
 }
 
@@ -336,7 +341,7 @@ TEST(Abs32UtilsTest, Win32ReadFail) {
   std::vector<uint8_t> data(32U, 0xFFU);
   ConstBufferView image(data.data(), data.size());
 
-  auto try_make = [&](std::deque<offset_t>&& abs32_locations, offset_t lo,
+  auto try_make = [&](const std::deque<offset_t>& abs32_locations, offset_t lo,
                       offset_t hi) {
     Abs32RvaExtractorWin32 extractor(image, {bitness, kImageBase},
                                      abs32_locations, lo, hi);
@@ -444,8 +449,8 @@ TEST(Abs32UtilsTest, Win32Write64) {
 }
 
 TEST(Abs32UtilsTest, RemoveUntranslatableAbs32) {
-  Bitness kBitness = kBit32;
-  uint64_t kImageBase = 0x2BCD0000;
+  constexpr Bitness kBitness = kBit32;
+  constexpr uint64_t kImageBase = 0x2BCD0000;
 
   // Valid RVAs: [0x00001A00, 0x00001A28) and [0x00003A00, 0x00004000).
   // Valid AVAs: [0x2BCD1A00, 0x2BCD1A28) and [0x2BCD3A00, 0x2BCD4000).
@@ -465,18 +470,18 @@ TEST(Abs32UtilsTest, RemoveUntranslatableAbs32) {
       "FF FF FF FF  FF FF FF FF");
   MutableBufferView image(data.data(), data.size());
 
-  const offset_t kAbs1 = 0x04;  // a:2BCD3A0B = r:3A0B = o:3B
-  const offset_t kAbs2 = 0x0B;  // a:2BCD3A04 = r:3A04 = o:34
-  const offset_t kAbs3 = 0x10;  // a:2BCD3FFF = r:3FFF (dangling)
-  const offset_t kAbs4 = 0x14;  // a:2BCD1A14 = r:1A14 = o:18
-  const offset_t kAbs5 = 0x26;  // a:2BCD1A1E = r:1A1E = o:22
-  const offset_t kAbs6 = 0x30;  // a:2BCD3A10 = r:3A10 = 0x40
-  const offset_t kAbs7 = 0x44;  // a:2BCD1A28 = r:1A28 (bad: sentinel)
-  const offset_t kAbs8 = 0x48;  // a:2BCD0000 = r:0000 (bad: not covered)
-  const offset_t kAbs9 = 0x4C;  // a:2BCD1A27 = r:1A27 = 0x2B
-  const offset_t kAbsA = 0x50;  // a:2BCD39FF (bad: not covered)
-  const offset_t kAbsB = 0x54;  // a:00000000 (bad: underflow)
-  const offset_t kAbsC = 0x58;  // a:2BCD1A18 = r:1A18 = 0x1C
+  constexpr offset_t kAbs1 = 0x04;  // a:2BCD3A0B = r:3A0B = o:3B
+  constexpr offset_t kAbs2 = 0x0B;  // a:2BCD3A04 = r:3A04 = o:34
+  constexpr offset_t kAbs3 = 0x10;  // a:2BCD3FFF = r:3FFF (dangling)
+  constexpr offset_t kAbs4 = 0x14;  // a:2BCD1A14 = r:1A14 = o:18
+  constexpr offset_t kAbs5 = 0x26;  // a:2BCD1A1E = r:1A1E = o:22
+  constexpr offset_t kAbs6 = 0x30;  // a:2BCD3A10 = r:3A10 = 0x40
+  constexpr offset_t kAbs7 = 0x44;  // a:2BCD1A28 = r:1A28 (bad: sentinel)
+  constexpr offset_t kAbs8 = 0x48;  // a:2BCD0000 = r:0000 (bad: not covered)
+  constexpr offset_t kAbs9 = 0x4C;  // a:2BCD1A27 = r:1A27 = 0x2B
+  constexpr offset_t kAbsA = 0x50;  // a:2BCD39FF (bad: not covered)
+  constexpr offset_t kAbsB = 0x54;  // a:00000000 (bad: underflow)
+  constexpr offset_t kAbsC = 0x58;  // a:2BCD1A18 = r:1A18 = 0x1C
 
   std::deque<offset_t> locations = {kAbs1, kAbs2, kAbs3, kAbs4, kAbs5, kAbs6,
                                     kAbs7, kAbs8, kAbs9, kAbsA, kAbsB, kAbsC};
@@ -494,7 +499,7 @@ TEST(Abs32UtilsTest, RemoveOverlappingAbs32Locations) {
   uint32_t width = WidthOf(kBit32);
 
   auto run_test = [&width](const std::deque<offset_t>& expected_locations,
-                           std::deque<offset_t>&& locations) {
+                           std::deque<offset_t> locations) {
     ASSERT_TRUE(std::is_sorted(locations.begin(), locations.end()));
     size_t expected_removals = locations.size() - expected_locations.size();
     size_t removals = RemoveOverlappingAbs32Locations(width, &locations);

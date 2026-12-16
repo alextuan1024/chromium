@@ -28,6 +28,7 @@
 #include "base/strings/string_util.h"
 #include "base/synchronization/waitable_event.h"
 #include "base/test/task_environment.h"
+#include "base/test/test_future.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "media/base/audio_decoder_config.h"
@@ -4600,6 +4601,8 @@ void QuitLoop(base::OnceClosure quit_closure, DemuxerStream* stream) {
 
 void DisableAndEnableDemuxerTracks(
     ChunkDemuxer* demuxer,
+    ChunkDemuxerStream* audio_stream,
+    ChunkDemuxerStream* video_stream,
     base::test::TaskEnvironment* task_environment) {
   base::WaitableEvent event(base::WaitableEvent::ResetPolicy::AUTOMATIC,
                             base::WaitableEvent::InitialState::NOT_SIGNALED);
@@ -4618,13 +4621,13 @@ void DisableAndEnableDemuxerTracks(
 
   base::RunLoop enable_video;
   demuxer->OnTracksChanged(
-      DemuxerStream::VIDEO, MediaTrack::Id("1"), base::TimeDelta(),
+      DemuxerStream::VIDEO, video_stream->media_track_id(), base::TimeDelta(),
       base::BindOnce(QuitLoop, enable_video.QuitClosure()));
   enable_video.Run();
 
   base::RunLoop enable_audio;
   demuxer->OnTracksChanged(
-      DemuxerStream::AUDIO, MediaTrack::Id("2"), base::TimeDelta(),
+      DemuxerStream::AUDIO, audio_stream->media_track_id(), base::TimeDelta(),
       base::BindOnce(QuitLoop, enable_audio.QuitClosure()));
   enable_audio.Run();
 
@@ -4642,18 +4645,21 @@ TEST_F(ChunkDemuxerTest, StreamStatusNotifications) {
   EXPECT_NE(nullptr, video_stream);
 
   // Verify stream status changes without pending read.
-  DisableAndEnableDemuxerTracks(demuxer_.get(), &task_environment_);
+  DisableAndEnableDemuxerTracks(demuxer_.get(), audio_stream, video_stream,
+                                &task_environment_);
 
   // Verify stream status changes with pending read.
   bool read_done = false;
   audio_stream->Read(
       1, base::BindOnce(&OnReadDone_LastBufferEOSExpected, &read_done));
-  DisableAndEnableDemuxerTracks(demuxer_.get(), &task_environment_);
+  DisableAndEnableDemuxerTracks(demuxer_.get(), audio_stream, video_stream,
+                                &task_environment_);
   EXPECT_TRUE(read_done);
   read_done = false;
   video_stream->Read(
       1, base::BindOnce(&OnReadDone_LastBufferEOSExpected, &read_done));
-  DisableAndEnableDemuxerTracks(demuxer_.get(), &task_environment_);
+  DisableAndEnableDemuxerTracks(demuxer_.get(), audio_stream, video_stream,
+                                &task_environment_);
   EXPECT_TRUE(read_done);
 }
 
@@ -5065,6 +5071,124 @@ TEST_F(ChunkDemuxerTest, HlsEndOfStreamFlushWithOffset) {
   MarkEndOfStream(PIPELINE_OK);
 
   CheckExpectedRanges(DemuxerStream::VIDEO, "{ [16000,18166) }");
+}
+
+TEST_F(ChunkDemuxerTest, HlsEndOfStreamFlushError) {
+  CreateNewDemuxer();
+
+  EXPECT_CALL(*this, DemuxerOpened());
+  EXPECT_CALL(host_, SetDuration(_)).Times(AnyNumber());
+  EXPECT_CALL(media_log_, DoAddLogRecordLogString(_)).Times(AnyNumber());
+  demuxer_->Initialize(&host_,
+                       CreateInitDoneCallback(kNoTimestamp, PIPELINE_OK));
+
+  const char* kPrimary = "primary";
+  AddAutoDetectedCodecsId_Checked(kPrimary, RelaxedParserSupportedType::kMP2T);
+  scoped_refptr<DecoderBuffer> data =
+      ReadTestDataFile("hls/hls_last_segment.ts");
+
+  EXPECT_FOUND_CODEC_NAME(Video, "h264");
+  EXPECT_FOUND_CODEC_NAME(Audio, "aac");
+  EXPECT_CALL(*this, InitSegmentReceivedMock(_));
+
+  // Drop audio packets (PID 0x0102) in the second half of the segment so all
+  // frames emitted during AppendData end below 8000ms, while the final video
+  // frames [7875ms, 8166ms) remain trapped until MarkEndOfStream().
+  constexpr uint16_t kAudioPid = 0x0102;
+  constexpr size_t kTsPacketSize = 188;
+  std::vector<uint8_t> trimmed_ts;
+  trimmed_ts.reserve(data->size());
+  base::span<const uint8_t> raw_ts(*data);
+  for (size_t pos = 0; pos + kTsPacketSize <= raw_ts.size();
+       pos += kTsPacketSize) {
+    auto pkt = raw_ts.subspan(pos, kTsPacketSize);
+    uint16_t pid = ((pkt[1] & 0x1f) << 8) | pkt[2];
+    if (pid == kAudioPid && pos >= raw_ts.size() / 2) {
+      continue;
+    }
+    trimmed_ts.insert(trimmed_ts.end(), pkt.begin(), pkt.end());
+  }
+
+  // Shift timestamps so frames emitted during AppendData succeed, while the
+  // trapped video frames [7875ms, 8166ms) flushed at end-of-stream overflow
+  // base::TimeDelta::Max() in FrameProcessor.
+  ASSERT_TRUE(SetTimestampOffset(
+      kPrimary, base::TimeDelta::Max() - base::Milliseconds(8000)));
+  ASSERT_TRUE(AppendData(kPrimary, trimmed_ts));
+
+  EXPECT_CALL(host_,
+              OnDemuxerError(HasStatusCode(CHUNK_DEMUXER_ERROR_APPEND_FAILED)));
+  demuxer_->MarkEndOfStream(PIPELINE_OK);
+
+  // Demuxer must be in PARSE_ERROR with streams shut down; subsequent
+  // UnmarkEndOfStream() and ResetParserState() must not re-emit failed buffers.
+  demuxer_->UnmarkEndOfStream();
+  base::TimeDelta offset = timestamp_offset_map_[kPrimary];
+  demuxer_->ResetParserState(kPrimary, base::TimeDelta(), kInfiniteDuration,
+                             &offset);
+
+  base::test::TestFuture<DemuxerStream::Status,
+                         DemuxerStream::DecoderBufferVector>
+      read_future;
+  GetStream(DemuxerStream::VIDEO)->Read(1, read_future.GetCallback());
+  auto [status, buffers] = read_future.Take();
+  EXPECT_EQ(status, DemuxerStream::kOk);
+  ASSERT_EQ(buffers.size(), 1u);
+  EXPECT_TRUE(buffers[0]->end_of_stream());
+}
+
+TEST_F(ChunkDemuxerTest, HlsEndOfStreamFlushErrorWithMultipleSources) {
+  CreateNewDemuxer();
+
+  EXPECT_CALL(*this, DemuxerOpened());
+  EXPECT_CALL(host_, SetDuration(_)).Times(AnyNumber());
+  EXPECT_CALL(media_log_, DoAddLogRecordLogString(_)).Times(AnyNumber());
+  demuxer_->Initialize(&host_,
+                       CreateInitDoneCallback(kNoTimestamp, PIPELINE_OK));
+
+  // Add two MP2T sources. "a" is visited before "b" during MarkEndOfStream().
+  const char* kFirst = "a";
+  const char* kSecond = "b";
+  AddAutoDetectedCodecsId_Checked(kFirst, RelaxedParserSupportedType::kMP2T);
+  AddAutoDetectedCodecsId_Checked(kSecond, RelaxedParserSupportedType::kMP2T);
+  scoped_refptr<DecoderBuffer> data =
+      ReadTestDataFile("hls/hls_last_segment.ts");
+
+  EXPECT_FOUND_CODEC_NAME(Video, "h264").Times(2);
+  EXPECT_FOUND_CODEC_NAME(Audio, "aac").Times(2);
+  EXPECT_CALL(*this, InitSegmentReceivedMock(_)).Times(2);
+
+  constexpr uint16_t kAudioPid = 0x0102;
+  constexpr size_t kTsPacketSize = 188;
+  std::vector<uint8_t> trimmed_ts;
+  trimmed_ts.reserve(data->size());
+  base::span<const uint8_t> raw_ts(*data);
+  for (size_t pos = 0; pos + kTsPacketSize <= raw_ts.size();
+       pos += kTsPacketSize) {
+    auto pkt = raw_ts.subspan(pos, kTsPacketSize);
+    uint16_t pid = ((pkt[1] & 0x1f) << 8) | pkt[2];
+    if (pid == kAudioPid && pos >= raw_ts.size() / 2) {
+      continue;
+    }
+    trimmed_ts.insert(trimmed_ts.end(), pkt.begin(), pkt.end());
+  }
+
+  // "a" will overflow when flushing its trapped frames at end-of-stream, while
+  // "b" still has valid trapped frames queued in its MP2T parser.
+  ASSERT_TRUE(SetTimestampOffset(
+      kFirst, base::TimeDelta::Max() - base::Milliseconds(8000)));
+  ASSERT_TRUE(AppendData(kFirst, trimmed_ts));
+  ASSERT_TRUE(AppendData(kSecond, base::span(*data)));
+
+  EXPECT_CALL(host_,
+              OnDemuxerError(HasStatusCode(CHUNK_DEMUXER_ERROR_APPEND_FAILED)));
+  demuxer_->MarkEndOfStream(PIPELINE_OK);
+
+  // ResetParserState() on the untouched second source must be a no-op once the
+  // demuxer has entered PARSE_ERROR and shut down all streams.
+  base::TimeDelta offset = timestamp_offset_map_[kSecond];
+  demuxer_->ResetParserState(kSecond, base::TimeDelta(), kInfiniteDuration,
+                             &offset);
 }
 #endif
 

@@ -13,6 +13,7 @@
 #import "base/strings/sys_string_conversions.h"
 #import "base/test/ios/wait_util.h"
 #import "base/time/time.h"
+#import "base/values.h"
 #import "components/enterprise/common/proto/synced/browser_events.pb.h"
 #import "components/enterprise/common/proto/synced_from_google3/chrome_reporting_entity.pb.h"
 #import "components/enterprise/common/proto/upload_request_response.pb.h"
@@ -21,6 +22,7 @@
 #import "components/enterprise/connectors/core/realtime_reporting_test_environment.h"
 #import "components/policy/core/common/policy_loader_ios_constants.h"
 #import "components/policy/core/common/policy_types.h"
+#import "components/policy/policy_constants.h"
 #import "components/safe_browsing/core/common/client_side_detection_enums.h"
 #import "components/safe_browsing/core/common/features.h"
 #import "components/safe_browsing/core/common/proto/csd.pb.h"
@@ -31,6 +33,7 @@
 #import "ios/chrome/browser/bookmarks/test/bookmark_earl_grey_ui.h"
 #import "ios/chrome/browser/infobars/ui_bundled/banners/infobar_banner_constants.h"
 #import "ios/chrome/browser/metrics/model/metrics_app_interface.h"
+#import "ios/chrome/browser/policy/model/policy_earl_grey_utils.h"
 #import "ios/chrome/browser/safe_browsing/model/safe_browsing_app_interface.h"
 #import "ios/chrome/browser/settings/ui_bundled/privacy/privacy_constants.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
@@ -329,7 +332,6 @@ void EnableEnterpriseUrlFilteringPrefs() {
       std::string("--mark_as_allowlisted_for_real_time=") + _safeURL1.spec());
   config.relaunch_policy = ForceRelaunchByCleanShutdown;
   config.features_enabled.push_back(kChromeNextIa);
-  config.features_enabled.push_back(kFullscreenRefactoring);
   return config;
 }
 
@@ -447,6 +449,9 @@ void EnableEnterpriseUrlFilteringPrefs() {
   // value.
   [ChromeEarlGrey setURLKeyedAnonymizedDataCollectionEnabled:NO];
 
+  // Clear any enterprise policies set during the test.
+  policy_test_utils::ClearPolicies();
+
   // Clear browsing history (which also clears Safe Browsing verdict caches)
   // for good test hygiene.
   [ChromeEarlGrey clearBrowsingHistory];
@@ -515,6 +520,30 @@ void EnableEnterpriseUrlFilteringPrefs() {
           forHistogram:@"Enterprise.ReportingEventUploadFailure"]);
 }
 
+// Waits for the enterprise warning's `#proceed-button` to become interactive,
+// taps it, and waits for the interstitial to unload and the target content to
+// load.
+- (void)proceedThroughEnterpriseWarningPage {
+  // Wait for `setupEvents()` in `interstitial_large.js` to unhide
+  // `#proceed-button` and for the interstitial's clickjacking delay to elapse
+  // before tapping.
+  [ChromeEarlGrey
+      waitForJavaScriptCondition:
+          @"(function() {"
+           "  const btn = document.getElementById('proceed-button');"
+           "  return !!btn && !btn.classList.contains('hidden') &&"
+           "         typeof clickjackingDelayHasPassed === 'function' &&"
+           "         clickjackingDelayHasPassed();"
+           "})()"];
+  [ChromeEarlGrey tapWebStateElementWithID:@"proceed-button"];
+  // Wait for the interstitial to unload before checking
+  // `_enterpriseWarnContent`, since the injected error-page script
+  // (`error_page_injected.html`) embeds the full target URL (including
+  // `"echo_warn_page"`) in `document.body.textContent`.
+  [ChromeEarlGrey waitForWebStateNotContainingText:kEnterpriseWarningPage];
+  [ChromeEarlGrey waitForWebStateContainingText:_enterpriseWarnContent];
+}
+
 - (void)assertInterstitialEvent:(const UploadEventsRequest&)request
                             url:(const GURL&)url
                  clickedThrough:(BOOL)clickedThrough
@@ -574,6 +603,13 @@ void EnableEnterpriseUrlFilteringPrefs() {
                   @"Wrong interstitial event reason.");
 }
 
+// Sets the `SafeBrowsingAllowlistDomains` policy to the phishing page's host.
+- (void)allowlistPhishingDomainWithPolicy {
+  policy_test_utils::SetPolicy(
+      base::Value(base::ListValue().Append(_phishingURL.host())),
+      policy::key::kSafeBrowsingAllowlistDomains);
+}
+
 #pragma mark - Tests
 // Tests that safe pages are not blocked.
 - (void)testSafePage {
@@ -597,6 +633,37 @@ TAG_SMOKE_TEST(SafeBrowsingTestCase, testPhishingPage);
   // contents are loaded.
   [ChromeEarlGrey tapWebStateElementWithID:kPrimaryButtonID];
   [ChromeEarlGrey waitForWebStateContainingText:_safeContent1];
+}
+
+// Tests that unsafe pages on a domain configured in the
+// `SafeBrowsingAllowlistDomains` enterprise policy are not blocked.
+- (void)testUnsafePagesNotBlockedWhenDomainAllowlistedByPolicy {
+  [self allowlistPhishingDomainWithPolicy];
+
+  [ChromeEarlGrey loadURL:_phishingURL];
+  [ChromeEarlGrey waitForWebStateContainingText:_phishingContent];
+  [ChromeEarlGrey loadURL:_malwareURL];
+  [ChromeEarlGrey waitForWebStateContainingText:_malwareContent];
+  [ChromeEarlGrey goBack];
+  [ChromeEarlGrey waitForWebStateContainingText:_phishingContent];
+}
+
+// Tests that clearing the `SafeBrowsingAllowlistDomains` enterprise policy
+// restores the warning for a previously allowlisted phishing page.
+- (void)testWarningRestoredWhenAllowlistPolicyCleared {
+  [self allowlistPhishingDomainWithPolicy];
+  [ChromeEarlGrey loadURL:_phishingURL];
+  [ChromeEarlGrey waitForWebStateContainingText:_phishingContent];
+
+  policy_test_utils::ClearPolicies();
+
+  // Navigate away to a safe page first to avoid EarlGrey reload timeouts.
+  [ChromeEarlGrey loadURL:_safeURL1];
+  [ChromeEarlGrey waitForWebStateContainingText:_safeContent1];
+
+  [ChromeEarlGrey loadURL:_phishingURL];
+  [ChromeEarlGrey waitForWebStateContainingText:l10n_util::GetStringUTF8(
+                                                    IDS_SAFEBROWSING_HEADING)];
 }
 
 // Tests expanding the details on a phishing warning, and proceeding past the
@@ -1265,8 +1332,7 @@ TAG_SMOKE_TEST(SafeBrowsingTestCase, testPhishingPage);
                                  threatType:UrlFilteringInterstitialEvent::
                                                 ENTERPRISE_WARNED_SEEN];
 
-  [ChromeEarlGrey tapWebStateElementWithID:@"proceed-button"];
-  [ChromeEarlGrey waitForWebStateContainingText:_enterpriseWarnContent];
+  [self proceedThroughEnterpriseWarningPage];
 
   // Verify the server is notified about the user bypassing a flagged a
   // navigation.
@@ -1327,8 +1393,7 @@ TAG_SMOKE_TEST(SafeBrowsingTestCase, testPhishingPage);
                                  threatType:UrlFilteringInterstitialEvent::
                                                 ENTERPRISE_WARNED_SEEN];
 
-  [ChromeEarlGrey tapWebStateElementWithID:@"proceed-button"];
-  [ChromeEarlGrey waitForWebStateContainingText:_enterpriseWarnContent];
+  [self proceedThroughEnterpriseWarningPage];
 
   // Verify the server is notified about the user bypassing a flagged a
   // navigation.
@@ -1424,8 +1489,8 @@ TAG_SMOKE_TEST(SafeBrowsingTestCase, testPhishingPage);
       @"Timed out waiting for CSD classification verdict to be cached.");
 }
 
-// Tests that a FORCE_REQUEST real-time verdict triggers client-side detection
-// reporting even if the local model does not detect phishing.
+// Tests that a FORCE_REQUEST real-time verdict skips image classification
+// scoring and triggers client-side detection reporting.
 - (void)testClientSideDetectionForceRequest {
   // Embedded test server URLs resolve to localhost. Bypass localhost/local
   // resource pre-classification checks for client-side detection testing.
@@ -1452,50 +1517,48 @@ TAG_SMOKE_TEST(SafeBrowsingTestCase, testPhishingPage);
                       safe_browsing::ClientSideDetectionType::FORCE_REQUEST),
                   @"Type in cache was not FORCE_REQUEST. Actual: %ld", type);
 
-  // Load the safe URL.
+  // Load the safe URL, which triggers pre-classification and automatically
+  // skips image classification scoring for FORCE_REQUEST.
   [ChromeEarlGrey loadURL:_safeURL2];
   [ChromeEarlGrey waitForWebStateContainingText:_safeContent2];
 
-  // Trigger visual classification completion with non-phishing scores. This
-  // simulates the classifier completing with a non-phishing result.
-  NSArray<NSNumber*>* nonPhishingScores = @[ @0.1, @0.2 ];
-  [SafeBrowsingAppInterface triggerClassificationDoneWithURL:url
-                                                visualScores:nonPhishingScores];
-
-  // Verify image classification completed event is logged.
+  // Verify image classification scoring was skipped for FORCE_REQUEST.
   GREYAssertTrue(
       base::test::ios::WaitUntilConditionOrTimeout(
-          base::test::ios::kWaitForActionTimeout,
+          kClassificationVerdictTimeout,
           ^{
             NSError* error = [MetricsAppInterface
                  expectCount:1
                    forBucket:static_cast<NSInteger>(
-                                 safe_browsing::ClientSideDetectionEvent::
-                                     kImageClassificationComplete)
-                forHistogram:@"SBClientPhishing.ClientSideDetectionEvent"];
+                                 safe_browsing::PhishingDetectorResult::
+                                     CLASSIFICATION_SKIPPED)
+                forHistogram:
+                    @"SBClientPhishing.PhishingDetectorResult.ForceRequest"];
             return error == nil;
           }),
-      @"Timed out waiting for kImageClassificationComplete.");
+      @"Timed out waiting for CLASSIFICATION_SKIPPED.");
 
-  // Verify local model result complete event is logged.
+  // Verify FORCE_REQUEST request type was logged.
   GREYAssertTrue(
       base::test::ios::WaitUntilConditionOrTimeout(
-          base::test::ios::kWaitForActionTimeout,
+          kClassificationVerdictTimeout,
           ^{
             NSError* error = [MetricsAppInterface
                  expectCount:1
                    forBucket:static_cast<NSInteger>(
-                                 safe_browsing::ClientSideDetectionEvent::
-                                     kLocalModelResultComplete)
-                forHistogram:@"SBClientPhishing.ClientSideDetectionEvent"];
+                                 safe_browsing::ClientSideDetectionType::
+                                     FORCE_REQUEST)
+                forHistogram:
+                    @"SBClientPhishing.ClientSideDetectionTypeRequest"];
             return error == nil;
           }),
-      @"Timed out waiting for kLocalModelResultComplete.");
+      @"Timed out waiting for ClientSideDetectionTypeRequest histogram with "
+      @"FORCE_REQUEST.");
 
   // Verify that the phishing report network request was sent.
   GREYAssertTrue(
       base::test::ios::WaitUntilConditionOrTimeout(
-          base::test::ios::kWaitForActionTimeout,
+          kClassificationVerdictTimeout,
           ^{
             NSError* error = [MetricsAppInterface
                  expectCount:1

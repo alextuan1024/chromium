@@ -4,13 +4,19 @@
 
 #include "components/autofill/core/browser/integrators/one_time_tokens/otp_field_detector.h"
 
+#include <memory>
 #include <optional>
 
+#include "base/callback_list.h"
+#include "base/notreached.h"
+#include "base/scoped_observation.h"
 #include "base/test/bind.h"
 #include "base/test/mock_callback.h"
 #include "base/test/task_environment.h"
 #include "components/autofill/core/browser/autofill_type.h"
+#include "components/autofill/core/browser/field_types.h"
 #include "components/autofill/core/browser/form_structure.h"
+#include "components/autofill/core/browser/foundations/autofill_driver_test_api.h"
 #include "components/autofill/core/browser/foundations/autofill_manager_test_api.h"
 #include "components/autofill/core/browser/foundations/browser_autofill_manager.h"
 #include "components/autofill/core/browser/foundations/test_autofill_client.h"
@@ -18,8 +24,10 @@
 #include "components/autofill/core/browser/foundations/test_browser_autofill_manager.h"
 #include "components/autofill/core/browser/foundations/with_test_autofill_client_driver_manager.h"
 #include "components/autofill/core/common/autofill_test_util.h"
+#include "components/autofill/core/common/form_field_data.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "url/gurl.h"
 #include "url/origin.h"
 
 namespace autofill {
@@ -141,7 +149,7 @@ class OtpFieldDetectorAutofillManagerObserverTest
 
   void SetUp() override {
     InitAutofillClient();
-    CreateAutofillDriver();
+    CreateAndActivateAutofillDriver();
     autofill_manager_observation_.Observe(&autofill_manager());
   }
 
@@ -174,19 +182,18 @@ class OtpFieldDetectorAutofillManagerObserverTest
     return form;
   }
 
-  void AddOtpToThePage(const FormData& form) {
-    autofill_manager().AddSeenForm(
-        form,
-        /*field_types=*/std::vector<FieldType>{ONE_TIME_CODE});
+  void AddOtpToThePage(const FormData& form, size_t driver_index = 0) {
+    TestBrowserAutofillManager& manager = autofill_manager(driver_index);
+    manager.AddSeenForm(form,
+                        /*field_types=*/std::vector<FieldType>{ONE_TIME_CODE});
 
     // Notify observers manually as this would typically happen during parsing
     // but the step is skipped when using the Test APIs.
-    autofill_manager().NotifyObservers(
+    manager.NotifyObservers(
         &TestBrowserAutofillManager::Observer::OnFieldTypesDetermined,
         form.global_id(),
         TestBrowserAutofillManager::Observer::FieldTypeSource::
-            kHeuristicsOrAutocomplete,
-        /*small_forms_were_parsed=*/false);
+            kHeuristicsOrAutocomplete);
   }
 
   void RemoveOtpFromThePage(FormData form) {
@@ -234,12 +241,208 @@ TEST_F(OtpFieldDetectorAutofillManagerObserverTest, IsOtpFieldPresent) {
 // register as present.
 TEST_F(OtpFieldDetectorAutofillManagerObserverTest,
        IsOtpFieldPresent_EmbeddedFrameTreeIgnored) {
-  autofill_driver().SetIsEmbedded(true);
+  // An embedded frame tree exists alongside the primary main frame.
+  CreateAndActivateAutofillDriver({.is_embedded = true});
+  base::ScopedObservation<AutofillManager, AutofillManager::Observer>
+      embedded_manager_observation{&otp_field_detector()};
+  embedded_manager_observation.Observe(&autofill_manager(1));
   EXPECT_FALSE(otp_field_detector().IsOtpFieldPresent());
 
   FormData form = CreateSimpleOtp();
-  AddOtpToThePage(form);
+  form.set_host_frame(autofill_driver(1).GetFrameToken());
+  AddOtpToThePage(form, /*driver_index=*/1);
 
+  EXPECT_FALSE(otp_field_detector().IsOtpFieldPresent());
+}
+
+class OtpFieldDetectorNonActiveStateTest
+    : public OtpFieldDetectorAutofillManagerObserverTest,
+      public testing::WithParamInterface<AutofillDriver::LifecycleState> {
+ public:
+  void SetUp() override {
+    OtpFieldDetectorAutofillManagerObserverTest::SetUp();
+    autofill_client().GetAutofillDriverFactory().RequirePrimaryMainFrame(false);
+  }
+
+  void TearDown() override {
+    if (GetParam() != AutofillDriver::LifecycleState::kInactive) {
+      // `DestroyAutofillClient()` transitions every driver to
+      // `kPendingDeletion`, which is only valid from `kActive` or `kInactive`.
+      test_api(autofill_driver())
+          .SetLifecycleState(AutofillDriver::LifecycleState::kActive);
+    }
+    OtpFieldDetectorAutofillManagerObserverTest::TearDown();
+  }
+};
+
+// Verify that OTP fields in non-active frames (inactive, pending reset, or
+// pending deletion) do not register as present or invoke detection callbacks.
+TEST_P(OtpFieldDetectorNonActiveStateTest,
+       IsOtpFieldPresent_NonActiveFrameIgnored) {
+  if (GetParam() == AutofillDriver::LifecycleState::kInactive) {
+    DeactivateAutofillDriver(autofill_driver());
+  } else {
+    test_api(autofill_driver()).SetLifecycleState(GetParam());
+  }
+
+  base::MockRepeatingCallback<void()> otp_detected_callback;
+  base::CallbackListSubscription subscription =
+      otp_field_detector().RegisterOtpFieldsDetectedCallback(
+          otp_detected_callback.Get());
+  EXPECT_CALL(otp_detected_callback, Run()).Times(0);
+
+  AddOtpToThePage(CreateSimpleOtp());
+  EXPECT_FALSE(otp_field_detector().IsOtpFieldPresent());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ,
+    OtpFieldDetectorNonActiveStateTest,
+    testing::Values(AutofillDriver::LifecycleState::kInactive,
+                    AutofillDriver::LifecycleState::kPendingReset,
+                    AutofillDriver::LifecycleState::kPendingDeletion),
+    [](const testing::TestParamInfo<AutofillDriver::LifecycleState>& info) {
+      switch (info.param) {
+        case AutofillDriver::LifecycleState::kInactive:
+          return "Inactive";
+        case AutofillDriver::LifecycleState::kPendingReset:
+          return "PendingReset";
+        case AutofillDriver::LifecycleState::kPendingDeletion:
+          return "PendingDeletion";
+        case AutofillDriver::LifecycleState::kActive:
+          NOTREACHED();
+      }
+    });
+
+// Verify that entering BFCache clears OTP presence, late field-type updates on
+// the inactive BFCached manager are ignored, and restoring the frame from
+// BFCache restores OTP presence from its cached forms.
+TEST_F(OtpFieldDetectorAutofillManagerObserverTest,
+       BackForwardCacheLifecycle_IgnoresLateParseAndRestoresOnReactivation) {
+  int detected_count = 0;
+  base::CallbackListSubscription detected_sub =
+      otp_field_detector().RegisterOtpFieldsDetectedCallback(
+          base::BindLambdaForTesting([&]() { ++detected_count; }));
+  int submitted_count = 0;
+  base::CallbackListSubscription submitted_sub =
+      otp_field_detector().RegisterOtpFieldsSubmittedCallback(
+          base::BindLambdaForTesting([&]() { ++submitted_count; }));
+
+  FormData initial_form = test::CreateFormDataForFrame(
+      CreateSimpleOtp(), autofill_driver().GetFrameToken());
+  AddOtpToThePage(initial_form);
+  EXPECT_TRUE(otp_field_detector().IsOtpFieldPresent());
+  EXPECT_EQ(detected_count, 1);
+  EXPECT_EQ(submitted_count, 0);
+
+  // Transition to inactive (BFCache): OTP presence is cleared.
+  autofill_client().GetAutofillDriverFactory().RequirePrimaryMainFrame(false);
+  DeactivateAutofillDriver(autofill_driver());
+  EXPECT_FALSE(otp_field_detector().IsOtpFieldPresent());
+  EXPECT_EQ(detected_count, 1);
+  EXPECT_EQ(submitted_count, 1);
+
+  // A late form parse while inactive (e.g. from `pagehide` or an in-flight
+  // heuristic parse) must not mark an OTP field as present.
+  FormData late_form = test::CreateFormDataForFrame(
+      CreateSimpleOtp(), autofill_driver().GetFrameToken());
+  AddOtpToThePage(late_form);
+  EXPECT_FALSE(otp_field_detector().IsOtpFieldPresent());
+  EXPECT_EQ(detected_count, 1);
+  EXPECT_EQ(submitted_count, 1);
+
+  // Restoring the frame from BFCache restores OTP presence from cached forms.
+  ActivateAutofillDriver(autofill_driver());
+  EXPECT_TRUE(otp_field_detector().IsOtpFieldPresent());
+  EXPECT_EQ(detected_count, 2);
+  EXPECT_EQ(submitted_count, 1);
+}
+
+// Verify that if a cached OTP form is reclassified as a non-OTP form while the
+// frame is inactive, restoring the frame from BFCache does not restore OTP
+// presence.
+TEST_F(OtpFieldDetectorAutofillManagerObserverTest,
+       BackForwardCacheLifecycle_FormReclassifiedWhileInactive) {
+  FormData form = test::CreateFormDataForFrame(
+      CreateSimpleOtp(), autofill_driver().GetFrameToken());
+  AddOtpToThePage(form);
+  ASSERT_TRUE(otp_field_detector().IsOtpFieldPresent());
+
+  autofill_client().GetAutofillDriverFactory().RequirePrimaryMainFrame(false);
+  DeactivateAutofillDriver(autofill_driver());
+  ASSERT_FALSE(otp_field_detector().IsOtpFieldPresent());
+
+  // Reclassify the cached form as non-OTP while inactive.
+  autofill_manager().AddSeenForm(
+      form, /*field_types=*/std::vector<FieldType>{NAME_FIRST});
+  autofill_manager().NotifyObservers(
+      &TestBrowserAutofillManager::Observer::OnFieldTypesDetermined,
+      form.global_id(),
+      TestBrowserAutofillManager::Observer::FieldTypeSource::kAutofillServer);
+  EXPECT_FALSE(otp_field_detector().IsOtpFieldPresent());
+
+  // Reactivation must respect the updated classification.
+  ActivateAutofillDriver(autofill_driver());
+  EXPECT_FALSE(otp_field_detector().IsOtpFieldPresent());
+}
+
+// Verify that activating an embedded frame tree (e.g. fenced frame) with
+// cached OTP forms does not mark OTP fields as present.
+TEST_F(OtpFieldDetectorAutofillManagerObserverTest,
+       StateChange_EmbeddedFrameActivationIgnored) {
+  CreateAutofillDriver({.is_embedded = true});
+  base::ScopedObservation<AutofillManager, AutofillManager::Observer>
+      embedded_manager_observation{&otp_field_detector()};
+  embedded_manager_observation.Observe(&autofill_manager(1));
+
+  FormData form = CreateSimpleOtp();
+  form.set_host_frame(autofill_driver(1).GetFrameToken());
+  AddOtpToThePage(form, /*driver_index=*/1);
+  ASSERT_FALSE(otp_field_detector().IsOtpFieldPresent());
+
+  ActivateAutofillDriver(autofill_driver(1));
+  EXPECT_FALSE(otp_field_detector().IsOtpFieldPresent());
+}
+
+// Verify that when a form has already been erased from `AutofillManager`'s form
+// cache before `OnAutofillManagerStateChanged` transitions away from `kActive`,
+// any tracked form matching the driver's frame token is still removed.
+TEST_F(OtpFieldDetectorAutofillManagerObserverTest,
+       StateChangeClearsUncachedFormForFrameToken) {
+  CreateAndActivateAutofillDriver({.parent = &autofill_driver(0)});
+  base::ScopedObservation<AutofillManager, AutofillManager::Observer>
+      child_manager_observation{&otp_field_detector()};
+  child_manager_observation.Observe(&autofill_manager(1));
+
+  FormData parent_form = test::CreateFormDataForFrame(
+      CreateSimpleOtp(), autofill_driver(0).GetFrameToken());
+  AddOtpToThePage(parent_form, /*driver_index=*/0);
+  FormData child_form = test::CreateFormDataForFrame(
+      CreateSimpleOtp(), autofill_driver(1).GetFrameToken());
+  AddOtpToThePage(child_form, /*driver_index=*/1);
+  ASSERT_TRUE(otp_field_detector().IsOtpFieldPresent());
+
+  base::MockRepeatingCallback<void()> otp_submitted_callback;
+  base::CallbackListSubscription subscription =
+      otp_field_detector().RegisterOtpFieldsSubmittedCallback(
+          otp_submitted_callback.Get());
+
+  // Simulate synchronous cache erasure (as in `AutofillManager::OnFormsSeen`)
+  // before `OnAfterFormsSeen` runs, followed by child frame deactivation.
+  // Because the parent frame still holds an OTP form, the callback must not
+  // run yet.
+  EXPECT_CALL(otp_submitted_callback, Run()).Times(0);
+  test_api(autofill_manager(1)).ClearFormStructures();
+  DeactivateAutofillDriver(autofill_driver(1));
+  EXPECT_TRUE(otp_field_detector().IsOtpFieldPresent());
+  testing::Mock::VerifyAndClearExpectations(&otp_submitted_callback);
+
+  // Clearing and deactivating the parent frame removes the remaining uncached
+  // form and triggers the submitted callback once.
+  EXPECT_CALL(otp_submitted_callback, Run()).Times(1);
+  autofill_client().GetAutofillDriverFactory().RequirePrimaryMainFrame(false);
+  test_api(autofill_manager(0)).ClearFormStructures();
+  DeactivateAutofillDriver(autofill_driver(0));
   EXPECT_FALSE(otp_field_detector().IsOtpFieldPresent());
 }
 
@@ -425,6 +628,20 @@ TEST_F(OtpFieldDetectorAutofillManagerObserverTest, IgnoreCrossOriginIframe) {
       CreateSimpleOtp(true, GURL("https://attacker.com"), top_frame_origin));
 }
 
+// Tests that OTP fields on plaintext HTTP pages do not trigger detection
+// callbacks or register as present.
+TEST_F(OtpFieldDetectorAutofillManagerObserverTest, IgnorePlaintextHttpOrigin) {
+  base::MockRepeatingCallback<void()> otp_detected_callback;
+  base::CallbackListSubscription subscription =
+      otp_field_detector().RegisterOtpFieldsDetectedCallback(
+          otp_detected_callback.Get());
+
+  EXPECT_CALL(otp_detected_callback, Run()).Times(0);
+  AddOtpToThePage(
+      CreateSimpleOtp(/*is_focusable=*/true, GURL("http://www.foo.com")));
+  EXPECT_FALSE(otp_field_detector().IsOtpFieldPresent());
+}
+
 namespace {
 
 // Helper to construct a FormStructure with a single field for testing
@@ -508,8 +725,9 @@ TEST(OtpFieldDetectorIsOtpFormTest, MismatchedTldPlusOne) {
   EXPECT_FALSE(OtpFieldDetector::IsOtpForm(*form_structure));
 }
 
-// Tests that `IsOtpForm` returns false when multiple OTP fields are present and
-// at least one has a mismatched TLD+1 with the main frame.
+// Tests that `IsOtpForm` returns true when multiple OTP fields are present and
+// at least one is eligible on the same origin, even if another has a mismatched
+// TLD+1 with the main frame.
 TEST(OtpFieldDetectorIsOtpFormTest, MultipleOtpFieldsOneMismatched) {
   FormData form;
   form.set_main_frame_origin(url::Origin::Create(GURL("https://example.com")));
@@ -526,7 +744,11 @@ TEST(OtpFieldDetectorIsOtpFormTest, MultipleOtpFieldsOneMismatched) {
   form_structure.field(0)->SetTypeTo(AutofillType(ONE_TIME_CODE), std::nullopt);
   form_structure.field(1)->SetTypeTo(AutofillType(ONE_TIME_CODE), std::nullopt);
 
-  EXPECT_FALSE(OtpFieldDetector::IsOtpForm(form_structure));
+  EXPECT_TRUE(OtpFieldDetector::IsOtpForm(form_structure));
+  EXPECT_TRUE(
+      OtpFieldDetector::IsOtpField(form_structure, *form_structure.field(0)));
+  EXPECT_FALSE(
+      OtpFieldDetector::IsOtpField(form_structure, *form_structure.field(1)));
 }
 
 // Tests that `IsOtpForm` returns false when the only OTP field is a password
@@ -569,8 +791,8 @@ TEST(OtpFieldDetectorIsOtpFormTest, PasswordFieldAndTextOtpField) {
       OtpFieldDetector::IsOtpField(form_structure, *form_structure.field(1)));
 }
 
-// Tests that `IsOtpForm` returns false when a cross-origin password field with
-// `ONE_TIME_CODE` is present alongside a same-origin text OTP field.
+// Tests that `IsOtpForm` returns true when a cross-origin password field with
+// `ONE_TIME_CODE` is present alongside an eligible same-origin text OTP field.
 TEST(OtpFieldDetectorIsOtpFormTest,
      CrossOriginPasswordFieldAndSameOriginTextOtpField) {
   FormData form;
@@ -590,15 +812,16 @@ TEST(OtpFieldDetectorIsOtpFormTest,
   form_structure.field(0)->SetTypeTo(AutofillType(ONE_TIME_CODE), std::nullopt);
   form_structure.field(1)->SetTypeTo(AutofillType(ONE_TIME_CODE), std::nullopt);
 
-  EXPECT_FALSE(OtpFieldDetector::IsOtpForm(form_structure));
+  EXPECT_TRUE(OtpFieldDetector::IsOtpForm(form_structure));
   EXPECT_FALSE(
       OtpFieldDetector::IsOtpField(form_structure, *form_structure.field(0)));
   EXPECT_TRUE(
       OtpFieldDetector::IsOtpField(form_structure, *form_structure.field(1)));
 }
 
-// Tests that `IsOtpForm` returns false when a cross-origin unfocusable field
-// with `ONE_TIME_CODE` is present alongside a same-origin text OTP field.
+// Tests that `IsOtpForm` returns true when a cross-origin unfocusable field
+// with `ONE_TIME_CODE` is present alongside an eligible same-origin text OTP
+// field.
 TEST(OtpFieldDetectorIsOtpFormTest,
      CrossOriginUnfocusableFieldAndSameOriginTextOtpField) {
   FormData form;
@@ -618,11 +841,110 @@ TEST(OtpFieldDetectorIsOtpFormTest,
   form_structure.field(0)->SetTypeTo(AutofillType(ONE_TIME_CODE), std::nullopt);
   form_structure.field(1)->SetTypeTo(AutofillType(ONE_TIME_CODE), std::nullopt);
 
-  EXPECT_FALSE(OtpFieldDetector::IsOtpForm(form_structure));
+  EXPECT_TRUE(OtpFieldDetector::IsOtpForm(form_structure));
   EXPECT_FALSE(
       OtpFieldDetector::IsOtpField(form_structure, *form_structure.field(0)));
   EXPECT_TRUE(
       OtpFieldDetector::IsOtpField(form_structure, *form_structure.field(1)));
+}
+
+// Tests that `IsOtpForm()` and `IsOtpField()` return false when both the main
+// frame and field have plaintext HTTP origins.
+TEST(OtpFieldDetectorIsOtpFormTest, PlaintextHttpMainFrameAndField) {
+  std::unique_ptr<FormStructure> form_structure = CreateFormWithField(
+      /*main_frame_origin=*/url::Origin::Create(GURL("http://example.com")),
+      /*field_origin=*/url::Origin::Create(GURL("http://example.com")),
+      /*type=*/ONE_TIME_CODE);
+  ASSERT_TRUE(form_structure);
+  EXPECT_FALSE(OtpFieldDetector::IsOtpForm(*form_structure));
+  EXPECT_FALSE(
+      OtpFieldDetector::IsOtpField(*form_structure, *form_structure->field(0)));
+}
+
+// Tests that `IsOtpForm()` and `IsOtpField()` return false when a plaintext
+// HTTP subframe is embedded in an HTTPS main frame with the same TLD+1.
+TEST(OtpFieldDetectorIsOtpFormTest, PlaintextHttpSubframeOnHttpsMainFrame) {
+  std::unique_ptr<FormStructure> form_structure = CreateFormWithField(
+      /*main_frame_origin=*/url::Origin::Create(GURL("https://example.com")),
+      /*field_origin=*/url::Origin::Create(GURL("http://sub.example.com")),
+      /*type=*/ONE_TIME_CODE);
+  ASSERT_TRUE(form_structure);
+  EXPECT_FALSE(OtpFieldDetector::IsOtpForm(*form_structure));
+  EXPECT_FALSE(
+      OtpFieldDetector::IsOtpField(*form_structure, *form_structure->field(0)));
+}
+
+// Tests that `IsOtpForm()` and `IsOtpField()` return false when an HTTPS
+// subframe is embedded in a plaintext HTTP main frame with the same TLD+1.
+TEST(OtpFieldDetectorIsOtpFormTest, HttpsSubframeOnPlaintextHttpMainFrame) {
+  std::unique_ptr<FormStructure> form_structure = CreateFormWithField(
+      /*main_frame_origin=*/url::Origin::Create(GURL("http://example.com")),
+      /*field_origin=*/url::Origin::Create(GURL("https://sub.example.com")),
+      /*type=*/ONE_TIME_CODE);
+  ASSERT_TRUE(form_structure);
+  EXPECT_FALSE(OtpFieldDetector::IsOtpForm(*form_structure));
+  EXPECT_FALSE(
+      OtpFieldDetector::IsOtpField(*form_structure, *form_structure->field(0)));
+}
+
+// Tests that `IsOtpForm()` and `IsOtpField()` reject plaintext `localhost`
+// origins.
+TEST(OtpFieldDetectorIsOtpFormTest, PlaintextHttpLocalhost) {
+  std::unique_ptr<FormStructure> form_structure = CreateFormWithField(
+      /*main_frame_origin=*/url::Origin::Create(GURL("http://localhost")),
+      /*field_origin=*/url::Origin::Create(GURL("http://localhost")),
+      /*type=*/ONE_TIME_CODE);
+  ASSERT_TRUE(form_structure);
+  EXPECT_FALSE(OtpFieldDetector::IsOtpForm(*form_structure));
+  EXPECT_FALSE(
+      OtpFieldDetector::IsOtpField(*form_structure, *form_structure->field(0)));
+}
+
+// Tests that `IsOtpForm()` and `IsOtpField()` reject an opaque main-frame
+// origin even when derived from an HTTPS precursor.
+TEST(OtpFieldDetectorIsOtpFormTest, OpaqueMainFrameOriginWithHttpsPrecursor) {
+  const url::Origin https_origin =
+      url::Origin::Create(GURL("https://example.com"));
+  std::unique_ptr<FormStructure> form_structure = CreateFormWithField(
+      /*main_frame_origin=*/https_origin.DeriveNewOpaqueOrigin(),
+      /*field_origin=*/https_origin,
+      /*type=*/ONE_TIME_CODE);
+  ASSERT_TRUE(form_structure);
+  EXPECT_FALSE(OtpFieldDetector::IsOtpForm(*form_structure));
+  EXPECT_FALSE(
+      OtpFieldDetector::IsOtpField(*form_structure, *form_structure->field(0)));
+}
+
+// Tests that `IsOtpForm()` and `IsOtpField()` reject an opaque field origin
+// even when derived from an HTTPS precursor.
+TEST(OtpFieldDetectorIsOtpFormTest, OpaqueFieldOriginWithHttpsPrecursor) {
+  const url::Origin https_origin =
+      url::Origin::Create(GURL("https://example.com"));
+  std::unique_ptr<FormStructure> form_structure = CreateFormWithField(
+      /*main_frame_origin=*/https_origin,
+      /*field_origin=*/https_origin.DeriveNewOpaqueOrigin(),
+      /*type=*/ONE_TIME_CODE);
+  ASSERT_TRUE(form_structure);
+  EXPECT_FALSE(OtpFieldDetector::IsOtpForm(*form_structure));
+  EXPECT_FALSE(
+      OtpFieldDetector::IsOtpField(*form_structure, *form_structure->field(0)));
+}
+
+// Tests that the `FormFieldData` overload of `IsOtpField()` rejects a field
+// whose origin differs from the cached `AutofillField` and uses plaintext HTTP
+// on the same TLD+1.
+TEST(OtpFieldDetectorIsOtpFormTest, FormFieldDataWithPlaintextSameSiteOrigin) {
+  std::unique_ptr<FormStructure> form_structure = CreateFormWithField(
+      /*main_frame_origin=*/url::Origin::Create(GURL("https://example.com")),
+      /*field_origin=*/url::Origin::Create(GURL("https://example.com")),
+      /*type=*/ONE_TIME_CODE);
+  ASSERT_TRUE(form_structure);
+  ASSERT_TRUE(
+      OtpFieldDetector::IsOtpField(*form_structure, *form_structure->field(0)));
+
+  FormFieldData field_data = *form_structure->field(0);
+  field_data.set_origin(url::Origin::Create(GURL("http://sub.example.com")));
+  EXPECT_FALSE(OtpFieldDetector::IsOtpField(*form_structure, field_data));
 }
 
 }  // namespace autofill

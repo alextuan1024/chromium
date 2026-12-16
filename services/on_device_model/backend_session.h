@@ -5,6 +5,13 @@
 #ifndef SERVICES_ON_DEVICE_MODEL_BACKEND_SESSION_H_
 #define SERVICES_ON_DEVICE_MODEL_BACKEND_SESSION_H_
 
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "base/component_export.h"
+#include "base/functional/callback_forward.h"
 #include "mojo/public/cpp/bindings/message.h"
 #include "services/on_device_model/public/mojom/on_device_model.mojom.h"
 
@@ -40,6 +47,16 @@ class COMPONENT_EXPORT(ON_DEVICE_MODEL) BackendSession {
   virtual void Score(const std::string& text,
                      base::OnceCallback<void(float)> callback) = 0;
 
+  // Gets the probability score of the first token in each entry of `texts` on
+  // top of the current context without modifying this session's context.
+  // `texts` must be non-empty, and the caller must not mutate this session
+  // until `callback` runs. Returns one probability per entry in the same
+  // order as `texts`, or `std::nullopt` on failure.
+  virtual void ScoreTokens(
+      std::vector<std::string> texts,
+      base::OnceCallback<void(const std::optional<std::vector<float>>&)>
+          callback) = 0;
+
   // Gets the probability for a series of tokens on top of the current
   // context.
   virtual void GetProbabilitiesBlocking(
@@ -58,6 +75,10 @@ class COMPONENT_EXPORT(ON_DEVICE_MODEL) BackendSession {
 
   // Add a chunk of audio the ASR stream.
   virtual void AsrAddAudioChunk(mojom::AudioDataPtr data) = 0;
+
+  // Ends the current ASR stream, flushing remaining audio and sending final
+  // results followed by `OnComplete()` to the stream's `AsrStreamResponder`.
+  virtual void AsrEndStream() = 0;
 
   // Provides hints about future requests.
   virtual void Hint(mojom::HintOptionsPtr options) = 0;

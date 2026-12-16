@@ -21,6 +21,7 @@
 #include "base/metrics/user_metrics_action.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/strings/string_util.h"
+#include "base/time/time.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/app/vector_icons/vector_icons.h"
 #include "chrome/browser/collaboration/collaboration_service_factory.h"
@@ -35,12 +36,10 @@
 #include "chrome/browser/tab_list/tab_list_interface.h"
 #include "chrome/browser/ui/bookmarks/bookmark_utils_desktop.h"
 #include "chrome/browser/ui/browser_element_identifiers.h"
-#include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/chrome_pages.h"
-#include "chrome/browser/ui/tabs/features.h"
 #include "chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_metrics.h"
 #include "chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_pref_names.h"
 #include "chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.h"
@@ -84,6 +83,7 @@
 #include "components/vector_icons/vector_icons.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/base/accelerators/accelerator.h"
+#include "ui/base/base_window.h"
 #include "ui/base/interaction/element_identifier.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
@@ -91,11 +91,13 @@
 #include "ui/base/mojom/dialog_button.mojom.h"
 #include "ui/base/mojom/menu_source_type.mojom-forward.h"
 #include "ui/base/mojom/ui_base_types.mojom-shared.h"
-#include "ui/base/page_transition_types.h"
 #include "ui/base/pointer/touch_ui_controller.h"
+#include "ui/base/scoped_time.h"
 #include "ui/base/ui_base_features.h"
+#include "ui/events/event.h"
 #include "ui/events/types/event_type.h"
 #include "ui/gfx/geometry/insets.h"
+#include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/geometry/size.h"
 #include "ui/gfx/paint_vector_icon.h"
 #include "ui/gfx/range/range.h"
@@ -104,6 +106,7 @@
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/animation/ink_drop.h"
 #include "ui/views/border.h"
+#include "ui/views/bubble/bubble_anchor.h"
 #include "ui/views/bubble/bubble_dialog_delegate_view.h"
 #include "ui/views/bubble/bubble_frame_view.h"
 #include "ui/views/controls/button/button.h"
@@ -180,15 +183,14 @@ std::unique_ptr<views::LabelButton> CreateMenuItem(
 }
 
 std::u16string GetAcceleratorText(int command_id,
-                                  const BrowserWindowInterface* browser) {
-  if (!browser) {
-    return std::u16string();
-  }
-
+                                  BrowserWindowInterface* browser) {
+  BrowserWindow* const browser_window = BrowserWindow::FromBrowser(browser);
+  ui::AcceleratorProvider* const accelerator_provider =
+      browser_window ? browser_window->GetAcceleratorProvider() : nullptr;
   ui::Accelerator accelerator;
-  BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser);
-  if (!browser_view ||
-      !browser_view->GetAccelerator(command_id, &accelerator)) {
+  if (!accelerator_provider ||
+      !accelerator_provider->GetAcceleratorForCommandId(command_id,
+                                                        &accelerator)) {
     return std::u16string();
   }
 
@@ -212,8 +214,9 @@ std::unique_ptr<views::Widget> TabGroupEditorBubbleView::Show(
     views::View* anchor_view,
     std::optional<gfx::Rect> anchor_rect,
     bool stop_context_menu_propagation) {
-  BrowserUserEducationInterface::From(browser)->NotifyAdditionalConditionEvent(
-      "tab_group_editor_shown");
+  if (auto* user_education = BrowserUserEducationInterface::From(browser)) {
+    user_education->NotifyAdditionalConditionEvent("tab_group_editor_shown");
+  }
 
   // Ephemeral (non-group focus) groups cannot be edited; they get a dedicated
   // bubble that offers to promote them into a regular group instead.
@@ -383,8 +386,8 @@ void TabGroupEditorBubbleView::OnTabGroupChanged(const TabGroupChange& change) {
     return;
   }
 
-  const tab_groups::TabGroupVisualData* new_visuals =
-      change.GetVisualsChange()->new_visuals;
+  const tab_groups::TabGroupVisualData& new_visuals =
+      *change.GetVisualsChange()->new_visuals;
 
   const std::optional<int> selected_color =
       color_selector_->GetSelectedElement();
@@ -392,7 +395,7 @@ void TabGroupEditorBubbleView::OnTabGroupChanged(const TabGroupChange& change) {
   const bool color_changed =
       !selected_color.has_value() ||
       static_cast<int>(colors_.size()) <= selected_color.value() ||
-      colors_[selected_color.value()].first != new_visuals->color();
+      colors_[selected_color.value()].first != new_visuals.color();
 
   if (color_changed) {
     const std::optional<size_t> index = GetIndexOf(color_selector_);
@@ -401,10 +404,10 @@ void TabGroupEditorBubbleView::OnTabGroupChanged(const TabGroupChange& change) {
     color_selector_ = AddChildViewAt(BuildColorPicker(), index.value());
   }
 
-  const bool text_changed = title_field_->GetText() != new_visuals->title();
+  const bool text_changed = title_field_->GetText() != new_visuals.title();
 
   if (text_changed) {
-    title_field_->SetText(new_visuals->title());
+    title_field_->SetText(new_visuals.title());
   }
 }
 
@@ -568,9 +571,6 @@ void TabGroupEditorBubbleView::RebuildMenuContents() {
 
   if (!CanSaveGroups()) {
     simple_menu_items_.push_back(AddChildView(BuildNewTabInGroupButton()));
-    if (base::FeatureList::IsEnabled(tabs::kTabGroupHome)) {
-      simple_menu_items_.push_back(AddChildView(BuildHomeButton()));
-    }
     simple_menu_items_.push_back(
         AddChildView(BuildMoveGroupToNewWindowButton()));
     if (base::FeatureList::IsEnabled(features::kTabGroupsFocusing)) {
@@ -592,9 +592,6 @@ void TabGroupEditorBubbleView::RebuildMenuContents() {
     simple_menu_items_.push_back(AddChildView(BuildCloseGroupButton()));
   } else {
     simple_menu_items_.push_back(AddChildView(BuildNewTabInGroupButton()));
-    if (base::FeatureList::IsEnabled(tabs::kTabGroupHome)) {
-      simple_menu_items_.push_back(AddChildView(BuildHomeButton()));
-    }
     simple_menu_items_.push_back(
         AddChildView(BuildMoveGroupToNewWindowButton()));
 
@@ -717,18 +714,6 @@ TabGroupEditorBubbleView::BuildNewTabInGroupButton() {
 
   menu_item->SetProperty(views::kElementIdentifierKey,
                          kTabGroupEditorBubbleNewTabInGroupButtonId);
-  return menu_item;
-}
-
-std::unique_ptr<views::LabelButton>
-TabGroupEditorBubbleView::BuildHomeButton() {
-  std::unique_ptr<views::LabelButton> menu_item = CreateMenuItem(
-      TAB_GROUP_HEADER_CXMENU_HOME,
-      l10n_util::GetStringUTF16(IDS_TAB_GROUP_HEADER_CXMENU_HOME),
-      base::BindRepeating(&TabGroupEditorBubbleView::HomePressed,
-                          base::Unretained(this)),
-      ui::ImageModel::FromVectorIcon(vector_icons::kHomeIcon,
-                                     ui::kColorMenuIcon, kDefaultIconSize));
   return menu_item;
 }
 
@@ -986,14 +971,6 @@ void TabGroupEditorBubbleView::NewTabInGroupPressed() {
   GetWidget()->Close();
 }
 
-void TabGroupEditorBubbleView::HomePressed() {
-  shared_tab_group_metrics::RecordTabGroupEditorBubbleAction(
-      shared_tab_group_metrics::TabGroupEditorBubbleAction::kHome);
-  chrome::AddSelectedTabWithURL(browser_, GURL("chrome://tab-group-home/"),
-                                ui::PAGE_TRANSITION_TYPED);
-  GetWidget()->Close();
-}
-
 void TabGroupEditorBubbleView::UngroupPressed() {
   base::RecordAction(
       base::UserMetricsAction("TabGroups_TabGroupBubble_Ungroup"));
@@ -1131,13 +1108,20 @@ void TabGroupEditorBubbleView::LeaveGroupPressed() {
   }
 }
 
-void TabGroupEditorBubbleView::MoveGroupToNewWindowPressed() {
+void TabGroupEditorBubbleView::MoveGroupToNewWindowPressed(
+    const ui::Event& event) {
   shared_tab_group_metrics::RecordTabGroupEditorBubbleAction(
       shared_tab_group_metrics::TabGroupEditorBubbleAction::
           kMoveGroupToNewWindow);
   base::WeakPtr<views::Widget> widget = GetWidget()->GetWeakPtr();
 
-  browser_->GetTabStripModel()->delegate()->MoveGroupToNewWindow(group_);
+  const base::TimeTicks trigger_time = event.type() == ui::EventType::kUnknown
+                                           ? base::TimeTicks()
+                                           : event.time_stamp();
+  {
+    ui::ScopedTime scoped_event_time(ui::kInputEventTime, trigger_time);
+    browser_->GetTabStripModel()->delegate()->MoveGroupToNewWindow(group_);
+  }
 
   if (widget) {
     widget->Close();
@@ -1150,10 +1134,8 @@ void TabGroupEditorBubbleView::FocusGroupPressed() {
   shared_tab_group_metrics::RecordTabGroupEditorBubbleAction(
       shared_tab_group_metrics::TabGroupEditorBubbleAction::
           kFocusOrUnfocusGroup);
-  base::UmaHistogramEnumeration("TabGroups.Focus.EntryPoint",
-                                TabGroupFocusEntryPoint::kEditorBubble);
   TabStripModel* const model = browser_->GetTabStripModel();
-  model->EnterFocusMode(group_);
+  model->EnterFocusMode(group_, TabGroupFocusEntryPoint::kEditorBubble);
   GetWidget()->Close();
 }
 
@@ -1171,19 +1153,57 @@ void TabGroupEditorBubbleView::UnfocusGroupPressed() {
 void TabGroupEditorBubbleView::RecentActivityPressed() {
   shared_tab_group_metrics::RecordTabGroupEditorBubbleAction(
       shared_tab_group_metrics::TabGroupEditorBubbleAction::kRecentActivity);
-  views::View* tab_group_header =
-      BrowserView::GetBrowserViewForBrowser(browser_)
-          ->tab_strip_view()
-          ->GetTabGroupAnchorView(group_);
+  if (!browser_) {
+    return;
+  }
 
   auto* bubble_coordinator = RecentActivityBubbleCoordinator::From(browser_);
-  CHECK(bubble_coordinator);
+  if (!bubble_coordinator || bubble_coordinator->IsShowing()) {
+    return;
+  }
 
-  bubble_coordinator->Show(views::BubbleAnchor(tab_group_header),
+  views::BubbleAnchor anchor;
+  std::optional<gfx::Rect> anchor_rect;
+  if (BrowserView* const browser_view =
+          BrowserView::GetBrowserViewForBrowser(browser_);
+      browser_view && browser_view->tab_strip_view()) {
+    if (views::View* tab_group_header =
+            browser_view->tab_strip_view()->GetTabGroupAnchorView(group_)) {
+      anchor = views::BubbleAnchor(tab_group_header);
+    }
+  }
+
+  if (!anchor) {
+    if (views::View* fallback_anchor_view = GetAnchorView()) {
+      anchor = views::BubbleAnchor(fallback_anchor_view);
+      if (use_set_anchor_rect_ && !GetAnchorRect().IsEmpty()) {
+        anchor_rect = GetAnchorRect();
+      }
+    } else if (use_set_anchor_rect_ && !GetAnchorRect().IsEmpty()) {
+      views::Widget* parent_widget =
+          GetWidget() ? GetWidget()->parent() : nullptr;
+      if (!parent_widget && browser_->GetWindow()) {
+        parent_widget = views::Widget::GetWidgetForNativeWindow(
+            browser_->GetWindow()->GetNativeWindow());
+      }
+      if (parent_widget) {
+        if (views::View* contents = parent_widget->GetContentsView()) {
+          anchor = views::BubbleAnchor(contents);
+          anchor_rect = GetAnchorRect();
+        }
+      }
+    }
+  }
+
+  if (!anchor) {
+    return;
+  }
+
+  bubble_coordinator->Show(anchor,
                            browser_->GetTabStripModel()->GetActiveWebContents(),
                            tab_groups::SavedTabGroupUtils::GetRecentActivity(
                                browser_->GetProfile(), group_),
-                           browser_->GetProfile());
+                           browser_->GetProfile(), anchor_rect);
 }
 
 bool TabGroupEditorBubbleView::CanMoveGroupToNewWindow() {

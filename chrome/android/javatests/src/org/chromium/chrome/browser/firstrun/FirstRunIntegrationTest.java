@@ -6,6 +6,7 @@ package org.chromium.chrome.browser.firstrun;
 
 import static androidx.test.espresso.Espresso.onView;
 import static androidx.test.espresso.action.ViewActions.click;
+import static androidx.test.espresso.action.ViewActions.scrollTo;
 import static androidx.test.espresso.assertion.ViewAssertions.matches;
 import static androidx.test.espresso.matcher.RootMatchers.isDialog;
 import static androidx.test.espresso.matcher.ViewMatchers.isDisplayed;
@@ -14,6 +15,7 @@ import static androidx.test.espresso.matcher.ViewMatchers.withText;
 
 import static com.google.common.truth.Truth.assertThat;
 
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.when;
 
@@ -24,6 +26,7 @@ import android.app.Instrumentation;
 import android.app.Instrumentation.ActivityMonitor;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.Resources;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
@@ -72,6 +75,7 @@ import org.chromium.base.test.util.DisabledTest;
 import org.chromium.base.test.util.DoNotBatch;
 import org.chromium.base.test.util.Features;
 import org.chromium.base.test.util.HistogramWatcher;
+import org.chromium.base.test.util.MaxAndroidSdkLevel;
 import org.chromium.base.test.util.MinAndroidSdkLevel;
 import org.chromium.base.test.util.Restriction;
 import org.chromium.build.annotations.Nullable;
@@ -81,7 +85,9 @@ import org.chromium.chrome.browser.app.ChromeActivity;
 import org.chromium.chrome.browser.customtabs.CustomTabActivity;
 import org.chromium.chrome.browser.customtabs.CustomTabsIntentTestUtils;
 import org.chromium.chrome.browser.document.ChromeLauncherActivity;
+import org.chromium.chrome.browser.feature_engagement.TrackerFactory;
 import org.chromium.chrome.browser.firstrun.FirstRunActivityTestObserver.ScopedObserverData;
+import org.chromium.chrome.browser.firstrun.FirstRunUtils.SafetyFrePromoArm;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.flags.ChromeSwitches;
 import org.chromium.chrome.browser.locale.LocaleManager;
@@ -89,8 +95,10 @@ import org.chromium.chrome.browser.locale.LocaleManagerDelegate;
 import org.chromium.chrome.browser.partnercustomizations.BasePartnerBrowserCustomizationIntegrationTestRule;
 import org.chromium.chrome.browser.partnercustomizations.PartnerBrowserCustomizations;
 import org.chromium.chrome.browser.privacy.settings.PrivacyPreferencesManagerImpl;
+import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.browser.profiles.ProfileProvider;
+import org.chromium.chrome.browser.safety_promo.SafetyPromoItem;
 import org.chromium.chrome.browser.search_engines.DefaultSearchEngineDialogHelperUtils;
 import org.chromium.chrome.browser.search_engines.SearchEnginePromoType;
 import org.chromium.chrome.browser.search_engines.TemplateUrlServiceFactory;
@@ -102,7 +110,9 @@ import org.chromium.chrome.test.ChromeJUnit4RunnerDelegate;
 import org.chromium.chrome.test.util.browser.signin.SigninTestRule;
 import org.chromium.chrome.test.util.browser.sync.SyncTestUtil;
 import org.chromium.components.browser_ui.styles.SemanticColorUtils;
+import org.chromium.components.browser_ui.widget.highlight.PulseDrawable;
 import org.chromium.components.externalauth.ExternalAuthUtils;
+import org.chromium.components.feature_engagement.TestTracker;
 import org.chromium.components.policy.EnterpriseInfo;
 import org.chromium.components.policy.test.FakeEnterpriseInfo;
 import org.chromium.components.policy.test.annotations.Policies;
@@ -115,6 +125,7 @@ import org.chromium.components.signin.metrics.SigninAccessPoint;
 import org.chromium.components.signin.metrics.SigninFunnelEvent;
 import org.chromium.components.signin.test.util.TestAccounts;
 import org.chromium.content_public.common.ContentUrlConstants;
+import org.chromium.ui.base.DeviceFormFactor;
 import org.chromium.ui.edge_to_edge.EdgeToEdgeSystemBarColorHelper;
 import org.chromium.ui.test.util.BlankUiTestActivity;
 import org.chromium.ui.test.util.DeviceRestriction;
@@ -137,7 +148,7 @@ import java.util.concurrent.TimeoutException;
 @ParameterAnnotations.UseRunnerDelegate(ChromeJUnit4RunnerDelegate.class)
 @Features.EnableFeatures({SigninFeatures.SMART_EMAIL_LINE_BREAKING})
 @DoNotBatch(reason = "This test interacts with startup, native initialization, and first run.")
-@CommandLineFlags.Add({ChromeSwitches.NO_FIRST_RUN})
+@CommandLineFlags.Add({ChromeSwitches.NO_FIRST_RUN, ChromeSwitches.DISABLE_STARTUP_PROMOS})
 public class FirstRunIntegrationTest {
     private static final String TEST_URL = "https://test.com";
     private static final String FOO_URL = "https://foo.com";
@@ -209,6 +220,11 @@ public class FirstRunIntegrationTest {
 
         // Disable animations by default.
         FullscreenSigninCoordinator.disableAnimationsForTesting();
+
+        // Disable IPH and slow down PulseDrawable animations to keep the UI MessageQueue idle,
+        // matching ChromeActivityTestRule.
+        TrackerFactory.setTrackerForTests(new TestTracker());
+        PulseDrawable.setFrameRateForTesting(2);
     }
 
     @After
@@ -404,6 +420,7 @@ public class FirstRunIntegrationTest {
 
     @Test
     @SmallTest
+    @Features.EnableFeatures({ChromeFeatureList.AVOID_TASK_TRAMPOLINES})
     public void testHelpPageSkipsFirstRun() {
         // Fire an Intent to load a generic URL.
         CustomTabActivity.showInfoPage(mContext, TEST_URL);
@@ -455,7 +472,6 @@ public class FirstRunIntegrationTest {
 
     @Test
     @MediumTest
-    @DisabledTest(message = "crbug.com/430594808")
     public void testFirstRunPages_NoCctPolicy_SearchPromo() throws Exception {
         runFirstRunPagesTest(new FirstRunPagesTestCase().withSearchPromo());
     }
@@ -593,6 +609,22 @@ public class FirstRunIntegrationTest {
         initializePreferences(new FirstRunPagesTestCase().withSearchPromo());
         FirstRunStatus.setSkipWelcomePage(true);
         FirstRunStatus.setResumePage(MobileFreProgress.HISTORY_SYNC_OPT_IN_SHOWN);
+
+        FirstRunActivity firstRunActivity = launchFirstRunActivity();
+        new FirstRunNavigationHelper(firstRunActivity)
+                .ensurePagesCreationSucceeded()
+                .ensureSafetyPromoIsCurrentPage();
+        Assert.assertEquals(MobileFreProgress.SAFETY_PROMO_SHOWN, FirstRunStatus.getResumePage());
+    }
+
+    @Test
+    @MediumTest
+    @Features.EnableFeatures(ChromeFeatureList.SAFETY_FRE_PROMO)
+    public void testResumeFromSafetyPromoCarousel_FallsBackToOverview() throws Exception {
+        ChromeFeatureList.sSafetyFrePromoArm.setForTesting(SafetyFrePromoArm.PASSWORD_MANAGER);
+        initializePreferences(new FirstRunPagesTestCase());
+        FirstRunStatus.setSkipWelcomePage(true);
+        FirstRunStatus.setResumePage(MobileFreProgress.SAFETY_PROMO_CAROUSEL_SHOWN);
 
         FirstRunActivity firstRunActivity = launchFirstRunActivity();
         new FirstRunNavigationHelper(firstRunActivity)
@@ -778,6 +810,52 @@ public class FirstRunIntegrationTest {
         waitForActivity(BlankUiTestActivity.class);
 
         histograms.assertExpected();
+    }
+
+    @Test
+    @MediumTest
+    // Sign-in is not supported on automotive devices.
+    @Restriction({DeviceRestriction.RESTRICTION_TYPE_NON_AUTO})
+    @Features.EnableFeatures(ChromeFeatureList.SAFETY_FRE_PROMO)
+    public void testSafetyPromoCarousel_ProgressHistogramRecorded_RestoredWhenRecreated()
+            throws Exception {
+        ChromeFeatureList.sSafetyFrePromoArm.setForTesting(SafetyFrePromoArm.PASSWORD_MANAGER);
+        HistogramWatcher histograms =
+                HistogramWatcher.newBuilder()
+                        .expectIntRecords(
+                                "MobileFre.Progress.ViewIntent",
+                                MobileFreProgress.STARTED,
+                                MobileFreProgress.WELCOME_SHOWN,
+                                MobileFreProgress.WELCOME_DISMISS,
+                                MobileFreProgress.SAFETY_PROMO_SHOWN)
+                        .build();
+        initializePreferences(new FirstRunPagesTestCase());
+
+        FirstRunActivity firstRunActivity = launchFirstRunActivity();
+        FirstRunNavigationHelper navigationHelper =
+                new FirstRunNavigationHelper(firstRunActivity)
+                        .ensurePagesCreationSucceeded()
+                        .dismissSigninPromo()
+                        .ensureSafetyPromoIsCurrentPage();
+
+        histograms.assertExpected();
+
+        histograms =
+                HistogramWatcher.newSingleRecordWatcher(
+                        "MobileFre.Progress.ViewIntent",
+                        MobileFreProgress.SAFETY_PROMO_CAROUSEL_SHOWN);
+        // Pick a card that isn't the first one, to check the carousel resumes on it below.
+        navigationHelper
+                .clickSafetyPromoCard(SafetyPromoItem.ENHANCED_SAFE_BROWSING)
+                .ensureSafetyPromoCarouselIsCurrentPage(SafetyPromoItem.ENHANCED_SAFE_BROWSING);
+
+        histograms.assertExpected();
+
+        FirstRunActivity recreatedActivity =
+                ApplicationTestUtils.recreateActivity(firstRunActivity);
+        new FirstRunNavigationHelper(recreatedActivity)
+                .ensurePagesCreationSucceeded()
+                .ensureSafetyPromoCarouselIsCurrentPage(SafetyPromoItem.ENHANCED_SAFE_BROWSING);
     }
 
     @Test
@@ -1038,7 +1116,77 @@ public class FirstRunIntegrationTest {
 
     @Test
     @MediumTest
-    @DisabledTest(message = "issuetracker.google.com/360931705")
+    @Policies.Add(@Policies.Item(key = "TosDialogBehavior", string = "2"))
+    @DisabledTest(message = "https://crbug.com/595569974")
+    public void testTosDialogBehaviorSkipsCctFreButNotNormalFre() throws Exception {
+        skipTosDialogViaPolicy();
+
+        // Launch FRE from a CCT intent; TosDialogBehavior=SKIP should skip it without accepting ToS
+        // or skipping the welcome page for subsequent non-CCT launches.
+        Intent cctFreIntent =
+                new Intent(ContextUtils.getApplicationContext(), FirstRunActivity.class);
+        cctFreIntent.putExtra(FirstRunActivityBase.EXTRA_CHROME_LAUNCH_INTENT_IS_CCT, true);
+        FreIntentCreator.addPendingIntent(
+                mContext, cctFreIntent, getIntentToLaunchAfterFirstRunActivity());
+        FirstRunActivity cctFreActivity = mActivityTestRule.launchActivity(cctFreIntent);
+
+        getObserverData(cctFreActivity)
+                .exitFirstRunCallback
+                .waitForCallback("CCT FRE should exit via TosDialogBehavior policy", 0);
+        BlankUiTestActivity blankActivity = waitForActivity(BlankUiTestActivity.class);
+        ApplicationTestUtils.waitForActivityState(cctFreActivity, Stage.DESTROYED);
+        ApplicationTestUtils.finishActivity(blankActivity);
+
+        Assert.assertEquals(
+                0, getObserverData(cctFreActivity).acceptTermsOfServiceCallback.getCallCount());
+        Assert.assertTrue(FirstRunStatus.isFirstRunSkippedByPolicy());
+        Assert.assertFalse(FirstRunStatus.shouldSkipWelcomePage());
+        Assert.assertFalse(FirstRunStatus.getFirstRunFlowComplete());
+        Assert.assertFalse(
+                PrivacyPreferencesManagerImpl.getInstance().isUsageAndCrashReportingPermitted());
+        Assert.assertFalse(
+                ThreadUtils.runOnUiThreadBlocking(
+                        () ->
+                                PrivacyPreferencesManagerImpl.getInstance()
+                                        .isMetricsReportingEnabled()));
+        Assert.assertFalse(
+                ThreadUtils.runOnUiThreadBlocking(FirstRunUtils::isFirstRunEulaAccepted));
+        Assert.assertFalse(
+                FirstRunFlowSequencer.checkIfFirstRunIsNecessary(
+                        /* preferLightweightFre= */ false, /* isCct= */ true));
+        Assert.assertTrue(
+                FirstRunFlowSequencer.checkIfFirstRunIsNecessary(
+                        /* preferLightweightFre= */ false, /* isCct= */ false));
+
+        // Launch a normal (non-CCT) FRE; the welcome page should still be shown.
+        Intent normalFreIntent =
+                new Intent(ContextUtils.getApplicationContext(), FirstRunActivity.class);
+        FreIntentCreator.addPendingIntent(
+                mContext, normalFreIntent, getIntentToLaunchAfterFirstRunActivity());
+        FirstRunActivity normalFreActivity = mActivityTestRule.launchActivity(normalFreIntent);
+        new FirstRunNavigationHelper(normalFreActivity)
+                .ensurePagesCreationSucceeded()
+                .ensureWelcomePageIsCurrentPage();
+        Assert.assertEquals(
+                0, getObserverData(normalFreActivity).exitFirstRunCallback.getCallCount());
+        Assert.assertFalse(normalFreActivity.isActivityFinishingOrDestroyed());
+        Assert.assertFalse(FirstRunStatus.getFirstRunFlowComplete());
+    }
+
+    private void waitForDeferredStartupAndPrefRefresh(ChromeActivity activity) {
+        ChromeActivityTestRule.waitForActivityNativeInitializationComplete(activity);
+        Assert.assertTrue(
+                "Deferred startup never completed",
+                ChromeActivityTestRule.waitForDeferredStartup(activity));
+        CriteriaHelper.pollUiThread(
+                () -> !FirstRunStatus.isFirstRunSkippedByPolicy(),
+                "FirstRunSkippedByPolicy was not cleared",
+                ACTIVITY_WAIT_LONG_MS,
+                CriteriaHelper.DEFAULT_POLLING_INTERVAL);
+    }
+
+    @Test
+    @MediumTest
     public void testFirstRunSkippedSharedPreferenceRefresh() throws Exception {
         // Set that the first run was previous skipped by policy in shared preference, then
         // refreshing shared preference should cause its value to become false, since there's no
@@ -1050,16 +1198,10 @@ public class FirstRunIntegrationTest {
                         mContext, ContentUrlConstants.ABOUT_BLANK_DISPLAY_URL);
         mContext.startActivity(intent);
         CustomTabActivity activity = waitForActivity(CustomTabActivity.class);
-        CriteriaHelper.pollUiThreadLongTimeout(
-                "Native init never completed", activity::didFinishNativeInitialization);
-
-        Assert.assertTrue(
-                "Deferred startup never completed",
-                ChromeActivityTestRule.waitForDeferredStartup(activity));
 
         // FirstRun status should be refreshed by TosDialogBehaviorSharedPrefInvalidator in deferred
         // start up task.
-        CriteriaHelper.pollUiThread(() -> !FirstRunStatus.isFirstRunSkippedByPolicy());
+        waitForDeferredStartupAndPrefRefresh(activity);
     }
 
     @Test
@@ -1376,6 +1518,7 @@ public class FirstRunIntegrationTest {
                     @Override
                     public void showSearchEnginePromoIfNeeded(
                             final Activity activity,
+                            final Profile profile,
                             final @Nullable Callback<Boolean> onSearchEngineFinalized) {
                         // Do nothing to avoid showing {@link DefaultSearchEngineDialogCoordinator}.
                     }
@@ -1586,8 +1729,7 @@ public class FirstRunIntegrationTest {
     @MinAndroidSdkLevel(Build.VERSION_CODES.R)
     // Automotive devices do not support coloring the system bars.
     @Restriction(DeviceRestriction.RESTRICTION_TYPE_NON_AUTO)
-    @DisabledTest(message = "crbug.com/430594808")
-    public void testEdgeToEdgeEverywhere_testLargeContentLayout() {
+    public void testLargeContentLayout() {
         DialogWhenLargeContentLayout.enableShouldShowAsDialogForTesting(
                 /* shouldShowAsDialog= */ true);
         FirstRunPagesTestCase testCase = FirstRunPagesTestCase.createWithShowAllPromos();
@@ -1603,19 +1745,50 @@ public class FirstRunIntegrationTest {
                 backgroundColor, edgeToEdgeSystemBarColorHelper.getNavigationBarColor());
     }
 
+    /**
+     * Pre-R devices are below the edge-to-edge-everywhere min SDK, so the FRE paints the window
+     * status bar black behind the large-screen dialog. Phone-only: tablets and automotive take the
+     * tabbed-mode theme instead.
+     */
     @Test
     @SmallTest
-    @Features.DisableFeatures({ChromeFeatureList.EDGE_TO_EDGE_EVERYWHERE})
-    // TODO(crbug.com/437958472): Top content is blocked by system UI on B+.
-    @DisabledTest(message = "crbug.com/437958472")
-    public void testLargeContentLayout() {
+    @MaxAndroidSdkLevel(Build.VERSION_CODES.Q)
+    @Restriction({DeviceFormFactor.PHONE, DeviceRestriction.RESTRICTION_TYPE_NON_AUTO})
+    public void testLargeContentLayout_preR() {
         DialogWhenLargeContentLayout.enableShouldShowAsDialogForTesting(
                 /* shouldShowAsDialog= */ true);
         FirstRunPagesTestCase testCase = FirstRunPagesTestCase.createWithShowAllPromos();
         initializePreferences(testCase);
         FirstRunActivity activity = launchFirstRunActivity();
+
         Assert.assertEquals(
                 Color.BLACK, activity.getWindowAndroid().getWindow().getStatusBarColor());
+    }
+
+    @Test
+    @MediumTest
+    @Restriction(DeviceFormFactor.ONLY_TABLET)
+    @Features.EnableFeatures(ChromeFeatureList.SAFETY_FRE_PROMO)
+    public void testDialogMaxSize_Tablet_LimitedForCardBasedArm() {
+        ChromeFeatureList.sSafetyFrePromoArm.setForTesting(SafetyFrePromoArm.PASSWORD_MANAGER);
+        initializePreferences(new FirstRunPagesTestCase());
+
+        FirstRunActivity activity = launchFirstRunActivityAndWaitForNativeInitialization();
+
+        Resources resources = activity.getResources();
+        int maxWidth = resources.getDimensionPixelSize(R.dimen.fre_dialog_max_width);
+        int maxHeight = resources.getDimensionPixelSize(R.dimen.fre_dialog_max_height);
+        Assert.assertTrue(maxWidth > 0);
+        Assert.assertTrue(maxHeight > 0);
+        // The limit is set once native is initialized, and the dialog is then laid out again.
+        CriteriaHelper.pollUiThread(
+                () -> {
+                    View dialog = (View) activity.findViewById(R.id.fre_pager).getParent();
+                    Criteria.checkThat(dialog.getWidth(), Matchers.greaterThan(0));
+                    Criteria.checkThat(dialog.getWidth(), Matchers.lessThanOrEqualTo(maxWidth));
+                    Criteria.checkThat(dialog.getHeight(), Matchers.greaterThan(0));
+                    Criteria.checkThat(dialog.getHeight(), Matchers.lessThanOrEqualTo(maxHeight));
+                });
     }
 
     private void clickButton(final Activity activity, final int id, final String message) {
@@ -1770,6 +1943,31 @@ public class FirstRunIntegrationTest {
                     Matchers.instanceOf(SafetyPromoFirstRunFragment.class));
         }
 
+        protected FirstRunNavigationHelper ensureSafetyPromoCarouselIsCurrentPage(
+                SafetyPromoItem activeItem) {
+            waitForCurrentFragmentToMatch(
+                    "Safety promo carousel should be the current page",
+                    Matchers.instanceOf(SafetyPromoCarouselFirstRunFragment.class));
+            waitForView(
+                    withId(R.id.safety_promo_carousel_title),
+                    withText(activeItem.carouselTitleResId));
+
+            return this;
+        }
+
+        protected FirstRunNavigationHelper clickSafetyPromoCard(SafetyPromoItem item)
+                throws Exception {
+            ensureSafetyPromoIsCurrentPage();
+
+            int jumpCallCount = mScopedObserverData.jumpToPageCallback.getCallCount();
+            onView(allOf(withId(R.id.card_title), withText(item.cardTitleResId)))
+                    .perform(scrollTo(), click());
+            mScopedObserverData.jumpToPageCallback.waitForCallback(
+                    "Failed trying to move to the Safety promo carousel", jumpCallCount);
+
+            return this;
+        }
+
         protected FirstRunNavigationHelper continueAndSignIn(AccountInfo accountInfo)
                 throws Exception {
             ensureWelcomePageIsCurrentPage();
@@ -1829,9 +2027,9 @@ public class FirstRunIntegrationTest {
                     DeviceInfo.isAutomotive()
                             ? R.id.signin_fre_continue_button
                             : R.id.signin_fre_dismiss_button;
+            int jumpCallCount = mScopedObserverData.jumpToPageCallback.getCallCount();
             clickButton(mFirstRunActivity, dismissButtonId, "Failed to skip signing-in");
 
-            int jumpCallCount = mScopedObserverData.jumpToPageCallback.getCallCount();
             mScopedObserverData.jumpToPageCallback.waitForCallback(
                     "Failed trying to move past the sign in fragment", jumpCallCount);
 

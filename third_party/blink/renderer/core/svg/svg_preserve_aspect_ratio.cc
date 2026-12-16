@@ -181,12 +181,6 @@ SVGParsingError SVGPreserveAspectRatio::ParseInternal(
 SVGParsingError SVGPreserveAspectRatio::SetValueAsString(const String& string) {
   SetDefault();
 
-  // We have to allow null Strings here, because it corresponds to an
-  // attribute removal. We should hoist this into the attribute parsing
-  // driver instead.
-  if (string.IsNull()) {
-    return SVGParseStatus::kNoError;
-  }
   return VisitCharacters(
       string, [&](auto chars) { return ParseInternal(chars, true); });
 }
@@ -441,7 +435,7 @@ String SVGPreserveAspectRatio::ValueAsString() const {
       break;
   }
   builder.Append(meet_or_slice_string);
-  return builder.ToString();
+  return builder.ReleaseString();
 }
 
 bool SVGPreserveAspectRatio::Add(const SVGPropertyBase* other,
@@ -452,7 +446,7 @@ bool SVGPreserveAspectRatio::Add(const SVGPropertyBase* other,
 void SVGPreserveAspectRatio::CalculateAnimatedValue(
     const SMILAnimationEffectParameters&,
     float percentage,
-    unsigned repeat_count,
+    wtf_size_t repeat_count,
     const SVGPropertyBase* from_value,
     const SVGPropertyBase* to_value,
     const SVGPropertyBase*,

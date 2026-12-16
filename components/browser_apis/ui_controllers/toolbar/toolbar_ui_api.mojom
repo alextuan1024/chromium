@@ -29,10 +29,10 @@ interface ToolbarUIObserver {
   // which one.
   OnFocusRequested(FocusRequestTarget target);
 
-  // Requests that JavaScript show the split tabs menu. Although the browser
-  // process is responsible for showing the menu, only the WebUI can determine
-  // the button's location and ensure it's visible before anchoring.
-  ShowSplitTabsContextMenu();
+  // Requests that JavaScript show the split tabs action menu. Although the
+  // browser process is responsible for showing the menu, only the WebUI can
+  // determine the button's location and ensure it's visible before anchoring.
+  ShowSplitTabsActionMenu();
 };
 
 // Initial state returned by ToolbarUIService.GetInitialState(). Contains the
@@ -92,7 +92,7 @@ interface ToolbarUIService {
   // The source indicates what triggered showing this menu (mouse, keyboard,
   // etc).
   //
-  // `showMenuState` is an opaque identifier that should be echoed back in the
+  // `show_menu_token` is an opaque identifier that should be echoed back in the
   // State associated with the control for `menu_type`. It's used so that
   // controls that have been hidden due to overflow can be shown and act like
   // there is a menu visible until they can be sure the browser process has
@@ -100,7 +100,7 @@ interface ToolbarUIService {
   // the relevant fields of the control's State indicate if a menu was indeed
   // opened, and the control can be hidden again due to overflow. Used to
   // prevent visual flickering due to outdated state messages. Only controls
-  // whose State fields have a `show_menu_token` field support this. For other
+  // whose State fields have a `menu_open_token` field support this. For other
   // controls, it's ignored. For controls that support `show_menu_token`, it's
   // also ignored if null. It's only used for left click menus, since clicking
   // on the overflow menu always acts as a left click.
@@ -200,6 +200,9 @@ interface ToolbarUIService {
   // fired.
   OnLhsChipPointerExited(LhsChipIdentifier identifier);
 
+  // Called when an LHS permission chip gains or loses focus.
+  OnLhsChipFocusChanged(LhsChipIdentifier identifier, bool focused);
+
   // Called when an expand animation finishes.
   OnLhsChipExpandAnimationEnded(LhsChipIdentifier identifier);
 
@@ -260,6 +263,14 @@ interface ToolbarUIService {
   // ID.
   ShowExtensionContextMenu(extensions_bar.mojom.ExtensionActionId id,
                            ui.mojom.MenuSourceType source);
+
+  // Updates the hover card for extension actions. `extension_id` is the
+  // extension whose button triggered the update, or null to hide the hover
+  // card. `update_type` indicates the input reason (hover, keyboard focus, or
+  // a dismissing interaction event), which controls show/hide timing and focus
+  // tracking.
+  UpdateExtensionHoverCard(string? extension_id,
+                           ExtensionHoverCardUpdateType update_type);
 
   // Adjusts the copied or dragged text and returns the adjusted text,
   // the adjusted URL, and whether a URL should be written to the payload.

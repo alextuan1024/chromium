@@ -41,7 +41,7 @@ import org.robolectric.annotation.Config;
 import org.chromium.base.ContextUtils;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.HistogramWatcher;
-import org.chromium.chrome.browser.ChromeTabbedActivity;
+import org.chromium.chrome.browser.TestChromeTabbedActivity;
 import org.chromium.chrome.browser.app.tabwindow.TabWindowManagerSingleton;
 import org.chromium.chrome.browser.back_press.BackPressManager;
 import org.chromium.chrome.browser.back_press.MinimizeAppAndCloseTabBackPressHandler;
@@ -52,8 +52,13 @@ import org.chromium.chrome.browser.externalnav.ExternalNavigationDelegateImpl;
 import org.chromium.chrome.browser.flags.ActivityType;
 import org.chromium.chrome.browser.multiwindow.MultiWindowUtils;
 import org.chromium.chrome.browser.tab.Tab;
+import org.chromium.chrome.browser.tabmodel.TabModel;
+import org.chromium.chrome.browser.tabmodel.TabModelSelector;
 import org.chromium.chrome.browser.tabwindow.TabWindowManager;
+import org.chromium.content_public.browser.WebContents;
 import org.chromium.url.GURL;
+
+import java.util.List;
 
 /**
  * Unit tests for {@link CustomTabActivityNavigationController}.
@@ -63,17 +68,6 @@ import org.chromium.url.GURL;
  */
 @RunWith(BaseRobolectricTestRunner.class)
 public class CustomTabActivityNavigationControllerTest {
-    // onNewIntent() otherwise runs startup / native initialization logic.
-    private static class TestChromeTabbedActivity extends ChromeTabbedActivity {
-        private Intent mLastNewIntent;
-
-        @Override
-        @SuppressWarnings("MissingSuperCall")
-        public void onNewIntent(Intent intent) {
-            mLastNewIntent = intent;
-        }
-    }
-
     @Rule public final MockitoRule mMockitoRule = MockitoJUnit.rule();
 
     @Rule
@@ -268,6 +262,7 @@ public class CustomTabActivityNavigationControllerTest {
     public void finishes_whenDoneReparentingToAdjacentActivity() {
         TestChromeTabbedActivity adjacentActivity =
                 Robolectric.buildActivity(TestChromeTabbedActivity.class).get();
+        adjacentActivity.setInitializedForTesting(true);
         ExternalNavigationDelegateImpl.setWillChromeHandleIntentHookForTesting(intent -> true);
         MultiWindowUtils.setActivitySupplierForTesting(() -> adjacentActivity);
         TabWindowManager tabWindowManager = mock(TabWindowManager.class);
@@ -277,7 +272,7 @@ public class CustomTabActivityNavigationControllerTest {
 
         mNavigationController.openCurrentUrlInBrowser();
 
-        assertNotNull(adjacentActivity.mLastNewIntent);
+        assertNotNull(adjacentActivity.getLastNewIntent());
         verify(mFinishHandler).onFinish(FinishReason.REPARENTING, false);
     }
 
@@ -525,5 +520,97 @@ public class CustomTabActivityNavigationControllerTest {
 
         verify(mTabController).closeAndForgetTab();
         verify(mTabController, never()).retainTabsOnFinish();
+    }
+
+    @Test
+    public void finish_StopsMediaCaptureExceptOnReparenting() {
+        Tab secondaryTab = mock(Tab.class);
+        WebContents secondaryWebContents = mock(WebContents.class);
+        when(secondaryTab.getWebContents()).thenReturn(secondaryWebContents);
+        TabModel regularModel = mock(TabModel.class);
+        TabModel incognitoModel = mock(TabModel.class);
+        when(regularModel.iterator())
+                .thenAnswer(inv -> List.of(env.tabProvider.getTab(), secondaryTab).iterator());
+        when(incognitoModel.iterator()).thenAnswer(inv -> List.<Tab>of().iterator());
+        TabModelSelector selector = mock(TabModelSelector.class);
+        when(selector.getModels()).thenReturn(List.of(regularModel, incognitoModel));
+        when(mTabController.getTabModelSelectorIfInitialized()).thenReturn(selector);
+
+        mNavigationController.finish(FinishReason.REPARENTING);
+        verify(env.mMediaCaptureJniMock, never()).notifyStopped(any());
+        verify(env.mMediaCaptureJniMock, never()).setMediaCaptureBlocked(any(), anyBoolean());
+
+        mNavigationController.onStartWithNative();
+        verify(env.mMediaCaptureJniMock).setMediaCaptureBlocked(env.webContents, false);
+        verify(env.mMediaCaptureJniMock).setMediaCaptureBlocked(secondaryWebContents, false);
+
+        mNavigationController.finish(FinishReason.USER_NAVIGATION);
+        verify(env.mMediaCaptureJniMock).setMediaCaptureBlocked(env.webContents, true);
+        verify(env.mMediaCaptureJniMock).setMediaCaptureBlocked(secondaryWebContents, true);
+        verify(env.mMediaCaptureJniMock).notifyStopped(env.webContents);
+        verify(env.mMediaCaptureJniMock).notifyStopped(secondaryWebContents);
+    }
+
+    @Test
+    public void onStopWithNative_ActivityFinishingDirectly_StopsMediaCapture() {
+        env.activity.finish();
+        mNavigationController.onStopWithNative();
+
+        verify(env.mMediaCaptureJniMock).setMediaCaptureBlocked(env.webContents, true);
+        verify(env.mMediaCaptureJniMock).notifyStopped(env.webContents);
+        verify(mTabController).saveState();
+    }
+
+    @Config(sdk = {BaseRobolectricTestRunner.MIN_SDK, 35})
+    @Test
+    public void navigateOnBack_TabbedCctWithMultipleTabs_FinishesActivityInsteadOfClosingTab() {
+        when(env.intentDataProvider.isTabbedCctEnabled()).thenReturn(true);
+        when(mTabController.onlyOneTabRemaining()).thenReturn(false);
+        mNavigationController.getTabObserverForTesting().onTabSwapped(env.prepareTab());
+        assertTrue(mNavigationController.getHandleBackPressChangedSupplier().get());
+
+        assertTrue(mNavigationController.navigateOnBack(FinishReason.USER_NAVIGATION));
+
+        verify(mFinishHandler).onFinish(FinishReason.USER_NAVIGATION, true);
+        verify(mTabController, never()).closeTab();
+        verify(mTabController, never()).dispatchBeforeUnloadIfNeeded();
+    }
+
+    @Config(sdk = {BaseRobolectricTestRunner.MIN_SDK, 35})
+    @Test
+    public void navigateOnBack_NonTabbedCctWithMultipleTabs_ClosesCurrentTab() {
+        when(env.intentDataProvider.isTabbedCctEnabled()).thenReturn(false);
+        when(mTabController.onlyOneTabRemaining()).thenReturn(false);
+        when(mTabController.dispatchBeforeUnloadIfNeeded()).thenReturn(false);
+
+        assertTrue(mNavigationController.navigateOnBack(FinishReason.USER_NAVIGATION));
+
+        verify(mTabController).closeTab();
+        verify(mFinishHandler, never()).onFinish(anyInt(), anyBoolean());
+    }
+
+    @Test
+    public void observerDefaultsToOS_WhenTabbedCctHasMultipleTabs() {
+        CustomTabActivityNavigationController.enablePredictiveBackGestureForTesting();
+        when(env.intentDataProvider.isTabbedCctEnabled()).thenReturn(true);
+        when(mTabController.onlyOneTabRemaining()).thenReturn(false);
+        when(mTabController.getTabCount()).thenReturn(2);
+
+        mNavigationController.getTabObserverForTesting().onTabSwapped(env.prepareTab());
+        assertFalse(mNavigationController.getHandleBackPressChangedSupplier().get());
+
+        mNavigationController.onSystemNavigation();
+        verify(mFinishHandler).onFinish(FinishReason.HANDLED_BY_OS, true);
+        verify(mTabController, never()).closeTab();
+
+        mNavigationController.onStopWithNative();
+        verify(mTabController).retainTabsOnFinish();
+        verify(mTabController, never()).closeAndForgetTab();
+    }
+
+    @Test
+    public void doesNotInvokeBackActionOnEscape() {
+        assertFalse(mNavigationController.invokeBackActionOnEscape());
+        assertNull(mNavigationController.handleEscPress());
     }
 }

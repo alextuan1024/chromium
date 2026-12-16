@@ -62,6 +62,7 @@ source_set("model") {
     ":system_identity",
     ":system_identity_manager",
     "//base",
+    "//components/browser_actuator/public:feature_list",
     "//components/browser_sync",
     "//components/content_settings/core/browser",
     "//components/image_fetcher/core",
@@ -74,6 +75,7 @@ source_set("model") {
     "//components/signin/internal/identity_manager",
     "//components/signin/ios/browser",
     "//components/signin/ios/browser:signin_enabled_datasource",
+    "//components/signin/public/base",
     "//components/signin/public/base:signin_switches",
     "//components/signin/public/identity_manager",
     "//components/signin/public/identity_manager/ios",
@@ -119,6 +121,7 @@ source_set("authentication_service") {
   sources = [
     "authentication_service.h",
     "authentication_service.mm",
+    "authentication_service_observer.cc",
     "authentication_service_observer.h",
     "authentication_service_observer_bridge.h",
     "authentication_service_observer_bridge.mm",
@@ -399,6 +402,8 @@ source_set("test_support") {
     "signin_test_util.mm",
   ]
   deps = [
+    ":authentication_service",
+    ":authentication_service_factory",
     ":fake_system_identity_manager",
     ":model",
     ":system_identity",
@@ -411,6 +416,8 @@ source_set("test_support") {
     "//ios/chrome/browser/shared/model/application_context",
     "//ios/chrome/browser/shared/model/profile",
     "//ios/chrome/browser/shared/model/profile/test",
+    "//ios/chrome/browser/sync/model",
+    "//ios/chrome/browser/sync/model:test_support",
   ]
 }
 
@@ -464,6 +471,7 @@ source_set("unit_tests") {
     "pattern_account_restriction_unittest.mm",
     "signin_disabled_browser_agent_unittest.mm",
     "signin_profile_info_updater_unittest.mm",
+    "signin_test_util_unittest.mm",
     "signin_util_unittest.mm",
     "system_account_updater_unittest.mm",
     "system_identity_manager_unittest.mm",
@@ -481,12 +489,14 @@ source_set("unit_tests") {
     ":test_support",
     "//base",
     "//base/test:test_support",
+    "//components/browser_actuator/public:feature_list",
     "//components/device_signals/core/browser",
     "//components/pref_registry",
     "//components/prefs",
     "//components/prefs:test_support",
     "//components/signin/internal/identity_manager",
     "//components/signin/ios/browser:features",
+    "//components/signin/public/base",
     "//components/signin/public/base:signin_switches",
     "//components/signin/public/base:test_support",
     "//components/signin/public/identity_manager",
@@ -507,9 +517,9 @@ source_set("unit_tests") {
     "//ios/chrome/browser/shared/coordinator/scene/test",
     "//ios/chrome/browser/shared/model/application_context",
     "//ios/chrome/browser/shared/model/browser/test:test_support",
-    "//ios/chrome/browser/shared/model/prefs:browser_prefs",
     "//ios/chrome/browser/shared/model/prefs:pref_names",
     "//ios/chrome/browser/shared/model/profile",
+    "//ios/chrome/browser/shared/model/profile:utils",
     "//ios/chrome/browser/shared/model/profile/test",
     "//ios/chrome/browser/shared/model/web_state_list",
     "//ios/chrome/browser/shared/public/commands",
@@ -528,6 +538,7 @@ source_set("unit_tests") {
     "//testing/gtest",
     "//third_party/ocmock",
     "//ui/base:test_support",
+    "//url",
   ]
 }
 

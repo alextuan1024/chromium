@@ -18,6 +18,9 @@ import org.chromium.components.omnibox.OmniboxFeatures;
 /** Utility for mapping icon ids served in Fusebox config protos to local drawables. */
 @NullMarked
 public final class FuseboxIconUtils {
+    /* package */ static final @IconResourceIds int UNSPECIFIED_ICON_RESOURCE_ID =
+            IconResourceIds.PLACE_WHITE;
+
     private FuseboxIconUtils() {}
 
     /**
@@ -67,5 +70,13 @@ public final class FuseboxIconUtils {
         }
         @DrawableRes int iconRes = getResIdForIconId(icon.getIconIdValue());
         return iconRes != Resources.ID_NULL ? iconRes : defaultIconRes;
+    }
+
+    /**
+     * Returns whether the bundled drawable for {@code iconId} keeps its own colors and must not be
+     * tinted.
+     */
+    static boolean isMultiColor(@IconResourceIds int iconId) {
+        return iconId == IconResourceIds.BANANA || iconId == IconResourceIds.PTM_TOOL;
     }
 }

@@ -5,22 +5,27 @@
 #ifndef CHROME_BROWSER_ACTOR_TOOLS_TOOLS_TEST_UTIL_H_
 #define CHROME_BROWSER_ACTOR_TOOLS_TOOLS_TEST_UTIL_H_
 
+#include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "base/command_line.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/memory/weak_ptr.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/types/optional_ref.h"
 #include "build/build_config.h"
 #include "chrome/browser/actor/actor_task.h"
+#include "chrome/browser/actor/actor_test_util.h"
 #include "chrome/browser/actor/tools/tool_delegate.h"
 #include "chrome/test/base/platform_browser_test.h"
 #include "components/optimization_guide/content/browser/page_content_proto_provider.h"
 #include "components/password_manager/core/browser/actor_login/actor_login_quality_logger_interface.h"
 #include "components/password_manager/core/browser/actor_login/actor_login_service.h"
 #include "components/password_manager/core/browser/actor_login/actor_login_types.h"
+#include "content/public/browser/frame_tree_node_id.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/webid/identity_credential_source.h"
 #include "testing/gmock/include/gmock/gmock.h"
@@ -39,6 +44,10 @@ class RectF;
 namespace actor_login {
 class ActorLoginDelegateClient;
 }
+
+namespace origin_gating {
+class TaskPolicyConfig;
+}  // namespace origin_gating
 
 namespace actor {
 
@@ -96,8 +105,11 @@ class MockToolDelegate : public ToolDelegate {
               (override));
   MOCK_METHOD(void,
               RequestToShowGmailOtpConfirmationDialog,
-              (const std::string&, GmailOtpConfirmationCallback),
+              (const std::string&,
+               const std::string&,
+               GmailOtpConfirmationCallback),
               (override));
+  MOCK_METHOD(bool, CanInterruptForFocus, (), (const, override));
   MOCK_METHOD(void, InterruptFromTool, (), (override));
   MOCK_METHOD(void, InterruptFromTool, (bool), (override));
   MOCK_METHOD(void, UninterruptFromTool, (), (override));
@@ -118,10 +130,19 @@ class MockToolDelegate : public ToolDelegate {
               GetActionSequenceDelegate,
               (),
               (override));
+  MOCK_METHOD(BeginDeferredActionCompletionCallback,
+              GetBeginDeferredActionCompletionCallback,
+              (),
+              (override));
   MOCK_METHOD(void,
               OnActionTargetFrameResolved,
               (content::RenderFrameHost&),
               (override));
+  MOCK_METHOD(bool, SupportsOffscreenTabCreation, (), (const, override));
+  MOCK_METHOD(base::optional_ref<const origin_gating::TaskPolicyConfig>,
+              GetTaskPolicyConfig,
+              (),
+              (const, override));
 };
 
 actor_login::Credential MakeTestCredential(const std::u16string& username,
@@ -159,6 +180,12 @@ class MockActorLoginService : public actor_login::ActorLoginService {
 
   void SetLoginStatus(actor_login::LoginStatusResultOrError login_status);
 
+  // Makes `AttemptLogin()` report `frame_ids` as the frames it fills, before
+  // replying. Otherwise, the frame filling started callback is saved for
+  // `last_frame_filling_started_cb()`.
+  void SetFramesReportedAsFilled(
+      std::vector<content::FrameTreeNodeId> frame_ids);
+
   using FederatedLoginResumeCallback =
       base::OnceCallback<void(content::webid::FederatedLoginResult)>;
   using FederatedLoginDelayCallback =
@@ -180,6 +207,8 @@ class MockActorLoginService : public actor_login::ActorLoginService {
 
   actor_login::CredentialsOrError credentials_;
   actor_login::LoginStatusResultOrError login_status_;
+  std::optional<std::vector<content::FrameTreeNodeId>>
+      frames_reported_as_filled_;
 
   base::WeakPtr<actor_login::ActionSequenceDelegate> action_sequence_delegate_;
   base::CallbackListSubscription action_sequence_subscription_;
@@ -235,7 +264,10 @@ class ActorToolsTest : public PlatformBrowserTest {
       base::OnceClosure quit_closure,
       optimization_guide::AIPageContentResultOrError page_content);
 
+  void StubNavigationConfirmationRequest(bool permission_granted);
+
   TaskId task_id_;
+  testing::NiceMock<MockActorTaskDelegate> mock_task_delegate_;
 
  private:
   base::test::ScopedFeatureList scoped_feature_list_;
@@ -246,6 +278,25 @@ class ActorToolsTest : public PlatformBrowserTest {
 
 gfx::RectF GetBoundingClientRect(content::RenderFrameHost& rfh,
                                  std::string_view query);
+
+#if BUILDFLAG(IS_ANDROID)
+// Simulates Chrome having no visible activities on Android for the lifetime of
+// this guard and cleans up provisioned background sessions upon destruction.
+class ScopedAndroidBackgroundStateForTesting {
+ public:
+  ScopedAndroidBackgroundStateForTesting();
+  ~ScopedAndroidBackgroundStateForTesting();
+
+  ScopedAndroidBackgroundStateForTesting(
+      const ScopedAndroidBackgroundStateForTesting&) = delete;
+  ScopedAndroidBackgroundStateForTesting& operator=(
+      const ScopedAndroidBackgroundStateForTesting&) = delete;
+};
+
+// Returns true if `tab` is non-null and currently attached to Android offscreen
+// rendering. Returns false if `tab` is nullptr. Does not retain `tab`.
+bool IsAndroidOffscreenTab(const tabs::TabInterface* tab);
+#endif
 
 }  // namespace actor
 

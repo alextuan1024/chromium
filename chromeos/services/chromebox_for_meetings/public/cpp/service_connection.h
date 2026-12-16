@@ -36,6 +36,16 @@ class COMPONENT_EXPORT(CHROMEOS_CFMSERVICE) ServiceConnection {
       mojo::PendingReceiver<chromeos::cfm::mojom::CfmServiceContext>
           receiver) = 0;
 
+  // Binds a |CfmServiceContext| receiver that may only be used to request
+  // allowlisted services. Calls to |ProvideAdaptor| and |RequestBindService|
+  // for internal browser-only interfaces are rejected as bad Mojo messages;
+  // unrecognized or feature-disabled interfaces fail closed by dropping the
+  // pipe and returning false so version skew does not crash-loop extensions.
+  // Use this method for callers outside of the browser process.
+  // The default implementation resets |receiver|.
+  virtual void BindRestrictedServiceContext(
+      mojo::PendingReceiver<chromeos::cfm::mojom::CfmServiceContext> receiver);
+
  protected:
   ServiceConnection() = default;
   virtual ~ServiceConnection() = default;

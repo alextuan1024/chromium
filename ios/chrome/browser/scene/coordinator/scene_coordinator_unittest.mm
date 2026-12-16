@@ -4,9 +4,19 @@
 
 #import "ios/chrome/browser/scene/coordinator/scene_coordinator.h"
 
+#import <memory>
+#import <optional>
+#import <string>
+#import <utility>
+
+#import "base/functional/bind.h"
 #import "base/functional/callback.h"
+#import "base/functional/callback_helpers.h"
 #import "base/memory/raw_ptr.h"
 #import "base/run_loop.h"
+#import "base/test/ios/wait_util.h"
+#import "base/test/metrics/histogram_tester.h"
+#import "base/test/scoped_feature_list.h"
 #import "base/test/task_environment.h"
 #import "base/time/time.h"
 #import "components/password_manager/core/browser/remote_actor/remote_actor_credential_sharing_result.h"
@@ -18,14 +28,26 @@
 #import "ios/chrome/app/profile/profile_state.h"
 #import "ios/chrome/app/profile/profile_state_test_utils.h"
 #import "ios/chrome/browser/authentication/ui_bundled/signout_action_sheet/undo_signout/coordinator/undo_signout_coordinator.h"
+#import "ios/chrome/browser/intelligence/bwg/coordinator/gemini_entry_flow_coordinator.h"
+#import "ios/chrome/browser/intelligence/bwg/utils/gemini_constants.h"
+#import "ios/chrome/browser/intelligence/bwg/utils/gemini_entry_flow_result.h"
+#import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/passwords/bottom_sheet/coordinator/remote_actor_credential_bottom_sheet_coordinator.h"
 #import "ios/chrome/browser/passwords/model/remote_actor/proto/remote_actor_password_upload_request.pb.h"
 #import "ios/chrome/browser/passwords/model/remote_actor/remote_actor_constants.h"
+#import "ios/chrome/browser/passwords/model/remote_actor/remote_actor_metrics.h"
+#import "ios/chrome/browser/safari_data_import/public/safari_data_import_entry_point.h"
+#import "ios/chrome/browser/safari_data_import/public/safari_data_import_ui_handler.h"
 #import "ios/chrome/browser/scene/coordinator/signin_modal_host.h"
 #import "ios/chrome/browser/scene/ui/scene_view_controller.h"
 #import "ios/chrome/browser/scene/ui/scene_view_controller_delegate.h"
+#import "ios/chrome/browser/scoped_ui_blocker/ui_bundled/scoped_ui_blocker.h"
+#import "ios/chrome/browser/settings/ui_bundled/password/password_settings/password_settings_coordinator.h"
+#import "ios/chrome/browser/settings/ui_bundled/password/password_settings/password_settings_coordinator_delegate.h"
+#import "ios/chrome/browser/settings/ui_bundled/settings_navigation_controller.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state.h"
 #import "ios/chrome/browser/shared/coordinator/scene/state/incognito_state.h"
+#import "ios/chrome/browser/shared/coordinator/scene/state/scene_ui_blocker_state.h"
 #import "ios/chrome/browser/shared/coordinator/scene/test/fake_scene_state.h"
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
@@ -39,6 +61,7 @@
 #import "ios/chrome/browser/shared/public/commands/scene_sign_in_commands.h"
 #import "ios/chrome/browser/shared/public/commands/settings_commands.h"
 #import "ios/chrome/browser/shared/public/commands/snackbar_commands.h"
+#import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/util/util_swift.h"
 #import "ios/chrome/browser/signin/model/authentication_service_factory.h"
 #import "ios/chrome/browser/signin/model/fake_system_identity.h"
@@ -68,6 +91,59 @@ using UserFeedbackDataCallback =
                           userFeedbackData:(UserFeedbackData*)userFeedbackData
                                    timeout:(base::TimeDelta)timeout
                                 completion:(UserFeedbackDataCallback)completion;
+@end
+
+// Base view controller double for Safari Data Import tests that records modal
+// presentations without entering UIKit presentation transitions and allows
+// simulating dismissal and existing presentation states.
+@interface FakeSafariDataImportBaseViewController : UIViewController
+
+// Value returned by `-isBeingDismissed`.
+@property(nonatomic, assign) BOOL fakeBeingDismissed;
+
+// Value returned by `-presentedViewController`.
+@property(nonatomic, strong) UIViewController* fakePresentedViewController;
+
+// Number of times `-presentViewController:animated:completion:` was called.
+@property(nonatomic, assign, readonly) NSUInteger presentCallCount;
+
+@end
+
+@implementation FakeSafariDataImportBaseViewController
+
+- (BOOL)isBeingDismissed {
+  return self.fakeBeingDismissed;
+}
+
+- (UIViewController*)presentedViewController {
+  return self.fakePresentedViewController;
+}
+
+- (void)presentViewController:(UIViewController*)viewControllerToPresent
+                     animated:(BOOL)flag
+                   completion:(void (^)(void))completion {
+  _presentCallCount++;
+  if (completion) {
+    completion();
+  }
+}
+
+@end
+
+// Handler double for Safari Data Import tests that counts dismissal callbacks.
+@interface FakeSafariDataImportUIHandler : NSObject <SafariDataImportUIHandler>
+
+// Number of times `-safariDataImportDidDismiss` was called.
+@property(nonatomic, assign) NSUInteger dismissCallCount;
+
+@end
+
+@implementation FakeSafariDataImportUIHandler
+
+- (void)safariDataImportDidDismiss {
+  self.dismissCallCount++;
+}
+
 @end
 
 namespace {
@@ -100,6 +176,65 @@ bool SigninModalHostHandlesSceneSignInCommands(SceneCoordinator* coordinator,
       forwardingTargetForSelector:
           @selector(stopSigninCoordinatorWithCompletionAnimated:)];
   return [target isKindOfClass:[SigninModalHost class]];
+}
+
+// Holds strong references to mock command handlers registered on the
+// `CommandDispatcher` (which only holds weak references to targets).
+struct ModalDismissalMocks {
+  id snackbar_handler;
+  id bookmarks_handler;
+  id browser_coordinator_handler;
+  id gemini_handler;
+};
+
+// Starts the Gemini entry flow from AI Hub through `handler`.
+void StartGeminiEntryFlow(id<GeminiCommands> handler,
+                          UIViewController* base_view_controller,
+                          GeminiEntryFlowCompletion completion) {
+  [handler startGeminiEntryFlowWithStartupState:
+               [[GeminiStartupState alloc]
+                   initWithEntryPoint:gemini::EntryPoint::AIHub]
+                             baseViewController:base_view_controller
+                       showSnackbarOnCompletion:NO
+                                     completion:completion];
+}
+
+// Registers mock handlers needed by `dismissModalDialogsWithCompletion:` on
+// `coordinator`'s command dispatcher and returns them.
+ModalDismissalMocks SetUpModalDismissalMocks(SceneCoordinator* coordinator) {
+  CommandDispatcher* dispatcher =
+      coordinator.currentBrowser->GetCommandDispatcher();
+
+  ModalDismissalMocks mocks;
+  mocks.snackbar_handler = OCMProtocolMock(@protocol(SnackbarCommands));
+  [dispatcher startDispatchingToTarget:mocks.snackbar_handler
+                           forProtocol:@protocol(SnackbarCommands)];
+
+  mocks.bookmarks_handler = OCMProtocolMock(@protocol(BookmarksCommands));
+  [dispatcher startDispatchingToTarget:mocks.bookmarks_handler
+                           forProtocol:@protocol(BookmarksCommands)];
+
+  mocks.browser_coordinator_handler =
+      OCMProtocolMock(@protocol(BrowserCoordinatorCommands));
+  OCMStub([mocks.browser_coordinator_handler
+              clearPresentedStateWithCompletion:[OCMArg any]
+                                 dismissOmnibox:YES])
+      .andDo(^(NSInvocation* invocation) {
+        void* ptr = nullptr;
+        [invocation getArgument:&ptr atIndex:2];
+        ProceduralBlock completionBlock = (__bridge ProceduralBlock)ptr;
+        ASSERT_TRUE(completionBlock);
+        completionBlock();
+      });
+  [dispatcher startDispatchingToTarget:mocks.browser_coordinator_handler
+                           forProtocol:@protocol(BrowserCoordinatorCommands)];
+
+  mocks.gemini_handler = OCMProtocolMock(@protocol(GeminiCommands));
+  // Replace the scene coordinator, which handles `GeminiCommands`, by the mock.
+  [dispatcher stopDispatchingForProtocol:@protocol(GeminiCommands)];
+  [dispatcher startDispatchingToTarget:mocks.gemini_handler
+                           forProtocol:@protocol(GeminiCommands)];
+  return mocks;
 }
 
 class SceneCoordinatorTest : public PlatformTest {
@@ -135,13 +270,42 @@ class SceneCoordinatorTest : public PlatformTest {
 
   void TearDown() override {
     @autoreleasepool {
+      [partial_scene_coordinator_ stopMocking];
+      partial_scene_coordinator_ = nil;
+      [mock_application_ stopMocking];
+      mock_application_ = nil;
+      remote_actor_start_swizzler_.reset();
+      started_remote_actor_coordinator_ = nil;
+      scoped_key_window_.reset();
       [coordinator_ stop];
       [scene_state_ shutdown];
+      mock_browser_coordinator_handler_ = nil;
+      mock_bookmarks_handler_ = nil;
+      mock_snackbar_handler_ = nil;
       coordinator_ = nil;
       scene_state_ = nil;
       profile_state_ = nil;
       base_view_controller_ = nil;
+      safari_data_import_base_view_controller_ = nil;
     }
+  }
+
+  // Returns the `GeminiCommands` handler of the current browser.
+  id<GeminiCommands> GeminiHandler() {
+    return HandlerForProtocol(
+        coordinator_.currentBrowser->GetCommandDispatcher(), GeminiCommands);
+  }
+
+  // Enables the Gemini entry flow, and makes started flows stay in progress
+  // without showing any UI until they are stopped.
+  void EnableGeminiEntryFlowWithoutUI() {
+    gemini_entry_flow_feature_list_.InitWithFeatures(
+        /*enabled_features=*/{kPageActionMenu, kGeneralizedGeminiEntryFlow},
+        /*disabled_features=*/{kGeminiKillSwitch});
+    gemini_entry_flow_start_swizzler_.emplace(
+        [GeminiEntryFlowCoordinator class], @selector(start),
+        ^(GeminiEntryFlowCoordinator* entry_flow_coordinator){
+        });
   }
 
   void MakePrimaryAccountAvailable(const std::string& email) {
@@ -155,6 +319,147 @@ class SceneCoordinatorTest : public PlatformTest {
         IdentityManagerFactory::GetForProfile(profile_.get()), grant);
   }
 
+  // Registers mock `SnackbarCommands`, `BookmarksCommands`, and
+  // `BrowserCoordinatorCommands` handlers required by
+  // `dismissModalDialogsWithCompletion:`.
+  void RegisterDismissModalDialogsHandlers() {
+    CommandDispatcher* dispatcher =
+        coordinator_.currentBrowser->GetCommandDispatcher();
+    mock_snackbar_handler_ = OCMProtocolMock(@protocol(SnackbarCommands));
+    [dispatcher startDispatchingToTarget:mock_snackbar_handler_
+                             forProtocol:@protocol(SnackbarCommands)];
+    mock_bookmarks_handler_ = OCMProtocolMock(@protocol(BookmarksCommands));
+    [dispatcher startDispatchingToTarget:mock_bookmarks_handler_
+                             forProtocol:@protocol(BookmarksCommands)];
+    mock_browser_coordinator_handler_ =
+        OCMProtocolMock(@protocol(BrowserCoordinatorCommands));
+    [dispatcher startDispatchingToTarget:mock_browser_coordinator_handler_
+                             forProtocol:@protocol(BrowserCoordinatorCommands)];
+  }
+
+  // Registers mock command handlers for `dismissModalDialogsWithCompletion:`
+  // and stubs `clearPresentedStateWithCompletion:dismissOmnibox:` to invoke its
+  // completion block synchronously.
+  void SetUpDismissModalDialogsHandlers() {
+    RegisterDismissModalDialogsHandlers();
+    OCMStub([mock_browser_coordinator_handler_
+        clearPresentedStateWithCompletion:[OCMArg invokeBlock]
+                           dismissOmnibox:YES]);
+  }
+
+  // Sets up the shared foreground key-window, `UIApplication` mock,
+  // `activeViewController` partial mock,
+  // `RemoteActorCredentialBottomSheetCoordinator` start swizzler, and
+  // modal-dismissal command handlers used by deferred Remote Actor presentation
+  // tests.
+  void SetUpRemoteActorModalDismissalHarness() {
+    scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+    scoped_key_window_.emplace();
+    scoped_key_window_->Get().rootViewController = base_view_controller_;
+    ASSERT_NE(base_view_controller_.view.window, nil);
+
+    RegisterDismissModalDialogsHandlers();
+
+    mock_application_ = OCMClassMock([UIApplication class]);
+    OCMStub([mock_application_ sharedApplication]).andReturn(mock_application_);
+
+    partial_scene_coordinator_ = OCMPartialMock(coordinator_);
+    OCMStub([partial_scene_coordinator_ activeViewController])
+        .andReturn(base_view_controller_);
+
+    RemoteActorCredentialBottomSheetCoordinator* __strong* started_slot =
+        &started_remote_actor_coordinator_;
+    remote_actor_start_swizzler_.emplace(
+        [RemoteActorCredentialBottomSheetCoordinator class], @selector(start),
+        ^(RemoteActorCredentialBottomSheetCoordinator* self_coordinator) {
+          *started_slot = self_coordinator;
+        });
+  }
+
+  // Dispatches a Remote Actor bottom sheet request and returns the captured
+  // deferred modal-dismissal completion block.
+  ProceduralBlock TriggerDeferredRemoteActorRequest() {
+    EXPECT_NE(mock_browser_coordinator_handler_, nil);
+    __block ProceduralBlock completion = nil;
+    OCMExpect([mock_browser_coordinator_handler_
+        clearPresentedStateWithCompletion:[OCMArg checkWithBlock:^BOOL(
+                                                      ProceduralBlock block) {
+          completion = [block copy];
+          return YES;
+        }]
+                           dismissOmnibox:YES]);
+    [coordinator_ showRemoteActorCredentialBottomSheetWithRequest:
+                      MakeRemoteActorRequest()];
+    EXPECT_OCMOCK_VERIFY(mock_browser_coordinator_handler_);
+    return completion;
+  }
+
+  // Expects `mock_application_` to open the Gemini FAILED / UPLOAD_FAILED
+  // callback URL for the default task ID.
+  void ExpectGeminiFailureCallback() {
+    NSURL* expected_url = [NSURL
+        URLWithString:[NSString
+                          stringWithFormat:@"%s?%s=task-123&%s=FAILED&%s="
+                                           @"UPLOAD_FAILED",
+                                           kRemoteActorGeminiCallbackBaseURL,
+                                           kRemoteActorTaskIdQueryParam,
+                                           kRemoteActorStatusQueryParam,
+                                           kRemoteActorReasonQueryParam]];
+    OCMExpect([mock_application_ openURL:expected_url
+                                 options:@{}
+                       completionHandler:[OCMArg any]]);
+  }
+
+  // Rejects any `openURL:` call on `mock_application_`.
+  void RejectGeminiCallback() {
+    OCMReject([mock_application_ openURL:[OCMArg any]
+                                 options:[OCMArg any]
+                       completionHandler:[OCMArg any]]);
+  }
+
+  // Builds a sample `RemoteActorPasswordUploadRequest` for `task_id`.
+  remote_actor::proto::RemoteActorPasswordUploadRequest MakeRemoteActorRequest(
+      std::string task_id = "task-123") {
+    remote_actor::proto::RemoteActorPasswordUploadRequest request;
+    request.set_task_id(std::move(task_id));
+    request.set_gaia_id("gaia-id");
+    request.set_domain("https://example.com");
+    return request;
+  }
+
+  // Connects `scene_state_` at `activation_level` and returns a fake base view
+  // controller as the active view controller for Safari Data Import tests.
+  void SetUpSafariDataImport(SceneActivationLevel activation_level =
+                                 SceneActivationLevelForegroundActive) {
+    scene_state_.activationLevel = activation_level;
+    [profile_state_ sceneStateConnected:scene_state_];
+    safari_data_import_base_view_controller_ =
+        [[FakeSafariDataImportBaseViewController alloc] init];
+    partial_scene_coordinator_ = OCMPartialMock(coordinator_);
+    OCMStub([partial_scene_coordinator_ activeViewController])
+        .andReturn(safari_data_import_base_view_controller_);
+  }
+
+  // Requests Safari Data Import from `entry_point` with `ui_handler`.
+  void DisplaySafariDataImport(SafariDataImportEntryPoint entry_point,
+                               id<SafariDataImportUIHandler> ui_handler) {
+    [coordinator_ displaySafariDataImportFromEntryPoint:entry_point
+                                          withUIHandler:ui_handler];
+  }
+
+  // Verifies that requesting Safari Data Import from `entry_point` does not
+  // present UI and notifies the incoming `UIHandler` of dismissal.
+  void ExpectSafariDataImportSkipped(SafariDataImportEntryPoint entry_point) {
+    NSUInteger initial_present_count =
+        safari_data_import_base_view_controller_.presentCallCount;
+    FakeSafariDataImportUIHandler* ui_handler =
+        [[FakeSafariDataImportUIHandler alloc] init];
+    DisplaySafariDataImport(entry_point, ui_handler);
+    EXPECT_EQ(safari_data_import_base_view_controller_.presentCallCount,
+              initial_present_count);
+    EXPECT_EQ(ui_handler.dismissCallCount, 1u);
+  }
+
   web::WebTaskEnvironment task_environment_{
       web::WebTaskEnvironment::MainThreadType::UI,
       web::WebTaskEnvironment::IOThreadType::REAL_THREAD,
@@ -163,9 +468,22 @@ class SceneCoordinatorTest : public PlatformTest {
   network::TestURLLoaderFactory test_loader_factory_;
   std::unique_ptr<TestProfileIOS> profile_;
   UIViewController* base_view_controller_;
+  FakeSafariDataImportBaseViewController*
+      safari_data_import_base_view_controller_ = nil;
   FakeSceneState* scene_state_;
   ProfileState* profile_state_;
   SceneCoordinator* coordinator_;
+  std::optional<ScopedKeyWindow> scoped_key_window_;
+  id mock_snackbar_handler_ = nil;
+  id mock_bookmarks_handler_ = nil;
+  id mock_browser_coordinator_handler_ = nil;
+  id mock_application_ = nil;
+  id partial_scene_coordinator_ = nil;
+  RemoteActorCredentialBottomSheetCoordinator*
+      started_remote_actor_coordinator_ = nil;
+  std::optional<ScopedBlockSwizzler> remote_actor_start_swizzler_;
+  base::test::ScopedFeatureList gemini_entry_flow_feature_list_;
+  std::optional<ScopedBlockSwizzler> gemini_entry_flow_start_swizzler_;
 };
 
 // Tests that "Report an issue" populates user feedback data with available
@@ -327,90 +645,31 @@ TEST_F(SceneCoordinatorTest, PresentViewControllerHidesGeminiFloaty) {
   EXPECT_OCMOCK_VERIFY(mock_delegate);
 }
 
-// Tests that dismissModalDialogsWithCompletion completes without crashing.
+// Tests that dismissModalDialogsWithCompletion: completes without crashing and
+// dismisses Gemini when bottom-sheet migration is disabled.
 TEST_F(SceneCoordinatorTest, TestDismissModalDialogsWithCompletion) {
-  CommandDispatcher* dispatcher =
-      coordinator_.currentBrowser->GetCommandDispatcher();
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(kIOSGeminiBottomSheetMigration);
 
-  id mockSnackbarHandler = OCMProtocolMock(@protocol(SnackbarCommands));
-  [dispatcher startDispatchingToTarget:mockSnackbarHandler
-                           forProtocol:@protocol(SnackbarCommands)];
-
-  id mockBookmarksHandler = OCMProtocolMock(@protocol(BookmarksCommands));
-  [dispatcher startDispatchingToTarget:mockBookmarksHandler
-                           forProtocol:@protocol(BookmarksCommands)];
-
-  id mockBrowserCoordinatorHandler =
-      OCMProtocolMock(@protocol(BrowserCoordinatorCommands));
-  OCMStub([mockBrowserCoordinatorHandler
-              clearPresentedStateWithCompletion:[OCMArg any]
-                                 dismissOmnibox:YES])
-      .andDo(^(NSInvocation* invocation) {
-        void* ptr = nullptr;
-        [invocation getArgument:&ptr atIndex:2];
-        ProceduralBlock completionBlock = (__bridge ProceduralBlock)ptr;
-        if (completionBlock) {
-          completionBlock();
-        }
-      });
-  [dispatcher startDispatchingToTarget:mockBrowserCoordinatorHandler
-                           forProtocol:@protocol(BrowserCoordinatorCommands)];
-
-  id mockGeminiHandler = OCMProtocolMock(@protocol(GeminiCommands));
-  OCMExpect([mockGeminiHandler dismissGeminiFlowWithCompletion:nil]);
-  // Replace the scene coordinator, which handles `GeminiCommands`, by the mock.
-  [dispatcher stopDispatchingForProtocol:@protocol(GeminiCommands)];
-  [dispatcher startDispatchingToTarget:mockGeminiHandler
-                           forProtocol:@protocol(GeminiCommands)];
+  ModalDismissalMocks mocks = SetUpModalDismissalMocks(coordinator_);
+  OCMExpect([mocks.gemini_handler dismissGeminiFlowWithCompletion:nil]);
+  [[mocks.gemini_handler reject] minimizeGeminiIfInvoked];
 
   __block bool completed = false;
-  [coordinator_
-      dismissModalDialogsWithCompletion:^{
-        completed = true;
-      }
-                         dismissOmnibox:YES
-                       dismissSnackbars:YES];
+  [coordinator_ dismissModalDialogsWithCompletion:^{
+    completed = true;
+  }];
   EXPECT_TRUE(completed);
-  EXPECT_OCMOCK_VERIFY(mockGeminiHandler);
+  EXPECT_OCMOCK_VERIFY(mocks.gemini_handler);
 }
 
-// Tests that dismissModalDialogsWithCompletion does not dismiss Gemini when
-// dismissGemini is NO.
+// Tests that `dismissModalDialogsWithCompletion:` does not dismiss or minimize
+// Gemini when `GeminiDismissalBehavior::kNone` is specified.
 TEST_F(SceneCoordinatorTest,
        TestDismissModalDialogsWithCompletionDoesNotDismissGemini) {
-  CommandDispatcher* dispatcher =
-      coordinator_.currentBrowser->GetCommandDispatcher();
-
-  id mockSnackbarHandler = OCMProtocolMock(@protocol(SnackbarCommands));
-  [dispatcher startDispatchingToTarget:mockSnackbarHandler
-                           forProtocol:@protocol(SnackbarCommands)];
-
-  id mockBookmarksHandler = OCMProtocolMock(@protocol(BookmarksCommands));
-  [dispatcher startDispatchingToTarget:mockBookmarksHandler
-                           forProtocol:@protocol(BookmarksCommands)];
-
-  id mockBrowserCoordinatorHandler =
-      OCMProtocolMock(@protocol(BrowserCoordinatorCommands));
-  OCMStub([mockBrowserCoordinatorHandler
-              clearPresentedStateWithCompletion:[OCMArg any]
-                                 dismissOmnibox:YES])
-      .andDo(^(NSInvocation* invocation) {
-        void* ptr = nullptr;
-        [invocation getArgument:&ptr atIndex:2];
-        ProceduralBlock completionBlock = (__bridge ProceduralBlock)ptr;
-        if (completionBlock) {
-          completionBlock();
-        }
-      });
-  [dispatcher startDispatchingToTarget:mockBrowserCoordinatorHandler
-                           forProtocol:@protocol(BrowserCoordinatorCommands)];
-
-  id mockGeminiHandler = OCMProtocolMock(@protocol(GeminiCommands));
-  [[mockGeminiHandler reject] dismissGeminiFlowWithCompletion:[OCMArg any]];
-  // Replace the scene coordinator, which handles `GeminiCommands`, by the mock.
-  [dispatcher stopDispatchingForProtocol:@protocol(GeminiCommands)];
-  [dispatcher startDispatchingToTarget:mockGeminiHandler
-                           forProtocol:@protocol(GeminiCommands)];
+  ModalDismissalMocks mocks = SetUpModalDismissalMocks(coordinator_);
+  [[mocks.gemini_handler reject] dismissGeminiFlowWithCompletion:[OCMArg any]];
+  [[mocks.gemini_handler reject] minimizeGeminiIfInvoked];
 
   __block bool completed = false;
   [coordinator_
@@ -419,9 +678,9 @@ TEST_F(SceneCoordinatorTest,
       }
                          dismissOmnibox:YES
                        dismissSnackbars:YES
-                          dismissGemini:NO];
+                geminiDismissalBehavior:GeminiDismissalBehavior::kNone];
   EXPECT_TRUE(completed);
-  EXPECT_OCMOCK_VERIFY(mockGeminiHandler);
+  EXPECT_OCMOCK_VERIFY(mocks.gemini_handler);
 }
 
 // Tests that `showRemoteActorCredentialBottomSheetWithRequest:` starts
@@ -430,6 +689,7 @@ TEST_F(SceneCoordinatorTest,
 TEST_F(SceneCoordinatorTest,
        ShowRemoteActorCredentialBottomSheetSuccessCallback) {
   scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+  SetUpDismissModalDialogsHandlers();
   ScopedKeyWindow scoped_key_window;
   scoped_key_window.Get().rootViewController = base_view_controller_;
   ASSERT_NE(base_view_controller_.view.window, nil);
@@ -449,13 +709,8 @@ TEST_F(SceneCoordinatorTest,
         started_coordinator = self_coordinator;
       });
 
-  remote_actor::proto::RemoteActorPasswordUploadRequest request;
-  request.set_task_id("task-123");
-  request.set_gaia_id("gaia-id");
-  request.set_domain("https://example.com");
-
   [(id<SceneCommands>)coordinator_
-      showRemoteActorCredentialBottomSheetWithRequest:request];
+      showRemoteActorCredentialBottomSheetWithRequest:MakeRemoteActorRequest()];
   ASSERT_NE(started_coordinator, nil);
   EXPECT_EQ([coordinator_
                 valueForKey:@"_remoteActorCredentialBottomSheetCoordinator"],
@@ -491,6 +746,7 @@ TEST_F(SceneCoordinatorTest,
 TEST_F(SceneCoordinatorTest,
        ShowRemoteActorCredentialBottomSheetCancelledCallback) {
   scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+  SetUpDismissModalDialogsHandlers();
   ScopedKeyWindow scoped_key_window;
   scoped_key_window.Get().rootViewController = base_view_controller_;
   ASSERT_NE(base_view_controller_.view.window, nil);
@@ -510,13 +766,8 @@ TEST_F(SceneCoordinatorTest,
         started_coordinator = self_coordinator;
       });
 
-  remote_actor::proto::RemoteActorPasswordUploadRequest request;
-  request.set_task_id("task-123");
-  request.set_gaia_id("gaia-id");
-  request.set_domain("https://example.com");
-
   [(id<SceneCommands>)coordinator_
-      showRemoteActorCredentialBottomSheetWithRequest:request];
+      showRemoteActorCredentialBottomSheetWithRequest:MakeRemoteActorRequest()];
   ASSERT_NE(started_coordinator, nil);
 
   RemoteActorCredentialBottomSheetCompletion completion =
@@ -550,6 +801,7 @@ TEST_F(SceneCoordinatorTest,
 TEST_F(SceneCoordinatorTest,
        ShowRemoteActorCredentialBottomSheetFailureCallback) {
   scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+  SetUpDismissModalDialogsHandlers();
   ScopedKeyWindow scoped_key_window;
   scoped_key_window.Get().rootViewController = base_view_controller_;
   ASSERT_NE(base_view_controller_.view.window, nil);
@@ -569,13 +821,9 @@ TEST_F(SceneCoordinatorTest,
         started_coordinator = self_coordinator;
       });
 
-  remote_actor::proto::RemoteActorPasswordUploadRequest request;
-  request.set_task_id("task-456");
-  request.set_gaia_id("gaia-id");
-  request.set_domain("https://example.com");
-
   [(id<SceneCommands>)coordinator_
-      showRemoteActorCredentialBottomSheetWithRequest:request];
+      showRemoteActorCredentialBottomSheetWithRequest:MakeRemoteActorRequest(
+                                                          "task-456")];
   ASSERT_NE(started_coordinator, nil);
 
   RemoteActorCredentialBottomSheetCompletion completion =
@@ -606,11 +854,12 @@ TEST_F(SceneCoordinatorTest,
 
 // Tests that `showRemoteActorCredentialBottomSheetWithRequest:` sends a failure
 // callback via `OpenGeminiCallbackURL` when the bottom sheet cannot be
-// presented (e.g., missing/detached/busy base view controller or disconnected
-// scene).
+// presented (missing, detached, presenting, or dismissing base view controller,
+// active incognito browser, or disconnected scene).
 TEST_F(SceneCoordinatorTest,
        ShowRemoteActorCredentialBottomSheetFailsWhenUnavailable) {
   scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+  SetUpDismissModalDialogsHandlers();
   ScopedKeyWindow scoped_key_window;
 
   id mock_application = OCMClassMock([UIApplication class]);
@@ -624,10 +873,8 @@ TEST_F(SceneCoordinatorTest,
         started_coordinator = self_coordinator;
       });
 
-  remote_actor::proto::RemoteActorPasswordUploadRequest request;
-  request.set_task_id("task-unavailable");
-  request.set_gaia_id("gaia-id");
-  request.set_domain("https://example.com");
+  const remote_actor::proto::RemoteActorPasswordUploadRequest request =
+      MakeRemoteActorRequest("task-unavailable");
 
   NSURL* expected_url = [NSURL
       URLWithString:[NSString
@@ -638,7 +885,9 @@ TEST_F(SceneCoordinatorTest,
                                          kRemoteActorStatusQueryParam,
                                          kRemoteActorReasonQueryParam]];
 
-  // Case 1: `activeViewController` is nil.
+  base::HistogramTester histogram_tester;
+
+  // `activeViewController` is nil.
   OCMExpect([mock_application openURL:expected_url
                               options:@{}
                     completionHandler:[OCMArg any]]);
@@ -647,7 +896,7 @@ TEST_F(SceneCoordinatorTest,
   EXPECT_EQ(started_coordinator, nil);
   EXPECT_OCMOCK_VERIFY(mock_application);
 
-  // Case 2: `activeViewController` is not in a window hierarchy.
+  // `activeViewController` is not in a window hierarchy.
   id partial_scene_coordinator = OCMPartialMock(coordinator_);
   OCMStub([partial_scene_coordinator activeViewController])
       .andReturn(base_view_controller_);
@@ -660,11 +909,12 @@ TEST_F(SceneCoordinatorTest,
   EXPECT_EQ(started_coordinator, nil);
   EXPECT_OCMOCK_VERIFY(mock_application);
 
-  // Case 3: `activeViewController` is already presenting another VC.
+  // `activeViewController` still has a presented view controller after modal
+  // dismissal completes (e.g., dismissal timed out).
   scoped_key_window.Get().rootViewController = base_view_controller_;
   ASSERT_NE(base_view_controller_.view.window, nil);
-  id partial_vc = OCMPartialMock(base_view_controller_);
-  OCMStub([partial_vc presentedViewController])
+  id partial_view_controller = OCMPartialMock(base_view_controller_);
+  OCMStub([partial_view_controller presentedViewController])
       .andReturn([[UIViewController alloc] init]);
   OCMExpect([mock_application openURL:expected_url
                               options:@{}
@@ -673,9 +923,33 @@ TEST_F(SceneCoordinatorTest,
       showRemoteActorCredentialBottomSheetWithRequest:request];
   EXPECT_EQ(started_coordinator, nil);
   EXPECT_OCMOCK_VERIFY(mock_application);
-  [partial_vc stopMocking];
+  [partial_view_controller stopMocking];
 
-  // Case 4: Scene is disconnected.
+  // `activeViewController` is currently being dismissed.
+  partial_view_controller = OCMPartialMock(base_view_controller_);
+  OCMStub([partial_view_controller isBeingDismissed]).andReturn(YES);
+  OCMExpect([mock_application openURL:expected_url
+                              options:@{}
+                    completionHandler:[OCMArg any]]);
+  [coordinator_ showRemoteActorCredentialBottomSheetWithRequest:request];
+  EXPECT_EQ(started_coordinator, nil);
+  EXPECT_OCMOCK_VERIFY(mock_application);
+  [partial_view_controller stopMocking];
+
+  // Incognito browser is currently active.
+  Browser* regular_browser = scene_state_.browserProviderInterface.mainBrowser;
+  Browser* incognito_browser =
+      scene_state_.browserProviderInterface.incognitoBrowser;
+  [scene_state_ setCurrentBrowser:incognito_browser];
+  OCMExpect([mock_application openURL:expected_url
+                              options:@{}
+                    completionHandler:[OCMArg any]]);
+  [coordinator_ showRemoteActorCredentialBottomSheetWithRequest:request];
+  EXPECT_EQ(started_coordinator, nil);
+  EXPECT_OCMOCK_VERIFY(mock_application);
+  [scene_state_ setCurrentBrowser:regular_browser];
+
+  // Scene is disconnected.
   scene_state_.activationLevel = SceneActivationLevelDisconnected;
   OCMExpect([mock_application openURL:expected_url
                               options:@{}
@@ -685,8 +959,157 @@ TEST_F(SceneCoordinatorTest,
   EXPECT_EQ(started_coordinator, nil);
   EXPECT_OCMOCK_VERIFY(mock_application);
 
+  histogram_tester.ExpectUniqueSample(
+      kRemoteActorCredentialSharingResultHistogram,
+      password_manager::RemoteActorCredentialSharingResult::kOtherError, 6);
+  histogram_tester.ExpectUniqueSample(
+      kRemoteActorCredentialSharingGeminiResultHistogram,
+      password_manager::RemoteActorCredentialSharingResult::kOtherError, 6);
+
   [partial_scene_coordinator stopMocking];
   [mock_application stopMocking];
+}
+
+// Tests that `showRemoteActorCredentialBottomSheetWithRequest:` dismisses modal
+// dialogs when UI is presented on `activeViewController`, and starts
+// `RemoteActorCredentialBottomSheetCoordinator` once dismissal completes
+// without triggering a failure callback.
+TEST_F(SceneCoordinatorTest,
+       ShowRemoteActorCredentialBottomSheetDismissesModalsBeforeStarting) {
+  ASSERT_NO_FATAL_FAILURE(SetUpRemoteActorModalDismissalHarness());
+  RejectGeminiCallback();
+
+  [base_view_controller_ presentViewController:[[UIViewController alloc] init]
+                                      animated:NO
+                                    completion:nil];
+  ASSERT_NE(base_view_controller_.presentedViewController, nil);
+
+  ProceduralBlock dismissal_completion = TriggerDeferredRemoteActorRequest();
+  ASSERT_NE(dismissal_completion, nil);
+  EXPECT_EQ(started_remote_actor_coordinator_, nil);
+
+  base::RunLoop run_loop;
+  __block base::OnceClosure quit_closure = run_loop.QuitClosure();
+  [base_view_controller_ dismissViewControllerAnimated:NO
+                                            completion:^{
+                                              dismissal_completion();
+                                              std::move(quit_closure).Run();
+                                            }];
+  run_loop.Run();
+
+  ASSERT_NE(started_remote_actor_coordinator_, nil);
+  EXPECT_EQ([coordinator_
+                valueForKey:@"_remoteActorCredentialBottomSheetCoordinator"],
+            started_remote_actor_coordinator_);
+  EXPECT_OCMOCK_VERIFY(mock_application_);
+}
+
+// Tests that `showRemoteActorCredentialBottomSheetWithRequest:` sends a failure
+// callback via `OpenGeminiCallbackURL` if the scene switches to Incognito or
+// disconnects while modal dialogs are dismissing.
+TEST_F(SceneCoordinatorTest,
+       ShowRemoteActorCredentialBottomSheetFailsIfUnavailableAfterDismissal) {
+  ASSERT_NO_FATAL_FAILURE(SetUpRemoteActorModalDismissalHarness());
+  base::HistogramTester histogram_tester;
+
+  Browser* regular_browser = scene_state_.browserProviderInterface.mainBrowser;
+  Browser* incognito_browser =
+      scene_state_.browserProviderInterface.incognitoBrowser;
+
+  // Browser switches to Incognito while modal dialogs are dismissing.
+  ProceduralBlock incognito_dismissal = TriggerDeferredRemoteActorRequest();
+  ASSERT_NE(incognito_dismissal, nil);
+  [scene_state_ setCurrentBrowser:incognito_browser];
+  ExpectGeminiFailureCallback();
+  incognito_dismissal();
+  EXPECT_EQ(started_remote_actor_coordinator_, nil);
+  EXPECT_OCMOCK_VERIFY(mock_application_);
+  [scene_state_ setCurrentBrowser:regular_browser];
+
+  // Scene disconnects while modal dialogs are dismissing.
+  ProceduralBlock disconnect_dismissal = TriggerDeferredRemoteActorRequest();
+  ASSERT_NE(disconnect_dismissal, nil);
+  scene_state_.activationLevel = SceneActivationLevelDisconnected;
+  ExpectGeminiFailureCallback();
+  disconnect_dismissal();
+  EXPECT_EQ(started_remote_actor_coordinator_, nil);
+  EXPECT_OCMOCK_VERIFY(mock_application_);
+
+  histogram_tester.ExpectUniqueSample(
+      kRemoteActorCredentialSharingResultHistogram,
+      password_manager::RemoteActorCredentialSharingResult::kOtherError, 2);
+  histogram_tester.ExpectUniqueSample(
+      kRemoteActorCredentialSharingGeminiResultHistogram,
+      password_manager::RemoteActorCredentialSharingResult::kOtherError, 2);
+}
+
+// Tests that an in-flight Remote Actor modal dismissal is silently cancelled
+// (without opening a callback URL or starting/disrupting a coordinator) when
+// superseded by a newer request, when `closePresentedViews` is called (both
+// asynchronously and synchronously during modal teardown), or when
+// `SceneCoordinator` stops.
+TEST_F(SceneCoordinatorTest,
+       ShowRemoteActorCredentialBottomSheetCancelsInFlightRequest) {
+  ASSERT_NO_FATAL_FAILURE(SetUpRemoteActorModalDismissalHarness());
+  RejectGeminiCallback();
+
+  // Superseded request: stale completion neither starts nor disrupts the sheet.
+  ProceduralBlock stale_completion = TriggerDeferredRemoteActorRequest();
+  ASSERT_NE(stale_completion, nil);
+  ProceduralBlock latest_completion = TriggerDeferredRemoteActorRequest();
+  ASSERT_NE(latest_completion, nil);
+
+  stale_completion();
+  EXPECT_EQ(started_remote_actor_coordinator_, nil);
+
+  latest_completion();
+  RemoteActorCredentialBottomSheetCoordinator* latest_coordinator =
+      started_remote_actor_coordinator_;
+  ASSERT_NE(latest_coordinator, nil);
+
+  stale_completion();
+  EXPECT_EQ(started_remote_actor_coordinator_, latest_coordinator);
+  EXPECT_EQ([coordinator_
+                valueForKey:@"_remoteActorCredentialBottomSheetCoordinator"],
+            latest_coordinator);
+
+  // `closePresentedViews` cancels an in-flight request.
+  started_remote_actor_coordinator_ = nil;
+  ProceduralBlock close_dismissal = TriggerDeferredRemoteActorRequest();
+  ASSERT_NE(close_dismissal, nil);
+  [coordinator_ closePresentedViews];
+  close_dismissal();
+  EXPECT_EQ(started_remote_actor_coordinator_, nil);
+
+  // Synchronous re-entrant `closePresentedViews` during modal teardown cancels
+  // the request because the one-shot preservation flag was already consumed by
+  // the coordinator's own `-closePresentedViews:completion:` pass.
+  __block ProceduralBlock reentrant_dismissal = nil;
+  OCMExpect(
+      [mock_browser_coordinator_handler_
+          clearPresentedStateWithCompletion:[OCMArg checkWithBlock:^BOOL(
+                                                        ProceduralBlock block) {
+            reentrant_dismissal = [block copy];
+            return YES;
+          }]
+                             dismissOmnibox:YES])
+      .andDo(^(NSInvocation* invocation) {
+        [coordinator_ closePresentedViews];
+      });
+  [coordinator_
+      showRemoteActorCredentialBottomSheetWithRequest:MakeRemoteActorRequest()];
+  EXPECT_OCMOCK_VERIFY(mock_browser_coordinator_handler_);
+  ASSERT_NE(reentrant_dismissal, nil);
+  reentrant_dismissal();
+  EXPECT_EQ(started_remote_actor_coordinator_, nil);
+
+  // `stop` cancels an in-flight request.
+  ProceduralBlock stop_dismissal = TriggerDeferredRemoteActorRequest();
+  ASSERT_NE(stop_dismissal, nil);
+  [coordinator_ stop];
+  stop_dismissal();
+  EXPECT_EQ(started_remote_actor_coordinator_, nil);
+  EXPECT_OCMOCK_VERIFY(mock_application_);
 }
 
 // Tests that stopping `SceneCoordinator` stops an active
@@ -695,6 +1118,7 @@ TEST_F(SceneCoordinatorTest,
 TEST_F(SceneCoordinatorTest,
        StopStopsRemoteActorCredentialBottomSheetWithoutCallback) {
   scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+  SetUpDismissModalDialogsHandlers();
   ScopedKeyWindow scoped_key_window;
   scoped_key_window.Get().rootViewController = base_view_controller_;
   ASSERT_NE(base_view_controller_.view.window, nil);
@@ -714,13 +1138,8 @@ TEST_F(SceneCoordinatorTest,
         started_coordinator = self_coordinator;
       });
 
-  remote_actor::proto::RemoteActorPasswordUploadRequest request;
-  request.set_task_id("task-789");
-  request.set_gaia_id("gaia-id");
-  request.set_domain("https://example.com");
-
   [(id<SceneCommands>)coordinator_
-      showRemoteActorCredentialBottomSheetWithRequest:request];
+      showRemoteActorCredentialBottomSheetWithRequest:MakeRemoteActorRequest()];
   ASSERT_NE(started_coordinator, nil);
   EXPECT_EQ([coordinator_
                 valueForKey:@"_remoteActorCredentialBottomSheetCoordinator"],
@@ -746,6 +1165,7 @@ TEST_F(SceneCoordinatorTest,
 // callback URL.
 TEST_F(SceneCoordinatorTest, ClosePresentedViewsStopsRemoteActorSheet) {
   scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+  SetUpDismissModalDialogsHandlers();
   ScopedKeyWindow scoped_key_window;
   scoped_key_window.Get().rootViewController = base_view_controller_;
   ASSERT_NE(base_view_controller_.view.window, nil);
@@ -765,13 +1185,8 @@ TEST_F(SceneCoordinatorTest, ClosePresentedViewsStopsRemoteActorSheet) {
         started_coordinator = self_coordinator;
       });
 
-  remote_actor::proto::RemoteActorPasswordUploadRequest request;
-  request.set_task_id("task-789");
-  request.set_gaia_id("gaia-id");
-  request.set_domain("https://example.com");
-
   [(id<SceneCommands>)coordinator_
-      showRemoteActorCredentialBottomSheetWithRequest:request];
+      showRemoteActorCredentialBottomSheetWithRequest:MakeRemoteActorRequest()];
   ASSERT_NE(started_coordinator, nil);
   EXPECT_EQ([coordinator_
                 valueForKey:@"_remoteActorCredentialBottomSheetCoordinator"],
@@ -832,6 +1247,450 @@ TEST_F(SceneCoordinatorTest,
   EXPECT_EQ(started_coordinator.browser->type(), Browser::Type::kRegular);
 
   [partial_scene_coordinator stopMocking];
+}
+
+// Tests that `dismissModalDialogsWithCompletion:` minimizes Gemini instead of
+// dismissing it when `IOSGeminiBottomSheetMigration` is enabled.
+TEST_F(SceneCoordinatorTest,
+       TestDismissModalDialogsWithCompletionMinimizesGeminiWhenMigrated) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitWithFeatures(
+      {kAssistantContainer, kIOSGeminiBottomSheetMigration}, {});
+
+  ModalDismissalMocks mocks = SetUpModalDismissalMocks(coordinator_);
+  [[mocks.gemini_handler reject] dismissGeminiFlowWithCompletion:[OCMArg any]];
+  OCMExpect([mocks.gemini_handler minimizeGeminiIfInvoked]);
+
+  __block bool completed = false;
+  [coordinator_ dismissModalDialogsWithCompletion:^{
+    completed = true;
+  }];
+  EXPECT_TRUE(completed);
+  EXPECT_OCMOCK_VERIFY(mocks.gemini_handler);
+}
+
+// Tests that `dismissModalDialogsWithCompletion:` dismisses Gemini when
+// `GeminiDismissalBehavior::kDismiss` is explicitly requested even if
+// `IOSGeminiBottomSheetMigration` is enabled.
+TEST_F(
+    SceneCoordinatorTest,
+    TestDismissModalDialogsWithCompletionDismissesGeminiWhenExplicitlyRequested) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitWithFeatures(
+      {kAssistantContainer, kIOSGeminiBottomSheetMigration}, {});
+
+  ModalDismissalMocks mocks = SetUpModalDismissalMocks(coordinator_);
+  OCMExpect([mocks.gemini_handler dismissGeminiFlowWithCompletion:nil]);
+  [[mocks.gemini_handler reject] minimizeGeminiIfInvoked];
+
+  __block bool completed = false;
+  [coordinator_
+      dismissModalDialogsWithCompletion:^{
+        completed = true;
+      }
+                         dismissOmnibox:YES
+                       dismissSnackbars:YES
+                geminiDismissalBehavior:GeminiDismissalBehavior::kDismiss];
+  EXPECT_TRUE(completed);
+  EXPECT_OCMOCK_VERIFY(mocks.gemini_handler);
+}
+
+// Tests that stopping `SceneCoordinator` stops and releases an active
+// standalone `PasswordSettingsCoordinator`.
+TEST_F(SceneCoordinatorTest, StopStopsPasswordSettingsCoordinator) {
+  scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+  SetUpDismissModalDialogsHandlers();
+
+  __block __weak PasswordSettingsCoordinator* weak_password_settings = nil;
+  __block bool stop_called = false;
+  auto start_swizzler = std::make_unique<ScopedBlockSwizzler>(
+      [PasswordSettingsCoordinator class], @selector(start),
+      ^(PasswordSettingsCoordinator* self_coordinator) {
+        weak_password_settings = self_coordinator;
+      });
+  auto stop_swizzler = std::make_unique<ScopedBlockSwizzler>(
+      [PasswordSettingsCoordinator class], @selector(stop),
+      ^(PasswordSettingsCoordinator* self_coordinator) {
+        if (self_coordinator == weak_password_settings) {
+          stop_called = true;
+        }
+      });
+
+  @autoreleasepool {
+    [coordinator_ showPasswordSettingsFromViewController:base_view_controller_];
+    ASSERT_NE(weak_password_settings, nil);
+    EXPECT_EQ([coordinator_ valueForKey:@"_passwordSettingsCoordinator"],
+              weak_password_settings);
+    EXPECT_EQ(
+        weak_password_settings.delegate,
+        static_cast<id<PasswordSettingsCoordinatorDelegate>>(coordinator_));
+
+    [coordinator_ stop];
+  }
+
+  EXPECT_TRUE(stop_called);
+  EXPECT_EQ([coordinator_ valueForKey:@"_passwordSettingsCoordinator"], nil);
+  EXPECT_EQ(weak_password_settings, nil);
+}
+
+// Tests that `displaySafariDataImportFromEntryPoint:withUIHandler:` is a no-op
+// and notifies `UIHandler` when another scene in the same profile holds a UI
+// blocker, both when `scene_state_.uiBlocked` is stale `NO` and when it is
+// `YES`.
+TEST_F(SceneCoordinatorTest,
+       DisplaySafariDataImportIgnoredWhenUIBlockedByOtherScene) {
+  if (!@available(iOS 18.2, *)) {
+    GTEST_SKIP() << "Safari data import requires iOS 18.2+.";
+  }
+
+  FakeSceneState* other_scene_state =
+      [[FakeSceneState alloc] initWithProfile:profile_.get()];
+  base::ScopedClosureRunner shutdown_other_scene(base::BindOnce(
+      [](FakeSceneState* scene_state) { [scene_state shutdown]; },
+      other_scene_state));
+  other_scene_state.profileState = profile_state_;
+  other_scene_state.sceneSessionID = "other_scene";
+  other_scene_state.activationLevel = SceneActivationLevelForegroundActive;
+  [profile_state_ sceneStateConnected:other_scene_state];
+
+  std::unique_ptr<ScopedUIBlocker> other_scene_blocker =
+      ScopedUIBlocker::ProfileScoped(other_scene_state);
+
+  // Connecting `scene_state_` while inactive leaves `uiBlocked` stale `NO` even
+  // though `other_scene_state` holds the profile UI blocker.
+  SetUpSafariDataImport(SceneActivationLevelForegroundInactive);
+  ASSERT_FALSE(scene_state_.uiBlocked);
+  ASSERT_EQ(profile_state_.currentUIBlocker, other_scene_state);
+  ExpectSafariDataImportSkipped(SafariDataImportEntryPoint::kSetting);
+
+  // Once `scene_state_` becomes foreground-active, `uiBlocked` is `YES`.
+  scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+  ASSERT_TRUE(scene_state_.uiBlocked);
+  ExpectSafariDataImportSkipped(SafariDataImportEntryPoint::kSetting);
+}
+
+// Tests that `displaySafariDataImportFromEntryPoint:withUIHandler:` starts when
+// the current scene itself holds the profile UI blocker (such as during First
+// Run).
+TEST_F(SceneCoordinatorTest,
+       DisplaySafariDataImportAllowedWhenSameSceneHoldsUIBlocker) {
+  if (!@available(iOS 18.2, *)) {
+    GTEST_SKIP() << "Safari data import requires iOS 18.2+.";
+  }
+  SetUpSafariDataImport();
+
+  std::unique_ptr<ScopedUIBlocker> same_scene_blocker =
+      ScopedUIBlocker::ProfileScoped(scene_state_);
+  ASSERT_FALSE(scene_state_.uiBlocked);
+
+  FakeSafariDataImportUIHandler* ui_handler =
+      [[FakeSafariDataImportUIHandler alloc] init];
+  DisplaySafariDataImport(SafariDataImportEntryPoint::kFirstRun, ui_handler);
+
+  EXPECT_EQ(safari_data_import_base_view_controller_.presentCallCount, 1u);
+  EXPECT_EQ(ui_handler.dismissCallCount, 0u);
+  EXPECT_EQ(profile_state_.currentUIBlocker, scene_state_);
+
+  [coordinator_ stop];
+  EXPECT_EQ(ui_handler.dismissCallCount, 1u);
+  EXPECT_EQ(profile_state_.currentUIBlocker, scene_state_);
+
+  same_scene_blocker.reset();
+  EXPECT_EQ(profile_state_.currentUIBlocker, nil);
+}
+
+// Tests that `displaySafariDataImportFromEntryPoint:withUIHandler:` is a no-op
+// and notifies `UIHandler` when the browser, scene, or base view controller is
+// unavailable.
+TEST_F(SceneCoordinatorTest, DisplaySafariDataImportIgnoredWhenUnavailable) {
+  if (!@available(iOS 18.2, *)) {
+    GTEST_SKIP() << "Safari data import requires iOS 18.2+.";
+  }
+  SetUpSafariDataImport();
+
+  // `currentBrowser` is null.
+  Browser* regular_browser = scene_state_.browserProviderInterface.mainBrowser;
+  [scene_state_ setCurrentBrowser:nullptr];
+  ExpectSafariDataImportSkipped(SafariDataImportEntryPoint::kSetting);
+  [scene_state_ setCurrentBrowser:regular_browser];
+
+  // Scene is disconnected.
+  scene_state_.activationLevel = SceneActivationLevelDisconnected;
+  ExpectSafariDataImportSkipped(SafariDataImportEntryPoint::kReminder);
+  scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+
+  // Base view controller is being dismissed.
+  safari_data_import_base_view_controller_.fakeBeingDismissed = YES;
+  ExpectSafariDataImportSkipped(SafariDataImportEntryPoint::kReminder);
+  safari_data_import_base_view_controller_.fakeBeingDismissed = NO;
+
+  // Base view controller already has a presented view controller after closing
+  // presented views.
+  safari_data_import_base_view_controller_.fakePresentedViewController =
+      [[UIViewController alloc] init];
+  ExpectSafariDataImportSkipped(SafariDataImportEntryPoint::kReminder);
+  safari_data_import_base_view_controller_.fakePresentedViewController = nil;
+
+  // `_regularBrowser` is null (before `-connectBrowsersFromProvider:`).
+  SceneCoordinator* unconnected_coordinator = [[SceneCoordinator alloc]
+      initWithTabOpener:OCMProtocolMock(@protocol(TabOpening))];
+  id partial_unconnected_coordinator = OCMPartialMock(unconnected_coordinator);
+  OCMStub([partial_unconnected_coordinator activeViewController])
+      .andReturn(safari_data_import_base_view_controller_);
+  FakeSafariDataImportUIHandler* ui_handler =
+      [[FakeSafariDataImportUIHandler alloc] init];
+  [unconnected_coordinator
+      displaySafariDataImportFromEntryPoint:SafariDataImportEntryPoint::kSetting
+                              withUIHandler:ui_handler];
+  EXPECT_EQ(safari_data_import_base_view_controller_.presentCallCount, 0u);
+  EXPECT_EQ(ui_handler.dismissCallCount, 1u);
+  [partial_unconnected_coordinator stopMocking];
+  [unconnected_coordinator stop];
+}
+
+// Tests that duplicate `displaySafariDataImportFromEntryPoint:withUIHandler:`
+// calls keep the active coordinator and only notify a different incoming
+// `UIHandler`.
+TEST_F(SceneCoordinatorTest,
+       DisplaySafariDataImportDuplicateCallNotifiesDifferentUIHandlerOnly) {
+  if (!@available(iOS 18.2, *)) {
+    GTEST_SKIP() << "Safari data import requires iOS 18.2+.";
+  }
+  SetUpSafariDataImport();
+
+  FakeSafariDataImportUIHandler* active_ui_handler =
+      [[FakeSafariDataImportUIHandler alloc] init];
+  DisplaySafariDataImport(SafariDataImportEntryPoint::kSetting,
+                          active_ui_handler);
+  EXPECT_EQ(safari_data_import_base_view_controller_.presentCallCount, 1u);
+  EXPECT_EQ(active_ui_handler.dismissCallCount, 0u);
+
+  // Duplicate call with the same UI handler does not dismiss prematurely.
+  DisplaySafariDataImport(SafariDataImportEntryPoint::kSetting,
+                          active_ui_handler);
+  EXPECT_EQ(safari_data_import_base_view_controller_.presentCallCount, 1u);
+  EXPECT_EQ(active_ui_handler.dismissCallCount, 0u);
+
+  // Duplicate call with a different UI handler notifies that handler.
+  FakeSafariDataImportUIHandler* other_ui_handler =
+      [[FakeSafariDataImportUIHandler alloc] init];
+  DisplaySafariDataImport(SafariDataImportEntryPoint::kReminder,
+                          other_ui_handler);
+  EXPECT_EQ(safari_data_import_base_view_controller_.presentCallCount, 1u);
+  EXPECT_EQ(active_ui_handler.dismissCallCount, 0u);
+  EXPECT_EQ(other_ui_handler.dismissCallCount, 1u);
+
+  [coordinator_ stop];
+  EXPECT_EQ(active_ui_handler.dismissCallCount, 1u);
+}
+
+// Tests that starting the Gemini entry flow while it is disabled reports a
+// cancellation, so that callers waiting for a result are not left hanging.
+TEST_F(SceneCoordinatorTest, DisabledGeminiEntryFlowReportsCancellation) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(kGeneralizedGeminiEntryFlow);
+
+  __block int completion_count = 0;
+  __block GeminiEntryFlowResult flow_result = kGeminiEntryFlowResultUnknown;
+  StartGeminiEntryFlow(GeminiHandler(), base_view_controller_,
+                       ^(GeminiEntryFlowResult result) {
+                         flow_result = result;
+                         ++completion_count;
+                       });
+
+  EXPECT_EQ(1, completion_count);
+  EXPECT_EQ(kGeminiEntryFlowResultCancelled, flow_result);
+}
+
+// Tests that starting a Gemini entry flow while another one is in progress
+// reports a cancellation to the caller of the first one, once.
+TEST_F(SceneCoordinatorTest, StartingGeminiEntryFlowCancelsPreviousOne) {
+  EnableGeminiEntryFlowWithoutUI();
+
+  __block int first_count = 0;
+  __block GeminiEntryFlowResult first_result = kGeminiEntryFlowResultUnknown;
+  StartGeminiEntryFlow(GeminiHandler(), base_view_controller_,
+                       ^(GeminiEntryFlowResult result) {
+                         first_result = result;
+                         ++first_count;
+                       });
+  EXPECT_EQ(0, first_count);
+
+  __block int second_count = 0;
+  StartGeminiEntryFlow(GeminiHandler(), base_view_controller_,
+                       ^(GeminiEntryFlowResult result) {
+                         ++second_count;
+                       });
+
+  EXPECT_EQ(1, first_count);
+  EXPECT_EQ(kGeminiEntryFlowResultCancelled, first_result);
+  EXPECT_EQ(0, second_count);
+}
+
+// Tests that dismissing the Gemini flow while an entry flow is in progress
+// reports a cancellation to its caller and runs the dismissal completion.
+TEST_F(SceneCoordinatorTest, DismissGeminiFlowCancelsEntryFlow) {
+  EnableGeminiEntryFlowWithoutUI();
+
+  __block int completion_count = 0;
+  __block GeminiEntryFlowResult flow_result = kGeminiEntryFlowResultUnknown;
+  StartGeminiEntryFlow(GeminiHandler(), base_view_controller_,
+                       ^(GeminiEntryFlowResult result) {
+                         flow_result = result;
+                         ++completion_count;
+                       });
+
+  __block bool dismiss_completion_called = false;
+  [GeminiHandler() dismissGeminiFlowWithCompletion:^{
+    dismiss_completion_called = true;
+  }];
+
+  EXPECT_TRUE(dismiss_completion_called);
+  EXPECT_EQ(1, completion_count);
+  EXPECT_EQ(kGeminiEntryFlowResultCancelled, flow_result);
+}
+
+// Tests that closing the presented views while an entry flow is in progress
+// reports a cancellation to its caller.
+TEST_F(SceneCoordinatorTest, DismissModalDialogsCancelsEntryFlow) {
+  EnableGeminiEntryFlowWithoutUI();
+
+  __block int completion_count = 0;
+  __block GeminiEntryFlowResult flow_result = kGeminiEntryFlowResultUnknown;
+  StartGeminiEntryFlow(GeminiHandler(), base_view_controller_,
+                       ^(GeminiEntryFlowResult result) {
+                         flow_result = result;
+                         ++completion_count;
+                       });
+
+  ModalDismissalMocks mocks = SetUpModalDismissalMocks(coordinator_);
+  __block bool completed = false;
+  [coordinator_ dismissModalDialogsWithCompletion:^{
+    completed = true;
+  }];
+
+  EXPECT_TRUE(completed);
+  EXPECT_EQ(1, completion_count);
+  EXPECT_EQ(kGeminiEntryFlowResultCancelled, flow_result);
+}
+
+// Tests that stopping `SceneCoordinator` (e.g., on iPad window close or
+// profile switch) does not crash when window teardown aborts
+// `SafariDataImportMainCoordinator`'s dismissal animation.
+TEST_F(SceneCoordinatorTest,
+       WindowTeardownAbortsSafariDataImportDismissalDoesNotCrash) {
+  if (!@available(iOS 18.2, *)) {
+    GTEST_SKIP() << "Safari data import requires iOS 18.2+.";
+  }
+
+  scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+  [profile_state_ sceneStateConnected:scene_state_];
+  UIViewController* root_view_controller = [[UIViewController alloc] init];
+  scoped_key_window_.emplace();
+  scoped_key_window_->Get().rootViewController = root_view_controller;
+  [scoped_key_window_->Get() makeKeyAndVisible];
+
+  partial_scene_coordinator_ = OCMPartialMock(coordinator_);
+  OCMStub([partial_scene_coordinator_ activeViewController])
+      .andReturn(root_view_controller);
+
+  FakeSafariDataImportUIHandler* ui_handler =
+      [[FakeSafariDataImportUIHandler alloc] init];
+  @autoreleasepool {
+    DisplaySafariDataImport(SafariDataImportEntryPoint::kReminder, ui_handler);
+    ASSERT_TRUE(base::test::ios::WaitUntilConditionOrTimeout(
+        base::test::ios::kWaitForUIElementTimeout, ^bool {
+          UIViewController* presented =
+              root_view_controller.presentedViewController;
+          return presented != nil && !presented.beingPresented;
+        }));
+    ASSERT_EQ([profile_state_ currentUIBlocker], scene_state_);
+
+    // Simulate window teardown aborting Safari Import's dismissal without
+    // running its completion block, and verify `-stop` dismisses without
+    // animation.
+    id partial_root_view_controller = OCMPartialMock(root_view_controller);
+    OCMExpect([partial_root_view_controller
+        dismissViewControllerAnimated:NO
+                           completion:[OCMArg any]]);
+
+    [coordinator_ stop];
+    EXPECT_OCMOCK_VERIFY(partial_root_view_controller);
+    [partial_root_view_controller stopMocking];
+
+    scoped_key_window_->Get().rootViewController = nil;
+    scoped_key_window_->Get().hidden = YES;
+  }
+
+  EXPECT_EQ([profile_state_ currentUIBlocker], nil);
+  EXPECT_EQ(ui_handler.dismissCallCount, 1u);
+}
+
+// Tests that `showSuggestionsFromGemini` dismisses active modal dialogs before
+// presenting the Suggestions from Gemini settings navigation controller.
+TEST_F(SceneCoordinatorTest, ShowSuggestionsFromGeminiDismissesModalsFirst) {
+  scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+  RegisterDismissModalDialogsHandlers();
+
+  partial_scene_coordinator_ = OCMPartialMock(coordinator_);
+  OCMStub([partial_scene_coordinator_ activeViewController])
+      .andReturn(base_view_controller_);
+
+  __block ProceduralBlock dismissal_completion = nil;
+  OCMExpect([mock_browser_coordinator_handler_
+      clearPresentedStateWithCompletion:[OCMArg checkWithBlock:^BOOL(
+                                                    ProceduralBlock block) {
+        dismissal_completion = [block copy];
+        return YES;
+      }]
+                         dismissOmnibox:YES]);
+
+  id mock_settings_nav = OCMClassMock([SettingsNavigationController class]);
+  __block int creation_count = 0;
+  OCMStub(ClassMethod([mock_settings_nav
+              geminiSuggestionsControllerForBrowser:coordinator_.currentBrowser
+                                           delegate:coordinator_]))
+      .andDo(^(NSInvocation* invocation) {
+        ++creation_count;
+      })
+      .andReturn(mock_settings_nav);
+  id partial_base_vc = OCMPartialMock(base_view_controller_);
+  base::ScopedClosureRunner stop_mocks(base::BindOnce(^{
+    [partial_base_vc stopMocking];
+    [mock_settings_nav stopMocking];
+  }));
+
+  [coordinator_ showSuggestionsFromGemini];
+  EXPECT_OCMOCK_VERIFY(mock_browser_coordinator_handler_);
+  EXPECT_EQ(creation_count, 0);
+  ASSERT_NE(dismissal_completion, nil);
+
+  OCMExpect([partial_base_vc presentViewController:mock_settings_nav
+                                          animated:YES
+                                        completion:nil]);
+
+  dismissal_completion();
+  EXPECT_EQ(creation_count, 1);
+  EXPECT_OCMOCK_VERIFY(partial_base_vc);
+
+  [coordinator_ stop];
+}
+
+// Tests that `showSuggestionsFromGemini` is a no-op when the scene UI is
+// blocked.
+TEST_F(SceneCoordinatorTest, ShowSuggestionsFromGeminiIgnoredWhenUIBlocked) {
+  scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+  scene_state_.uiBlockerState.presentingModalOverlay = YES;
+  ASSERT_TRUE(scene_state_.isUIBlocked);
+  RegisterDismissModalDialogsHandlers();
+
+  OCMReject([mock_browser_coordinator_handler_
+      clearPresentedStateWithCompletion:[OCMArg any]
+                         dismissOmnibox:YES]);
+
+  [coordinator_ showSuggestionsFromGemini];
+
+  EXPECT_OCMOCK_VERIFY(mock_browser_coordinator_handler_);
 }
 
 }  // namespace

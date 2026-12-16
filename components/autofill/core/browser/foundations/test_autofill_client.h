@@ -26,7 +26,6 @@
 #if !BUILDFLAG(IS_FUCHSIA)
 #include "components/variations/service/google_groups_manager.h"  // nogncheck
 #endif  // !BUILDFLAG(IS_FUCHSIA)
-#include "components/autofill/core/browser/at_memory/at_memory_manager.h"
 #include "components/autofill/core/browser/country_type.h"
 #include "components/autofill/core/browser/crowdsourcing/autofill_crowdsourcing_manager.h"
 #include "components/autofill/core/browser/crowdsourcing/mock_autofill_crowdsourcing_manager.h"
@@ -41,7 +40,6 @@
 #include "components/autofill/core/browser/foundations/autofill_client.h"
 #include "components/autofill/core/browser/foundations/autofill_driver_factory.h"
 #include "components/autofill/core/browser/foundations/test_autofill_driver_factory.h"
-#include "components/autofill/core/browser/integrators/at_memory/at_memory_query_service.h"
 #include "components/autofill/core/browser/integrators/autofill_ai/mock_autofill_ai_manager.h"
 #include "components/autofill/core/browser/integrators/compose/autofill_compose_delegate.h"
 #include "components/autofill/core/browser/integrators/custom_form_controls/custom_form_control_script_index.h"
@@ -52,6 +50,7 @@
 #include "components/autofill/core/browser/integrators/one_time_tokens/otp_phish_guard_delegate.h"
 #include "components/autofill/core/browser/integrators/optimization_guide/mock_autofill_optimization_guide_decider.h"
 #include "components/autofill/core/browser/integrators/password_manager/password_manager_delegate.h"
+#include "components/autofill/core/browser/integrators/personal_context/personal_context_notice_tracker.h"
 #include "components/autofill/core/browser/logging/log_manager.h"
 #include "components/autofill/core/browser/logging/log_router.h"
 #include "components/autofill/core/browser/logging/text_log_receiver.h"
@@ -230,19 +229,6 @@ class TestAutofillClientTemplate : public T {
 
   AutocompleteHistoryManager* GetAutocompleteHistoryManager() override {
     return &mock_autocomplete_history_manager_;
-  }
-
-  AtMemoryQueryService* GetAtMemoryQueryService() override {
-    return at_memory_query_service_.get();
-  }
-
-  AtMemoryManager* GetAtMemoryManager() override {
-    if (!at_memory_manager_ &&
-        base::FeatureList::IsEnabled(features::kAutofillAtMemory)) {
-      at_memory_manager_ =
-          std::make_unique<AtMemoryManager>(this, /*history_service=*/nullptr);
-    }
-    return at_memory_manager_.get();
   }
 
   personal_context::PersonalContextEligibilityState
@@ -454,9 +440,6 @@ class TestAutofillClientTemplate : public T {
     is_tab_in_actor_mode_ = is_in_actor_mode;
   }
 
-  bool IsGlicEnabled() const override { return is_glic_enabled_; }
-  void set_is_glic_enabled(bool enabled) { is_glic_enabled_ = enabled; }
-
   bool IsAutofillEnabled() const override {
     if (IsAutofillProfileEnabled() ||
         AutofillClient::GetPaymentsAutofillClient()
@@ -589,6 +572,10 @@ class TestAutofillClientTemplate : public T {
   personal_context::TestPersonalContextFirstRunService*
   GetPersonalContextFirstRunService() override {
     return &personal_context_first_run_service_;
+  }
+
+  PersonalContextNoticeTracker* GetPersonalContextNoticeTracker() override {
+    return &personal_context_notice_tracker_;
   }
 
   personal_context::PersonalContextEligibilityService*
@@ -732,9 +719,15 @@ class TestAutofillClientTemplate : public T {
     test_sync_service_ = test_sync_service;
   }
 
-  void set_last_committed_primary_main_frame_url(const GURL& url) {
+  // Sets the last committed primary main frame URL and origin. `origin`
+  // defaults to the origin of `url`; only pass it to override that, e.g. to
+  // simulate a sandboxed document.
+  void set_last_committed_primary_main_frame_url(
+      const GURL& url,
+      std::optional<url::Origin> origin = std::nullopt) {
     last_committed_primary_main_frame_url_ = url;
-    last_committed_primary_main_frame_origin_ = url::Origin::Create(url);
+    last_committed_primary_main_frame_origin_ =
+        origin ? *std::move(origin) : url::Origin::Create(url);
   }
 
   void SetVariationConfigCountryCode(
@@ -774,11 +767,6 @@ class TestAutofillClientTemplate : public T {
   void set_shared_url_loader_factory(
       scoped_refptr<network::SharedURLLoaderFactory> url_loader_factory) {
     test_shared_loader_factory_ = url_loader_factory;
-  }
-
-  void set_at_memory_query_service(
-      std::unique_ptr<AtMemoryQueryService> at_memory_query_service) {
-    at_memory_query_service_ = std::move(at_memory_query_service);
   }
 
   void set_identity_credential_delegate(
@@ -871,6 +859,14 @@ class TestAutofillClientTemplate : public T {
     return otp_coordinator_.get();
   }
 
+  bool IsSoftKeyboardVisible() const override {
+    return is_soft_keyboard_visible_;
+  }
+
+  void set_is_soft_keyboard_visible(bool is_soft_keyboard_visible) {
+    is_soft_keyboard_visible_ = is_soft_keyboard_visible;
+  }
+
   CustomFormControlScriptIndex* GetCustomFormControlScriptIndex() {
     return &custom_form_control_script_index_;
   }
@@ -902,7 +898,6 @@ class TestAutofillClientTemplate : public T {
   std::unique_ptr<OtpPhishGuardDelegate> otp_phish_guard_delegate_;
   std::unique_ptr<OtpMetricsTracker> otp_metrics_tracker_;
   std::unique_ptr<OtpFieldDetector> otp_field_detector_;
-  std::unique_ptr<AtMemoryQueryService> at_memory_query_service_;
   personal_context::PersonalContextEligibilityState
       personal_context_eligibility_state_ =
           personal_context::PersonalContextEligibilityState::kEligible;
@@ -948,9 +943,6 @@ class TestAutofillClientTemplate : public T {
           std::make_unique<payments::TestPaymentsAutofillClient>(this);
   std::unique_ptr<SingleFieldFillRouter> single_field_fill_router_;
   std::unique_ptr<FormDataImporter> form_data_importer_;
-  // Must be destroyed before `prefs_` because `AtMemoryPersistedStateManager`
-  // observes and references `prefs_`.
-  std::unique_ptr<AtMemoryManager> at_memory_manager_;
   std::unique_ptr<consent_auditor::FakeConsentAuditor> consent_auditor_;
 
   GeoIpCountryCode variation_config_country_code_;
@@ -969,11 +961,11 @@ class TestAutofillClientTemplate : public T {
   bool is_credit_card_upload_enabled_ = true;
 
   bool is_tab_in_actor_mode_ = false;
+  bool is_soft_keyboard_visible_ = false;
 
   personal_context::TestPersonalContextFirstRunService
       personal_context_first_run_service_;
-
-  bool is_glic_enabled_ = false;
+  PersonalContextNoticeTracker personal_context_notice_tracker_{prefs_.get()};
 
   SuggestionHidingReason popup_hidden_reason_ =
       SuggestionHidingReason::kNoSuggestions;
@@ -1048,20 +1040,7 @@ class TestAutofillClientBase : public AutofillClient {
 
   // Returns an AutofillManager whose AutofillDriver has no parent, is not
   // embedded, and is active.
-  //
-  // This hits a CHECK if no or multiple such AutofillManagers exist. While that
-  // is possible in production code, it is likely unintended in tests. If you do
-  // want it, disable those checks with AllowNullPrimaryMainFrameDriver()
-  // and/or AllowMultiplePrimaryMainFrameDrivers().
   AutofillManager* GetAutofillManagerForPrimaryMainFrame() override;
-
-  void AllowNullPrimaryMainFrameDriver(bool allow) {
-    allow_null_primary_main_frame_driver_ = allow;
-  }
-
-  void AllowMultiplePrimaryMainFrameDrivers(bool allow) {
-    allow_multiple_primary_main_frame_drivers_ = allow;
-  }
 
  protected:
   explicit TestAutofillClientBase(base::PassKey<TestAutofillClient>);
@@ -1069,8 +1048,6 @@ class TestAutofillClientBase : public AutofillClient {
 
  private:
   TestAutofillDriverFactory autofill_driver_factory_;
-  bool allow_null_primary_main_frame_driver_ = false;
-  bool allow_multiple_primary_main_frame_drivers_ = false;
 };
 
 // A simple `AutofillClient` for tests. Consider using

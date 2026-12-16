@@ -21,6 +21,8 @@ static_library("renderer") {
 
   sources = [
     "internal_plugin_renderer_helpers.cc",
+    "pdf_accessibility_run_geometry.cc",
+    "pdf_accessibility_run_geometry.h",
     "pdf_accessibility_table_detector.cc",
     "pdf_accessibility_table_detector.h",
     "pdf_accessibility_text_utils.cc",
@@ -51,6 +53,7 @@ static_library("renderer") {
     "//pdf:features",
     "//pdf:pdf_accessibility_constants_helper",
     "//pdf:pdf_view_web_plugin",
+    "//printing:printing_base",
     "//printing/buildflags",
     "//services/screen_ai/buildflags",
     "//services/strings",
@@ -66,7 +69,9 @@ static_library("renderer") {
   ]
 
   public_deps = [
+    "//components/pdf/common:mojom",
     "//content/public/renderer",
+    "//mojo/public/cpp/bindings",
     "//pdf:structs",
     "//pdf/mojom",
     "//ui/accessibility",
@@ -84,6 +89,7 @@ static_library("renderer") {
 source_set("unit_tests") {
   testonly = true
   sources = [
+    "pdf_accessibility_run_geometry_unittest.cc",
     "pdf_accessibility_table_detector_unittest.cc",
     "pdf_accessibility_text_utils_unittest.cc",
     "pdf_accessibility_tree_builder_structure_unittest.cc",

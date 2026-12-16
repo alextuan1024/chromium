@@ -32,18 +32,16 @@ class NavigationCapturingSettings {
   virtual std::optional<webapps::AppId> GetCapturingWebAppForUrl(
       const GURL& url) = 0;
 
-  // Return if auxiliary contexts should be created in the same container (app
-  // or browser) that the navigation happened in. Due to breakage, this is
-  // disabled by default via feature flag, but is planned to be changed to
-  // always 'true'.
+  // Returns whether an auxiliary context opened from `source_browser_app_id`'s
+  // app window should stay in that app container. The default implementation
+  // returns true when `url` is in the scope of that app.
   //
-  // In the meantime, on ChromeOS for <experiment class>, this is selectively
-  // enabled for certain cases to support that project, until we can ship the
-  // above change.
+  // ChromeOS additionally returns true for some ChromeOsWebAppExperiments
+  // cases, see `NavigationCapturingSettingsCrosImpl`.
   // `opener_url` is the last committed URL of the frame that opened the
   // auxiliary context.
   virtual bool ShouldAuxiliaryContextsKeepSameContainer(
-      const std::optional<webapps::AppId>& source_browser_app_id,
+      const webapps::AppId& source_browser_app_id,
       const GURL& opener_url,
       const GURL& url);
 

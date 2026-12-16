@@ -4,6 +4,7 @@ include_rules = [
   "+components/contextual_search/pref_names.h",
   "+components/contextual_search/search_content_sharing_policy_handler.h",
   "+components/lens",
+  "+components/personal_context/core/personal_context_prefs.h",
   "+components/policy/resources/webui/mojom/policy.mojom-forward.h",
   "+components/policy/resources/webui/mojom/policy.mojom.h",
   "+components/themes",
@@ -24,15 +25,14 @@ specific_include_rules = {
     "+ios/chrome/browser/authentication/ui_bundled/signin/signin_utils.h",
     "+ios/chrome/browser/shared/coordinator/scene/scene_state.h",
   ],
-  "^policy_egtest.mm": [
-    "+components/policy/test_support",
-  ],
   "^user_policy_egtest.mm": [
     "+components/policy/proto",
-    "+components/policy/test_support",
   ],
   "^enterprise_policy_test_helper.cc": [
     "+ios/chrome/browser/prefs/model/ios_chrome_pref_service_factory.h",
+  ],
+  "^network_prediction_policy_handler\\.cc": [
+    "+ios/chrome/browser/prerender/model/prerender_pref.h",
   ],
   "^variations_restrict_parameter_policy_unittest.mm": [
     "+components/metrics/metrics_state_manager.h",

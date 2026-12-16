@@ -34,10 +34,6 @@ export class HistoryQueryManagerElement extends CrLitElement {
     return 'history-query-manager';
   }
 
-  static get template() {
-    return null;
-  }
-
   static override get properties() {
     return {
       queryState: {
@@ -74,6 +70,9 @@ export class HistoryQueryManagerElement extends CrLitElement {
   // `queryState.timePeriodOptionId` into concrete query bounds.
   accessor timePeriodOptions: TimePeriodOption[] = [];
   private eventTracker_: EventTracker = new EventTracker();
+  // Incremented for every query, so a result can tell whether a newer query
+  // has superseded it.
+  private queryGeneration_: number = 0;
 
   override connectedCallback() {
     super.connectedCallback();
@@ -93,6 +92,7 @@ export class HistoryQueryManagerElement extends CrLitElement {
   }
 
   private queryHistory_(incremental: boolean) {
+    const generation = ++this.queryGeneration_;
     this.queryState = {
       ...this.queryState,
       querying: true,
@@ -115,7 +115,8 @@ export class HistoryQueryManagerElement extends CrLitElement {
             this.queryState.includeActorVisits, this.queryState.clientIds,
             this.queryState.domain);
     // Ignore rejected (cancelled) queries.
-    promise.then((result) => this.onQueryResult_(result.results), () => {});
+    promise.then(
+        (result) => this.onQueryResult_(generation, result.results), () => {});
   }
 
   private onChangeQuery_(e: ChangeQueryEvent) {
@@ -190,9 +191,16 @@ export class HistoryQueryManagerElement extends CrLitElement {
   }
 
   /**
+   * @param generation The query's `queryGeneration_`.
    * @param results List of results with information about the query.
    */
-  private onQueryResult_(results: QueryResult) {
+  private onQueryResult_(generation: number, results: QueryResult) {
+    // The handler resolves a superseded call with null `info`. Applying it
+    // would stop the spinner, clear the searched term and could reveal an
+    // empty page while the newer query is still running.
+    if (generation !== this.queryGeneration_) {
+      return;
+    }
     this.queryState = {...this.queryState, querying: false};
     this.queryResult = {
       ...this.queryResult,

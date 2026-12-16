@@ -149,11 +149,11 @@ class MEDIA_EXPORT AudioManagerAndroid : public AudioManagerBase {
       const std::string& device_id,
       const LogCallback& log_callback) override;
 #endif
-  AudioInputStream* MakeLinearInputStream(
+  std::unique_ptr<AudioInputStream> MakeLinearInputStream(
       const AudioParameters& params,
       const std::string& device_id,
       const LogCallback& log_callback) override;
-  AudioInputStream* MakeLowLatencyInputStream(
+  std::unique_ptr<AudioInputStream> MakeLowLatencyInputStream(
       const AudioParameters& params,
       const std::string& device_id,
       const LogCallback& log_callback) override;
@@ -212,12 +212,10 @@ class MEDIA_EXPORT AudioManagerAndroid : public AudioManagerBase {
  private:
   using DeviceCache =
       base::flat_map<android::AudioDeviceId, android::AudioDevice>;
-  using OutputStreams =
-      base::flat_set<raw_ptr<MuteableAudioOutputStream, CtnExperimental>>;
+  using OutputStreams = base::flat_set<raw_ptr<MuteableAudioOutputStream>>;
   using BluetoothOutputStreams =
-      base::flat_set<raw_ptr<AAudioBluetoothOutputStream, CtnExperimental>>;
-  using InputStreams =
-      base::flat_set<raw_ptr<AudioInputStream, CtnExperimental>>;
+      base::flat_set<raw_ptr<AAudioBluetoothOutputStream>>;
+  using InputStreams = base::flat_set<raw_ptr<AudioInputStream>>;
 
   enum class AudioDeviceDirection {
     kInput,   // Audio source

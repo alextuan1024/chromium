@@ -29,7 +29,7 @@ import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.flags.ChromeSwitches;
 import org.chromium.chrome.browser.overlay_panel.PanelState;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
-import org.chromium.content_public.browser.SelectionClient;
+import org.chromium.content_public.browser.selection.SelectionClient;
 import org.chromium.content_public.common.ContentFeatures;
 import org.chromium.ui.base.DeviceFormFactor;
 import org.chromium.ui.touch_selection.SelectionEventType;
@@ -125,8 +125,10 @@ public class ContextualSearchTriggerTest extends ContextualSearchInstrumentation
     @Feature({"ContextualSearch"})
     // Previously flaky and disabled 4/2021.  https://crbug.com/40750236
     public void testTapGestureOnSpecialCharacterDoesntSelect() throws Exception {
+        @PanelState int initialState = mPanel.getPanelState();
         clickNode("question-mark");
-        Assert.assertNull(getSelectedText());
+        assertPanelStillInState(initialState);
+        Assert.assertTrue(TextUtils.isEmpty(getSelectedText()));
         assertPanelClosedOrUndefined();
         assertLoadedNoUrl();
     }

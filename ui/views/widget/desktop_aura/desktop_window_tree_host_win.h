@@ -111,7 +111,6 @@ class VIEWS_EXPORT DesktopWindowTreeHostWin
   // Overridden from DesktopWindowTreeHost:
   void Init(const Widget::InitParams& params) override;
   void OnNativeWidgetCreated(const Widget::InitParams& params) override;
-  void OnActiveWindowChanged(bool active) override;
   void OnWidgetInitDone() override;
   std::unique_ptr<corewm::Tooltip> CreateTooltip() override;
   std::unique_ptr<aura::client::DragDropClient> CreateDragDropClient() override;
@@ -305,8 +304,9 @@ class VIEWS_EXPORT DesktopWindowTreeHostWin
   // has changed, and, if so, inform the aura::WindowTreeHost.
   void CheckForMonitorChange();
 
-  // Returns `bounds`, clamped to the minimum/maximum widget size constraints.
-  gfx::Rect AdjustedContentBounds(const gfx::Rect& bounds);
+  // Returns `bounds_in_pixels`, clamped to the minimum/maximum widget size
+  // constraints.
+  gfx::Rect AdjustedContentBoundsInPixels(const gfx::Rect& bounds_in_pixels);
 
   // Accessor for DesktopNativeWidgetAura::content_window().
   aura::Window* content_window();
@@ -331,6 +331,19 @@ class VIEWS_EXPORT DesktopWindowTreeHostWin
   // Injects a mouse event during a touch drag, or runs
   // `send_mouse_event_callback_for_testing_` if set.
   void SendTouchDragMouseEvent(const gfx::Point& screen_point, int flags);
+
+  // Registers or unregisters this host in the UI-thread registry of active
+  // `ui::ZOrderLevel::kSecuritySurface` hosts.
+  void UpdateSecuritySurfaceRegistration();
+
+  // Adjusts an incoming WM_WINDOWPOSCHANGING request so visible
+  // `ui::ZOrderLevel::kSecuritySurface` windows remain above other topmost
+  // Chromium windows.
+  void AdjustZOrderForSecuritySurfaces(LPARAM l_param);
+
+  // Restacks this topmost window below any visible
+  // `ui::ZOrderLevel::kSecuritySurface` windows that do not own it.
+  void StackBelowSecuritySurfaces();
 
   std::unique_ptr<HWNDMessageHandler> message_handler_;
   std::unique_ptr<aura::client::FocusClient> focus_client_;

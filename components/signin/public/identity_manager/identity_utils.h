@@ -5,12 +5,10 @@
 #ifndef COMPONENTS_SIGNIN_PUBLIC_IDENTITY_MANAGER_IDENTITY_UTILS_H_
 #define COMPONENTS_SIGNIN_PUBLIC_IDENTITY_MANAGER_IDENTITY_UTILS_H_
 
-#include <string>
 #include <string_view>
-#include <vector>
 
 #include "base/containers/flat_set.h"
-#include "components/signin/public/identity_manager/account_info.h"
+#include "build/build_config.h"
 
 class GaiaId;
 class PrefService;
@@ -19,6 +17,25 @@ namespace signin {
 
 class AccountsInCookieJarInfo;
 class IdentityManager;
+
+// High-level sign-in state of the primary account in `IdentityManager`.
+// Explicit integer values are serialized to WebUI (`sync_browser_proxy.ts`)
+// and must not be renumbered.
+enum class SignedInState {
+  kSignedOut = 0,
+  kSignedIn = 1,
+  kSyncing = 2,
+  kSignInPending = 3,
+  kWebOnlySignedIn = 4,
+  kSyncPaused = 5,
+};
+
+// Returns the current `SignedInState` for `identity_manager` (or
+// `SignedInState::kSignedOut` if `identity_manager` is null).
+SignedInState GetSignedInState(const IdentityManager* identity_manager);
+
+// Returns a human-readable string representation of `state`.
+std::string SignedInStateToString(SignedInState state);
 
 // Returns true if the username matches the pattern.
 // The pattern is a RE2 pattern. If the pattern is empty, all usernames are
@@ -30,11 +47,58 @@ bool IsUsernameAllowedByPattern(std::string_view username,
 // match standard `user@domain.tld` email addresses.
 bool IsUsernamePatternValid(std::string_view pattern);
 
+#if !BUILDFLAG(IS_ANDROID)
 // Returns true if the username is allowed based on a pattern registered
 // |prefs::kGoogleServicesUsernamePattern| with the preferences service
 // referenced by |prefs|.
+// Not built on Android, where `GetPrimaryAccountEligibility()` must be used
+// instead because it also checks
+// `switches::kSupportRestrictSigninToPatternPolicy`. The two functions differ
+// for an empty username. This function matches it against the pattern, so a
+// pattern such as `.*` allows it, and `GetPrimaryAccountEligibility()` never
+// allows it when a pattern is set.
+// TODO(b/466096572): After `switches::kSupportRestrictSigninToPatternPolicy` is
+// cleaned up, look into replacing this function with
+// `GetPrimaryAccountEligibility()` on all platforms.
 bool IsUsernameAllowedByPatternFromPrefs(const PrefService* prefs,
                                          std::string_view username);
+#endif  // !BUILDFLAG(IS_ANDROID)
+
+// Result of checking whether an account can become Chrome's primary account.
+// GENERATED_JAVA_ENUM_PACKAGE: org.chromium.components.signin.identitymanager
+enum class PrimaryAccountEligibility {
+  // The account can become the primary account.
+  kEligible = 0,
+  // A policy doesn't allow the account (for example, the email doesn't match
+  // the `RestrictSigninToPattern` pattern, or the pattern is invalid).
+  kNotAllowedByPolicy = 1,
+};
+
+// Returns whether an account with `email` can become Chrome's primary account.
+// The only policy checked is `RestrictSigninToPattern`, whose pattern is read
+// from `prefs::kGoogleServicesUsernamePattern` in `local_state`. Other policies
+// that restrict accounts (for example `RestrictAccountsToPatterns`) aren't
+// checked.
+// Returns `kEligible` if `local_state` is null. Otherwise
+// `prefs::kGoogleServicesUsernamePattern` must be registered in `local_state`.
+// When `IsPrimaryAccountEligibilityRestrictedByPolicy()` returns true, an empty
+// `email` returns `kNotAllowedByPolicy`. On Android, the pattern is applied
+// only when `switches::kSupportRestrictSigninToPatternPolicy` is enabled.
+PrimaryAccountEligibility GetPrimaryAccountEligibility(
+    const PrefService* local_state,
+    std::string_view email);
+
+// Returns true if the `RestrictSigninToPattern` policy restricts which accounts
+// can become Chrome's primary account, which means that
+// `prefs::kGoogleServicesUsernamePattern` in `local_state` isn't empty. Returns
+// false if `local_state` is null. Otherwise
+// `prefs::kGoogleServicesUsernamePattern` must be registered in `local_state`.
+// On Android, returns true only when
+// `switches::kSupportRestrictSigninToPatternPolicy` is enabled. When this
+// returns false, `GetPrimaryAccountEligibility()` returns `kEligible` for every
+// account.
+bool IsPrimaryAccountEligibilityRestrictedByPolicy(
+    const PrefService* local_state);
 
 // Returns all accounts for which Chrome should keep account-keyed preferences.
 // These are the accounts in the cookie (signed in or signed out), the primary
@@ -52,19 +116,6 @@ bool IsUsernameAllowedByPatternFromPrefs(const PrefService* prefs,
 base::flat_set<GaiaId> GetAllGaiaIdsForKeyedPreferences(
     const IdentityManager* identity_manager,
     const AccountsInCookieJarInfo& accounts_in_cookie_jar_info);
-
-// Returns the candidate accounts in priority order for display in sign-in
-// promos or UI.
-// - If signed in to Chrome, the primary account is always returned first.
-// - On iOS: device accounts in system keychain order.
-// - On Android: accounts with refresh tokens in device order.
-// - On Desktop: accounts with refresh tokens in Gaia cookie jar order.
-//
-// If `local_state` is provided, accounts disallowed by enterprise pattern
-// policies (`prefs::kGoogleServicesUsernamePattern`) are filtered out.
-std::vector<AccountInfo> GetOrderedAccountsForDisplay(
-    const IdentityManager* identity_manager,
-    const PrefService* local_state = nullptr);
 
 }  // namespace signin
 

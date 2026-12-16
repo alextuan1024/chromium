@@ -21,11 +21,9 @@ class BrowserFrameViewLayoutLinuxNative;
 class BrowserFrameViewLinuxNative : public BrowserFrameViewLinux {
   METADATA_HEADER(BrowserFrameViewLinuxNative, BrowserFrameViewLinux)
  public:
-  BrowserFrameViewLinuxNative(
-      BrowserWidget* widget,
-      BrowserView* browser_view,
-      BrowserFrameViewLayoutLinuxNative* layout,
-      std::unique_ptr<ui::NavButtonProvider> nav_button_provider);
+  BrowserFrameViewLinuxNative(BrowserWidget* widget,
+                              BrowserView* browser_view,
+                              BrowserFrameViewLayoutLinuxNative* layout);
 
   BrowserFrameViewLinuxNative(const BrowserFrameViewLinuxNative&) = delete;
   BrowserFrameViewLinuxNative& operator=(const BrowserFrameViewLinuxNative&) =
@@ -43,7 +41,7 @@ class BrowserFrameViewLinuxNative : public BrowserFrameViewLinux {
 
  protected:
   // BrowserFrameViewLinux:
-  float GetRestoredCornerRadiusDip() const override;
+  gfx::RoundedCornersF GetRestoredCornerRadiiDip() const override;
   void PaintRestoredFrameBorder(gfx::Canvas* canvas) const override;
 
  private:
@@ -55,8 +53,6 @@ class BrowserFrameViewLinuxNative : public BrowserFrameViewLinux {
   // corresponding to |type|.
   views::Button* GetButtonFromDisplayType(
       ui::NavButtonProvider::FrameButtonDisplayType type);
-
-  std::unique_ptr<ui::NavButtonProvider> nav_button_provider_;
 
   const raw_ptr<BrowserFrameViewLayoutLinuxNative> layout_;
 

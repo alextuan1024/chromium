@@ -43,6 +43,8 @@
 #include "chrome/browser/ui/webid/account_selection_view.h"
 #include "chrome/browser/ui/webid/identity_ui_utils.h"
 #include "chrome/grit/generated_resources.h"
+#include "components/autofill/content/browser/content_autofill_client.h"
+#include "components/autofill/core/browser/suggestions/suggestion_hiding_reason.h"
 #include "components/constrained_window/constrained_window_views.h"
 #include "components/permissions/permission_decision.h"
 #include "components/permissions/permission_prompt_decision.h"
@@ -64,6 +66,7 @@
 #include "ui/gfx/image/image_skia.h"
 #include "ui/gfx/image/image_skia_operations.h"
 #include "ui/gfx/native_ui_types.h"
+#include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/bubble/bubble_dialog_delegate_view.h"
 #include "ui/views/view_utils.h"
 #include "ui/views/widget/widget.h"
@@ -104,6 +107,16 @@ bool CanShowModalAccountChooser(size_t idp_count) {
              features::kFedCmActiveModeMultipleIdentityProviders);
 }
 
+// Hides any Autofill or <datalist> suggestions in `web_contents`.
+void HideAutofillSuggestions(content::WebContents& web_contents) {
+  if (auto* const autofill_client =
+          autofill::ContentAutofillClient::FromWebContents(&web_contents)) {
+    autofill_client->HideSuggestions(
+        autofill::SuggestionHidingReason::kOverlappingWithAnotherPrompt,
+        /*product=*/std::nullopt);
+  }
+}
+
 }  // namespace
 
 // static
@@ -129,7 +142,7 @@ int AccountSelectionView::GetBrandIconIdealSize(blink::mojom::RpMode rp_mode) {
 
 namespace webid {
 
-using DismissReason = content::IdentityRequestDialogController::DismissReason;
+using DismissReason = content::webid::DialogController::DismissReason;
 
 FedCmAccountSelectionView::WithheldPopupState::WithheldPopupState() = default;
 FedCmAccountSelectionView::WithheldPopupState::WithheldPopupState(
@@ -242,6 +255,13 @@ void FedCmAccountSelectionView::ShowDialogWidget() {
       &FedCmAccountSelectionView::ShouldShowDialog, base::Unretained(this));
   if (dialog_type_ == DialogType::BUBBLE) {
     params->disable_input = false;
+    // Show the bubble without taking focus, so that it doesn't interrupt the
+    // user, e.g. while they type in the page or the omnibox. Screen readers
+    // still announce the bubble when it appears because it is an alert
+    // dialog, and the description tells the user how to focus it.
+    params->should_show_inactive = true;
+    GetDialogWidget()->GetRootView()->GetViewAccessibility().SetDescription(
+        l10n_util::GetStringUTF8(IDS_SHOW_BUBBLE_INACTIVE_DESCRIPTION));
     params->get_dialog_bounds = base::BindRepeating(
         &FedCmAccountSelectionView::GetDialogBounds, base::Unretained(this));
     // Features may not be available under some unit tests. Check first.
@@ -741,10 +761,18 @@ void FedCmAccountSelectionView::ShowUrl(LinkType link_type, const GURL& url) {
       UMA_HISTOGRAM_BOOLEAN("Blink.FedCm.SignUp.PrivacyPolicyClicked", true);
       break;
 
-    case LinkType::IDP_LINK:
-      // Not recorded, so that the histograms above only count the RP's links.
-      // TODO(crbug.com/581372729): Record clicks on each of the identity
-      // provider's links, and how often the links are shown.
+    case LinkType::IDP_ACCOUNT_MANAGEMENT:
+      UMA_HISTOGRAM_BOOLEAN("Blink.FedCm.SignUp.IdpAccountManagementClicked",
+                            true);
+      break;
+
+    case LinkType::IDP_PRIVACY_POLICY:
+      UMA_HISTOGRAM_BOOLEAN("Blink.FedCm.SignUp.IdpPrivacyPolicyClicked", true);
+      break;
+
+    case LinkType::IDP_TERMS_OF_SERVICE:
+      UMA_HISTOGRAM_BOOLEAN("Blink.FedCm.SignUp.IdpTermsOfServiceClicked",
+                            true);
       break;
   }
 }
@@ -1104,8 +1132,7 @@ void FedCmAccountSelectionView::OnMoreDetails(const ui::Event& event) {
 content::WebContents* FedCmAccountSelectionView::ShowModalDialog(
     const GURL& url,
     blink::mojom::RpMode rp_mode,
-    content::IdentityRequestDialogController::ShownModalAsyncCallback
-        on_shown_async) {
+    content::webid::DialogController::ShownModalAsyncCallback on_shown_async) {
   if (popup_window_) {
     // TODO(crbug.com/324052630): Support add account with multi IDP API. An add
     // account pop-up of a different IDP might be open, so this might need to
@@ -1554,6 +1581,12 @@ void FedCmAccountSelectionView::OnWidgetVisibilityChanged(views::Widget* widget,
   if (widget != dialog_widget_.get()) {
     return;
   }
+  // The bubble doesn't take focus, so Autofill or <datalist> suggestions that
+  // are open when it is shown stay open. Hide them, since they render above the
+  // bubble and could cover it. The modal takes focus, which hides them.
+  if (visible && dialog_type_ == DialogType::BUBBLE && web_contents()) {
+    HideAutofillSuggestions(*web_contents());
+  }
   // TODO(crbug.com/331166928): This is only null in one test. Fix the test to
   // match production.
   if (input_protector_) {
@@ -1574,6 +1607,14 @@ void FedCmAccountSelectionView::ShowMultiAccountPicker(
 void FedCmAccountSelectionView::OnOcclusionStateChanged(bool occluded) {
   if (GetDialogWidget()) {
     GetDialogWidget()->GetContentsView()->SetEnabled(!occluded);
+  }
+  // Restart the input protection when the dialog is no longer occluded, as
+  // other dialogs that observe picture-in-picture occlusion do. Otherwise, the
+  // protection still counts from when the dialog was shown, so a click that
+  // lands right after the picture-in-picture window goes away is accepted.
+  // `input_protector_` is null until the dialog widget is first shown.
+  if (is_occluded_by_pip_ && !occluded && input_protector_) {
+    input_protector_->MaybeUpdateViewProtectedTimeStamp();
   }
   // SetEnabled does not always seem sufficient for unknown reasons, so we
   // also set this boolean to ignore input. But we still call SetEnabled
@@ -1849,9 +1890,9 @@ bool FedCmAccountSelectionView::ShowPageAction(
 
 bool FedCmAccountSelectionView::IsAmbientEnabled() const {
   return base::FeatureList::IsEnabled(features::kFedCmAmbientUI) ||
-         (delegate_ && delegate_->GetPassiveDialogVolume() ==
-                           content::IdentityRequestDialogController::
-                               PassiveDialogVolume::kAmbient);
+         (delegate_ &&
+          delegate_->GetPassiveDialogVolume() ==
+              content::webid::DialogController::PassiveDialogVolume::kAmbient);
 }
 
 bool FedCmAccountSelectionView::IsAmbientBubbleEnabled() const {
@@ -1961,7 +2002,9 @@ bool FedCmAccountSelectionView::ShowAmbientBubble(
   // FedCM is invoked from an iframe.
   const GURL origin = main_frame->GetLastCommittedOrigin().GetURL();
   // If all accounts would sign up rather than sign in, only the chip is shown,
-  // and the bubble opens when the user clicks it.
+  // and the bubble opens when the user clicks it. Its button then says
+  // "Continue" rather than "Sign in". Otherwise, the collapsed bubble shows an
+  // account that signs in, since those are sorted first.
   const bool bubble_starts_open = std::ranges::any_of(
       accounts, [](const IdentityRequestAccountPtr& account) {
         return account->idp_claimed_login_state.value_or(
@@ -1980,7 +2023,19 @@ bool FedCmAccountSelectionView::ShowAmbientBubble(
               .permission_decided_callback = base::BindRepeating(
                   &FedCmAccountSelectionView::OnAmbientBubbleDecided,
                   ambient_bubble_weak_ptr_factory_.GetWeakPtr()),
-              .bubble_starts_open = bubble_starts_open});
+              .bubble_starts_open = bubble_starts_open,
+              // Like the regular FedCM UI, the bubble shows the iframe's origin
+              // only if an identity provider asks for it.
+              .title_origin_for_display =
+                  rp_data_->iframe_for_display.empty()
+                      ? std::nullopt
+                      : std::make_optional(rp_data_->iframe_for_display),
+              .button_label =
+                  bubble_starts_open
+                      ? ambient_signin::AmbientLoginPermissionRequest::
+                            ButtonLabel::kSignIn
+                      : ambient_signin::AmbientLoginPermissionRequest::
+                            ButtonLabel::kContinue});
 
   // Set before adding the request, since the decided callback runs
   // synchronously if the request is rejected right away.

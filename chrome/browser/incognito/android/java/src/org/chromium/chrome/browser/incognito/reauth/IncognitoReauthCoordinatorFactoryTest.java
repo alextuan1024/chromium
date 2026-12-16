@@ -8,6 +8,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -16,6 +17,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 
@@ -30,23 +32,32 @@ import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 import org.robolectric.ParameterizedRobolectricTestRunner;
+import org.robolectric.Robolectric;
+import org.robolectric.Shadows;
 import org.robolectric.shadows.ShadowLooper;
 
 import org.chromium.base.DeviceInfo;
 import org.chromium.base.supplier.OneshotSupplierImpl;
 import org.chromium.base.test.BaseRobolectricTestRule;
 import org.chromium.base.test.util.Features.EnableFeatures;
+import org.chromium.base.test.util.HistogramWatcher;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.hub.HubManager;
 import org.chromium.chrome.browser.hub.PaneId;
 import org.chromium.chrome.browser.hub.PaneManager;
+import org.chromium.chrome.browser.incognito.IncognitoUtils;
 import org.chromium.chrome.browser.layouts.LayoutManager;
 import org.chromium.chrome.browser.layouts.LayoutType;
+import org.chromium.chrome.browser.profiles.OtrProfileId;
+import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.tab_ui.TabSwitcherCustomViewManager;
+import org.chromium.chrome.browser.tab_ui.TabSwitcherUtils.HubShowReason;
 import org.chromium.chrome.browser.tabmodel.IncognitoTabHost;
 import org.chromium.chrome.browser.tabmodel.IncognitoTabHostRegistry;
+import org.chromium.chrome.browser.tabmodel.TabClosureParams;
 import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
+import org.chromium.chrome.browser.tabmodel.TabRemover;
 import org.chromium.ui.modaldialog.ModalDialogManager;
 
 import java.util.Arrays;
@@ -72,11 +83,14 @@ public class IncognitoReauthCoordinatorFactoryTest {
     @Mock private LayoutManager mLayoutManagerMock;
     @Mock private Intent mIntentMock;
     @Mock private TabModel mIncognitoTabModelMock;
+    @Mock private TabRemover mTabRemoverMock;
     @Mock private IncognitoReauthManager.IncognitoReauthCallback mIncognitoReauthCallbackMock;
     @Mock private IncognitoReauthMenuDelegate mIncognitoReauthMenuDelegateMock;
     @Mock private IncognitoTabHost mIncognitoTabHostMock;
     @Mock private HubManager mHubManagerMock;
     @Mock private PaneManager mPaneManagerMock;
+    @Mock private Profile mRegularProfileMock;
+    @Mock private Profile mOtrProfileMock;
 
     private final OnBackPressedCallback mOnBackPressedCallbackMock =
             new OnBackPressedCallback(false) {
@@ -100,6 +114,10 @@ public class IncognitoReauthCoordinatorFactoryTest {
 
     @Before
     public void setUp() {
+        // Incognito opening as a window has its own test. Pin it off here so that the other tests
+        // do not depend on the display size Robolectric emulates.
+        IncognitoUtils.setShouldOpenIncognitoAsWindowForTesting(false);
+
         when(mHubManagerMock.getPaneManager()).thenReturn(mPaneManagerMock);
         mHubManagerSupplier.set(mHubManagerMock);
 
@@ -150,13 +168,18 @@ public class IncognitoReauthCoordinatorFactoryTest {
             doNothing()
                     .when(mLayoutManagerMock)
                     .showLayout(eq(LayoutType.HUB), /* animate= */ eq(false));
+            HistogramWatcher watcher =
+                    HistogramWatcher.newSingleRecordWatcher(
+                            "Android.Hub.ShowReason", HubShowReason.INCOGNITO_REAUTH);
 
             seeOtherTabsRunnable.run();
 
-            verify(mLayoutManagerMock).isLayoutVisible(LayoutType.HUB);
+            verify(mLayoutManagerMock, times(2)).isLayoutVisible(LayoutType.HUB);
+            verify(mLayoutManagerMock).getNextLayoutType();
             verify(mTabModelSelectorMock, times(1)).selectModel(/* incognito= */ eq(false));
             verify(mLayoutManagerMock, times(1))
                     .showLayout(eq(LayoutType.HUB), /* animate= */ eq(false));
+            watcher.assertExpected();
         } else {
             doNothing().when(mContextMock).startActivity(mIntentMock);
             seeOtherTabsRunnable.run();
@@ -181,6 +204,32 @@ public class IncognitoReauthCoordinatorFactoryTest {
         verify(mLayoutManagerMock).isLayoutVisible(LayoutType.HUB);
         verify(mTabModelSelectorMock, times(1)).selectModel(/* incognito= */ eq(false));
         verify(mLayoutManagerMock, never()).showLayout(eq(LayoutType.HUB), anyBoolean());
+    }
+
+    @Test
+    public void testSeeOtherTabsRunnable_EmptyRegularTabModel_DoesNotDoubleRecord() {
+        if (!mIsTabbedActivity) return;
+
+        Runnable seeOtherTabsRunnable =
+                mIncognitoReauthCoordinatorFactory.getSeeOtherTabsRunnable();
+        when(mLayoutManagerMock.isLayoutVisible(LayoutType.HUB)).thenReturn(false);
+        doAnswer(
+                        invocation -> {
+                            when(mLayoutManagerMock.getNextLayoutType()).thenReturn(LayoutType.HUB);
+                            return null;
+                        })
+                .when(mTabModelSelectorMock)
+                .selectModel(/* incognito= */ false);
+        HistogramWatcher watcher =
+                HistogramWatcher.newBuilder().expectNoRecords("Android.Hub.ShowReason").build();
+
+        seeOtherTabsRunnable.run();
+
+        verify(mLayoutManagerMock, times(2)).isLayoutVisible(LayoutType.HUB);
+        verify(mLayoutManagerMock).getNextLayoutType();
+        verify(mTabModelSelectorMock).selectModel(/* incognito= */ false);
+        verify(mLayoutManagerMock).showLayout(eq(LayoutType.HUB), eq(false));
+        watcher.assertExpected();
     }
 
     @Test
@@ -247,9 +296,53 @@ public class IncognitoReauthCoordinatorFactoryTest {
         Runnable closeAllIncognitoTabsRunnable =
                 mIncognitoReauthCoordinatorFactory.getCloseAllIncognitoTabsRunnable();
         IncognitoTabHostRegistry.getInstance().register(mIncognitoTabHostMock);
+
+        when(mTabModelSelectorMock.getProfile(/* offTheRecord= */ true)).thenReturn(null);
+        closeAllIncognitoTabsRunnable.run();
+        verifyNoInteractions(mIncognitoTabHostMock);
+
+        when(mOtrProfileMock.isOffTheRecord()).thenReturn(true);
+        when(mOtrProfileMock.isPrimaryOtrProfile()).thenReturn(true);
+        when(mOtrProfileMock.getOriginalProfile()).thenReturn(mRegularProfileMock);
+        when(mOtrProfileMock.getOtrProfileId()).thenReturn(OtrProfileId.getPrimaryOtrProfileId());
+        when(mTabModelSelectorMock.getProfile(/* offTheRecord= */ true))
+                .thenReturn(mOtrProfileMock);
         closeAllIncognitoTabsRunnable.run();
 
-        verify(mIncognitoTabHostMock, times(1)).closeAllIncognitoTabs();
+        verify(mTabModelSelectorMock, times(2)).getProfile(/* offTheRecord= */ true);
+        verify(mIncognitoTabHostMock, times(1))
+                .closeAllIncognitoTabs(mRegularProfileMock, OtrProfileId.getPrimaryOtrProfileId());
+    }
+
+    @Test
+    public void testCloseAllIncognitoTabsRunnable_NonPrimaryOtrCct_ClosesTabModel() {
+        Runnable closeAllIncognitoTabsRunnable =
+                mIncognitoReauthCoordinatorFactory.getCloseAllIncognitoTabsRunnable();
+        IncognitoTabHostRegistry.getInstance().register(mIncognitoTabHostMock);
+
+        OtrProfileId nonPrimaryOtrId = new OtrProfileId("CCT:Incognito:1");
+        when(mOtrProfileMock.isOffTheRecord()).thenReturn(true);
+        when(mOtrProfileMock.isPrimaryOtrProfile()).thenReturn(false);
+        when(mOtrProfileMock.getOriginalProfile()).thenReturn(mRegularProfileMock);
+        when(mOtrProfileMock.getOtrProfileId()).thenReturn(nonPrimaryOtrId);
+        when(mTabModelSelectorMock.getProfile(/* offTheRecord= */ true))
+                .thenReturn(mOtrProfileMock);
+        if (!mIsTabbedActivity) {
+            when(mTabModelSelectorMock.getModel(/* incognito= */ true))
+                    .thenReturn(mIncognitoTabModelMock);
+            when(mIncognitoTabModelMock.getTabRemover()).thenReturn(mTabRemoverMock);
+        }
+
+        closeAllIncognitoTabsRunnable.run();
+
+        verify(mTabModelSelectorMock).getProfile(/* offTheRecord= */ true);
+        verify(mIncognitoTabHostMock).closeAllIncognitoTabs(mRegularProfileMock, nonPrimaryOtrId);
+        if (!mIsTabbedActivity) {
+            verify(mTabModelSelectorMock).getModel(/* incognito= */ true);
+            verify(mIncognitoTabModelMock).getTabRemover();
+            verify(mTabRemoverMock)
+                    .closeTabs(TabClosureParams.closeAllTabs().build(), /* allowDialog= */ false);
+        }
     }
 
     @Test
@@ -265,7 +358,8 @@ public class IncognitoReauthCoordinatorFactoryTest {
 
             backPressRunnable.run();
 
-            verify(mLayoutManagerMock).isLayoutVisible(LayoutType.HUB);
+            verify(mLayoutManagerMock, times(2)).isLayoutVisible(LayoutType.HUB);
+            verify(mLayoutManagerMock).getNextLayoutType();
             verify(mTabModelSelectorMock, times(1)).selectModel(/* incognito= */ eq(false));
             verify(mLayoutManagerMock).showLayout(eq(LayoutType.HUB), /* animate= */ eq(false));
         } else {
@@ -295,6 +389,35 @@ public class IncognitoReauthCoordinatorFactoryTest {
         } else {
             doNothing().when(mContextMock).startActivity(mIntentMock);
             backPressRunnable.run();
+            verify(mContextMock, times(1)).startActivity(mIntentMock);
+        }
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.ANDROID_OPEN_INCOGNITO_AS_WINDOW)
+    public void testBackPressRunnable_IncognitoAsWindow_MovesTaskToBack_ExceptForCct() {
+        IncognitoUtils.setShouldOpenIncognitoAsWindowForTesting(true);
+        if (mIsTabbedActivity) {
+            Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+            mIncognitoReauthCoordinatorFactory =
+                    new IncognitoReauthCoordinatorFactory(
+                            activity,
+                            mTabModelSelectorMock,
+                            mModalDialogManagerMock,
+                            mIncognitoReauthManagerMock,
+                            mLayoutManagerMock,
+                            mHubManagerSupplier,
+                            mIntentMock,
+                            /* isTabbedActivity= */ true);
+
+            mIncognitoReauthCoordinatorFactory.getBackPressRunnable().run();
+
+            // The regular model must not be selected in an Incognito window. tearDown() verifies
+            // that the tab model selector and the layout manager were left untouched.
+            assertTrue(Shadows.shadowOf(activity).isTaskMovedToBack());
+        } else {
+            doNothing().when(mContextMock).startActivity(mIntentMock);
+            mIncognitoReauthCoordinatorFactory.getBackPressRunnable().run();
             verify(mContextMock, times(1)).startActivity(mIntentMock);
         }
     }

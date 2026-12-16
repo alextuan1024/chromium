@@ -299,6 +299,29 @@ void GenerateResourceOnSynTokenReleased(
            fence_and_value.second, S_OK);
 }
 
+// Whether the encoder takes the frame's texture from the GPU process instead of
+// reading its memory. That is the case for every SharedImage frame without a
+// mappable buffer.
+//
+// A shared memory mappable SharedImage normally takes the memory path, which
+// wraps the frame as planar YUV or converts an RGB frame. What decides is
+// whether that path can consume the pixel format, and packed YUV is not among
+// the formats it can, so those frames have to use the texture. The two formats
+// are listed explicitly only because Y210 and Y410 are the only packed YUV
+// formats with a SharedImageFormat so far. Check the capability of the memory
+// path instead once another one is added.
+bool ShouldResolveSharedImage(const VideoFrame& frame) {
+  if (!frame.HasSharedImage()) {
+    return false;
+  }
+  if (!frame.HasMappableSharedImage()) {
+    return true;
+  }
+  return !frame.HasNativeMappableSharedImage() &&
+         (frame.format() == PIXEL_FORMAT_Y210 ||
+          frame.format() == PIXEL_FORMAT_Y410);
+}
+
 void D3D12GenerateResourceFromSharedImageVideoFrame(
     scoped_refptr<VideoFrame> frame,
     D3D11FenceAndValue fence_and_value,
@@ -512,7 +535,10 @@ D3D12VideoEncodeAccelerator::~D3D12VideoEncodeAccelerator() {
   // `input_texture_`) are not released while the GPU may still be reading from
   // or writing to them.
   if (copy_command_queue_) {
-    copy_command_queue_->WaitSync();
+    if (auto status = copy_command_queue_->WaitSync(); !status.is_ok()) {
+      DLOG(ERROR) << "Waiting for in-flight copies during teardown failed: "
+                  << static_cast<int>(status.code());
+    }
   }
 
   if (!error_occurred_ && encoded_at_least_one_frame_) {
@@ -525,10 +551,19 @@ D3D12VideoEncodeAccelerator::~D3D12VideoEncodeAccelerator() {
 void D3D12VideoEncodeAccelerator::SetEncoderFactoryForTesting(
     std::unique_ptr<VideoEncodeDelegateFactoryInterface> encoder_factory) {
   encoder_factory_ = std::move(encoder_factory);
+  encoder_factory_overridden_for_testing_ = true;
 }
 
 VideoEncodeAccelerator::SupportedProfiles
 D3D12VideoEncodeAccelerator::GetSupportedProfiles() {
+  if (encoder_factory_overridden_for_testing_) {
+    CHECK_IS_TEST();
+    if (!video_device_) {
+      return {};
+    }
+    return encoder_factory_->GetSupportedProfiles(video_device_.Get(), codecs_);
+  }
+
   static const base::NoDestructor supported_profiles(
       [&]() -> SupportedProfiles {
         if (!video_device_) {
@@ -580,33 +615,55 @@ EncoderStatus D3D12VideoEncodeAccelerator::Initialize(
   }
 
   SupportedProfiles profiles = GetSupportedProfiles();
-  auto profile =
-      std::ranges::find_if(profiles, [&config](const auto& candidate) {
-        return ProfileMatchesConfig(candidate, config);
-      });
-  if (profile == std::ranges::end(profiles)) {
+  SVCScalabilityMode scalability_mode = GetSVCScalabilityMode(
+      1, num_of_temporal_layers, SVCInterLayerPredMode::kOff);
+  bool is_profile_supported = false;
+  bool is_scalability_mode_supported = false;
+  bool is_resolution_supported = false;
+  gfx::Size min_supported_resolution;
+  gfx::Size max_supported_resolution;
+  for (const auto& candidate : profiles) {
+    if (!ProfileMatchesConfig(candidate, config)) {
+      continue;
+    }
+    if (!is_profile_supported) {
+      is_profile_supported = true;
+      min_supported_resolution = candidate.min_resolution;
+      max_supported_resolution = candidate.max_resolution;
+    } else {
+      min_supported_resolution.SetToMin(candidate.min_resolution);
+      max_supported_resolution.SetToMax(candidate.max_resolution);
+    }
+    if (!std::ranges::contains(candidate.scalability_modes, scalability_mode)) {
+      continue;
+    }
+    is_scalability_mode_supported = true;
+    if (config.input_visible_size.width() <= candidate.max_resolution.width() &&
+        config.input_visible_size.height() <=
+            candidate.max_resolution.height() &&
+        config.input_visible_size.width() >= candidate.min_resolution.width() &&
+        config.input_visible_size.height() >=
+            candidate.min_resolution.height()) {
+      is_resolution_supported = true;
+      break;
+    }
+  }
+  if (!is_profile_supported) {
     MEDIA_LOG(ERROR, media_log_) << "Unsupported output profile "
                                  << GetProfileName(config.output_profile);
     return {EncoderStatus::Codes::kEncoderUnsupportedProfile};
   }
-  SVCScalabilityMode scalability_mode = GetSVCScalabilityMode(
-      1, num_of_temporal_layers, SVCInterLayerPredMode::kOff);
-  if (std::ranges::find(profile->scalability_modes, scalability_mode) ==
-      std::ranges::end(profile->scalability_modes)) {
+  if (!is_scalability_mode_supported) {
     MEDIA_LOG(ERROR, media_log_)
         << base::StrCat({"Unsupported scalability mode ",
                          GetScalabilityModeName(scalability_mode)});
     return {EncoderStatus::Codes::kEncoderUnsupportedConfig};
   }
-
-  if (config.input_visible_size.width() > profile->max_resolution.width() ||
-      config.input_visible_size.height() > profile->max_resolution.height() ||
-      config.input_visible_size.width() < profile->min_resolution.width() ||
-      config.input_visible_size.height() < profile->min_resolution.height()) {
+  if (!is_resolution_supported) {
     MEDIA_LOG(ERROR, media_log_)
         << "Unsupported resolution: " << config.input_visible_size.ToString()
-        << ", supported resolution: " << profile->min_resolution.ToString()
-        << " to " << profile->max_resolution.ToString();
+        << ", supported resolution: " << min_supported_resolution.ToString()
+        << " to " << max_supported_resolution.ToString();
     return {EncoderStatus::Codes::kEncoderUnsupportedConfig};
   }
 
@@ -645,12 +702,29 @@ void D3D12VideoEncodeAccelerator::RequestEncodingParametersChange(
     uint32_t framerate,
     const std::optional<gfx::Size>& size) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(child_sequence_checker_);
+  // Split a scalar bitrate across the temporal layers like the allocation at
+  // initialization: the software rate controllers of the delegates take the
+  // bitrate of each layer.
+  VideoBitrateAllocation allocation;
+  if (bitrate.mode() == Bitrate::Mode::kExternal) {
+    allocation = BitrateToBitrateAllocation(bitrate);
+  } else {
+    const size_t num_temporal_layers =
+        config_.spatial_layers.empty()
+            ? 1
+            : config_.spatial_layers[0].num_of_temporal_layers;
+    allocation = AllocateBitrateForDefaultEncodingWithBitrates(
+        {bitrate.target_bps()}, num_temporal_layers,
+        bitrate.mode() == Bitrate::Mode::kVariable);
+    if (bitrate.mode() == Bitrate::Mode::kVariable) {
+      allocation.SetPeakBps(bitrate.peak_bps());
+    }
+  }
   encoder_task_runner_->PostTask(
       FROM_HERE,
       BindOnce(
           &D3D12VideoEncodeAccelerator::RequestEncodingParametersChangeTask,
-          encoder_weak_this_, BitrateToBitrateAllocation(bitrate), framerate,
-          size));
+          encoder_weak_this_, std::move(allocation), framerate, size));
 }
 
 void D3D12VideoEncodeAccelerator::RequestEncodingParametersChange(
@@ -891,7 +965,11 @@ bool D3D12VideoEncodeAccelerator::EnsureUploadBuffer(uint64_t size) {
   // Wait for the GPU to finish copying from the buffer being replaced before
   // unmapping it.
   if (upload_buffer_map_) {
-    copy_command_queue_->WaitSync();
+    if (auto status = copy_command_queue_->WaitSync(); !status.is_ok()) {
+      DLOG(ERROR) << "Waiting for in-flight copies before replacing the "
+                     "upload buffer failed: "
+                  << static_cast<int>(status.code());
+    }
     upload_buffer_map_.reset();
   }
   HRESULT hr = device_->CreateCommittedResource(
@@ -1135,7 +1213,7 @@ void D3D12VideoEncodeAccelerator::EncodeTask(
     scoped_refptr<VideoFrame> frame,
     const VideoEncoder::EncodeOptions& options) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(encoder_sequence_checker_);
-  if (!frame->HasMappableSharedImage() && frame->HasSharedImage()) {
+  if (ShouldResolveSharedImage(*frame)) {
     InputFrameRef input_frame(frame, options,
                               /*resolving_shared_image=*/true);
     input_frame.shared_image_token = frame->shared_image()->mailbox();
@@ -1177,8 +1255,7 @@ void D3D12VideoEncodeAccelerator::TryEncodeFrames() {
   while (!input_frames_queue_.empty() && !bitstream_buffers_.empty()) {
     auto& next_input = input_frames_queue_.front();
     if (next_input.resolving_shared_image ||
-        (!next_input.frame->HasMappableSharedImage() &&
-         next_input.frame->HasSharedImage() &&
+        (ShouldResolveSharedImage(*next_input.frame) &&
          !next_input.resolved_picture.resource)) {
       // D3D12 VEA encodes frames one-by-one, so we will not try following
       // frames.
@@ -1219,7 +1296,10 @@ bool D3D12VideoEncodeAccelerator::DoEncodeTask(
   // converts the frame into the encoder's YUV input format and reports the
   // color space it ended up in, which for an RGB frame is not the frame's.
   gfx::ColorSpace input_color_space = frame->ColorSpace();
-  if (frame->HasMappableSharedImage()) {
+  if (ShouldResolveSharedImage(*frame)) {
+    picture_buffer = input_frame.resolved_picture;
+    input_visible_rect = frame->visible_rect();
+  } else if (frame->HasMappableSharedImage()) {
     if (frame->HasNativeMappableSharedImage()) {
       picture_buffer = CreateResourceForDXGIHandleBackedVideoFrame(*frame);
       input_visible_rect = frame->visible_rect();
@@ -1239,9 +1319,6 @@ bool D3D12VideoEncodeAccelerator::DoEncodeTask(
     std::tie(picture_buffer, input_color_space) =
         CreateResourceForSharedMemoryVideoFrame(*frame);
     input_visible_rect = gfx::Rect(config_.input_visible_size);
-  } else if (frame->HasSharedImage()) {
-    picture_buffer = input_frame.resolved_picture;
-    input_visible_rect = frame->visible_rect();
   } else {
     NotifyError({EncoderStatus::Codes::kInvalidInputFrame,
                  "Unsupported frame storage type for encoding"});
@@ -1458,8 +1535,7 @@ void D3D12VideoEncodeAccelerator::ResolveQueuedSharedImages() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(encoder_sequence_checker_);
 
   for (auto& input_frame : input_frames_queue_) {
-    if (!input_frame.frame->HasMappableSharedImage() &&
-        input_frame.frame->HasSharedImage() &&
+    if (ShouldResolveSharedImage(*input_frame.frame) &&
         !input_frame.resolve_shared_image_requested) {
       input_frame.resolve_shared_image_requested = true;
       gpu_task_runner_->PostTask(

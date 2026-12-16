@@ -1,6 +1,8 @@
 include_rules = [
   "-chrome/browser",
   "+chrome/browser/browser_process.h",
+  "+chrome/browser/global_features.h",
+  "+chrome/browser/launchpad/launchpad_service_factory.h",
   "+chrome/browser/new_tab_page",
   "+chrome/browser/profiles/profile.h",
   "+chrome/browser/profiles/profile_keyed_service_factory.h",
@@ -20,6 +22,7 @@ include_rules = [
   "+chrome/browser/ui/browser_window/public/browser_window_interface.h",
   "+chrome/browser/ui/browser_window/public/global_browser_collection.h",
   "+chrome/browser/ui/side_panel/side_panel_action_callback.h",
+  "+chrome/browser/ui/side_panel/side_panel_entry_id.h",
   "+chrome/browser/ui/side_panel/side_panel_enums.h",
   "+chrome/browser/ui/side_panel/side_panel_ui.h",
   "+chrome/browser/ui/signin/signin_view_controller.h",
@@ -37,9 +40,15 @@ include_rules = [
   "+chrome/browser/ui/tabs/tab_strip_model.h",
   "+chrome/browser/signin/chrome_signin_helper.h",
   "+chrome/browser/signin/account_consistency_mode_manager.h",
+  "+chrome/browser/bookmarks/bookmark_model_factory.h",
+  "+chrome/browser/reading_list/reading_list_model_factory.h",
+  "+chrome/browser/sessions/tab_restore_service_factory.h",
+  "+chrome/browser/ui/chrome_pages.h",
 ]
 
 test_rules = [
+  "+chrome/browser/launchpad/features.h",
+  "+chrome/browser/personal_context/personal_context_service_factory.h",
   "+chrome/browser/signin/chrome_signin_client_factory.h",
   "+chrome/browser/signin/chrome_signin_client_test_util.h",
   "+chrome/browser/signin/identity_test_environment_profile_adaptor.h",
@@ -65,7 +74,6 @@ test_rules = [
   "+chrome/browser/ui/browser_element_identifiers.h",
   "+chrome/browser/ui/interaction/browser_elements.h",
   "+chrome/browser/ui/side_panel/mock_side_panel_ui.h",
-  "+chrome/browser/ui/side_panel/side_panel_entry_id.h",
   "+chrome/browser/ui/views/frame/browser_view.h",
   "+chrome/browser/ui/views/omnibox/omnibox_view_views.h",
   "+chrome/browser/ui/views/user_education/impl/browser_user_education_context.h",
@@ -77,7 +85,6 @@ test_rules = [
   "+chrome/browser/ui/tabs/public/tab_features.h",
   "+chrome/browser/ui/views/test/tab_strip_interactive_test_mixin.h",
   "+chrome/browser/ui/views",
-  "+chrome/browser/global_features.h",
   "+chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_controller.h",
   "+chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_prefs.h",
   "+chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_ui_manager.h",
@@ -88,4 +95,8 @@ specific_include_rules = {
   ".*_unittest\\.cc": test_rules,
   ".*_browsertest\\.cc": test_rules,
   ".*_interactive_uitest\\.cc": test_rules,
+  "chrome_colors_service_browsertest\\.cc": [
+    "+chrome/browser/chrome_browser_main.h",
+    "+chrome/browser/chrome_browser_main_extra_parts.h",
+  ],
 }

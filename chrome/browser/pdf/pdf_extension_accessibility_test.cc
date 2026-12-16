@@ -42,6 +42,7 @@
 #include "components/prefs/pref_service.h"
 #include "components/zoom/zoom_controller.h"
 #include "content/public/browser/ax_inspect_factory.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/test/accessibility_notification_waiter.h"
 #include "content/public/test/browser_test.h"
@@ -78,14 +79,17 @@
 #define PDF_SEARCHIFY_INTEGRATION_TEST_ENABLED
 #endif
 
+#if BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
+#include "components/strings/grit/components_strings.h"
+#include "ui/base/l10n/l10n_util.h"
+#endif  // BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
+
 #if defined(PDF_SEARCHIFY_INTEGRATION_TEST_ENABLED)
 #include "base/scoped_observation.h"
 #include "chrome/browser/screen_ai/screen_ai_install_state.h"
-#include "chrome/browser/screen_ai/screen_ai_service_router.h"
-#include "chrome/browser/screen_ai/screen_ai_service_router_factory.h"
-#include "components/strings/grit/components_strings.h"
+#include "components/accessibility/ocr/ocr_service_handler.h"
+#include "components/accessibility/ocr/ocr_service_handler_factory.h"
 #include "services/screen_ai/public/cpp/utilities.h"
-#include "ui/base/l10n/l10n_util.h"
 #endif  // defined(PDF_SEARCHIFY_INTEGRATION_TEST_ENABLED)
 
 namespace {
@@ -593,6 +597,84 @@ IN_PROC_BROWSER_TEST_F(PDFExtensionAccessibilityTest,
                                                 "Page 1");
 }
 #endif
+
+class PDFExtensionAccessibilityAsyncActionsTest
+    : public PDFExtensionAccessibilityTest {
+ protected:
+  std::vector<base::test::FeatureRefAndParams> GetEnabledFeatures()
+      const override {
+    std::vector<base::test::FeatureRefAndParams> enabled =
+        PDFExtensionAccessibilityTest::GetEnabledFeatures();
+    enabled.push_back({features::kAccessibilityAsyncActions, {}});
+    return enabled;
+  }
+
+  void AppendHiddenPdfIframe(WebContents* contents, bool enable_screen_reader) {
+    ASSERT_TRUE(
+        content::ExecJs(contents,
+                        "const f = document.createElement('iframe');"
+                        "f.style.display = 'none';"
+                        "f.src = '/cross-site/1.com/pdf/test-bookmarks.pdf';"
+                        "document.body.appendChild(f);"));
+    ASSERT_TRUE(content::WaitForLoadStop(contents));
+    ASSERT_TRUE(EnsurePDFHasLoadedInFirstChildWithValidFrameTree(
+        contents, {.wait_for_hit_test_data = false}));
+    if (enable_screen_reader) {
+      EnableScreenReader();
+    }
+    content::RenderFrameHost* child =
+        content::ChildFrameAt(contents->GetPrimaryMainFrame(), 0);
+    ASSERT_TRUE(child);
+    // Sync with `child` (and any nested PDF frames) on the associated frame
+    // channel so `SetMode()` from `EnableScreenReader()` has been processed
+    // before the caller removes or reveals the iframe.
+    std::vector<content::RenderFrameHost*> child_frames;
+    child->ForEachRenderFrameHost(
+        [&child_frames](content::RenderFrameHost* rfh) {
+          if (rfh->IsRenderFrameLive()) {
+            child_frames.push_back(rfh);
+          }
+        });
+    ASSERT_FALSE(child_frames.empty());
+    for (content::RenderFrameHost* rfh : child_frames) {
+      ASSERT_EQ("complete", content::EvalJs(rfh, "document.readyState"));
+    }
+  }
+};
+
+// Regression test for https://crbug.com/580855300: OOPIF PDF loaded in
+// display:none must cleanly tear down if removed before reveal, and cleanly
+// materialize its full AX tree once revealed with display:block.
+IN_PROC_BROWSER_TEST_F(PDFExtensionAccessibilityAsyncActionsTest,
+                       PdfAccessibilityDisplayNoneThenUnhideInOOPIF) {
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      browser(), embedded_test_server()->GetURL("/title1.html")));
+  WebContents* contents = GetActiveWebContents();
+
+  // Part A: append a display:none OOPIF PDF, enable accessibility while hidden,
+  // and remove it before ever revealing it (must not DCHECK or UAF).
+  ASSERT_NO_FATAL_FAILURE(
+      AppendHiddenPdfIframe(contents, /*enable_screen_reader=*/true));
+  ASSERT_TRUE(
+      content::ExecJs(contents, "document.querySelector('iframe').remove();"));
+  ASSERT_TRUE(content::WaitForLoadStop(contents));
+
+  // Part B: append a display:none OOPIF PDF with screen reader already enabled,
+  // let plugin initialize while hidden, then reveal via display:block and
+  // verify the full PDF accessibility tree materializes.
+  ASSERT_NO_FATAL_FAILURE(
+      AppendHiddenPdfIframe(contents, /*enable_screen_reader=*/false));
+  ASSERT_TRUE(content::ExecJs(
+      contents, "document.querySelector('iframe').style.display = 'block';"));
+  ASSERT_TRUE(EnsurePDFHasLoadedInFirstChildWithValidFrameTree(contents));
+  WaitForAccessibilityTreeToContainNodeWithName(contents,
+                                                "2 Second Section\r\n");
+
+  ui::AXTreeUpdate ax_tree = GetAccessibilityTreeSnapshotForPdf(contents);
+  std::string ax_tree_dump =
+      DumpPdfAccessibilityTree(ax_tree, /*skip_status_subtree=*/true);
+  ASSERT_MULTILINE_STREQ(kExpectedPDFAXTree, ax_tree_dump);
+}
 
 // This test suite does a simple text-extraction based on the accessibility
 // internals, breaking lines & paragraphs where appropriate.  Unlike
@@ -1368,6 +1450,26 @@ IN_PROC_BROWSER_TEST_P(PDFExtensionAccessibilityHeuristicsTreeDumpTest,
              /*expected_subtext=*/"Page 1");
 }
 
+// Line and paragraph spacing are half points, so rounding character bounds to
+// whole points would merge some paragraphs.
+IN_PROC_BROWSER_TEST_P(PDFExtensionAccessibilityHeuristicsTreeDumpTest,
+                       ParagraphSpacingHalfPoints) {
+  RunPDFTest(FILE_PATH_LITERAL("paragraph-spacing-half-points.pdf"),
+             /*expected_subtext=*/"Page 1");
+}
+
+IN_PROC_BROWSER_TEST_P(PDFExtensionAccessibilityHeuristicsTreeDumpTest,
+                       ReadingOrderHeuristics) {
+  RunPDFTest(FILE_PATH_LITERAL("reading-order-heuristics.pdf"),
+             /*expected_subtext=*/"Page 2");
+}
+
+IN_PROC_BROWSER_TEST_P(PDFExtensionAccessibilityHeuristicsTreeDumpTest,
+                       OrderedListHeuristics) {
+  RunPDFTest(FILE_PATH_LITERAL("ordered-list-heuristics.pdf"),
+             /*expected_subtext=*/"Page 1");
+}
+
 IN_PROC_BROWSER_TEST_P(PDFExtensionAccessibilityHeuristicsTreeDumpTest,
                        TableGridHeuristics) {
   RunPDFTest(FILE_PATH_LITERAL("table-grid-heuristics.pdf"),
@@ -1383,6 +1485,12 @@ IN_PROC_BROWSER_TEST_P(PDFExtensionAccessibilityHeuristicsTreeDumpTest,
 IN_PROC_BROWSER_TEST_P(PDFExtensionAccessibilityHeuristicsTreeDumpTest,
                        TableGridLinkHeuristics) {
   RunPDFTest(FILE_PATH_LITERAL("table-grid-link-heuristics.pdf"),
+             /*expected_subtext=*/"Page 1");
+}
+
+IN_PROC_BROWSER_TEST_P(PDFExtensionAccessibilityHeuristicsTreeDumpTest,
+                       TableGridCellBlocksHeuristics) {
+  RunPDFTest(FILE_PATH_LITERAL("table-grid-cell-blocks-heuristics.pdf"),
              /*expected_subtext=*/"Page 1");
 }
 
@@ -1540,11 +1648,9 @@ class PdfSearchifyIntegrationTest
     EnableScreenReader();
 
     base::test::TestFuture<bool> future;
-    auto* router =
-        screen_ai::ScreenAIServiceRouterFactory::GetForBrowserContext(
-            browser()->GetProfile());
-    router->GetServiceStateAsync(
-        screen_ai::ScreenAIServiceRouter::Service::kOCR, future.GetCallback());
+    screen_ai::OcrServiceHandlerFactory::GetForBrowserContext(
+        browser()->GetProfile())
+        ->GetServiceStateAsync(future.GetCallback());
     ASSERT_TRUE(future.Wait());
     ASSERT_EQ(future.Get(), IsOcrAvailable());
   }
@@ -1791,3 +1897,32 @@ INSTANTIATE_TEST_SUITE_P(All,
                          PdfSearchifyIntegrationTestParamToString());
 
 #endif  // defined(PDF_SEARCHIFY_INTEGRATION_TEST_ENABLED)
+
+#if BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
+
+// Pages with text are never searchified, whether or not OCR is available, so a
+// PDF where every page has text must not be announced as inaccessible, even if
+// it has images.
+IN_PROC_BROWSER_TEST_F(PDFExtensionAccessibilityTest,
+                       NoOcrFeatureNotificationOnTextPdfWithImages) {
+  content::ScopedAccessibilityModeOverride mode_override(ui::kAXModeComplete);
+  ASSERT_TRUE(LoadPdf(embedded_test_server()->GetURL(
+      "/pdf/accessibility/text-image-link.pdf")));
+
+  // The final status message is set in the same update that adds the last
+  // page.
+  WebContents* contents = GetActiveWebContents();
+  WaitForAccessibilityTreeToContainNodeWithName(contents, "Page 2");
+
+  ui::AXTreeUpdate ax_tree = GetAccessibilityTreeSnapshotForPdf(contents);
+  std::string ax_tree_dump =
+      DumpPdfAccessibilityTree(ax_tree, /*skip_status_subtree=*/false);
+  EXPECT_TRUE(ax_tree_dump.contains("Second Page")) << ax_tree_dump;
+  EXPECT_TRUE(ax_tree_dump.contains("image 'Image 1'")) << ax_tree_dump;
+  EXPECT_TRUE(ax_tree_dump.contains("\n  banner\n    status")) << ax_tree_dump;
+  EXPECT_FALSE(ax_tree_dump.contains(
+      l10n_util::GetStringUTF8(IDS_PDF_OCR_FEATURE_ALERT)))
+      << ax_tree_dump;
+}
+
+#endif  // BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)

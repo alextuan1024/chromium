@@ -27,7 +27,7 @@
 #include "base/strings/string_view_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/synchronization/lock.h"
-#include "base/task/thread_pool.h"
+#include "base/task/lazy_thread_pool_task_runner.h"
 #include "base/thread_annotations.h"
 #include "base/time/time.h"
 #include "base/types/optional_util.h"
@@ -77,6 +77,10 @@ namespace ui {
 namespace {
 
 constexpr char kPngExtension[] = ".png";
+
+base::LazyThreadPoolSequencedTaskRunner g_get_png_task_runner =
+    LAZY_THREAD_POOL_SEQUENCED_TASK_RUNNER_INITIALIZER(
+        base::TaskTraits(base::MayBlock(), base::TaskPriority::USER_BLOCKING));
 
 using ReadPngCallback = ClipboardAndroid::ReadPngCallback;
 
@@ -134,8 +138,10 @@ class ClipboardMap {
   void SetModifiedCallback(ClipboardAndroid::ModifiedCallback cb);
   void SetJavaSideNativePtr(Clipboard* clipboard);
   std::string Get(const ClipboardFormatType& format);
+  using PngRequestKey = std::pair<ClipboardSequenceNumberToken, uint64_t>;
+
   void GetPng(ReadPngCallback callback);
-  void DidGetPng(ReadPngCallback callback, std::vector<uint8_t> result);
+  void DidGetPng(PngRequestKey key, std::vector<uint8_t> result);
   const ClipboardSequenceNumberToken& GetSequenceNumber() const;
   base::Time GetLastModifiedTime() const;
   void ClearLastModifiedTime();
@@ -144,6 +150,7 @@ class ClipboardMap {
       ClipboardBuffer buffer);
   void OnPrimaryClipboardChanged();
   void OnPrimaryClipTimestampInvalidated(base::Time timestamp);
+  void OnPrimaryClipUnavailable(bool clip_changed);
   void ClearLocalOnlyFormats();
   void OnNativeImageClipWritten(base::Time timestamp);
   void Set(const ClipboardFormatType& format, std::string_view data);
@@ -162,6 +169,11 @@ class ClipboardMap {
   void SetCustomClipDataForTesting(std::optional<std::string> data) {
     has_test_custom_data_ = true;
     test_custom_data_ = std::move(data);
+  }
+
+  void SetGetPngDataCallbackForTesting(
+      base::RepeatingCallback<std::vector<uint8_t>()> callback) {
+    test_get_png_data_cb_ = std::move(callback);
   }
 
  private:
@@ -187,9 +199,14 @@ class ClipboardMap {
   // Whether the Android clipboard carries custom web data, checked without
   // reading the clip data itself.
   bool HasCustomClipData(JNIEnv* env);
+  void EraseLocalOnlyFormatsLocked() EXCLUSIVE_LOCKS_REQUIRED(lock_);
 
   std::map<ClipboardFormatType, std::string> map_ GUARDED_BY(lock_);
+  std::map<PngRequestKey, std::vector<ReadPngCallback>> pending_png_requests_;
+  uint64_t png_read_epoch_ = 0;
+  base::RepeatingCallback<std::vector<uint8_t>()> test_get_png_data_cb_;
   bool data_source_off_the_record_ GUARDED_BY(lock_) = false;
+  bool has_pending_native_image_write_ GUARDED_BY(lock_) = false;
   MapState map_state_ = MapState::kOutOfDate;
   bool has_test_custom_data_ = false;
   std::optional<std::string> test_custom_data_;
@@ -236,31 +253,46 @@ std::string ClipboardMap::Get(const ClipboardFormatType& format) {
 }
 
 void ClipboardMap::GetPng(ReadPngCallback callback) {
-  base::ThreadPool::PostTaskAndReplyWithResult(
-      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
-      base::BindOnce(&GetPngData, clipboard_manager_),
-      base::BindOnce(&ClipboardMap::DidGetPng, base::Unretained(this),
-                     std::move(callback)));
+  const PngRequestKey key{sequence_number_, png_read_epoch_};
+  auto& callbacks = pending_png_requests_[key];
+  const bool should_post = callbacks.empty();
+  callbacks.push_back(std::move(callback));
+  if (!should_post) {
+    return;
+  }
+
+  base::OnceCallback<std::vector<uint8_t>()> task =
+      test_get_png_data_cb_ ? base::BindOnce(test_get_png_data_cb_)
+                            : base::BindOnce(&GetPngData, clipboard_manager_);
+  g_get_png_task_runner.Get()->PostTaskAndReplyWithResult(
+      FROM_HERE, std::move(task),
+      base::BindOnce(&ClipboardMap::DidGetPng, base::Unretained(this), key));
 }
 
-void ClipboardMap::DidGetPng(ReadPngCallback callback,
-                             std::vector<uint8_t> result) {
+void ClipboardMap::DidGetPng(PngRequestKey key, std::vector<uint8_t> result) {
+  auto it = pending_png_requests_.find(key);
+  if (it == pending_png_requests_.end()) {
+    return;
+  }
+  std::vector<ReadPngCallback> callbacks = std::move(it->second);
+  pending_png_requests_.erase(it);
+
   // GetPngData attempts to read from the Java Clipboard, which sometimes is
   // not available (ex. the app is not in focus, such as in unit tests).
-  if (!result.empty()) {
-    std::move(callback).Run(std::move(result));
-    return;
+  // If Java did not provide a valid bitmap, fall back to our in-memory
+  // clipboard map only if it is still up-to-date for the same clip.
+  if (result.empty() &&
+      key == PngRequestKey{sequence_number_, png_read_epoch_} &&
+      map_state_ == MapState::kUpToDate) {
+    std::string png_str = Get(ClipboardFormatType::PngType());
+    result.assign(png_str.begin(), png_str.end());
   }
 
-  // Since the The Java Clipboard did not provide a valid bitmap, attempt to
-  // read from our in-memory clipboard map if the map is up-to-date.
-  if (map_state_ != MapState::kUpToDate) {
-    std::move(callback).Run(std::vector<uint8_t>());
-    return;
+  CHECK(!callbacks.empty(), base::NotFatalUntil::M163);
+  for (size_t i = 0; i + 1 < callbacks.size(); ++i) {
+    std::move(callbacks[i]).Run(result);
   }
-  std::string png_str = GetClipboardMap().Get(ClipboardFormatType::PngType());
-  std::vector<uint8_t> png_data{png_str.begin(), png_str.end()};
-  std::move(callback).Run(png_data);
+  std::move(callbacks.back()).Run(std::move(result));
 }
 
 const ClipboardSequenceNumberToken& ClipboardMap::GetSequenceNumber() const {
@@ -381,16 +413,38 @@ void ClipboardMap::OnPrimaryClipTimestampInvalidated(base::Time timestamp) {
   map_state_ = MapState::kOutOfDate;
 }
 
-void ClipboardMap::ClearLocalOnlyFormats() {
+void ClipboardMap::OnPrimaryClipUnavailable(bool clip_changed) {
   base::AutoLock lock(lock_);
+  ++png_read_epoch_;
+  if (map_state_ == MapState::kPreparingCommit) {
+    return;
+  }
+  if (clip_changed || map_state_ == MapState::kUpToDate) {
+    sequence_number_ = ClipboardSequenceNumberToken();
+    map_state_ = MapState::kOutOfDate;
+  }
+}
+
+void ClipboardMap::EraseLocalOnlyFormatsLocked() {
   std::erase_if(map_, [](const auto& entry) {
     return !IsAndroidBackedFormat(entry.first);
   });
   data_source_off_the_record_ = false;
+  has_pending_native_image_write_ = false;
+}
+
+void ClipboardMap::ClearLocalOnlyFormats() {
+  base::AutoLock lock(lock_);
+  EraseLocalOnlyFormatsLocked();
 }
 
 void ClipboardMap::OnNativeImageClipWritten(base::Time timestamp) {
-  UpdateLastModifiedTime(std::max(last_modified_time_, timestamp));
+  base::AutoLock lock(lock_);
+  ++png_read_epoch_;
+  has_pending_native_image_write_ = false;
+  if (!timestamp.is_null()) {
+    UpdateLastModifiedTime(std::max(last_modified_time_, timestamp));
+  }
   map_state_ = MapState::kOutOfDate;
 }
 
@@ -416,6 +470,7 @@ void ClipboardMap::CommitToAndroidClipboard(GURL data_source,
   JNIEnv* env = AttachCurrentThread();
   base::AutoLock lock(lock_);
 
+  has_pending_native_image_write_ = false;
   bool add_data_source = data_source.is_valid();
   if (mark_password_data_ &&
       map_.contains(ClipboardFormatType::PlainTextType())) {
@@ -434,8 +489,8 @@ void ClipboardMap::CommitToAndroidClipboard(GURL data_source,
         ConvertUTF8ToJavaString(env, kPngExtension);
     CHECK(image_data.obj(), base::NotFatalUntil::M163);
     // TODO(crbug.com/40187527) In unit tests, `jimageuri` is empty.
-    Java_Clipboard_setImage(env, clipboard_manager_, image_data,
-                            image_extension);
+    has_pending_native_image_write_ = Java_Clipboard_setImage(
+        env, clipboard_manager_, image_data, image_extension);
     ScopedJavaLocalRef<jstring> jimageuri =
         Java_Clipboard_getImageUriString(env, clipboard_manager_);
     JNI_Clipboard_AddMapEntry(env, &map_, ClipboardFormatType::BitmapType(),
@@ -511,6 +566,7 @@ void ClipboardMap::Clear() {
   base::AutoLock lock(lock_);
   map_.clear();
   data_source_off_the_record_ = false;
+  has_pending_native_image_write_ = false;
   filenames_.clear();
   Java_Clipboard_clear(env, clipboard_manager_);
   map_state_ = MapState::kUpToDate;
@@ -547,14 +603,16 @@ void ClipboardMap::SetLastModifiedTimeWithoutRunningCallback(base::Time time) {
 void ClipboardMap::UpdateLastModifiedTime(base::Time time) {
   last_modified_time_ = time;
   // |modified_cb_| may be null in tests.
-  if (modified_cb_)
+  if (modified_cb_) {
     modified_cb_.Run(time);
+  }
 }
 
 void ClipboardMap::UpdateFromAndroidClipboard() {
   CHECK_NE(MapState::kPreparingCommit, map_state_, base::NotFatalUntil::M163);
-  if (map_state_ == MapState::kUpToDate)
+  if (map_state_ == MapState::kUpToDate) {
     return;
+  }
 
   // Fetch the current Android clipboard state.
   lock_.AssertAcquired();
@@ -569,9 +627,8 @@ void ClipboardMap::UpdateFromAndroidClipboard() {
   ScopedJavaLocalRef<jstring> jimageuri =
       Java_Clipboard_getImageUriString(env, clipboard_manager_);
   filenames_.clear();
-  std::vector<std::vector<std::string>> filenames;
-  base::android::Java2dStringArrayTo2dStringVector(
-      env, Java_Clipboard_getFilenames(env, clipboard_manager_), &filenames);
+  std::vector<std::vector<std::string>> filenames =
+      Java_Clipboard_getFilenames(env, clipboard_manager_);
   for (const auto& info : filenames) {
     // The first elemennt is the file path, the second is the display name.
     CHECK_EQ(info.size(), 2u);
@@ -590,6 +647,30 @@ void ClipboardMap::UpdateFromAndroidClipboard() {
   map_.erase(ClipboardFormatType::PngType());
 
   ReadWebCustomData(env);
+
+  const bool has_android_data =
+      !filenames_.empty() || std::ranges::any_of(map_, [](const auto& entry) {
+        return IsAndroidBackedFormat(entry.first);
+      });
+
+  if (!has_android_data) {
+    // If `InternalSourceUrlType()` is present while Android returned no data,
+    // the prior Android-backed clip was cleared or blocked, so drop its stale
+    // local-only metadata unless an async native image write is still in
+    // flight.
+    if (!has_pending_native_image_write_ &&
+        map_.contains(ClipboardFormatType::InternalSourceUrlType())) {
+      EraseLocalOnlyFormatsLocked();
+    }
+    return;
+  }
+
+  const int64_t clip_timestamp_ms =
+      Java_Clipboard_getPrimaryClipTimestamp(env, clipboard_manager_);
+  if (clip_timestamp_ms > 0 && base::Time::FromMillisecondsSinceUnixEpoch(
+                                   clip_timestamp_ms) > last_modified_time_) {
+    EraseLocalOnlyFormatsLocked();
+  }
 
   map_state_ = MapState::kUpToDate;
 }
@@ -651,6 +732,12 @@ void SetCustomClipDataForTesting(std::optional<std::string> data) {
   GetClipboardMap().SetCustomClipDataForTesting(std::move(data));  // IN-TEST
 }
 
+void SetGetPngDataCallbackForTesting(
+    base::RepeatingCallback<std::vector<uint8_t>()> callback) {
+  GetClipboardMap().SetGetPngDataCallbackForTesting(  // IN-TEST
+      std::move(callback));
+}
+
 // ClipboardAndroid implementation.
 
 void ClipboardAndroid::OnPrimaryClipChanged(JNIEnv* env) {
@@ -671,13 +758,19 @@ void ClipboardAndroid::OnPrimaryClipTimestampInvalidated(
   }
 }
 
+void ClipboardAndroid::OnPrimaryClipUnavailable(bool clip_changed) {
+  GetClipboardMap().OnPrimaryClipUnavailable(clip_changed);
+}
+
 void ClipboardAndroid::ClearLocalOnlyFormats() {
   GetClipboardMap().ClearLocalOnlyFormats();
 }
 
 void ClipboardAndroid::OnNativeImageClipWritten(int64_t j_timestamp_ms) {
   GetClipboardMap().OnNativeImageClipWritten(
-      base::Time::FromMillisecondsSinceUnixEpoch(j_timestamp_ms));
+      j_timestamp_ms > 0
+          ? base::Time::FromMillisecondsSinceUnixEpoch(j_timestamp_ms)
+          : base::Time());
 }
 
 int64_t ClipboardAndroid::GetLastModifiedTimeToJavaTime(JNIEnv* env) {
@@ -798,8 +891,8 @@ void ClipboardAndroid::ReadAvailableTypes(
   auto combine_types_callback = base::BindOnce(
       [](ReadAvailableTypesCallback callback,
          std::vector<std::u16string> types) {
-        // Add custom types from the system clipboard to enable pasting of custom
-        // types.
+        // Add custom types from the system clipboard to enable pasting of
+        // custom types.
         std::vector<std::u16string> custom_types =
             GetClipboardMap().GetCustomTypes();
         for (const auto& type : custom_types) {

@@ -11,12 +11,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
 import android.content.Context;
-import android.content.res.Resources;
 import android.graphics.Rect;
-import android.util.DisplayMetrics;
 import android.view.ContextThemeWrapper;
 import android.view.View;
 
@@ -30,20 +27,20 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
+import org.mockito.quality.Strictness;
 
 import org.chromium.base.ContextUtils;
-import org.chromium.base.Token;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.compositor.layouts.LayoutUpdateHost;
 import org.chromium.chrome.browser.compositor.layouts.components.CompositorButton;
 import org.chromium.chrome.browser.compositor.overlays.strip.TabLoadTracker.TabLoadTrackerCallback;
 import org.chromium.chrome.browser.compositor.overlays.strip.TabStripIphController.IphType;
-import org.chromium.chrome.browser.feature_engagement.TrackerFactory;
 import org.chromium.chrome.browser.user_education.IphCommand;
 import org.chromium.chrome.browser.user_education.UserEducationHelper;
 import org.chromium.components.feature_engagement.FeatureConstants;
 import org.chromium.components.feature_engagement.Tracker;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.components.tabs.TabAlert;
 import org.chromium.ui.base.LocalizationUtils;
 
@@ -54,11 +51,12 @@ public class TabStripIphControllerUnitTest {
     private static final float TAB_WIDTH = 150f;
     private static final float GROUP_TITLE_WIDTH = 100f;
     private static final int TAB_ID = 2;
-    private static final Token TAB_GROUP_ID = new Token(1L, 2L);
+    private static final TabGroupId TAB_GROUP_ID = TabGroupId.generateNew();
 
-    @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
+    @Rule
+    public final MockitoRule mMockitoRule = MockitoJUnit.rule().strictness(Strictness.STRICT_STUBS);
+
     @Mock private UserEducationHelper mUserEducationHelper;
-    @Mock private Resources mResources;
     @Mock private Tracker mTracker;
     @Mock private StripLayoutView.StripLayoutViewOnClickHandler mClickHandler;
     @Mock private StripLayoutView.StripLayoutViewOnLongClickHandler mLongClickHandler;
@@ -77,17 +75,12 @@ public class TabStripIphControllerUnitTest {
 
     @Before
     public void setUp() {
-        when(mTracker.isInitialized()).thenReturn(true);
-        when(mTracker.wouldTriggerHelpUi(any())).thenReturn(true);
-        TrackerFactory.setTrackerForTests(mTracker);
-        mController = new TabStripIphController(mResources, mUserEducationHelper, mTracker);
-        DisplayMetrics displayMetrics = new DisplayMetrics();
-        displayMetrics.density = 1.f;
-        when(mResources.getDisplayMetrics()).thenReturn(displayMetrics);
         mContext =
                 new ContextThemeWrapper(
                         ApplicationProvider.getApplicationContext(),
                         R.style.Theme_BrowserUI_DayNight);
+        mController =
+                new TabStripIphController(mContext.getResources(), mUserEducationHelper, mTracker);
         mGroupTitle =
                 new StripLayoutGroupTitle(
                         mContext,

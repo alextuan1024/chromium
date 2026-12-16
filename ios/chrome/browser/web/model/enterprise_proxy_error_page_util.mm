@@ -19,6 +19,7 @@
 #import "components/enterprise/net/core/enterprise_proxy_error_service.h"
 #import "ios/chrome/browser/enterprise/proxy/model/enterprise_proxy_blocking_page.h"
 #import "ios/chrome/browser/enterprise/proxy/model/enterprise_proxy_error_service_factory_ios.h"
+#import "ios/chrome/browser/enterprise/proxy/model/enterprise_proxy_tab_helper.h"
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
 #import "ios/chrome/browser/web/model/error_page_util.h"
 #import "ios/components/security_interstitials/ios_blocking_page_tab_helper.h"
@@ -58,6 +59,12 @@ NSString* GetSecureGatewayErrorPageHtml(web::WebState* web_state,
   std::string error_page_content = page->GetHtmlContents();
   security_interstitials::IOSBlockingPageTabHelper::FromWebState(web_state)
       ->AssociateBlockingPage(navigation_id, std::move(page));
+  // Lets `EnterpriseProxyTabHelper` record the page load result of the
+  // navigation once it finishes, when its disguised error is gone.
+  if (EnterpriseProxyTabHelper* tab_helper =
+          EnterpriseProxyTabHelper::FromWebState(web_state)) {
+    tab_helper->OnSecureGatewayErrorPageCreated(navigation_id);
+  }
   return base::SysUTF8ToNSString(error_page_content);
 }
 
@@ -65,7 +72,8 @@ NSString* GetSecureGatewayErrorPageHtml(web::WebState* web_state,
 // managed proxy didn't let the request through, so the page reports a failed
 // tunnel connection. That net error is appended as the final underlying error
 // because `GetErrorPage()` only renders net errors.
-NSString* GetGenericErrorPageHtml(const GURL& url,
+NSString* GetGenericErrorPageHtml(web::WebState* web_state,
+                                  const GURL& url,
                                   NSError* error,
                                   bool is_post,
                                   bool is_off_the_record) {
@@ -75,7 +83,7 @@ NSString* GetGenericErrorPageHtml(const GURL& url,
                       userInfo:nil];
   return GetErrorPage(
       url, base::ios::ErrorWithAppendedUnderlyingError(error, tunnel_error),
-      is_post, is_off_the_record);
+      is_post, is_off_the_record, IsDinoEasterEggEnabled(web_state));
 }
 
 }  // namespace
@@ -93,5 +101,6 @@ NSString* GetEnterpriseProxyErrorPageHtml(web::WebState* web_state,
   }
   // Falls back to a generic error page, e.g. when no disguised error was
   // recorded for the navigation.
-  return GetGenericErrorPageHtml(url, error, is_post, is_off_the_record);
+  return GetGenericErrorPageHtml(web_state, url, error, is_post,
+                                 is_off_the_record);
 }

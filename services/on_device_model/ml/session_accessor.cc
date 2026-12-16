@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "base/compiler_specific.h"
+#include "base/functional/bind.h"
+#include "base/functional/callback.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
 #include "base/memory/ref_counted_delete_on_sequence.h"
@@ -235,7 +237,8 @@ ChromeMLCancelFn SessionAccessor::Append(
     const perfetto::Track& perfetto_id,
     on_device_model::mojom::AppendOptionsPtr options,
     mojo::ReportBadMessageCallback bad_message_callback,
-    ChromeMLContextSavedFn context_saved_fn) {
+    ChromeMLContextSavedFn context_saved_fn,
+    base::OnceClosure append_failed_callback) {
   TRACE_EVENT("optimization_guide", "SessionAccessor::Append");
   DCHECK(context_saved_fn);
   auto canceler =
@@ -247,7 +250,8 @@ ChromeMLCancelFn SessionAccessor::Append(
       base::BindOnce(&SessionAccessor::AppendInternal, base::Unretained(this),
                      perfetto_id, std::move(options),
                      std::move(bad_message_callback),
-                     std::move(context_saved_fn), canceler));
+                     std::move(context_saved_fn),
+                     std::move(append_failed_callback), canceler));
   return [canceler] { canceler->Cancel(); };
 }
 
@@ -328,6 +332,17 @@ void SessionAccessor::CreateAsrStream(
       std::move(done_callback));
 }
 
+void SessionAccessor::EndAsrStream(base::OnceClosure done_callback) {
+  TRACE_EVENT("optimization_guide", "SessionAccessor::EndAsrStream");
+  // The output function posts its results to the calling sequence while
+  // `EndAsrStreamInternal()` runs, so they are queued ahead of the reply.
+  task_runner_->PostTaskAndReply(
+      FROM_HERE,
+      base::BindOnce(&SessionAccessor::EndAsrStreamInternal,
+                     base::Unretained(this)),
+      std::move(done_callback));
+}
+
 void SessionAccessor::AsrAddAudioChunk(odmm::AudioDataPtr data) {
   TRACE_EVENT("optimization_guide.debug", "SessionAccessor::AsrAddAudioChunk");
   task_runner_->PostTask(
@@ -401,6 +416,7 @@ void SessionAccessor::AppendInternal(
     on_device_model::mojom::AppendOptionsPtr append_options,
     mojo::ReportBadMessageCallback bad_message_callback,
     ChromeMLContextSavedFn context_saved_fn,
+    base::OnceClosure append_failed_callback,
     scoped_refptr<Canceler> canceler) {
   // Ends the `Queued` trace.
   TRACE_EVENT_END("optimization_guide", perfetto_id);
@@ -440,7 +456,11 @@ void SessionAccessor::AppendInternal(
       .context_saved_fn = &context_saved_fn,
       .input_source = source,
   };
-  chrome_ml_->SessionAppend(session_, &options, canceler->get());
+  if (!chrome_ml_->SessionAppend(session_, &options, canceler->get())) {
+    // The session won't call `context_saved_fn` anymore, so this ends the
+    // request if it hasn't called it.
+    std::move(append_failed_callback).Run();
+  }
 }
 
 void SessionAccessor::GenerateInternal(
@@ -585,6 +605,16 @@ std::optional<odmm::AsrError> SessionAccessor::CreateAsrStreamInternal(
     return odmm::AsrError::kInitializationFailed;
   }
   return std::nullopt;
+}
+
+void SessionAccessor::EndAsrStreamInternal() {
+  TRACE_EVENT("optimization_guide", "SessionAccessor::EndAsrStreamInternal");
+  DCHECK(task_runner_->RunsTasksInCurrentSequence());
+  if (asr_stream_ == 0) {
+    return;
+  }
+  // Blocks until the remaining audio has been processed.
+  chrome_ml_->ASREndStream(asr_stream_);
 }
 
 void SessionAccessor::AsrAddAudioChunkInternal(odmm::AudioDataPtr data) {

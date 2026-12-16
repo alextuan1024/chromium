@@ -5,7 +5,9 @@
 #include "mojo/core/ipcz_driver/transport.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <memory>
 #include <queue>
 #include <ranges>
 #include <string>
@@ -18,19 +20,25 @@
 #include "base/containers/to_vector.h"
 #include "base/files/file.h"
 #include "base/files/scoped_temp_dir.h"
+#include "base/location.h"
 #include "base/memory/raw_ref.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/unsafe_shared_memory_region.h"
 #include "base/path_service.h"
 #include "base/process/process.h"
 #include "base/process/process_handle.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/strings/string_view_util.h"
+#include "base/synchronization/atomic_flag.h"
 #include "base/synchronization/condition_variable.h"
 #include "base/synchronization/lock.h"
 #include "base/synchronization/waitable_event.h"
+#include "base/task/single_thread_task_runner.h"
+#include "base/test/bind.h"
 #include "base/test/gtest_util.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
+#include "base/threading/thread.h"
 #include "build/build_config.h"
 #include "mojo/core/embedder/features.h"
 #include "mojo/core/ipcz_driver/driver.h"
@@ -47,6 +55,11 @@
 #include <windows.h>
 
 #include "base/win/scoped_handle.h"
+#endif
+
+#if BUILDFLAG(IS_ANDROID)
+#include "mojo/core/channel.h"
+#include "mojo/core/channel_linux.h"
 #endif
 
 namespace mojo::core::ipcz_driver {
@@ -1630,6 +1643,199 @@ TEST_F(MojoIpczTransportTest, TransportFromUntrusted) {
         listener.WaitForDisconnect();
       });
 }
+
+// Transmits a message whose payload is `id`.
+void TransmitId(Transport& transport, uint32_t id) {
+  TestMessage(base::NumberToString(id)).Transmit(transport);
+}
+
+// Activates `transport` on the IO thread, which is where ipcz activates the
+// transports it receives from other nodes, and returns once it is activated.
+std::unique_ptr<TransportListener> ActivateOnIOThread(Transport& transport) {
+  std::unique_ptr<TransportListener> listener;
+  base::WaitableEvent activated;
+  Transport::GetIOTaskRunner()->PostTask(
+      FROM_HERE, base::BindLambdaForTesting([&] {
+        listener = std::make_unique<TransportListener>(transport);
+        activated.Signal();
+      }));
+  activated.Wait();
+  return listener;
+}
+
+// Expects the next `num_messages` messages that `listener` receives to have
+// the payloads 0, 1, 2, and so on.
+void ExpectIdsInOrder(TransportListener& listener, uint32_t num_messages) {
+  for (uint32_t expected_id = 0; expected_id < num_messages; ++expected_id) {
+    ASSERT_EQ(base::NumberToString(expected_id),
+              listener.WaitForNextMessage().as_string());
+  }
+}
+
+// If one Transmit() returns before another begins, the Transport must deliver
+// the first message before the second. Although ipcz.h only documents this for
+// calls from the same thread, ipcz also relies on it across threads (e.g.
+// Router::BypassPeerWithNewRemoteLink and NodeLinkMemory transmit a control
+// message before publishing the new sublink or buffer for other threads to
+// use). Here the main thread transmits messages before activation, and a second
+// thread starts transmitting after those calls return while the IO thread
+// activates the Transport.
+TEST_F(MojoIpczTransportTest, TransmitDuringActivationPreservesOrder) {
+  // Activation takes long enough with this many messages to transmit that the
+  // second thread transmits while it is in progress.
+#if BUILDFLAG(IS_FUCHSIA)
+  // ChannelFuchsia writes directly to the Zircon channel without a user-space
+  // queue, and both endpoints share the global IO thread, so keep total
+  // in-flight messages well below Zircon's per-channel pending message limit.
+  constexpr uint32_t kNumMessagesBeforeActivation = 500;
+  constexpr uint32_t kMaxNumMessages = 1500;
+#else
+  constexpr uint32_t kNumMessagesBeforeActivation = 2000;
+  // Bounds the test if the activation does not complete.
+  constexpr uint32_t kMaxNumMessages = 100000;
+#endif
+
+  auto [sender, receiver] =
+      Transport::CreatePair(Transport::kNonBroker, Transport::kNonBroker);
+  TransportListener receiver_listener(*receiver);
+
+  uint32_t num_messages = 0;
+  while (num_messages < kNumMessagesBeforeActivation) {
+    TransmitId(*sender, num_messages++);
+  }
+
+  base::Thread transmit_thread("TransmitThread");
+  ASSERT_TRUE(transmit_thread.Start());
+  base::WaitableEvent is_transmitting;
+  base::AtomicFlag is_activated;
+  transmit_thread.task_runner()->PostTask(
+      FROM_HERE, base::BindLambdaForTesting([&] {
+        TransmitId(*sender, num_messages++);
+        is_transmitting.Signal();
+        while (!is_activated.IsSet() && num_messages < kMaxNumMessages) {
+          TransmitId(*sender, num_messages++);
+        }
+      }));
+  is_transmitting.Wait();
+  std::unique_ptr<TransportListener> sender_listener =
+      ActivateOnIOThread(*sender);
+  is_activated.Set();
+  transmit_thread.Stop();
+
+  ExpectIdsInOrder(receiver_listener, num_messages);
+}
+
+// Like TransmitDuringActivationPreservesOrder, except that the second thread
+// starts to transmit once the Transport is activated.
+TEST_F(MojoIpczTransportTest, TransmitAfterActivationPreservesOrder) {
+#if BUILDFLAG(IS_FUCHSIA)
+  constexpr uint32_t kNumMessagesBeforeActivation = 500;
+  constexpr uint32_t kNumMessagesAfterActivation = 500;
+#else
+  constexpr uint32_t kNumMessagesBeforeActivation = 2000;
+  constexpr uint32_t kNumMessagesAfterActivation = 2000;
+#endif
+
+  auto [sender, receiver] =
+      Transport::CreatePair(Transport::kNonBroker, Transport::kNonBroker);
+  TransportListener receiver_listener(*receiver);
+
+  uint32_t num_messages = 0;
+  while (num_messages < kNumMessagesBeforeActivation) {
+    TransmitId(*sender, num_messages++);
+  }
+  std::unique_ptr<TransportListener> sender_listener =
+      ActivateOnIOThread(*sender);
+
+  base::Thread transmit_thread("TransmitThread");
+  ASSERT_TRUE(transmit_thread.Start());
+  transmit_thread.task_runner()->PostTask(
+      FROM_HERE, base::BindLambdaForTesting([&] {
+        for (uint32_t i = 0; i < kNumMessagesAfterActivation; ++i) {
+          TransmitId(*sender, num_messages++);
+        }
+      }));
+  transmit_thread.Stop();
+
+  ExpectIdsInOrder(receiver_listener, num_messages);
+}
+
+TEST_F(MojoIpczTransportTest, TransmitAfterDeactivationReturnsFalse) {
+  auto [sender, receiver] =
+      Transport::CreatePair(Transport::kNonBroker, Transport::kNonBroker);
+  TransportListener receiver_listener(*receiver);
+
+  TransmitId(*sender, 0);
+  std::unique_ptr<TransportListener> sender_listener =
+      ActivateOnIOThread(*sender);
+  ExpectIdsInOrder(receiver_listener, 1);
+
+  sender_listener.reset();
+  EXPECT_FALSE(sender->Transmit(base::as_byte_span("after"), {}));
+}
+
+#if BUILDFLAG(IS_ANDROID)
+class MojoIpczTransportUpgradeTest : public MojoIpczTransportTest {
+ protected:
+  void SetUp() override {
+    MojoIpczTransportTest::SetUp();
+    if (!Channel::SupportsMultipleNotifiers() ||
+        !ChannelLinux::KernelSupportsUpgradeRequirements()) {
+      GTEST_SKIP() << "Channel upgrades are not supported.";
+    }
+    // Make ChannelLinux consult the FeatureList, like after InitFeatures().
+    ChannelLinux::SetSharedMemParameters(/*enabled=*/true, /*num_pages=*/4);
+  }
+
+  static bool IsSharedMemWriter(Transport& transport) {
+    scoped_refptr<Channel> channel = transport.GetChannelForTesting();
+    CHECK(channel);
+    return static_cast<ChannelLinux*>(channel.get())
+        ->IsSharedMemWriterForTesting();
+  }
+
+  // Activates both ends of a NonBroker <-> NonBroker transport pair. Exchanges
+  // messages until both directions complete upgrades. Returns whether each side
+  // writes via shared memory.
+  static std::pair<bool, bool> ActivateNonBrokerPairAndExchangeMessages() {
+    // Each round establishes happens-before between the sides, two rounds
+    // complete an upgrade. See ChannelUpgradeTest for details.
+    constexpr int kMaxRounds = 8;
+    auto [transport_a, transport_b] =
+        Transport::CreatePair(Transport::kNonBroker, Transport::kNonBroker);
+    TransportListener listener_a(*transport_a);
+    TransportListener listener_b(*transport_b);
+    for (int round = 0; round < kMaxRounds; ++round) {
+      TestMessage(kMessage1).Transmit(*transport_a);
+      EXPECT_EQ(kMessage1, listener_b.WaitForNextMessage().as_string());
+      TestMessage(kMessage2).Transmit(*transport_b);
+      EXPECT_EQ(kMessage2, listener_a.WaitForNextMessage().as_string());
+      if (IsSharedMemWriter(*transport_a) && IsSharedMemWriter(*transport_b)) {
+        break;
+      }
+    }
+    return {IsSharedMemWriter(*transport_a), IsSharedMemWriter(*transport_b)};
+  }
+};
+
+TEST_F(MojoIpczTransportUpgradeTest, NonBrokersUpgradeWhenEnabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures(
+      {kMojoUseEventFd, kMojoUseEventFdBetweenNonBrokers}, {});
+  auto [a_upgraded, b_upgraded] = ActivateNonBrokerPairAndExchangeMessages();
+  EXPECT_TRUE(a_upgraded);
+  EXPECT_TRUE(b_upgraded);
+}
+
+TEST_F(MojoIpczTransportUpgradeTest, NonBrokersRequireMojoUseEventFd) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures({kMojoUseEventFdBetweenNonBrokers},
+                                {kMojoUseEventFd});
+  auto [a_upgraded, b_upgraded] = ActivateNonBrokerPairAndExchangeMessages();
+  EXPECT_FALSE(a_upgraded);
+  EXPECT_FALSE(b_upgraded);
+}
+#endif  // BUILDFLAG(IS_ANDROID)
 
 }  // namespace
 }  // namespace mojo::core::ipcz_driver

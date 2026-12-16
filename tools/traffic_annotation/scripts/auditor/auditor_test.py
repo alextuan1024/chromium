@@ -19,6 +19,7 @@ from typing import cast, Tuple, List
 
 from auditor import *
 from error import *
+import util
 from util import *
 
 # Path to the test_data/ dir.
@@ -1082,6 +1083,69 @@ class AuditorTest(unittest.TestCase):
     self.assertEqual(ErrorType.INVALID_LEGACY_API_URL, errors[0].type)
     self.assertIn("is not a valid URL", str(errors[0]))
 
+  def test_check_static_content_format(self) -> None:
+    """Tests static_content validation, oneof exclusivity, and archive load."""
+    # Unset is valid.
+    annotation = self.create_annotation_sample()
+    self.assertEqual([], annotation.check_static_content_format())
+
+    # static_content: true is valid.
+    annotation.proto.semantics.static_content = True
+    self.assertEqual([], annotation.check_static_content_format())
+    self.assertEqual([], self.auditor._check_complete_annotation(annotation))
+
+    # static_content: false is rejected.
+    annotation.proto.semantics.static_content = False
+    errors = self.auditor._check_complete_annotation(annotation)
+    self.assertEqual(1, len(errors))
+    self.assertEqual(ErrorType.INVALID_STATIC_CONTENT, errors[0].type)
+    self.assertIn("static_content must be true", str(errors[0]))
+
+    # Oneof rejects setting static_content alongside api_service_name.
+    conflict = extractor.Annotation(
+      language=extractor.CPP_LANGUAGE,
+      file_path=Path("chrome/browser/foobar.cc"),
+      line_number=1,
+      type_name=extractor.AnnotationType.COMPLETE,
+      unique_id="test_oneof_conflict",
+      text=(
+        'semantics { api_service_name: "foo.googleapis.com" '
+        'static_content: true }'
+      ),
+    )
+    errors = Annotation().deserialize(conflict)
+    self.assertEqual(1, len(errors))
+    self.assertEqual(ErrorType.SYNTAX, errors[0].type)
+
+    # Non-boolean literal in textproto is rejected as syntax error.
+    bad_type = extractor.Annotation(
+      language=extractor.CPP_LANGUAGE,
+      file_path=Path("chrome/browser/foobar.cc"),
+      line_number=1,
+      type_name=extractor.AnnotationType.COMPLETE,
+      unique_id="test_bad_static_content_type",
+      text='semantics { static_content: "yes" }',
+    )
+    errors = Annotation().deserialize(bad_type)
+    self.assertEqual(1, len(errors))
+    self.assertEqual(ErrorType.SYNTAX, errors[0].type)
+
+    # Archiving/reloading a partial annotation with static_content (tag 12).
+    archived = ArchivedAnnotation(
+      type=Annotation.Type.PARTIAL,
+      id=UniqueId("static_partial"),
+      second_id=UniqueId("static_completing"),
+      content_hash_code=HashCode(1),
+      os_list=["linux"],
+      added_in_milestone=153,
+      semantics_fields=[12],
+      policy_fields=[],
+      file_path=Path("foobar.cc"),
+    )
+    loaded = Annotation.load_from_archive(archived)
+    self.assertTrue(loaded.proto.semantics.static_content)
+    self.assertEqual([], loaded.check_static_content_format())
+
   def test_missing_new_fields_safe_listed_file(self) -> None:
     """Check annotation without new fields, related class is
     in safe_list.txt. Annotation Check does not return
@@ -1123,21 +1187,47 @@ class AuditorTest(unittest.TestCase):
     self.assertEqual(ErrorType.REMOVE_FROM_SAFE_LIST, errors[0].type)
 
   def test_get_current_platform(self) -> None:
-    host_platform = platform.system().lower()
+    """Tests that the platform comes from the host OS, or from `target_os` in
+    args.gn when the host can cross-compile to it."""
+    debug_path = TEST_DATA_DIR / "out" / "Debug"
+    android_path = TEST_DATA_DIR / "out" / "Android"
+    ios_path = TEST_DATA_DIR / "out" / "Ios"
 
-    if host_platform == "windows":
-      self.assertEqual(
-        "windows", get_current_platform(TEST_DATA_DIR / "out" / "Debug")
-      )
-    elif host_platform == "linux":
-      self.assertEqual(
-        "linux", get_current_platform(TEST_DATA_DIR / "out" / "Debug")
-      )
-      self.assertEqual(
-        "android", get_current_platform(TEST_DATA_DIR / "out" / "Android")
-      )
-    else:
-      raise ValueError("Unrecognized host platform {}".format(host_platform))
+    # The host OS is mocked so that every host's logic is tested on every
+    # host: no bot runs these tests on Mac.
+    with mock.patch.object(
+      platform, "system", autospec=True, return_value="Windows"
+    ):
+      self.assertEqual("windows", get_current_platform(debug_path))
+
+    with mock.patch.object(
+      platform, "system", autospec=True, return_value="Linux"
+    ):
+      self.assertEqual("linux", get_current_platform(debug_path))
+      self.assertEqual("android", get_current_platform(android_path))
+
+    with mock.patch.object(
+      platform, "system", autospec=True, return_value="Darwin"
+    ):
+      self.assertEqual("mac", get_current_platform(debug_path))
+      self.assertEqual("ios", get_current_platform(ios_path))
+      # Android can't be built on a Mac host, so `target_os` is not trusted.
+      self.assertEqual("mac", get_current_platform(android_path))
+
+  def test_unsupported_platform_rejected_before_proto_import(self) -> None:
+    """Tests that a build directory for an unsupported platform is reported as
+    unsupported, rather than as missing the compiled proto."""
+    with (
+      mock.patch.object(
+        util, "get_current_platform", autospec=True, return_value="ios"
+      ),
+      mock.patch.object(
+        util, "import_compiled_proto", autospec=True
+      ) as mock_import_proto,
+    ):
+      with self.assertRaisesRegex(ValueError, "Unsupported platform ios"):
+        AuditorUI(TEST_DATA_DIR / "out" / "Ios", [])
+      mock_import_proto.assert_not_called()
 
   def test_write_annotations_tsv_file(self) -> None:
     annotation, errors = self.deserialize("good_complete_annotation.txt")
@@ -1497,6 +1587,38 @@ supervised_user_refresh_token_fetcher\t\tSupervised Users\tFetches an OAuth2 ref
         self.assertEqual([], checker.GetFilePaths(False))
     finally:
       sys.path.pop(0)
+
+  def test_uses_in_tree_protobuf(self):
+    """Verify google.protobuf and its submodules are loaded from
+    //third_party/protobuf/python rather than the root //vpython.toml wheel."""
+    from google.protobuf.internal import api_implementation
+
+    expected_dir = (SRC_DIR / "third_party" / "protobuf" / "python").resolve()
+    required_modules = (
+      "google.protobuf",
+      "google.protobuf.text_format",
+      "google.protobuf.descriptor",
+      "google.protobuf.message",
+      "google.protobuf.runtime_version",
+    )
+    for mod_name in required_modules:
+      self.assertIn(mod_name, sys.modules)
+    for mod_name, mod in sys.modules.items():
+      if mod_name == "google.protobuf" or mod_name.startswith(
+        "google.protobuf."
+      ):
+        mod_file = getattr(mod, "__file__", None)
+        self.assertIsNotNone(
+          mod_file, f"Expected {mod_name} to be a file-backed in-tree module"
+        )
+        resolved = Path(mod_file).resolve()
+        self.assertTrue(
+          resolved.is_relative_to(expected_dir),
+          f"Expected {mod_name} under {expected_dir}, got {resolved}",
+        )
+    self.assertNotIn("google._upb", sys.modules)
+    self.assertEqual(api_implementation.Type(), "python")
+    self.assertTrue(sys.dont_write_bytecode)
 
 
 if __name__ == "__main__":

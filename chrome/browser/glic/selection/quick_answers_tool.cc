@@ -14,6 +14,8 @@
 #include "chrome/browser/glic/selection/explain_suggestion.h"
 #include "chrome/browser/optimization_guide/optimization_guide_keyed_service.h"
 #include "chrome/browser/optimization_guide/optimization_guide_keyed_service_factory.h"
+#include "chrome/browser/selection/area_of_interest.h"
+#include "chrome/browser/selection/page_context.h"
 #include "chrome/browser/selection/suggestion.h"
 #include "chrome/browser/selection/suggestion_service.h"
 #include "components/optimization_guide/core/hints/optimization_guide_decider.h"
@@ -112,11 +114,16 @@ QuickAnswersTool::ToolId QuickAnswersTool::GetToolId() const {
   return optimization_guide::proto::SMART_SELECTION_TOOL_QUICK_ANSWERS;
 }
 
+bool QuickAnswersTool::IsAllowedForEndpoint(
+    ::selection::mojom::PromptEndpointId endpoint_id) const {
+  return true;
+}
+
 std::unique_ptr<::selection::Suggestion> QuickAnswersTool::CreateSuggestion(
-    const ::selection::AreaOfInterest& processed_area,
+    const ::selection::PageContextWithSelection& context,
     const optimization_guide::proto::SmartSelectionSuggestion&
         server_suggestion) {
-  return CreateSuggestion(processed_area);
+  return CreateSuggestion(context.area_of_interest);
 }
 
 void QuickAnswersTool::DidFinishNavigation(

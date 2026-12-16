@@ -38,6 +38,12 @@ namespace features {
 BASE_FEATURE(kAndroidDumpForBadCompositedUiState,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
+// Controls early Android GPU/Viz initialization and asynchronous
+// CompositorGpuThread SharedContextState prewarming during startup so first
+// paint does not serialize GPU/Viz setup behind SurfaceView creation.
+BASE_FEATURE(kAndroidEarlyGpuChannelAndCompositorPrewarm,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
 // Enables the use of SurfaceControl underlays/overlays for HDR content on
 // Android. When disabled (default), HDR video is composited directly by
 // SkiaRenderer to prevent tone-mapping mismatches between
@@ -86,20 +92,27 @@ BASE_FEATURE(kAndroidFrameIntervalContinuousRange,
 // registered through `AChoreographer_postVsyncCallback` (as long as the OS
 // provided at least two timelines) and populates
 // `BeginFrameArgs::deadline_derived_interval`. `AChoreographerImpl` might snap
-// this timeline-derived interval to the closest display-supported interval in
-// `Display.getSupportedRefreshRates()` depending on
+// this timeline-derived interval to the closest display-supported interval (in
+// `Display.getSupportedRefreshRates()`) or, if
+// `kCalculateDeadlineDerivedIntervalSnapToOsProvidedParam` is true, the
+// OS-provided VSync interval (from
+// `AChoreographer_registerRefreshRateCallback`), depending on
 // `kCalculateDeadlineDerivedIntervalSnapToleranceParam`.
 BASE_FEATURE(kCalculateDeadlineDerivedInterval,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Specifies how far `ExternalBeginFrameSourceAndroid::AChoreographerImpl` can
-// snap from the timeline-derived VSync interval to a display-supported VSync
-// interval, as a fraction of the timeline-derived VSync interval (e.g. 0.1
-// means 10%). Given a timeline-derived interval TDI, display-supported interval
-// DSI and snap tolerance ST, `AChoreographerImpl` will snap TDI to DSI if:
+// snap from the timeline-derived VSync interval to a candidate VSync interval
+// (a display-supported VSync interval or, if
+// `kCalculateDeadlineDerivedIntervalSnapToOsProvidedParam` is true, the
+// OS-provided VSync interval), as a fraction of the timeline-derived VSync
+// interval (e.g. 0.1 means 10%). Given a timeline-derived interval TDI,
+// candidate interval CI and snap tolerance ST, `AChoreographerImpl` will snap
+// TDI to CI if:
 //
-// `|TDI - DSI| <= ST * TDI`
+// `|TDI - CI| <= ST * TDI`
 //
+// (choosing the candidate closest to TDI if multiple satisfy the inequality).
 // If this parameter is zero (`ST = 0`), `AChoreographerImpl` won't snap at all.
 const base::FeatureParam<double>
     kCalculateDeadlineDerivedIntervalSnapToleranceParam = {
@@ -107,6 +120,25 @@ const base::FeatureParam<double>
         "snap_tolerance",
         0.0,
 };
+
+// If true, `ExternalBeginFrameSourceAndroid::AChoreographerImpl` also considers
+// the OS-provided VSync interval (from
+// `AChoreographer_registerRefreshRateCallback`), in addition to
+// display-supported VSync intervals, when snapping the timeline-derived VSync
+// interval within `kCalculateDeadlineDerivedIntervalSnapToleranceParam`.
+const base::FeatureParam<bool>
+    kCalculateDeadlineDerivedIntervalSnapToOsProvidedParam = {
+        &kCalculateDeadlineDerivedInterval,
+        "snap_to_os_provided",
+        false,
+};
+
+// If enabled, `ExternalBeginFrameSourceAndroid::AChoreographerImpl` subsamples
+// pacesetter VSync callbacks when the display's refresh rate is an integer
+// divisor of the pacesetter refresh rate (e.g. a 60Hz external display
+// connected to a device with a 120Hz internal pacesetter display).
+BASE_FEATURE(kAndroidSubsampleVsyncForDisplayRefreshRate,
+             base::FEATURE_DISABLED_BY_DEFAULT);
 #endif
 
 BASE_FEATURE(kUseMultipleOverlays,
@@ -226,7 +258,7 @@ BASE_FEATURE(kForceMacVSyncTimerForDebugging,
 #endif
 
 BASE_FEATURE(kAllowUndamagedNonrootRenderPassToSkip,
-#if BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
              base::FEATURE_ENABLED_BY_DEFAULT);
 #else
              base::FEATURE_DISABLED_BY_DEFAULT);
@@ -249,12 +281,6 @@ const base::FeatureParam<std::string> kADPFSocManufacturerAllowlist{
 // ADPF(Android Dynamic Performance Framework) hint session.
 BASE_FEATURE(kEnableADPFRendererMain, base::FEATURE_ENABLED_BY_DEFAULT);
 
-// If enabled, Chrome puts Renderer Main threads into a separate
-// ADPF(Android Dynamic Performance Framework) hint session, and does not
-// report any timing hints from this session.
-BASE_FEATURE(kEnableADPFSeparateRendererMainSession,
-             base::FEATURE_DISABLED_BY_DEFAULT);
-
 // If enabled, Chrome uses notifyWorkloadReset method on viz wakeup instead of
 // sending a timing report with a fake actual duration > target duration.
 // Supported only on Android >= 16.
@@ -262,11 +288,25 @@ BASE_FEATURE(kEnableADPFWorkloadReset, base::FEATURE_DISABLED_BY_DEFAULT);
 
 // If enabled, Chrome excludes Renderer Main threads from the
 // ADPF(Android Dynamic Performance Framework) hint session during scrolls.
-// TODO(https://crbug.com/466116123): If this causes scroll regressions,
-// experiment with keeping CrRendererMain in the session for main thread
-// scrolls.
 BASE_FEATURE(kEnableADPFScrollNoRendererMain,
              base::FEATURE_DISABLED_BY_DEFAULT);
+
+// If true, a Renderer's main thread is kept in the ADPF session during a
+// scroll that requires main thread repaints, because the main thread is on
+// the critical path of each frame in that case.
+BASE_FEATURE_PARAM(bool,
+                   kADPFScrollNoRendererMainUnlessScrollsOnMain,
+                   &kEnableADPFScrollNoRendererMain,
+                   false);
+
+// If true, Renderer main threads excluded during a scroll are restored to the
+// ADPF session on `WakeUp()` (touch start) before issuing the wake-up boost, so
+// post-scroll interactions (e.g. taps) don't run unboosted. Only takes effect
+// on Android U+ where `APerformanceHint_setThreads` is supported.
+BASE_FEATURE_PARAM(bool,
+                   kADPFScrollNoRendererMainRestoreOnWakeUp,
+                   &kEnableADPFScrollNoRendererMain,
+                   false);
 
 // If enabled, Chrome calls the SetThreads
 // ADPF(Android Dynamic Performance Framework) method on a worker thread
@@ -280,6 +320,13 @@ BASE_FEATURE(kEnableADPFAsyncSetThreads, base::FEATURE_DISABLED_BY_DEFAULT);
 // activated a surface yet, i.e. the Renderer committing a page load until it
 // produces its first frame.
 BASE_FEATURE(kEnableADPFPendingRendererMain, base::FEATURE_DISABLED_BY_DEFAULT);
+
+// If enabled, Viz relaxes the ADPF target work duration to match low-cadence
+// (< 50 fps) passive video playback when the page is in fullscreen mode
+// (including HTML5 fullscreen as well as inline video when browser controls
+// are hidden).
+BASE_FEATURE(kAdpfRelaxFrameDeadlineOnFullscreenVideo,
+             base::FEATURE_DISABLED_BY_DEFAULT);
 
 // If enabled, we immediately send acks to clients when a viz surface
 // activates. This effectively removes back-pressure. This can result in wasted
@@ -325,6 +372,14 @@ const base::FeatureParam<base::TimeDelta>
     kAndroidCustomFrameDeadlineMaxInteractionIdleDuration{
         &kUseAndroidCustomFrameDeadlines, "max_interaction_idle_duration",
         base::Seconds(3)};
+const base::FeatureParam<bool>
+    kAndroidCustomFrameDeadlineEnableNavigationLowLatency{
+        &kUseAndroidCustomFrameDeadlines, "enable_navigation_low_latency",
+        false};
+const base::FeatureParam<base::TimeDelta>
+    kAndroidCustomFrameDeadlineNavigationPostLoadSettleDelay{
+        &kUseAndroidCustomFrameDeadlines, "navigation_post_load_settle_delay",
+        base::Seconds(1)};
 #endif
 
 // When enabled, SDR maximum luminance nits of then current display will be used
@@ -352,9 +407,14 @@ BASE_FEATURE(kHdrVideoMetadataPassthrough, base::FEATURE_ENABLED_BY_DEFAULT);
 // On mac, when the RenderWidgetHostViewMac is hidden, also hide the
 // DelegatedFrameHost. Among other things, it unlocks the compositor frames,
 // which can saves hundreds of MiB of memory with bfcache entries.
-// TODO(crbug.com/538294830): Enable this in Finch alongside
-// OmniboxWebUIPopupMarkAsHidden to fix Mac memory eviction tracking.
-BASE_FEATURE(kHideDelegatedFrameHostMac, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kHideDelegatedFrameHostMac, base::FEATURE_ENABLED_BY_DEFAULT);
+
+// When enabled, DelegatedFrameHost clears the hidden SurfaceLayer's primary
+// SurfaceId on entering BFCache (without evicting the surface in Viz), so the
+// parent ui::Compositor drops its SurfaceReference while the cached surface
+// remains alive in Viz for instant restore or immediate GC upon eviction.
+BASE_FEATURE(kClearSurfaceOnEnterBackForwardCache,
+             base::FEATURE_DISABLED_BY_DEFAULT);
 
 // When enabled, ClientResourceProvider will attempt to unlock and delete
 // TransferableResources that have been returned as a part of eviction.
@@ -381,19 +441,6 @@ BASE_FEATURE(kScalableFrameEviction, base::FEATURE_ENABLED_BY_DEFAULT);
 // be established due to said gpu process exiting.
 BASE_FEATURE(kShutdownForFailedChannelCreation,
              base::FEATURE_ENABLED_BY_DEFAULT);
-
-// When enabled, ClientResourceProvider will allow for the batching of
-// callbacks. So that the client can perform a series of individual releases,
-// but have ClientResourceProvider coordinate the callbacks. This allows all of
-// the Main-thread callbacks to be batched into a single jump to that thread.
-//
-// When disabled each callback will perform its own separate post task.
-BASE_FEATURE(kBatchResourceRelease, base::FEATURE_DISABLED_BY_DEFAULT);
-
-// When enabled, BeginFrameSource will not send a `BeginFrameArgs::MISSED` in
-// response to `AddObserver`. As these consistently miss deadlines, and increase
-// latency and jank. Instead the client will receive the next BeginFrame.
-BASE_FEATURE(kNoLateBeginFrames, base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Enables IPCs to directly target Viz's compositor thread for non-root
 // CompositorFrameSink messages without hopping through the IO thread first.
@@ -429,9 +476,6 @@ BASE_FEATURE(kCrosContentAdjustedRefreshRate,
 // GL is not used by viz (eg when vulkan is used).
 BASE_FEATURE(kSkipDisabledGLContextOnDrDC, base::FEATURE_DISABLED_BY_DEFAULT);
 
-BASE_FEATURE(kNoCompositorFrameAcks, base::FEATURE_DISABLED_BY_DEFAULT);
-const base::FeatureParam<int> kNumberPendingFramesUntilThrottle{
-    &kNoCompositorFrameAcks, "pending_frames", 1};
 BASE_FEATURE(kNoUndrawnFrameThrottleWhileEmbedderWaits,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -464,6 +508,18 @@ BASE_FEATURE(kSoftwareReadbackIntoBlitDestination,
 BASE_FEATURE(kUseSrcOverForFirstQuadInTransparentPass,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
+// Kill switch for https://crbug.com/467315115. When enabled, FrameSinkThrottler
+// snaps explicit throttle intervals to the nearest whole multiple of the VSync
+// interval so reported intervals match actual delivery.
+BASE_FEATURE(kSnapThrottledBeginFrameInterval,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
+// Kill switch for https://crbug.com/477624461. When enabled, an explicit
+// throttle interval overrides simple video cadence when it is longer and a
+// whole multiple of the cadence interval.
+BASE_FEATURE(kExplicitThrottleOverridesSimpleCadence,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
 #if BUILDFLAG(IS_WIN)
 // Use BufferQueue for the primary plane instead of a DXGI swap chain or DComp
 // surface.
@@ -483,6 +539,29 @@ int DrawQuadSplitLimit() {
 
 bool IsDelegatedCompositingEnabled() {
   return base::FeatureList::IsEnabled(kDelegatedCompositing);
+}
+
+bool ShouldEnableGpuMemoryBufferCompositorResources(bool is_for_ui) {
+  const base::CommandLine& command_line =
+      *base::CommandLine::ForCurrentProcess();
+  if (command_line.HasSwitch(
+          switches::kEnableGpuMemoryBufferCompositorResources)) {
+    return true;
+  }
+  if (command_line.HasSwitch(
+          switches::kDisableGpuMemoryBufferCompositorResources)) {
+    return false;
+  }
+
+#if BUILDFLAG(IS_APPLE)
+  return true;
+#elif BUILDFLAG(IS_WIN)
+  return IsDelegatedCompositingEnabled() &&
+         (is_for_ui || kDelegatedCompositingModeParam.Get() ==
+                           DelegatedCompositingMode::kFull);
+#else
+  return false;
+#endif
 }
 
 bool IsVizDirectCompositorThreadIpcNonRootEnabled() {

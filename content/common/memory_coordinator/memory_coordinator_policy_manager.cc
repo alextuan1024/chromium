@@ -224,6 +224,11 @@ void MemoryCoordinatorPolicyManager::PrepareForShutdown() {
   is_shutting_down_ = true;
 }
 
+bool MemoryCoordinatorPolicyManager::HasProcess(
+    ChildProcessId child_process_id) const {
+  return hosts_.contains(child_process_id);
+}
+
 MemoryCoordinatorPolicyManager::HostState&
 MemoryCoordinatorPolicyManager::GetHostState(ChildProcessId child_process_id) {
   auto it = hosts_.find(child_process_id);
@@ -367,6 +372,29 @@ void MemoryCoordinatorPolicyManager::UpdateConsumers(
       UpdateConsumersForProcess(policy, child_id, std::move(updates));
     }
   }
+}
+
+void MemoryCoordinatorPolicyManager::ReclaimMemory(
+    MemoryCoordinatorPolicy* policy,
+    base::MemoryConsumerTraits::MemoryType memory_type,
+    base::MemoryLimit memory_limit) {
+  CHECK(!is_shutting_down_);
+  CHECK(policies_.contains(policy));
+  CHECK_NE(memory_type, base::MemoryConsumerTraits::MemoryType::kUnmanaged);
+  for (auto const& [child_id, host_state] : hosts_) {
+    host_state->host->ReclaimMemory(memory_type, memory_limit);
+  }
+}
+
+void MemoryCoordinatorPolicyManager::ReclaimMemory(
+    MemoryCoordinatorPolicy* policy,
+    ChildProcessId child_process_id,
+    base::MemoryConsumerTraits::MemoryType memory_type,
+    base::MemoryLimit memory_limit) {
+  CHECK(!is_shutting_down_);
+  CHECK(policies_.contains(policy));
+  CHECK_NE(memory_type, base::MemoryConsumerTraits::MemoryType::kUnmanaged);
+  GetHostState(child_process_id).host->ReclaimMemory(memory_type, memory_limit);
 }
 
 void MemoryCoordinatorPolicyManager::UpdateConsumersForProcess(

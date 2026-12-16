@@ -79,21 +79,6 @@ class GPU_GLES2_EXPORT D3DImageBackingFactory
   static bool ClearBackBufferToColor(IDXGISwapChain3* swap_chain,
                                      const SkColor4f& color);
 
-  struct GPU_GLES2_EXPORT SwapChainBackings {
-    SwapChainBackings(std::unique_ptr<SharedImageBacking> front_buffer,
-                      std::unique_ptr<SharedImageBacking> back_buffer);
-
-    SwapChainBackings(const SwapChainBackings&) = delete;
-    SwapChainBackings& operator=(const SwapChainBackings&) = delete;
-
-    ~SwapChainBackings();
-    SwapChainBackings(SwapChainBackings&&);
-    SwapChainBackings& operator=(SwapChainBackings&&);
-
-    std::unique_ptr<SharedImageBacking> front_buffer;
-    std::unique_ptr<SharedImageBacking> back_buffer;
-  };
-
   std::unique_ptr<SharedImageBacking> CreateSharedImage(
       const Mailbox& mailbox,
       const SharedImageInfo& si_info,
@@ -173,12 +158,19 @@ class GPU_GLES2_EXPORT D3DImageBackingFactory
   // their aliased views. Will be probed with aliased SRV creation.
   bool d3d11_supports_y210_ = false;
 
+  // Whether Y210 textures can be rendered to through an aliased RTV. Will be
+  // probed with aliased RTV creation.
+  bool d3d11_supports_y210_rtv_ = false;
+
   // Capabilities needed for getting the correct GL format for creating GL
   // textures.
   const GLFormatCaps gl_format_caps_;
 
   // True if using UpdateSubresource1() in UploadFromMemory() is allowed.
   const bool use_update_subresource1_;
+
+  // Gpu driver bug workarounds.
+  gpu::GpuDriverBugWorkarounds workarounds_;
 
   // Allow D3D factory for WebNN even if support is disabled.
   const bool enable_webnn_only_d3d_factory_ = false;

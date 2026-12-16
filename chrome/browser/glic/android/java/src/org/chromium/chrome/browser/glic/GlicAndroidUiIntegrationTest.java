@@ -36,9 +36,9 @@ import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 
 import org.chromium.base.ThreadUtils;
-import org.chromium.base.test.util.CommandLineFlags;
 import org.chromium.base.test.util.Criteria;
 import org.chromium.base.test.util.CriteriaHelper;
+import org.chromium.base.test.util.CriteriaNotSatisfiedException;
 import org.chromium.base.test.util.DoNotBatch;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
@@ -55,7 +55,6 @@ import org.chromium.chrome.browser.actor.ui.ActorUiTabController.UiTabState;
 import org.chromium.chrome.browser.actor.ui.ControlOwnership;
 import org.chromium.chrome.browser.actor.ui.TabIndicatorStatus;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
-import org.chromium.chrome.browser.flags.ChromeSwitches;
 import org.chromium.chrome.browser.glic.toolbar_button.GlicButtonStateController;
 import org.chromium.chrome.browser.glic.toolbar_button.GlicToolbarButtonController;
 import org.chromium.chrome.browser.tab.Tab;
@@ -64,8 +63,8 @@ import org.chromium.chrome.browser.toolbar.adaptive.AdaptiveToolbarButtonVariant
 import org.chromium.chrome.browser.toolbar.adaptive.AdaptiveToolbarPrefs;
 import org.chromium.chrome.browser.toolbar.adaptive.AdaptiveToolbarStatePredictor;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
-import org.chromium.chrome.test.ChromeTabbedActivityTestRule;
-import org.chromium.chrome.test.util.ChromeTabUtils;
+import org.chromium.chrome.test.transit.ChromeTransitTestRules;
+import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
 import org.chromium.ui.base.DeviceFormFactor;
 
 import java.util.ArrayList;
@@ -76,7 +75,6 @@ import java.util.Set;
 @DoNotBatch(reason = "Overrides global mock factories and starts activity.")
 @RunWith(ChromeJUnit4ClassRunner.class)
 @Restriction({DeviceFormFactor.PHONE})
-@CommandLineFlags.Add({ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE})
 @EnableFeatures({ChromeFeatureList.GLIC, ChromeFeatureList.TAB_BOTTOM_SHEET})
 @DisableFeatures({
     ChromeFeatureList.ENABLE_ANDROID_SIDE_PANEL,
@@ -86,7 +84,8 @@ public class GlicAndroidUiIntegrationTest {
     private static final int TEST_TASK_ID = 1;
 
     @Rule
-    public ChromeTabbedActivityTestRule mActivityTestRule = new ChromeTabbedActivityTestRule();
+    public FreshCtaTransitTestRule mActivityTestRule =
+            ChromeTransitTestRules.freshChromeTabbedActivityRule();
 
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
 
@@ -105,18 +104,18 @@ public class GlicAndroidUiIntegrationTest {
         GlicEnabling.setEnabledForTesting(true, /* forwardToNative= */ false);
         ActorUiTabController.setActorUiSupportedForTesting(true);
         AdaptiveToolbarStatePredictor.setToolbarStateForTesting(AdaptiveToolbarButtonVariant.GLIC);
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> {
-                    AdaptiveToolbarPrefs.saveToolbarButtonManualOverride(
-                            AdaptiveToolbarButtonVariant.GLIC);
-                });
         ActorKeyedServiceFactory.setForTesting(mActorService);
         GlicKeyedServiceFactory.setForTesting(mGlicService);
         when(mActorService.getActiveTasks()).thenReturn(Collections.emptyList());
 
-        mActivityTestRule.startMainActivityOnBlankPage();
-        mTab = mActivityTestRule.getActivityTab();
-        ChromeTabUtils.waitForTabPageLoaded(mTab, (String) null);
+        mTab = mActivityTestRule.startOnBlankPage().getTab();
+        // The setting is stored in the profile's prefs, which are only available once native is
+        // loaded. The button controller observes the pref and updates the button.
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    AdaptiveToolbarPrefs.saveToolbarButtonManualOverride(
+                            mTab.getProfile(), AdaptiveToolbarButtonVariant.GLIC);
+                });
 
         CriteriaHelper.pollUiThread(
                 () -> {
@@ -150,7 +149,7 @@ public class GlicAndroidUiIntegrationTest {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
                     AdaptiveToolbarPrefs.saveToolbarButtonManualOverride(
-                            AdaptiveToolbarButtonVariant.AUTO);
+                            mTab.getProfile(), AdaptiveToolbarButtonVariant.AUTO);
                 });
     }
 
@@ -173,7 +172,11 @@ public class GlicAndroidUiIntegrationTest {
     @LargeTest
     public void testButtonStateTransitions() {
         // Capture the registered observer on the mock service.
-        verify(mActorService, Mockito.atLeastOnce()).addObserver(mActorObserverCaptor.capture());
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    verify(mActorService, Mockito.atLeastOnce())
+                            .addObserver(mActorObserverCaptor.capture());
+                });
         ActorKeyedService.Observer observerTemp = null;
         for (ActorKeyedService.Observer obs : mActorObserverCaptor.getAllValues()) {
             if (obs instanceof GlicButtonStateController) {
@@ -193,12 +196,12 @@ public class GlicAndroidUiIntegrationTest {
         waitForButtonContentDescription(defaultDesc);
 
         // 2. Transition to WORKING.
-        when(mActorService.getActiveTasks()).thenReturn(Collections.singletonList(mActorTask));
-        when(mActorService.getCurrentActiveTask()).thenReturn(mActorTask);
-        when(mActorTask.getState()).thenReturn(ActorTaskState.ACTING);
-
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
+                    when(mActorService.getActiveTasks())
+                            .thenReturn(Collections.singletonList(mActorTask));
+                    when(mActorService.getCurrentActiveTask()).thenReturn(mActorTask);
+                    when(mActorTask.getState()).thenReturn(ActorTaskState.ACTING);
                     observer.onTaskStateChanged(TEST_TASK_ID, ActorTaskState.ACTING);
                 });
 
@@ -209,9 +212,9 @@ public class GlicAndroidUiIntegrationTest {
         waitForButtonContentDescription(workingDesc);
 
         // 3. Transition to WAITING_ON_USER (Needs Review).
-        when(mActorTask.getState()).thenReturn(ActorTaskState.WAITING_ON_USER);
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
+                    when(mActorTask.getState()).thenReturn(ActorTaskState.WAITING_ON_USER);
                     observer.onTaskStateChanged(TEST_TASK_ID, ActorTaskState.WAITING_ON_USER);
                 });
 
@@ -222,11 +225,11 @@ public class GlicAndroidUiIntegrationTest {
         waitForButtonContentDescription(reviewDesc);
 
         // 4. Transition to FINISHED (Done).
-        when(mActorService.getActiveTasks()).thenReturn(Collections.emptyList());
-        when(mActorService.getCurrentActiveTask()).thenReturn(null);
-        when(mActorTask.getState()).thenReturn(ActorTaskState.FINISHED);
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
+                    when(mActorService.getActiveTasks()).thenReturn(Collections.emptyList());
+                    when(mActorService.getCurrentActiveTask()).thenReturn(null);
+                    when(mActorTask.getState()).thenReturn(ActorTaskState.FINISHED);
                     observer.onTaskStateChanged(TEST_TASK_ID, ActorTaskState.FINISHED);
                 });
 
@@ -247,27 +250,44 @@ public class GlicAndroidUiIntegrationTest {
         onView(withId(R.id.optional_toolbar_button)).perform(click());
 
         // Verify that toggleUI was called on GlicKeyedService.
-        verify(mGlicService, Mockito.timeout(5000))
-                .toggleUI(Mockito.any(), Mockito.eq(false), Mockito.any(), Mockito.anyInt());
+        CriteriaHelper.pollUiThread(
+                () -> {
+                    try {
+                        verify(mGlicService)
+                                .toggleUI(
+                                        Mockito.any(),
+                                        Mockito.eq(false),
+                                        Mockito.any(),
+                                        Mockito.anyInt());
+                    } catch (AssertionError e) {
+                        throw new CriteriaNotSatisfiedException(e);
+                    }
+                },
+                5000L,
+                CriteriaHelper.DEFAULT_POLLING_INTERVAL);
     }
 
     @Test
     @LargeTest
     public void testButtonClickShowsTaskMenuWhenTaskOnOtherTab() {
         // Set up active task on a different tab.
-        int otherTabId = mTab.getId() + 1;
         String expectedTaskTitle = "Background filling task";
-        when(mActorTask.getId()).thenReturn(TEST_TASK_ID);
-        when(mActorTask.getTitle()).thenReturn(expectedTaskTitle);
-        when(mActorTask.getState()).thenReturn(ActorTaskState.ACTING);
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    int otherTabId = mTab.getId() + 1;
+                    when(mActorTask.getId()).thenReturn(TEST_TASK_ID);
+                    when(mActorTask.getTitle()).thenReturn(expectedTaskTitle);
+                    when(mActorTask.getState()).thenReturn(ActorTaskState.ACTING);
 
-        Set<Integer> tabSet = Collections.singleton(otherTabId);
-        when(mActorTask.getTabs()).thenReturn(tabSet);
-        when(mActorTask.getLastActedTabs()).thenReturn(tabSet);
+                    Set<Integer> tabSet = Collections.singleton(otherTabId);
+                    when(mActorTask.getTabs()).thenReturn(tabSet);
+                    when(mActorTask.getLastActedTabs()).thenReturn(tabSet);
 
-        when(mActorService.getActiveTasks()).thenReturn(Collections.singletonList(mActorTask));
-        when(mActorService.getActiveTaskIdOnTab(mTab.getId())).thenReturn(null);
-        when(mActorService.getActiveTaskIdOnTab(mTab.getId(), false)).thenReturn(null);
+                    when(mActorService.getActiveTasks())
+                            .thenReturn(Collections.singletonList(mActorTask));
+                    when(mActorService.getActiveTaskIdOnTab(mTab.getId())).thenReturn(null);
+                    when(mActorService.getActiveTaskIdOnTab(mTab.getId(), false)).thenReturn(null);
+                });
 
         // Verify the optional toolbar button is displayed and enabled before clicking.
         CriteriaHelper.pollUiThread(
@@ -316,8 +336,11 @@ public class GlicAndroidUiIntegrationTest {
         onView(withId(R.id.optional_toolbar_button)).check(matches(isDisplayed()));
 
         // Capture GlicKeyedService AllowedChangedObserver registration.
-        verify(mGlicService, Mockito.atLeastOnce())
-                .addAllowedChangedObserver(mAllowedChangedObserverCaptor.capture());
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    verify(mGlicService, Mockito.atLeastOnce())
+                            .addAllowedChangedObserver(mAllowedChangedObserverCaptor.capture());
+                });
 
         // Change Glic setting to false.
         GlicEnabling.setEnabledForTesting(false, /* forwardToNative= */ false);
@@ -370,14 +393,18 @@ public class GlicAndroidUiIntegrationTest {
         // 3. Verify take over task button is displayed.
         onView(withId(R.id.take_over_task_button)).check(matches(isDisplayed()));
 
-        // 4. Mock the task lookup for takeOverTask action.
-        when(mActorService.getActiveTaskIdOnTab(mTab.getId())).thenReturn(TEST_TASK_ID);
-        when(mActorService.getTask(TEST_TASK_ID)).thenReturn(mActorTask);
+        // 4. Mock the task lookup for takeOverTask action on the UI thread so Mockito stubbing
+        // does not race with concurrent UI-thread calls to mActorService.getActiveTasks().
+        ThreadUtils.runOnUiThreadBlocking(
+                () -> {
+                    when(mActorService.getActiveTaskIdOnTab(mTab.getId())).thenReturn(TEST_TASK_ID);
+                    when(mActorService.getTask(TEST_TASK_ID)).thenReturn(mActorTask);
+                });
 
         // 5. Click the Take Over button.
         onView(withId(R.id.take_over_task_button)).perform(click());
 
         // 6. Verify that task.takeOverTask() was called.
-        verify(mActorTask).takeOverTask();
+        ThreadUtils.runOnUiThreadBlocking(() -> verify(mActorTask).takeOverTask());
     }
 }

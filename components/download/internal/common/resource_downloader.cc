@@ -5,8 +5,10 @@
 #include "components/download/internal/common/resource_downloader.h"
 
 #include <memory>
+#include <utility>
 
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/task/single_thread_task_runner.h"
 #include "components/download/public/common/download_features.h"
 #include "components/download/public/common/download_utils.h"
@@ -16,6 +18,7 @@
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "services/device/public/mojom/wake_lock_provider.mojom.h"
+#include "services/network/public/cpp/http_request_headers_update_params.h"
 #include "services/network/public/cpp/record_ontransfersizeupdate_utils.h"
 #include "services/network/public/cpp/shared_url_loader_factory.h"
 
@@ -160,7 +163,15 @@ ResourceDownloader::ResourceDownloader(
   }
 }
 
-ResourceDownloader::~ResourceDownloader() = default;
+ResourceDownloader::~ResourceDownloader() {
+  if (callback_ || upload_callback_) {
+    // Destroy callbacks on the delegate's task runner (UI thread) in case they
+    // bind UI-thread objects such as ScopedProfileKeepAlive.
+    delegate_task_runner_->PostTask(
+        FROM_HERE, base::DoNothingWithBoundArgs(std::move(callback_),
+                                                std::move(upload_callback_)));
+  }
+}
 
 void ResourceDownloader::Start(
     std::unique_ptr<DownloadUrlParameters> download_url_parameters,
@@ -276,8 +287,9 @@ void ResourceDownloader::OnResponseStarted(
           reinterpret_cast<UrlDownloadHandlerID>(this), std::move(callback_)));
 }
 
-void ResourceDownloader::OnReceiveRedirect() {
-  url_loader_->FollowRedirect(/*headers_update_params=*/{},
+void ResourceDownloader::OnReceiveRedirect(
+    network::HttpRequestHeadersUpdateParams headers_update_params) {
+  url_loader_->FollowRedirect(std::move(headers_update_params),
                               /*new_url=*/std::nullopt);
 }
 

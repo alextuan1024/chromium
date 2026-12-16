@@ -21,6 +21,7 @@
 #include "third_party/blink/renderer/platform/geometry/stroke_data.h"
 #include "third_party/blink/renderer/platform/graphics/graphics_context_state_saver.h"
 #include "third_party/blink/renderer/platform/graphics/paint/drawing_recorder.h"
+#include "third_party/blink/renderer/platform/graphics/paint/paint_controller.h"
 #include "third_party/blink/renderer/platform/graphics/paint/paint_record.h"
 #include "third_party/blink/renderer/platform/graphics/paint/paint_record_builder.h"
 #include "third_party/skia/include/core/SkPath.h"
@@ -154,7 +155,7 @@ void SVGShapePainter::PaintShape(const PaintInfo& paint_info) {
           stroke_flags.setAntiAlias(should_anti_alias);
 
           StrokeData stroke_data;
-          SVGLayoutSupport::ApplyStrokeStyleToStrokeData(
+          svg_layout_support::ApplyStrokeStyleToStrokeData(
               stroke_data, style, layout_svg_shape_,
               layout_svg_shape_.DashScaleFactor());
           stroke_data.SetupPaint(&stroke_flags);
@@ -258,7 +259,7 @@ void SVGShapePainter::PaintMarkers(const PaintInfo& paint_info) {
       layout_svg_shape_.MarkerPositions();
   if (!marker_positions || marker_positions->empty())
     return;
-  SVGResourceClient* client = SVGResources::GetClient(layout_svg_shape_);
+  auto* client = SVGElementResourceClient::From(layout_svg_shape_);
   const ComputedStyle& style = layout_svg_shape_.Style();
   auto* marker_start = GetSVGResourceAsType<LayoutSVGResourceMarker>(
       *client, style.MarkerStartResource());
@@ -267,16 +268,13 @@ void SVGShapePainter::PaintMarkers(const PaintInfo& paint_info) {
   auto* marker_end = GetSVGResourceAsType<LayoutSVGResourceMarker>(
       *client, style.MarkerEndResource());
   if (paint_info.IsReadBackAllowedRendering()) {
-    if (marker_start && marker_start->GetElement() &&
-        !marker_start->GetElement()->IsInCanvasSubtree()) {
+    if (marker_start && !marker_start->IsInCanvasSubtree()) {
       marker_start = nullptr;
     }
-    if (marker_mid && marker_mid->GetElement() &&
-        !marker_mid->GetElement()->IsInCanvasSubtree()) {
+    if (marker_mid && !marker_mid->IsInCanvasSubtree()) {
       marker_mid = nullptr;
     }
-    if (marker_end && marker_end->GetElement() &&
-        !marker_end->GetElement()->IsInCanvasSubtree()) {
+    if (marker_end && !marker_end->IsInCanvasSubtree()) {
       marker_end = nullptr;
     }
   }
@@ -309,9 +307,12 @@ void SVGShapePainter::PaintMarker(const PaintInfo& paint_info,
 
   canvas->save();
   canvas->concat(transform.ToSkM44());
-  if (SVGLayoutSupport::IsOverflowHidden(marker))
+  if (svg_layout_support::IsOverflowHidden(marker)) {
     canvas->clipRect(gfx::RectFToSkRect(marker.Viewport()));
-  PaintRecordBuilder builder(paint_info.context);
+  }
+  PaintRecordBuilder builder(
+      paint_info.context,
+      paint_info.context.GetPaintController().CurrentFrameOrigin());
   // It's expensive to track the transformed paint cull rect for each
   // marker so just disable culling. The shape paint call will already
   // be culled if it is outside the paint info cull rect.

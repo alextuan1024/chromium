@@ -19,23 +19,21 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import static org.chromium.chrome.browser.magic_stack.HomeModulesUtils.INVALID_FRESHNESS_SCORE;
 import static org.chromium.chrome.browser.magic_stack.HomeModulesUtils.INVALID_IMPRESSION_COUNT_BEFORE_INTERACTION;
 
-import android.text.TextUtils;
-
-import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Captor;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.Spy;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 
-import org.chromium.base.supplier.ObservableSuppliers;
+import org.chromium.base.Callback;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
@@ -43,15 +41,18 @@ import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.magic_stack.ModuleDelegate.ModuleType;
 import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
 import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
+import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.segmentation_platform.client_util.HomeModulesRankingHelper;
 import org.chromium.chrome.browser.segmentation_platform.client_util.HomeModulesRankingHelperJni;
 import org.chromium.chrome.browser.tab.Tab;
+import org.chromium.components.prefs.PrefService;
 import org.chromium.components.segmentation_platform.ClassificationResult;
 import org.chromium.components.segmentation_platform.InputContext;
 import org.chromium.components.segmentation_platform.PredictionOptions;
 import org.chromium.components.segmentation_platform.ProcessedValue;
 import org.chromium.components.segmentation_platform.prediction_status.PredictionStatus;
+import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.ui.modelutil.MVCListAdapter.ListItem;
 import org.chromium.ui.modelutil.MVCListAdapter.ModelList;
 import org.chromium.ui.modelutil.PropertyModel;
@@ -74,6 +75,8 @@ public class HomeModulesMediatorUnitTest {
     @Mock private ModuleRegistry mModuleRegistry;
     @Mock private ModuleDelegateHost mModuleDelegateHost;
     @Mock private HomeModulesRankingHelper.Natives mHomeModulesRankingHelperJniMock;
+    @Mock private PrefService mPrefService;
+    @Captor private ArgumentCaptor<Callback<ClassificationResult>> mClassificationResultCaptor;
     @Spy private ModelList mModel;
 
     private int[] mModuleTypeList;
@@ -95,24 +98,16 @@ public class HomeModulesMediatorUnitTest {
         registerModule(1, ModuleType.PRICE_CHANGE);
         registerModule(2, ModuleType.SAFETY_HUB);
 
-        mHomeModulesConfigManager = new HomeModulesConfigManager();
-        HomeModulesConfigManager.setInstanceForTesting(mHomeModulesConfigManager);
+        mHomeModulesConfigManager = new HomeModulesConfigManager(mProfile);
         mMediator =
                 new HomeModulesMediator(
-                        ObservableSuppliers.createNonNull(mProfile),
+                        mProfile,
                         mModel,
                         mModuleRegistry,
                         mModuleDelegateHost,
                         mHomeModulesConfigManager);
         HomeModulesRankingHelperJni.setInstanceForTesting(mHomeModulesRankingHelperJniMock);
-    }
-
-    @After
-    public void tearDown() {
-        for (int i = 0; i < ModuleType.NUM_ENTRIES; i++) {
-            HomeModulesUtils.resetFreshnessCountAsFresh(i);
-            HomeModulesUtils.resetFreshnessTimeStampForTesting(i);
-        }
+        UserPrefs.setPrefServiceForTesting(mProfile, mPrefService);
     }
 
     @Test
@@ -539,7 +534,8 @@ public class HomeModulesMediatorUnitTest {
     @Test
     public void testGetFilteredEnabledModuleSet() {
         when(mModuleDelegateHost.isHomeSurface()).thenReturn(true);
-        when(mModuleRegistry.getEnabledModuleSet()).thenReturn(Set.of(ModuleType.SINGLE_TAB));
+        when(mModuleRegistry.getEnabledModuleSet(mProfile, mHomeModulesConfigManager))
+                .thenReturn(Set.of(ModuleType.SINGLE_TAB));
 
         assertTrue(mMediator.getFilteredEnabledModuleSet().contains(ModuleType.SINGLE_TAB));
     }
@@ -547,7 +543,8 @@ public class HomeModulesMediatorUnitTest {
     @Test
     public void testGetFilteredEnabledModuleSet_AllModules() {
         Set<Integer> activeModules = HomeModulesMetricsUtils.getAllActiveModulesForTesting();
-        when(mModuleRegistry.getEnabledModuleSet()).thenReturn(activeModules);
+        when(mModuleRegistry.getEnabledModuleSet(mProfile, mHomeModulesConfigManager))
+                .thenReturn(activeModules);
 
         when(mModuleDelegateHost.isHomeSurface()).thenReturn(true);
         Set<Integer> expectedModuleSet =
@@ -566,7 +563,8 @@ public class HomeModulesMediatorUnitTest {
                         ModuleType.SETUP_LIST_TWO_CELL_CONTAINER,
                         ModuleType.SETUP_LIST_CELEBRATORY_PROMO,
                         ModuleType.NTP_THEME_PROMO,
-                        ModuleType.TIPS_NOTIFICATIONS_PROMO);
+                        ModuleType.TIPS_NOTIFICATIONS_PROMO,
+                        ModuleType.FUSEBOX_PROMO);
         assertEquals(expectedModuleSet, mMediator.getFilteredEnabledModuleSet());
 
         // Verifies that the single tab module isn't shown if it isn't the home surface even with
@@ -587,7 +585,8 @@ public class HomeModulesMediatorUnitTest {
                         ModuleType.SETUP_LIST_TWO_CELL_CONTAINER,
                         ModuleType.SETUP_LIST_CELEBRATORY_PROMO,
                         ModuleType.NTP_THEME_PROMO,
-                        ModuleType.TIPS_NOTIFICATIONS_PROMO);
+                        ModuleType.TIPS_NOTIFICATIONS_PROMO,
+                        ModuleType.FUSEBOX_PROMO);
         assertEquals(expectedModuleSet, mMediator.getFilteredEnabledModuleSet());
     }
 
@@ -623,6 +622,35 @@ public class HomeModulesMediatorUnitTest {
         PredictionOptions actualOptions = mMediator.createPredictionOptions();
         PredictionOptions expectedOptions = new PredictionOptions(false);
         assertEquals(expectedOptions, actualOptions);
+    }
+
+    @Test
+    public void testShowModules_cardsDisabledByPolicyWhileFetchingRanking() {
+        when(mModuleRegistry.getEnabledModuleSet(mProfile, mHomeModulesConfigManager))
+                .thenReturn(Set.of(ModuleType.SINGLE_TAB));
+        when(mModuleRegistry.getModuleProviderBuilder(ModuleType.SINGLE_TAB))
+                .thenReturn(mModuleProviderBuilderList[0]);
+        mMediator.showModules(
+                mOnHomeModulesChangedCallback,
+                mModuleDelegate,
+                /* useCachedSegmentationRanking= */ false);
+        verify(mHomeModulesRankingHelperJniMock)
+                .getClassificationResult(
+                        any(), any(), any(), mClassificationResultCaptor.capture());
+
+        when(mPrefService.isManagedPreference(Pref.NTP_MODULES_VISIBLE)).thenReturn(true);
+        when(mPrefService.getBoolean(Pref.NTP_MODULES_VISIBLE)).thenReturn(false);
+        mClassificationResultCaptor
+                .getValue()
+                .onResult(
+                        new ClassificationResult(
+                                PredictionStatus.SUCCEEDED,
+                                new String[] {"SingleTab"},
+                                /* requestId= */ 0));
+
+        verify(mOnHomeModulesChangedCallback).run();
+        verify(mModuleDelegate, never()).prepareBuildAndShow();
+        assertFalse(mMediator.getIsShownForTesting());
     }
 
     @Test
@@ -673,15 +701,6 @@ public class HomeModulesMediatorUnitTest {
                         .filterEnabledModuleList(
                                 classificationResult.orderedLabels, filteredEnabledModuleSet)
                         .isEmpty());
-    }
-
-    @Test
-    public void testInput() {
-        @ModuleType int moduleType = ModuleType.SINGLE_TAB;
-        String expectedFreshnessString = "single_tab_freshness";
-        TextUtils.equals(
-                expectedFreshnessString,
-                HomeModulesUtils.getFreshnessInputContextString(moduleType));
     }
 
     @Test
@@ -780,9 +799,9 @@ public class HomeModulesMediatorUnitTest {
         ModuleProviderBuilder singleTabBuilder = mock(ModuleProviderBuilder.class);
         when(singleTabBuilder.getManualRank()).thenReturn(null);
         // Registers a solid module.
-        InputContext singleTabContext = HomeModulesUtils.createInputContext(ModuleType.SINGLE_TAB);
+        InputContext singleTabContext = new InputContext();
         singleTabContext.addEntry("single_tab", ProcessedValue.fromString("st_value"));
-        when(singleTabBuilder.createInputContext()).thenReturn(singleTabContext);
+        when(singleTabBuilder.createInputContext(mProfile)).thenReturn(singleTabContext);
         when(mModuleRegistry.getModuleProviderBuilder(ModuleType.SINGLE_TAB))
                 .thenReturn(singleTabBuilder);
 
@@ -791,7 +810,7 @@ public class HomeModulesMediatorUnitTest {
         // Registers an ephemeral module.
         InputContext priceChangeContext = new InputContext();
         priceChangeContext.addEntry("price_change", ProcessedValue.fromFloat(1.0f));
-        when(priceChangeBuilder.createInputContext()).thenReturn(priceChangeContext);
+        when(priceChangeBuilder.createInputContext(mProfile)).thenReturn(priceChangeContext);
         when(mModuleRegistry.getModuleProviderBuilder(ModuleType.PRICE_CHANGE))
                 .thenReturn(priceChangeBuilder);
 
@@ -815,22 +834,15 @@ public class HomeModulesMediatorUnitTest {
         InputContext resultContext = mMediator.createInputContextForSegmentation();
 
         // Assertions: Only signals from non-manual modules are present.
-        assertEquals(
-                INVALID_FRESHNESS_SCORE,
-                resultContext.getEntryValue(
-                                HomeModulesUtils.getFreshnessInputContextString(
-                                        ModuleType.SINGLE_TAB))
-                        .floatValue,
-                0.01);
         assertEquals(1.0f, resultContext.getEntryValue("price_change").floatValue, 0.01);
         assertEquals("st_value", resultContext.getEntryValue("single_tab").stringValue);
         assertNull(resultContext.getEntryValue("ENHANCED_SAFE_BROWSING_PROMO"));
         assertNull(resultContext.getEntryValue("SETUP_LIST_TWO_CELL_CONTAINER"));
 
-        verify(singleTabBuilder).createInputContext();
-        verify(priceChangeBuilder).createInputContext();
-        verify(manualBuilder, never()).createInputContext();
-        verify(twoCellBuilder, never()).createInputContext();
+        verify(singleTabBuilder).createInputContext(mProfile);
+        verify(priceChangeBuilder).createInputContext(mProfile);
+        verify(manualBuilder, never()).createInputContext(any());
+        verify(twoCellBuilder, never()).createInputContext(any());
     }
 
     @Test
@@ -855,6 +867,19 @@ public class HomeModulesMediatorUnitTest {
         assertEquals(
                 INVALID_IMPRESSION_COUNT_BEFORE_INTERACTION,
                 HomeModulesUtils.getImpressionCountBeforeInteraction(moduleType2));
+        verify(mHomeModulesRankingHelperJniMock, times(2)).notifyCardShown(eq(mProfile), any());
+    }
+
+    @Test
+    public void testOnModuleClicked() {
+        @ModuleType int moduleType = ModuleType.SINGLE_TAB;
+        ModuleProviderBuilder builder = mock(ModuleProviderBuilder.class);
+        when(builder.getManualRank()).thenReturn(null);
+        when(mModuleRegistry.getModuleProviderBuilder(moduleType)).thenReturn(builder);
+
+        mMediator.onModuleClicked(moduleType);
+
+        verify(mHomeModulesRankingHelperJniMock).notifyCardInteracted(eq(mProfile), any());
     }
 
     @Test
@@ -885,15 +910,6 @@ public class HomeModulesMediatorUnitTest {
     @Test
     public void testGetCombinedRankedModules() {
         when(mModuleDelegateHost.isHomeSurface()).thenReturn(true);
-
-        // Register mock checkers for the modules we are testing.
-        when(mModuleRegistry.getEnabledModuleSet())
-                .thenReturn(
-                        Set.of(
-                                ModuleType.SINGLE_TAB,
-                                ModuleType.PRICE_CHANGE,
-                                ModuleType.ENHANCED_SAFE_BROWSING_PROMO,
-                                ModuleType.ADDRESS_BAR_PLACEMENT_PROMO));
 
         // Segmentation-ranked modules.
         List<String> orderedLabels = List.of("PriceChange", "SingleTab");

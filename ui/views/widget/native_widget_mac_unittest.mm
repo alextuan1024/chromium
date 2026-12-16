@@ -6,6 +6,7 @@
 
 #import <Cocoa/Cocoa.h>
 
+#include <limits>
 #include <vector>
 
 #import "base/apple/foundation_util.h"
@@ -54,6 +55,8 @@
 #include "ui/display/screen.h"
 #import "ui/events/test/cocoa_test_event_utils.h"
 #include "ui/events/test/event_generator.h"
+#include "ui/gfx/geometry/size.h"
+#include "ui/gfx/geometry/size_f.h"
 #import "ui/gfx/mac/coordinate_conversion.h"
 #include "ui/gfx/native_ui_types.h"
 #include "ui/native_theme/mock_os_settings_provider.h"
@@ -218,13 +221,14 @@ class TestWindowNativeWidgetMac : public NativeWidgetMac {
                            NSWindowStyleMaskResizable;
     }
   }
-  NativeWidgetMacNSWindow* CreateNSWindow(
+  void CreateInProcessNSWindow(
       const remote_cocoa::mojom::CreateWindowParams* params) override {
-    return [[NativeWidgetMacTestWindow alloc]
+    NativeWidgetMacNSWindow* window = [[NativeWidgetMacTestWindow alloc]
         initWithContentRect:ui::kWindowSizeDeterminedLater
                   styleMask:params->style_mask
                     backing:NSBackingStoreBuffered
                       defer:NO];
+    GetNSWindowHost()->CreateInProcessNSWindowBridge(window);
   }
 };
 
@@ -288,6 +292,22 @@ class NativeWidgetMacTest : public WidgetTest {
         widget->GetNativeWindow().GetNativeNSWindow());
     EXPECT_TRUE(*window);
     return widget;
+  }
+
+  // Create a child `Widget` of `parent` backed by the
+  // `NativeWidgetMacTestWindow` `NSWindow` subclass, without showing it.
+  Widget* CreateChildWidgetWithTestWindow(Widget* parent,
+                                          NativeWidgetMacTestWindow** window) {
+    Widget* child = new Widget;
+    Widget::InitParams params = CreateParams(Widget::InitParams::TYPE_WINDOW);
+    params.bounds = gfx::Rect(100, 100, 200, 200);
+    params.parent = parent->GetNativeView();
+    params.native_widget = new TestWindowNativeWidgetMac(child);
+    child->Init(std::move(params));
+    *window = base::apple::ObjCCastStrict<NativeWidgetMacTestWindow>(
+        child->GetNativeWindow().GetNativeNSWindow());
+    EXPECT_TRUE(*window);
+    return child;
   }
 
   FocusManager* GetFocusManager(NativeWidgetMac* native_widget) const {
@@ -884,6 +904,83 @@ TEST_F(NativeWidgetMacTest, ChildWidgetOnInactiveSpace) {
   // OmniboxPopupFullPresenter relies on this to focus a deferred popup.
   EXPECT_THAT(visibility_observer.on_screen_changes(),
               testing::ElementsAre(true));
+
+  parent->CloseNow();
+}
+
+// Test that stacking a child widget whose attachment to its parent is
+// deferred doesn't order it, unattached, onto the active space. The
+// sublevel manager stacks child widgets right after they are shown.
+TEST_F(NativeWidgetMacTest, StackDeferredChildOnInactiveSpace) {
+  NativeWidgetMacTestWindow* parent_window;
+  Widget::InitParams parent_params =
+      CreateParams(Widget::InitParams::TYPE_WINDOW);
+  parent_params.bounds = gfx::Rect(100, 100, 200, 200);
+  Widget* parent =
+      CreateWidgetWithTestWindow(std::move(parent_params), &parent_window);
+
+  parent_window.fakeOnInactiveSpace = YES;
+
+  NativeWidgetMacTestWindow* child_window;
+  Widget* child = CreateChildWidgetWithTestWindow(parent, &child_window);
+  ASSERT_TRUE(child_window);
+
+  child->ShowInactive();
+  EXPECT_EQ(nil, child_window.parentWindow);
+  EXPECT_FALSE([child_window isVisible]);
+  EXPECT_FALSE(child->IsVisible());
+
+  child->StackAtTop();
+  EXPECT_EQ(nil, child_window.parentWindow);
+  EXPECT_FALSE([child_window isVisible]);
+  EXPECT_FALSE(child->IsVisible());
+
+  child->StackAboveWidget(parent);
+  EXPECT_EQ(nil, child_window.parentWindow);
+  EXPECT_FALSE([child_window isVisible]);
+  EXPECT_FALSE(child->IsVisible());
+
+  parent_window.fakeOnInactiveSpace = NO;
+  [NSWorkspace.sharedWorkspace.notificationCenter
+      postNotificationName:NSWorkspaceActiveSpaceDidChangeNotification
+                    object:NSWorkspace.sharedWorkspace];
+  EXPECT_EQ(parent_window, child_window.parentWindow);
+  EXPECT_TRUE([child_window isVisible]);
+  EXPECT_TRUE(child->IsVisible());
+
+  parent->CloseNow();
+}
+
+// Test that stacking a child widget attached to a parent on the active space
+// still orders it above its siblings, and keeps it attached and visible.
+TEST_F(NativeWidgetMacTest, StackAttachedChildOnActiveSpace) {
+  NativeWidgetMacTestWindow* parent_window;
+  Widget::InitParams parent_params =
+      CreateParams(Widget::InitParams::TYPE_WINDOW);
+  parent_params.bounds = gfx::Rect(100, 100, 200, 200);
+  Widget* parent =
+      CreateWidgetWithTestWindow(std::move(parent_params), &parent_window);
+
+  NativeWidgetMacTestWindow* child_window;
+  Widget* child = CreateChildWidgetWithTestWindow(parent, &child_window);
+  ASSERT_TRUE(child_window);
+  NativeWidgetMacTestWindow* sibling_window;
+  Widget* sibling = CreateChildWidgetWithTestWindow(parent, &sibling_window);
+  ASSERT_TRUE(sibling_window);
+
+  child->ShowInactive();
+  sibling->ShowInactive();
+  EXPECT_EQ(parent_window, child_window.parentWindow);
+  EXPECT_TRUE([child_window isVisible]);
+  EXPECT_TRUE(child->IsVisible());
+  // A lower `orderedIndex` is further to the front.
+  ASSERT_LT([sibling_window orderedIndex], [child_window orderedIndex]);
+
+  child->StackAtTop();
+  EXPECT_EQ(parent_window, child_window.parentWindow);
+  EXPECT_TRUE([child_window isVisible]);
+  EXPECT_TRUE(child->IsVisible());
+  EXPECT_LT([child_window orderedIndex], [sibling_window orderedIndex]);
 
   parent->CloseNow();
 }
@@ -2047,6 +2144,44 @@ TEST_F(NativeWidgetMacTest, ReappliesCursorWhenChildWindowBecomesKeyInCapture) {
 
   parent->ReleaseCapture();
   child->CloseNow();
+  parent->CloseNow();
+}
+
+// Attaching a child window resets its level. The window of a widget gets its
+// level back, since that level was set on purpose. Other windows don't: AppKit
+// attaches the highlight of a looked-up word and then the definition popover,
+// and the highlight, which is created at a high level, has to end up behind
+// the popover.
+TEST_F(NativeWidgetMacTest, AddChildWindowRestoresLevelOfWidgetWindowsOnly) {
+  Widget* parent = CreateTopLevelPlatformWidget();
+  parent->Show();
+  NSWindow* parent_window = parent->GetNativeWindow().GetNativeNSWindow();
+
+  // Stands in for AppKit's _NSTextFinderOverlayWindow.
+  NSWindow* appkit_window =
+      [[NSWindow alloc] initWithContentRect:NSMakeRect(20, 20, 100, 100)
+                                  styleMask:NSWindowStyleMaskBorderless
+                                    backing:NSBackingStoreBuffered
+                                      defer:NO];
+  appkit_window.releasedWhenClosed = NO;
+  appkit_window.level = NSPopUpMenuWindowLevel;
+  [parent_window addChildWindow:appkit_window ordered:NSWindowAbove];
+  EXPECT_EQ(parent_window.level, appkit_window.level);
+
+  NativeWidgetMacNSWindow* widget_window = [[NativeWidgetMacNSWindow alloc]
+      initWithContentRect:ui::kWindowSizeDeterminedLater
+                styleMask:NSWindowStyleMaskBorderless
+                  backing:NSBackingStoreBuffered
+                    defer:NO];
+  widget_window.releasedWhenClosed = NO;
+  widget_window.level = NSPopUpMenuWindowLevel;
+  [parent_window addChildWindow:widget_window ordered:NSWindowAbove];
+  EXPECT_EQ(NSPopUpMenuWindowLevel, widget_window.level);
+
+  [parent_window removeChildWindow:appkit_window];
+  [parent_window removeChildWindow:widget_window];
+  [appkit_window close];
+  [widget_window close];
   parent->CloseNow();
 }
 
@@ -4409,6 +4544,67 @@ TEST_F(NativeWidgetMacTest, ImmersiveFullscreenWithTransparentTitlebar) {
   bridge->DisableImmersiveFullscreen();
   EXPECT_FALSE(bridge->ImmersiveFullscreenEnabled());
   EXPECT_EQ(accessory_count, window.titlebarAccessoryViewControllers.count);
+
+  widget->CloseNow();
+}
+
+TEST_F(NativeWidgetMacTest, SetAspectRatioResetsWhenEmpty) {
+  Widget* widget = CreateTopLevelPlatformWidget();
+  widget->SetBounds(gfx::Rect(100, 100, 400, 200));
+  widget->Show();
+  NSWindow* window = widget->GetNativeWindow().GetNativeNSWindow();
+  id<NSWindowDelegate> delegate = [window delegate];
+  ASSERT_TRUE(delegate);
+
+  constexpr gfx::SizeF kAspectRatio(2.0f, 1.0f);
+  const NSSize target_size = NSMakeSize(400, 400);
+
+  // Initially resizing is unconstrained.
+  EXPECT_TRUE(NSEqualSizes(
+      [delegate windowWillResize:window toSize:target_size], target_size));
+
+  // Setting a 2:1 aspect ratio constrains resizing.
+  widget->SetAspectRatio(kAspectRatio);
+  const NSSize constrained_size = [delegate windowWillResize:window
+                                                      toSize:target_size];
+  ASSERT_FALSE(NSEqualSizes(constrained_size, target_size));
+
+  // Non-finite ratios are ignored without modifying or clearing the active
+  // aspect ratio, both via Widget and directly on NativeWidgetMac. Construct a
+  // NaN component via InvScale because gfx::SizeF's constructor clamps NaN to
+  // 0 (empty).
+  gfx::SizeF nan_size(1.0f, 1.0f);
+  nan_size.InvScale(std::numeric_limits<float>::quiet_NaN());
+  for (const gfx::SizeF& invalid_size : {
+           gfx::SizeF(std::numeric_limits<float>::infinity(), 1.0f),
+           gfx::SizeF(1.0f, std::numeric_limits<float>::infinity()),
+           gfx::SizeF(std::numeric_limits<float>::infinity(),
+                      std::numeric_limits<float>::infinity()),
+           nan_size,
+       }) {
+    widget->SetAspectRatio(invalid_size);
+    EXPECT_TRUE(NSEqualSizes([delegate windowWillResize:window
+                                                 toSize:target_size],
+                             constrained_size));
+    widget->native_widget_private()->SetAspectRatio(invalid_size, gfx::Size());
+    EXPECT_TRUE(NSEqualSizes([delegate windowWillResize:window
+                                                 toSize:target_size],
+                             constrained_size));
+  }
+
+  // Passing an empty aspect ratio resets the constraint so resizing is no
+  // longer constrained.
+  for (const gfx::SizeF& empty_size :
+       {gfx::SizeF(), gfx::SizeF(0.0f, 100.0f), gfx::SizeF(100.0f, 0.0f)}) {
+    widget->SetAspectRatio(kAspectRatio);
+    ASSERT_TRUE(NSEqualSizes([delegate windowWillResize:window
+                                                 toSize:target_size],
+                             constrained_size));
+
+    widget->SetAspectRatio(empty_size);
+    EXPECT_TRUE(NSEqualSizes(
+        [delegate windowWillResize:window toSize:target_size], target_size));
+  }
 
   widget->CloseNow();
 }

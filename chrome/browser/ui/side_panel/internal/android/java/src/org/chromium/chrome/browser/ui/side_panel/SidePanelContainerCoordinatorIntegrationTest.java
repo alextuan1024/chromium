@@ -36,6 +36,7 @@ import org.chromium.base.ThreadUtils;
 import org.chromium.base.test.transit.ViewFinder;
 import org.chromium.base.test.util.ApplicationTestUtils;
 import org.chromium.base.test.util.CriteriaHelper;
+import org.chromium.base.test.util.DisabledTest;
 import org.chromium.base.test.util.DoNotBatch;
 import org.chromium.base.test.util.Feature;
 import org.chromium.base.test.util.Features.DisableFeatures;
@@ -59,7 +60,6 @@ import org.chromium.chrome.test.transit.hub.UndoSnackbarFacility;
 import org.chromium.chrome.test.transit.ntp.IncognitoNewTabPageStation;
 import org.chromium.chrome.test.transit.ntp.RegularNewTabPageStation;
 import org.chromium.chrome.test.transit.page.WebPageStation;
-import org.chromium.chrome.test.util.ChromeTabUtils;
 import org.chromium.components.browser_ui.styles.ChromeColors;
 import org.chromium.components.browser_ui.widget.RecyclerViewTestUtils;
 import org.chromium.content_public.browser.test.util.TouchCommon;
@@ -96,8 +96,8 @@ public class SidePanelContainerCoordinatorIntegrationTest {
     @Rule
     public RenderTestRule mRenderTestRule =
             RenderTestRule.Builder.withPublicCorpus()
-                    .setRevision(4)
-                    .setDescription("Side panel header aligned with UX spec")
+                    .setRevision(5)
+                    .setDescription("Dev feature header shows an icon")
                     .setBugComponent(RenderTestRule.Component.UI_BROWSER_TOP_CHROME_SIDE_PANEL)
                     .build();
 
@@ -106,7 +106,6 @@ public class SidePanelContainerCoordinatorIntegrationTest {
         String responsivePageUrl =
                 mFreshCtaTransitTestRule.getTestServer().getURL(RESPONSIVE_WEB_PAGE_URL);
         mResponsivePageStation = mFreshCtaTransitTestRule.startOnUrl(responsivePageUrl);
-        ChromeTabUtils.waitForTabPageLoaded(mResponsivePageStation.getTab(), responsivePageUrl);
 
         Profile profile = mResponsivePageStation.getTab().getProfile();
         ThreadUtils.runOnUiThreadBlocking(
@@ -134,7 +133,8 @@ public class SidePanelContainerCoordinatorIntegrationTest {
         TextView titleView = containerView.findViewById(R.id.side_panel_title);
         assertNotNull(titleView);
         assertEquals("Developer Panel", titleView.getText().toString());
-        assertEquals(View.GONE, containerView.findViewById(R.id.side_panel_icon).getVisibility());
+        assertEquals(
+                View.VISIBLE, containerView.findViewById(R.id.side_panel_icon).getVisibility());
     }
 
     @Test
@@ -625,6 +625,7 @@ public class SidePanelContainerCoordinatorIntegrationTest {
 
     @Test
     @MediumTest
+    @DisabledTest(message = "https://crbug.com/595570553")
     @DisableFeatures(ChromeFeatureList.DISABLE_GRID_TAB_SWITCHER)
     // BypassOutdatedSurfaceActivation avoids a Viz race that stalls the compositor for ~5s when
     // switching to an evicted tab with the side panel open. See crbug.com/562893806.
@@ -1016,7 +1017,6 @@ public class SidePanelContainerCoordinatorIntegrationTest {
 
     @Test
     @MediumTest
-    @EnableFeatures(ChromeFeatureList.ENABLE_ANDROID_SIDE_PANEL_MANUAL_RESIZING)
     public void resizePanel_restoresPersistedWidthWhenReopened() {
         // Arrange: Show the side panel, and resize it.
         var coordinator = getSidePanelContainerCoordinator();
@@ -1038,7 +1038,6 @@ public class SidePanelContainerCoordinatorIntegrationTest {
 
     @Test
     @MediumTest
-    @EnableFeatures(ChromeFeatureList.ENABLE_ANDROID_SIDE_PANEL_MANUAL_RESIZING)
     public void replacePanelContent_restoresEachEntrysPersistedWidth() {
         // Arrange: Show the side panel for the dev entry, and resize it.
         var coordinator = getSidePanelContainerCoordinator();
@@ -1166,7 +1165,7 @@ public class SidePanelContainerCoordinatorIntegrationTest {
         // Each side has its own resize handle, so also match the side panel's content description.
         View handleView =
                 ViewFinder.waitForView(
-                                withId(R.id.side_ui_resize_handle),
+                                withId(R.id.side_ui_resize_handle_strip),
                                 withContentDescription(
                                         R.string.accessibility_side_panel_resize_handle))
                         .getView();

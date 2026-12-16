@@ -4,7 +4,12 @@
 
 #import "ios/chrome/test/earl_grey/chrome_earl_grey_ui.h"
 
+#import <XCTest/XCTest.h>
+
+#import <algorithm>
+
 #import "base/ios/ios_util.h"
+#import "base/logging.h"
 #import "base/strings/sys_string_conversions.h"
 #import "base/test/ios/wait_util.h"
 #import "components/strings/grit/components_strings.h"
@@ -117,6 +122,11 @@ bool IsAppCompactWidth() {
   return sizeClass == UIUserInterfaceSizeClassCompact;
 }
 
+// Minimum distance in points between the tap point and the excluded view
+// (and, since the tap lands at the midpoint of the free band, the safe-area
+// edge as well) so UIKit touch slop does not hit the view or system chrome.
+constexpr CGFloat kMinimumTapEdgeDistance = 2.0;
+
 // Maximum number of times `typeTextInOmnibox:andPressEnter:` will attempt to
 // type the given text in the Omnibox. If it still cannot be typed properly
 // after this number of attempts, `GREYAssert` is invoked.
@@ -187,12 +197,14 @@ const int kMaxNumberOfAttemptsAtTypingTextInOmnibox = 3;
     return;
   }
   if (@available(iOS 26.0, *)) {
-    // In iOS26, the assumption that a scrim coverts the whole window is
-    // violated. Therefore, the solution is to tap on the PopoverDismissRegion
-    // embedded within the ToolsMenu to dismiss the popover.
-    [[EarlGrey
-        selectElementWithMatcher:grey_accessibilityID(@"PopoverDismissRegion")]
-        performAction:grey_tap()];
+    // In iOS 26+, tapping `PopoverDismissRegion` via EarlGrey's in-process
+    // `grey_tap()` taps the center of the screen, which can pass through to
+    // underlying views (e.g. a Most Visited tile on iPad), and in-process taps
+    // do not reliably dismiss native popovers on iOS 27. Tap outside the
+    // popover container via XCUITest instead.
+    [self tapOutsideElementWithMatcher:ToolsMenuView()
+           excludingPresentedContainer:YES];
+    [ChromeEarlGrey waitForUIElementToDisappearWithMatcher:ToolsMenuView()];
   } else {
     // A scrim covers the whole window and tapping on this scrim dismisses the
     // tools menu.  The "Tools Menu" button happens to be outside of the bounds
@@ -429,10 +441,19 @@ const int kMaxNumberOfAttemptsAtTypingTextInOmnibox = 3;
 }
 
 - (void)waitForToolbarVisible:(BOOL)isVisible {
+  // In the iPhone Duo folded layout, the tools menu button is in the vertical
+  // sidebar, which doesn't collapse in fullscreen. Use the share button
+  // instead: it's the only toolbar button left in that layout (in the omnibox,
+  // or the toolbar in the five button layout) and fades out with the toolbar.
+  // The NTP hides the share button, and has no fullscreen.
+  id<GREYMatcher> toolbarButtonMatcher =
+      [ChromeEarlGrey isDuoFoldedLayout] && ![ChromeEarlGrey isCurrentTabNTP]
+          ? chrome_test_util::TabShareButton()
+          : chrome_test_util::ToolsMenuButton();
   ConditionBlock condition = ^{
     NSError* error = nil;
     id<GREYMatcher> visibleMatcher = isVisible ? grey_notNil() : grey_nil();
-    [[EarlGrey selectElementWithMatcher:chrome_test_util::ToolsMenuButton()]
+    [[EarlGrey selectElementWithMatcher:toolbarButtonMatcher]
         assertWithMatcher:visibleMatcher
                     error:&error];
     return error == nil;
@@ -455,17 +476,85 @@ const int kMaxNumberOfAttemptsAtTypingTextInOmnibox = 3;
 }
 
 - (BOOL)dismissContextMenuIfPresent {
-  // There is no way to programmatically dismiss the native context menu from
-  // application side, so instead tap on the context menu container view if it
-  // exists.
+  id<GREYMatcher> containerMatcher =
+      grey_allOf(grey_kindOfClassName(@"_UIContextMenuContainerView"),
+                 grey_sufficientlyVisible(), nil);
   NSError* err = nil;
-  [[EarlGrey
-      selectElementWithMatcher:grey_allOf(grey_kindOfClassName(
-                                              @"_UIContextMenuContainerView"),
-                                          grey_sufficientlyVisible(), nil)]
-      performAction:grey_tapAtPoint(CGPointMake(0, 0))
+  [[EarlGrey selectElementWithMatcher:containerMatcher]
+      performAction:[ChromeEarlGreyAppInterface actionToDismissContextMenu]
               error:&err];
-  return err == nil;
+  if (err) {
+    if (!([err.domain isEqualToString:kGREYInteractionErrorDomain] &&
+          err.code == kGREYInteractionElementNotFoundErrorCode)) {
+      LOG(WARNING) << "dismissContextMenuIfPresent failed: "
+                   << base::SysNSStringToUTF8(err.localizedDescription);
+    }
+    return NO;
+  }
+  return YES;
+}
+
+- (void)tapOutsideElementWithMatcher:(id<GREYMatcher>)matcher {
+  [self tapOutsideElementWithMatcher:matcher excludingPresentedContainer:NO];
+}
+
+// Taps outside the view matching `matcher`, or outside the presented view
+// (e.g. popover) containing it if `excludingPresentedContainer` is YES.
+- (void)tapOutsideElementWithMatcher:(id<GREYMatcher>)matcher
+         excludingPresentedContainer:(BOOL)excludingPresentedContainer {
+  // On iOS 27, EarlGrey's in-process taps do not reliably dismiss native UIKit
+  // sheets or popovers, and tapping outside the safe area can hit the status
+  // bar, Dynamic Island, or home indicator instead of the dismissing backdrop.
+  // Tap via XCUITest inside the owning window's safe area outside `matcher`.
+  EDORemoteVariable<NSValue*>* elementFrame = [[EDORemoteVariable alloc] init];
+  EDORemoteVariable<NSValue*>* safeArea = [[EDORemoteVariable alloc] init];
+  [[EarlGrey selectElementWithMatcher:matcher]
+      performAction:[ChromeEarlGreyAppInterface
+                        actionToReadScreenFrame:elementFrame
+                                       safeArea:safeArea
+                             presentedContainer:excludingPresentedContainer]];
+  EG_TEST_HELPER_ASSERT_TRUE(
+      elementFrame.object && safeArea.object,
+      ([NSString stringWithFormat:@"Missing screen bounds (frame=%@, "
+                                  @"safeArea=%@, matcher=%@).",
+                                  elementFrame.object, safeArea.object,
+                                  matcher]));
+  const CGRect excludedRect = elementFrame.object.CGRectValue;
+  const CGRect windowSafeArea = safeArea.object.CGRectValue;
+  XCUIApplication* app = [[XCUIApplication alloc] init];
+  const CGRect appFrame = app.frame;
+  CGRect tapRegion = CGRectIntersection(windowSafeArea, appFrame);
+  // The keyboard window is above the popovers anchored to the keyboard, so a
+  // tap over the keyboard never reaches their dismissing backdrop.
+  XCUIElement* keyboard = app.keyboards.firstMatch;
+  if (keyboard.exists) {
+    const CGFloat keyboardTop = CGRectGetMinY(keyboard.frame);
+    if (keyboardTop > CGRectGetMinY(tapRegion)) {
+      tapRegion.size.height = std::min(CGRectGetHeight(tapRegion),
+                                       keyboardTop - CGRectGetMinY(tapRegion));
+    }
+  }
+  EG_TEST_HELPER_ASSERT_TRUE(
+      !CGRectIsNull(tapRegion) && !CGRectIsEmpty(tapRegion),
+      ([NSString stringWithFormat:@"Safe tap region is empty (safeArea=%@, "
+                                  @"appFrame=%@, matcher=%@).",
+                                  NSStringFromCGRect(windowSafeArea),
+                                  NSStringFromCGRect(appFrame), matcher]));
+  const CGPoint tapPoint =
+      chrome_test_util::PointInRegionOutsideOfRect(tapRegion, excludedRect);
+  EG_TEST_HELPER_ASSERT_TRUE(
+      !CGRectContainsPoint(CGRectInset(excludedRect, -kMinimumTapEdgeDistance,
+                                       -kMinimumTapEdgeDistance),
+                           tapPoint),
+      ([NSString stringWithFormat:@"No tappable space outside frame %@ within "
+                                  @"safe area %@ (matcher: %@).",
+                                  NSStringFromCGRect(excludedRect),
+                                  NSStringFromCGRect(tapRegion), matcher]));
+  XCUICoordinate* origin =
+      [app coordinateWithNormalizedOffset:CGVectorMake(0, 0)];
+  [[origin coordinateWithOffset:CGVectorMake(
+                                    tapPoint.x - CGRectGetMinX(appFrame),
+                                    tapPoint.y - CGRectGetMinY(appFrame))] tap];
 }
 
 - (void)dismissByTappingOnTheWindowOfPopover:(id<GREYMatcher>)matcher {
@@ -473,11 +562,7 @@ const int kMaxNumberOfAttemptsAtTypingTextInOmnibox = 3;
   id<GREYMatcher> parentMatcher = grey_descendant(matcher);
   id<GREYMatcher> windowMatcher = grey_allOf(classMatcher, parentMatcher, nil);
 
-  // Tap on a point outside of the popover.
-  // The way EarlGrey taps doesn't go through the window hierarchy. Because of
-  // this, the tap needs to be done in the same window as the popover.
-  [[EarlGrey selectElementWithMatcher:windowMatcher]
-      performAction:grey_tapAtPoint(CGPointMake(0, 0))];
+  [self tapOutsideElementWithMatcher:matcher excludingPresentedContainer:YES];
 
   // Verify the window is not visible.
   ConditionBlock condition = ^{
@@ -518,6 +603,31 @@ const int kMaxNumberOfAttemptsAtTypingTextInOmnibox = 3;
   }
 }
 
+- (void)focusSearchBar {
+  // On iOS 26+, UIKit can collapse a navigation item's search bar into a
+  // search button in the floating toolbar, which covers the search field. The
+  // floating toolbar class doesn't exist on older iOS versions.
+  Class floatingBarClass = NSClassFromString(@"_UIFloatingBarContainerView");
+  if (floatingBarClass) {
+    id<GREYMatcher> collapsedSearchButton =
+        grey_allOf(grey_kindOfClassName(@"_UIButtonBarButton"),
+                   grey_accessibilityLabel(@"Search"),
+                   grey_ancestor(grey_kindOfClass(floatingBarClass)),
+                   grey_sufficientlyVisible(), nil);
+    NSError* error = nil;
+    [[EarlGrey selectElementWithMatcher:collapsedSearchButton]
+        assertWithMatcher:grey_notNil()
+                    error:&error];
+    if (!error) {
+      [[EarlGrey selectElementWithMatcher:collapsedSearchButton]
+          performAction:grey_tap()];
+    }
+  }
+
+  [[EarlGrey selectElementWithMatcher:chrome_test_util::SearchBar()]
+      performAction:grey_tap()];
+}
+
 - (void)clearAndDismissSearchBar {
   if ([ChromeEarlGrey isIPadIdiom]) {
     // On iPad, when running on iOS 26+ and building with the iOS 26+ SDK, the
@@ -539,9 +649,15 @@ const int kMaxNumberOfAttemptsAtTypingTextInOmnibox = 3;
     // a single button press.
 
     // When running on iOS 26+ and building with the iOS 26+ SDK, tap the
-    // "Close" button.
+    // "Close" button of the search bar. The Settings close button is excluded
+    // because it can be visible at the same time (e.g. in the vertical sidebar
+    // on the folded iPhone Duo). The search bar's close button is not scoped to
+    // the search bar, because it can be in the floating toolbar instead.
     if (@available(iOS 26, *)) {
-      [[EarlGrey selectElementWithMatcher:chrome_test_util::CloseButton()]
+      [[EarlGrey
+          selectElementWithMatcher:
+              grey_allOf(chrome_test_util::CloseButton(),
+                         grey_not(chrome_test_util::SettingsDoneButton()), nil)]
           performAction:grey_tap()];
       return;
     }

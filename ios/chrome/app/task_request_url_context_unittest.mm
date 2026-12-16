@@ -7,12 +7,16 @@
 #import <UIKit/UIKit.h>
 
 #import <optional>
+#import <string>
 
 #import "base/command_line.h"
+#import "base/functional/callback_helpers.h"
 #import "base/strings/sys_string_conversions.h"
 #import "base/test/metrics/histogram_tester.h"
 #import "base/test/metrics/user_action_tester.h"
+#import "base/test/run_until.h"
 #import "base/test/scoped_feature_list.h"
+#import "base/test/test_future.h"
 #import "base/values.h"
 #import "components/password_manager/core/common/remote_actor/remote_actor_features.h"
 #import "components/policy/core/common/policy_pref_names.h"
@@ -30,13 +34,16 @@
 #import "ios/chrome/app/profile/profile_state.h"
 #import "ios/chrome/app/startup/app_launch_metrics.h"
 #import "ios/chrome/app/startup/app_startup_utils.h"
+#import "ios/chrome/app/task_request_for_xcallback_url_context_testing.h"
 #import "ios/chrome/browser/app_switcher/test/test_app_switcher_helper.h"
 #import "ios/chrome/browser/default_browser/model/utils.h"
 #import "ios/chrome/browser/default_browser/model/utils_test_support.h"
 #import "ios/chrome/browser/first_run/model/first_run_metrics.h"
 #import "ios/chrome/browser/flags/chrome_switches.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
+#import "ios/chrome/browser/lens/ui_bundled/lens_availability.h"
 #import "ios/chrome/browser/passwords/model/remote_actor/remote_actor_constants.h"
+#import "ios/chrome/browser/passwords/model/remote_actor/remote_actor_metrics.h"
 #import "ios/chrome/browser/policy/model/policy_util.h"
 #import "ios/chrome/browser/search_engines/model/template_url_service_factory.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_controller.h"
@@ -51,6 +58,8 @@
 #import "ios/chrome/browser/shared/model/url/chrome_url_constants.h"
 #import "ios/chrome/browser/shared/public/commands/command_dispatcher.h"
 #import "ios/chrome/browser/shared/public/commands/google_one_commands.h"
+#import "ios/chrome/browser/shared/public/commands/lens_commands.h"
+#import "ios/chrome/browser/shared/public/commands/search_image_with_lens_command.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/signin/model/fake_system_identity.h"
 #import "ios/chrome/browser/signin/model/fake_system_identity_manager.h"
@@ -81,6 +90,11 @@
 @property(nonatomic, assign) BOOL completionActionExecuted;
 // Whether a tab was requested to be opened.
 @property(nonatomic, assign) BOOL tabOpeningRequested;
+// Whether the completion of the tab opening is stored in `pendingCompletion`
+// instead of being called.
+@property(nonatomic, assign) BOOL defersCompletion;
+// The completion of the tab opening, when `defersCompletion` is YES.
+@property(nonatomic, copy) ProceduralBlock pendingCompletion;
 
 @end
 
@@ -103,6 +117,10 @@
   self.targetMode = targetMode;
   self.urlLoadParams = urlLoadParams;
   self.dismissOmnibox = dismissOmnibox;
+  if (self.defersCompletion) {
+    self.pendingCompletion = completion;
+    return;
+  }
   if (completion) {
     completion();
   }
@@ -142,6 +160,7 @@ class TaskRequestForURLContextTest : public PlatformTest {
   void TearDown() override {
     [app_group::GetGroupUserDefaults()
         removeObjectForKey:AppGroupCommandPreference()];
+    executing_request_ = nil;
     app_state_ = nil;
     mock_startup_information_ = nil;
     browser_.reset();
@@ -205,6 +224,16 @@ class TaskRequestForURLContextTest : public PlatformTest {
   void WriteRecentAppGroupCommand(NSString* command,
                                   NSString* caller_app,
                                   NSString* external_text) {
+    WriteRecentAppGroupCommand(command, caller_app, external_text,
+                               /*external_data=*/nil);
+  }
+
+  // Writes a recent App Group `command` sent by `caller_app`, with an optional
+  // `external_text` and `external_data`, to the shared defaults.
+  void WriteRecentAppGroupCommand(NSString* command,
+                                  NSString* caller_app,
+                                  NSString* external_text,
+                                  NSData* external_data) {
     NSMutableDictionary* dictionary = [@{
       base::SysUTF8ToNSString(app_group::kChromeAppGroupCommandAppPreference) :
           caller_app,
@@ -217,12 +246,17 @@ class TaskRequestForURLContextTest : public PlatformTest {
       dictionary[base::SysUTF8ToNSString(
           app_group::kChromeAppGroupCommandTextPreference)] = external_text;
     }
+    if (external_data) {
+      dictionary[base::SysUTF8ToNSString(
+          app_group::kChromeAppGroupCommandDataPreference)] = external_data;
+    }
     WriteAppGroupCommand(dictionary);
   }
 
   // Creates and executes an X-Callback App Group command request, returning
   // the tab opener that recorded the resulting tab opening, if any.
-  TaskRequestURLContextTestTabOpener* ExecuteAppGroupCommandRequest() {
+  TaskRequestURLContextTestTabOpener* ExecuteAppGroupCommandRequest(
+      base::OnceClosure completion = base::DoNothing()) {
     TaskRequestForURLContext* request = [TaskRequestForURLContext
         taskRequestWithURLContext:CreateMockURLContext(
                                       [NSURL URLWithString:kAppGroupCommandURL])
@@ -232,8 +266,62 @@ class TaskRequestForURLContextTest : public PlatformTest {
         [[TaskRequestURLContextTestTabOpener alloc]
             initWithSceneState:scene_state_];
     scene_state_.controller = tab_opener;
-    [request execute];
+    executing_request_ = request;
+    [request executeWithCompletion:std::move(completion)];
     return tab_opener;
+  }
+
+  // Same as `ExecuteAppGroupCommandRequest()`, with Lens available, as Lens is
+  // not supported in tests.
+  TaskRequestURLContextTestTabOpener* ExecuteAppGroupCommandRequestWithLens(
+      base::OnceClosure completion) {
+    TaskRequestForURLContext* request = [TaskRequestForURLContext
+        taskRequestWithURLContext:CreateMockURLContext(
+                                      [NSURL URLWithString:kAppGroupCommandURL])
+                       sceneState:scene_state_
+                      isColdStart:YES];
+    TaskRequestURLContextTestTabOpener* tab_opener =
+        [[TaskRequestURLContextTestTabOpener alloc]
+            initWithSceneState:scene_state_];
+    scene_state_.controller = tab_opener;
+    id request_mock = OCMPartialMock(request);
+    OCMStub([request_mock
+                shouldSearchImageWithLens:static_cast<TemplateURLService*>(
+                                              [OCMArg anyPointer])])
+        .andReturn(YES);
+    executing_request_ = request;
+    [request executeWithCompletion:std::move(completion)];
+    // Lens availability is only checked when the request executes.
+    [request_mock stopMocking];
+    return tab_opener;
+  }
+
+  // Dispatches the Lens commands of the current browser to a mock, returning
+  // the commands it receives.
+  NSMutableArray<SearchImageWithLensCommand*>* RecordLensCommands() {
+    id mock_lens_handler = OCMProtocolMock(@protocol(LensCommands));
+    NSMutableArray<SearchImageWithLensCommand*>* received_commands =
+        [NSMutableArray array];
+    OCMStub([mock_lens_handler
+        searchImageWithLens:[OCMArg checkWithBlock:^BOOL(
+                                        SearchImageWithLensCommand* command) {
+          [received_commands addObject:command];
+          return YES;
+        }]]);
+    [scene_state_.browserProviderInterface.currentBrowser
+            ->GetCommandDispatcher()
+        startDispatchingToTarget:mock_lens_handler
+                     forProtocol:@protocol(LensCommands)];
+    return received_commands;
+  }
+
+  // Returns the PNG data of a decodable image.
+  NSData* CreateDecodableImageData() {
+    UIGraphicsImageRenderer* renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(1, 1)];
+    return
+        [renderer PNGDataWithActions:^(UIGraphicsImageRendererContext* context){
+        }];
   }
 
   // Returns whether an App Group command is in the shared defaults.
@@ -262,13 +350,29 @@ class TaskRequestForURLContextTest : public PlatformTest {
 
   // Sets a default search engine so that search URLs can be generated.
   void SetUpDefaultSearchEngine() {
+    SetUpDefaultSearchEngine(u"test", /*supports_image_search=*/false);
+  }
+
+  // Sets a default search engine that can also search images.
+  void SetUpImageSearchDefaultSearchEngine() {
+    SetUpDefaultSearchEngine(u"image", /*supports_image_search=*/true);
+  }
+
+  // Sets a default search engine named `keyword`, which supports searching
+  // images if `supports_image_search` is true.
+  void SetUpDefaultSearchEngine(const std::u16string& keyword,
+                                bool supports_image_search) {
     TemplateURLService* template_url_service =
         ios::TemplateURLServiceFactory::GetForProfile(profile_.get());
     template_url_service->Load();
     TemplateURLData data;
-    data.SetShortName(u"Test");
-    data.SetKeyword(u"test");
+    data.SetShortName(keyword);
+    data.SetKeyword(keyword);
     data.SetURL(kTestSearchURL);
+    if (supports_image_search) {
+      data.image_url = kTestImageSearchURL;
+      data.image_url_post_params = kTestImageSearchPostParams;
+    }
     TemplateURL* template_url =
         template_url_service->Add(std::make_unique<TemplateURL>(data));
     template_url_service->SetUserSelectedDefaultSearchProvider(template_url);
@@ -284,6 +388,26 @@ class TaskRequestForURLContextTest : public PlatformTest {
       GURL("https://www.example.com/search?q=chromium");
   NSString* const kAppGroupCommandURL =
       @"googlechrome://x-callback-url/app-group-command";
+  // Image search URL and POST parameters of the default search engine used in
+  // tests.
+  const std::string kTestImageSearchURL = "https://www.example.com/image";
+  const std::string kTestImageSearchPostParams =
+      "encoded_image={google:imageThumbnail}";
+  // Image search commands and the mode they request.
+  struct ImageSearchTestCase {
+    NSString* command;
+    ApplicationModeForTabOpening expected_mode;
+  };
+  const ImageSearchTestCase kImageSearchTestCases[2] = {
+      {base::SysUTF8ToNSString(app_group::kChromeAppGroupSearchImageCommand),
+       ApplicationModeForTabOpening::UNDETERMINED},
+      {app_group::kChromeAppGroupIncognitoSearchImageCommand,
+       ApplicationModeForTabOpening::INCOGNITO},
+  };
+  // Image data shared by an extension. Not a decodable image, which image
+  // search sends as is.
+  NSData* const kTestImageData =
+      [@"image" dataUsingEncoding:NSUTF8StringEncoding];
 
   web::WebTaskEnvironment task_environment_;
   base::test::ScopedFeatureList scoped_feature_list_;
@@ -293,6 +417,9 @@ class TaskRequestForURLContextTest : public PlatformTest {
   ProfileState* profile_state_;
   FakeSceneState* scene_state_;
   std::unique_ptr<TestBrowser> browser_;
+  // The last executed request, retained as `TaskOrchestrator` retains requests
+  // until their execution completes, as requests don't retain themselves.
+  TaskRequestForURLContext* executing_request_;
 };
 
 // Tests that Startup.MobileSessionStartFromApps is logged during execute with
@@ -326,7 +453,7 @@ TEST_F(TaskRequestForURLContextTest, TestStartupMobileSessionStartFromApps) {
     EXPECT_NE(request, nil);
     histogram_tester.ExpectTotalCount("Startup.MobileSessionStartFromApps", 0);
 
-    [request execute];
+    [request executeWithCompletion:base::DoNothing()];
 
     histogram_tester.ExpectUniqueSample("Startup.MobileSessionStartFromApps",
                                         test_case.expected_caller_app, 1);
@@ -348,7 +475,7 @@ TEST_F(TaskRequestForURLContextTest, TestStartupShowDefaultPromoFromApps) {
   EXPECT_NE(request, nil);
   histogram_tester.ExpectTotalCount("Startup.ShowDefaultPromoFromApps", 0);
 
-  [request execute];
+  [request executeWithCompletion:base::DoNothing()];
 
   histogram_tester.ExpectTotalCount("Startup.ShowDefaultPromoFromApps", 1);
   histogram_tester.ExpectBucketCount("Startup.ShowDefaultPromoFromApps",
@@ -372,7 +499,7 @@ TEST_F(TaskRequestForURLContextTest, TestFirstRunLaunchSource) {
   // be collected later when executing the request.
   histogram_tester.ExpectTotalCount("FirstRun.LaunchSource", 0);
 
-  [request execute];
+  [request executeWithCompletion:base::DoNothing()];
 
   histogram_tester.ExpectTotalCount("FirstRun.LaunchSource", 1);
   histogram_tester.ExpectBucketCount("FirstRun.LaunchSource",
@@ -410,7 +537,7 @@ TEST_F(TaskRequestForURLContextTest, TestWidgetKitActionMetrics) {
     histogram_tester.ExpectTotalCount(kAppLaunchSource, 0);
     histogram_tester.ExpectTotalCount(kWidgetKitActionHistogram, 0);
 
-    [request execute];
+    [request executeWithCompletion:base::DoNothing()];
 
     histogram_tester.ExpectUniqueSample(kUMAMobileSessionStartActionHistogram,
                                         START_ACTION_WIDGET_KIT_COMMAND, 1);
@@ -448,7 +575,7 @@ TEST_F(TaskRequestForURLContextTest, TestXCallbackURLMetrics) {
     histogram_tester.ExpectTotalCount(kUMAMobileSessionStartActionHistogram, 0);
     histogram_tester.ExpectTotalCount(kAppLaunchSource, 0);
 
-    [request execute];
+    [request executeWithCompletion:base::DoNothing()];
 
     histogram_tester.ExpectUniqueSample(kUMAMobileSessionStartActionHistogram,
                                         test_case.expected_action, 1);
@@ -499,7 +626,7 @@ TEST_F(TaskRequestForURLContextTest, TestXCallbackAppGroupCommandDelayMetric) {
                                       1);
   EXPECT_FALSE(HasAppGroupCommand());
 
-  [request execute];
+  [request executeWithCompletion:base::DoNothing()];
 
   histogram_tester.ExpectUniqueSample(kUMAMobileSessionStartActionHistogram,
                                       START_ACTION_XCALLBACK_APPGROUP_COMMAND,
@@ -641,6 +768,22 @@ TEST_F(TaskRequestForURLContextTest, TestWidgetURLSetsGaiaID) {
   EXPECT_NSEQ(kTestGaiaID, request.gaiaID);
 }
 
+// Tests that widget URLs with an empty `gaia_id` query item leave `gaiaID`
+// nil.
+TEST_F(TaskRequestForURLContextTest, TestWidgetURLWithEmptyGaiaIDIgnored) {
+  NSString* url_string =
+      [NSString stringWithFormat:@"chromewidgetkit://search-widget/search?%s=",
+                                 app_group::kGaiaIDQueryItemName];
+  TaskRequestForURLContext* request = [TaskRequestForURLContext
+      taskRequestWithURLContext:CreateMockURLContext(
+                                    [NSURL URLWithString:url_string])
+                     sceneState:scene_state_
+                    isColdStart:YES];
+
+  EXPECT_FALSE(request.isFromShareExtension);
+  EXPECT_NSEQ(nil, request.gaiaID);
+}
+
 // Tests that standard URLs don't allow an account switch.
 TEST_F(TaskRequestForURLContextTest, TestStandardURLIgnoresGaiaID) {
   TaskRequestForURLContext* request =
@@ -658,7 +801,7 @@ TEST_F(TaskRequestForURLContextTest, TestShareExtensionCommandCallerApp) {
   TaskRequestForURLContext* request =
       CreateRequestWithGaiaID(kAppGroupCommandURL);
 
-  [request execute];
+  [request executeWithCompletion:base::DoNothing()];
 
   histogram_tester.ExpectUniqueSample("Startup.MobileSessionStartFromApps",
                                       CALLER_APP_GOOGLE_CHROME_SHARE_EXTENSION,
@@ -706,7 +849,7 @@ TEST_F(TaskRequestForURLContextTest, TestSimpleURLMetrics) {
           user_action_tester.GetActionCount(test_case.expected_user_action), 0);
     }
 
-    [request execute];
+    [request executeWithCompletion:base::DoNothing()];
 
     histogram_tester.ExpectUniqueSample(kUMAMobileSessionStartActionHistogram,
                                         test_case.expected_action, 1);
@@ -767,7 +910,7 @@ TEST_F(TaskRequestForURLContextTest, TestExternalActionMetrics) {
     EXPECT_EQ(
         user_action_tester.GetActionCount("MobileExternalActionURLOpened"), 0);
 
-    [request execute];
+    [request executeWithCompletion:base::DoNothing()];
 
     histogram_tester.ExpectUniqueSample(kExternalActionHistogram,
                                         test_case.expected_action, 1);
@@ -799,7 +942,7 @@ TEST_F(TaskRequestForURLContextTest, TestWidgetURLContextExecution) {
           initWithSceneState:scene_state_];
   scene_state_.controller = tab_opener;
 
-  [request execute];
+  [request executeWithCompletion:base::DoNothing()];
 
   EXPECT_EQ(tab_opener.targetMode, ApplicationModeForTabOpening::INCOGNITO);
   EXPECT_EQ(tab_opener.urlLoadParams.web_params.url, GURL("chrome://newtab/"));
@@ -807,6 +950,98 @@ TEST_F(TaskRequestForURLContextTest, TestWidgetURLContextExecution) {
   EXPECT_EQ(tab_opener.completionAction,
             TabOpeningPostOpeningAction::FOCUS_OMNIBOX);
   EXPECT_TRUE(tab_opener.completionActionExecuted);
+}
+
+// Tests that WidgetKit voice search URLs start Voice Search attributed to the
+// widget.
+TEST_F(TaskRequestForURLContextTest, TestWidgetVoiceSearchExecution) {
+  for (NSString* url_string in @[
+         @"chromewidgetkit://quick-actions-widget/voicesearch",
+         @"chromewidgetkit://lockscreen-launcher-widget/voicesearch",
+       ]) {
+    UIOpenURLContext* context =
+        CreateMockURLContext([NSURL URLWithString:url_string]);
+    TaskRequestForURLContext* request =
+        [TaskRequestForURLContext taskRequestWithURLContext:context
+                                                 sceneState:scene_state_
+                                                isColdStart:YES];
+    ASSERT_NE(request, nil);
+
+    TaskRequestURLContextTestTabOpener* tab_opener =
+        [[TaskRequestURLContextTestTabOpener alloc]
+            initWithSceneState:scene_state_];
+    scene_state_.controller = tab_opener;
+
+    [request executeWithCompletion:base::DoNothing()];
+
+    EXPECT_EQ(tab_opener.urlLoadParams.web_params.url,
+              GURL("chrome://newtab/"));
+    EXPECT_EQ(tab_opener.completionAction,
+              TabOpeningPostOpeningAction::START_VOICE_SEARCH_FROM_WIDGET);
+  }
+}
+
+// Tests that Shortcuts widget open-URL commands open valid http(s) URLs.
+TEST_F(TaskRequestForURLContextTest, TestWidgetShortcutsOpenValidHTTPURL) {
+  NSURL* url = [NSURL URLWithString:@"chromewidgetkit://shortcuts-widget/open"
+                                    @"?url=https://www.example.com/"];
+  ASSERT_TRUE(url);
+  UIOpenURLContext* context = CreateMockURLContext(url);
+
+  TaskRequestForURLContext* request =
+      [TaskRequestForURLContext taskRequestWithURLContext:context
+                                               sceneState:scene_state_
+                                              isColdStart:YES];
+  ASSERT_TRUE(request);
+
+  TaskRequestURLContextTestTabOpener* tab_opener =
+      [[TaskRequestURLContextTestTabOpener alloc]
+          initWithSceneState:scene_state_];
+  scene_state_.controller = tab_opener;
+
+  [request executeWithCompletion:base::DoNothing()];
+
+  EXPECT_TRUE(tab_opener.tabOpeningRequested);
+  EXPECT_EQ(tab_opener.targetMode, ApplicationModeForTabOpening::UNDETERMINED);
+  EXPECT_EQ(tab_opener.urlLoadParams.web_params.url,
+            GURL("https://www.example.com/"));
+  EXPECT_TRUE(tab_opener.urlLoadParams.from_widget_or_siri);
+  EXPECT_TRUE(tab_opener.dismissOmnibox);
+}
+
+// Tests that Shortcuts widget open-URL commands discard missing, invalid, or
+// non-http(s) URLs.
+TEST_F(TaskRequestForURLContextTest, TestWidgetShortcutsOpenInvalidURLIgnored) {
+  NSArray<NSString*>* invalid_urls = @[
+    @"chromewidgetkit://shortcuts-widget/open",
+    @"chromewidgetkit://shortcuts-widget/open?url=",
+    @"chromewidgetkit://shortcuts-widget/open?url=not-a-valid-url",
+    @"chromewidgetkit://shortcuts-widget/open?url=chrome://settings",
+    @"chromewidgetkit://shortcuts-widget/open?url=javascript:void",
+    @"chromewidgetkit://shortcuts-widget/open?url=file:///path/to/test.pdf",
+  ];
+
+  for (NSString* url_string in invalid_urls) {
+    SCOPED_TRACE(base::SysNSStringToUTF8(url_string));
+    NSURL* url = [NSURL URLWithString:url_string];
+    ASSERT_TRUE(url);
+    UIOpenURLContext* context = CreateMockURLContext(url);
+
+    TaskRequestForURLContext* request =
+        [TaskRequestForURLContext taskRequestWithURLContext:context
+                                                 sceneState:scene_state_
+                                                isColdStart:YES];
+    ASSERT_TRUE(request);
+
+    TaskRequestURLContextTestTabOpener* tab_opener =
+        [[TaskRequestURLContextTestTabOpener alloc]
+            initWithSceneState:scene_state_];
+    scene_state_.controller = tab_opener;
+
+    [request executeWithCompletion:base::DoNothing()];
+
+    EXPECT_FALSE(tab_opener.tabOpeningRequested);
+  }
 }
 
 // Tests that a file URL execution loads the physical file URL and sets the
@@ -826,7 +1061,7 @@ TEST_F(TaskRequestForURLContextTest, TestFileURLContextExecution) {
           initWithSceneState:scene_state_];
   scene_state_.controller = tab_opener;
 
-  [request execute];
+  [request executeWithCompletion:base::DoNothing()];
 
   EXPECT_EQ(tab_opener.targetMode, ApplicationModeForTabOpening::NORMAL);
   EXPECT_EQ(tab_opener.urlLoadParams.web_params.url,
@@ -853,7 +1088,7 @@ TEST_F(TaskRequestForURLContextTest, TestExternalActionOpenNTPExecution) {
           initWithSceneState:scene_state_];
   scene_state_.controller = tab_opener;
 
-  [request execute];
+  [request executeWithCompletion:base::DoNothing()];
 
   EXPECT_EQ(tab_opener.targetMode, ApplicationModeForTabOpening::UNDETERMINED);
   EXPECT_EQ(tab_opener.urlLoadParams.web_params.url, GURL(kChromeUINewTabURL));
@@ -883,7 +1118,7 @@ TEST_F(TaskRequestForURLContextTest,
           initWithSceneState:scene_state_];
   scene_state_.controller = tab_opener;
 
-  [request execute];
+  [request executeWithCompletion:base::DoNothing()];
 
   EXPECT_EQ(tab_opener.targetMode, ApplicationModeForTabOpening::UNDETERMINED);
   EXPECT_EQ(tab_opener.urlLoadParams.web_params.url, GURL(kChromeUINewTabURL));
@@ -913,7 +1148,7 @@ TEST_F(TaskRequestForURLContextTest,
           initWithSceneState:scene_state_];
   scene_state_.controller = tab_opener;
 
-  [request execute];
+  [request executeWithCompletion:base::DoNothing()];
 
   EXPECT_EQ(tab_opener.targetMode, ApplicationModeForTabOpening::UNDETERMINED);
   EXPECT_TRUE(tab_opener.urlLoadParams.web_params.url.is_empty());
@@ -942,7 +1177,7 @@ TEST_F(TaskRequestForURLContextTest,
           initWithSceneState:scene_state_];
   scene_state_.controller = tab_opener;
 
-  [request execute];
+  [request executeWithCompletion:base::DoNothing()];
 
   EXPECT_EQ(tab_opener.targetMode, ApplicationModeForTabOpening::UNDETERMINED);
   EXPECT_EQ(tab_opener.urlLoadParams.web_params.url,
@@ -988,7 +1223,7 @@ TEST_F(TaskRequestForURLContextTest, TestStandardURLContextExecution) {
             initWithSceneState:scene_state_];
     scene_state_.controller = tab_opener;
 
-    [request execute];
+    [request executeWithCompletion:base::DoNothing()];
 
     EXPECT_EQ(tab_opener.targetMode, ApplicationModeForTabOpening::UNDETERMINED)
         << "Failed for URL: " << base::SysNSStringToUTF8(test_case.url_string);
@@ -1012,17 +1247,126 @@ TEST_F(TaskRequestForURLContextTest, TestStandardURLContextExecution) {
       [[TaskRequestURLContextTestTabOpener alloc]
           initWithSceneState:scene_state_];
   scene_state_.controller = tab_opener;
-  [unknown_request execute];
+  [unknown_request executeWithCompletion:base::DoNothing()];
   EXPECT_TRUE(tab_opener.urlLoadParams.web_params.url.is_empty());
 }
 
-// Tests that Google One deep links do not open the URL in a tab and invoke
-// GoogleOneCommands with the normalized HTTPS URL when
-// kSupportGoogleOneDeepLink is enabled.
-TEST_F(TaskRequestForURLContextTest, TestGoogleOneDeepLinkEnabled) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(kSupportGoogleOneDeepLink);
+// Tests that the execution of a standard URL request completes once the tab is
+// opened.
+TEST_F(TaskRequestForURLContextTest,
+       TestStandardURLExecutionCompletesOnceTabOpened) {
+  TaskRequestURLContextTestTabOpener* tab_opener =
+      [[TaskRequestURLContextTestTabOpener alloc]
+          initWithSceneState:scene_state_];
+  tab_opener.defersCompletion = YES;
+  scene_state_.controller = tab_opener;
+  executing_request_ = [TaskRequestForURLContext
+      taskRequestWithURLContext:CreateMockURLContext([NSURL
+                                    URLWithString:@"https://www.example.com"])
+                     sceneState:scene_state_
+                    isColdStart:YES];
 
+  base::test::TestFuture<void> future;
+  [executing_request_ executeWithCompletion:future.GetCallback()];
+
+  EXPECT_TRUE(tab_opener.tabOpeningRequested);
+  EXPECT_FALSE(future.IsReady());
+  ASSERT_TRUE(tab_opener.pendingCompletion);
+  tab_opener.pendingCompletion();
+  EXPECT_TRUE(future.IsReady());
+}
+
+// Tests that the execution of a standard URL request completes if the tab
+// opening completion is released without being called.
+TEST_F(TaskRequestForURLContextTest,
+       TestStandardURLExecutionCompletesIfTabOpeningCompletionReleased) {
+  TaskRequestURLContextTestTabOpener* tab_opener =
+      [[TaskRequestURLContextTestTabOpener alloc]
+          initWithSceneState:scene_state_];
+  tab_opener.defersCompletion = YES;
+  scene_state_.controller = tab_opener;
+  executing_request_ = [TaskRequestForURLContext
+      taskRequestWithURLContext:CreateMockURLContext([NSURL
+                                    URLWithString:@"https://www.example.com"])
+                     sceneState:scene_state_
+                    isColdStart:YES];
+
+  base::test::TestFuture<void> future;
+  @autoreleasepool {
+    [executing_request_ executeWithCompletion:future.GetCallback()];
+  }
+  EXPECT_FALSE(future.IsReady());
+
+  @autoreleasepool {
+    tab_opener.pendingCompletion = nil;
+  }
+  EXPECT_TRUE(future.IsReady());
+}
+
+// Tests that the execution of a WidgetKit URL request completes once the tab is
+// opened and the post-opening action is triggered.
+TEST_F(TaskRequestForURLContextTest,
+       TestWidgetURLExecutionCompletesOnceTabOpened) {
+  TaskRequestURLContextTestTabOpener* tab_opener =
+      [[TaskRequestURLContextTestTabOpener alloc]
+          initWithSceneState:scene_state_];
+  tab_opener.defersCompletion = YES;
+  scene_state_.controller = tab_opener;
+  executing_request_ = [TaskRequestForURLContext
+      taskRequestWithURLContext:
+          CreateMockURLContext(
+              [NSURL URLWithString:
+                         @"chromewidgetkit://quick-actions-widget/incognito"])
+                     sceneState:scene_state_
+                    isColdStart:YES];
+
+  base::test::TestFuture<void> future;
+  [executing_request_ executeWithCompletion:future.GetCallback()];
+
+  EXPECT_TRUE(tab_opener.tabOpeningRequested);
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(tab_opener.completionActionExecuted);
+  ASSERT_TRUE(tab_opener.pendingCompletion);
+  tab_opener.pendingCompletion();
+  EXPECT_TRUE(tab_opener.completionActionExecuted);
+  EXPECT_TRUE(future.IsReady());
+}
+
+// Tests that the execution of a URL request providing only a post-opening
+// action completes once the tab is opened and the action is triggered.
+TEST_F(TaskRequestForURLContextTest,
+       TestPostOpeningActionExecutionCompletesOnceTabOpened) {
+  ClearDefaultBrowserPromoData();
+  TaskRequestURLContextTestTabOpener* tab_opener =
+      [[TaskRequestURLContextTestTabOpener alloc]
+          initWithSceneState:scene_state_];
+  tab_opener.defersCompletion = YES;
+  scene_state_.controller = tab_opener;
+  executing_request_ = [TaskRequestForURLContext
+      taskRequestWithURLContext:
+          CreateMockURLContext(
+              [NSURL URLWithString:@"googlechrome://ChromeExternalAction/"
+                                   @"DefaultBrowserSettings"])
+                     sceneState:scene_state_
+                    isColdStart:YES];
+
+  base::test::TestFuture<void> future;
+  [executing_request_ executeWithCompletion:future.GetCallback()];
+
+  EXPECT_TRUE(tab_opener.tabOpeningRequested);
+  EXPECT_FALSE(future.IsReady());
+  EXPECT_FALSE(tab_opener.completionActionExecuted);
+  ASSERT_TRUE(tab_opener.pendingCompletion);
+  tab_opener.pendingCompletion();
+  EXPECT_EQ(tab_opener.completionAction,
+            TabOpeningPostOpeningAction::EXTERNAL_ACTION_SHOW_BROWSER_SETTINGS);
+  EXPECT_TRUE(tab_opener.completionActionExecuted);
+  EXPECT_TRUE(future.IsReady());
+}
+
+// Tests that Google One deep links do not open the URL in a tab and invoke
+// GoogleOneCommands with the normalized HTTPS URL.
+TEST_F(TaskRequestForURLContextTest, TestGoogleOneDeepLink) {
   CommandDispatcher* dispatcher = scene_state_.browserProviderInterface
                                       .currentBrowser->GetCommandDispatcher();
   id mock_google_one_handler = OCMProtocolMock(@protocol(GoogleOneCommands));
@@ -1060,7 +1404,7 @@ TEST_F(TaskRequestForURLContextTest, TestGoogleOneDeepLinkEnabled) {
           shown_url = *url_arg;
         });
 
-    [request execute];
+    [request executeWithCompletion:base::DoNothing()];
 
     EXPECT_EQ(tab_opener.targetMode,
               ApplicationModeForTabOpening::UNDETERMINED);
@@ -1072,36 +1416,6 @@ TEST_F(TaskRequestForURLContextTest, TestGoogleOneDeepLinkEnabled) {
   }
 
   [dispatcher stopDispatchingToTarget:mock_google_one_handler];
-}
-
-// Tests that Google One deep links open the URL normally when
-// kSupportGoogleOneDeepLink is disabled.
-TEST_F(TaskRequestForURLContextTest, TestGoogleOneDeepLinkDisabled) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndDisableFeature(kSupportGoogleOneDeepLink);
-
-  NSURL* url = [NSURL URLWithString:@"https://one.google.com/deeplink"];
-  UIOpenURLContext* context = CreateMockURLContext(url);
-
-  TaskRequestForURLContext* request =
-      [TaskRequestForURLContext taskRequestWithURLContext:context
-                                               sceneState:scene_state_
-                                              isColdStart:YES];
-  ASSERT_NE(request, nil);
-
-  TaskRequestURLContextTestTabOpener* tab_opener =
-      [[TaskRequestURLContextTestTabOpener alloc]
-          initWithSceneState:scene_state_];
-  scene_state_.controller = tab_opener;
-
-  [request execute];
-
-  EXPECT_EQ(tab_opener.targetMode, ApplicationModeForTabOpening::UNDETERMINED);
-  EXPECT_EQ(tab_opener.urlLoadParams.web_params.url,
-            GURL("https://one.google.com/deeplink"));
-  EXPECT_EQ(tab_opener.completionAction,
-            TabOpeningPostOpeningAction::NO_ACTION);
-  EXPECT_TRUE(tab_opener.dismissOmnibox);
 }
 
 // Tests that X-Callback `/open` URLs open the `url` parameter in a new tab and
@@ -1136,7 +1450,7 @@ TEST_F(TaskRequestForURLContextTest, TestXCallbackOpenCommandExecution) {
             initWithSceneState:scene_state_];
     scene_state_.controller = tab_opener;
 
-    [request execute];
+    [request executeWithCompletion:base::DoNothing()];
 
     EXPECT_EQ(tab_opener.targetMode,
               ApplicationModeForTabOpening::UNDETERMINED);
@@ -1175,7 +1489,7 @@ TEST_F(TaskRequestForURLContextTest, TestXCallbackInvalidCommandIgnored) {
             initWithSceneState:scene_state_];
     scene_state_.controller = tab_opener;
 
-    [request execute];
+    [request executeWithCompletion:base::DoNothing()];
 
     EXPECT_TRUE(tab_opener.urlLoadParams.web_params.url.is_empty());
     EXPECT_FALSE(tab_opener.completionActionExecuted);
@@ -1205,7 +1519,7 @@ TEST_F(TaskRequestForURLContextTest, TestAppGroupCommandExecution) {
        TabOpeningPostOpeningAction::NO_ACTION, true},
       {base::SysUTF8ToNSString(app_group::kChromeAppGroupVoiceSearchCommand),
        nil, kNTPURL, ApplicationModeForTabOpening::NORMAL,
-       TabOpeningPostOpeningAction::START_VOICE_SEARCH, true},
+       TabOpeningPostOpeningAction::START_VOICE_SEARCH_FROM_EXTERNAL, true},
       {base::SysUTF8ToNSString(app_group::kChromeAppGroupNewTabCommand), nil,
        kNTPURL, ApplicationModeForTabOpening::NORMAL,
        TabOpeningPostOpeningAction::NO_ACTION, true},
@@ -1370,8 +1684,114 @@ TEST_F(TaskRequestForURLContextTest,
   EXPECT_TRUE(tab_opener.completionActionExecuted);
 }
 
-// Tests that unknown App Group commands, and the image search commands not yet
-// supported by the new startup flow, don't open a tab.
+// Tests that App Group image search commands open the NTP then search the
+// transcoded image with Lens when available, even if the default search engine
+// can search images, without the new tab animation.
+TEST_F(TaskRequestForURLContextTest, TestAppGroupImageSearchCommandWithLens) {
+  SetUpImageSearchDefaultSearchEngine();
+  NSMutableArray<SearchImageWithLensCommand*>* lens_commands =
+      RecordLensCommands();
+  for (const auto& test_case : kImageSearchTestCases) {
+    SCOPED_TRACE(base::SysNSStringToUTF8(test_case.command));
+    [lens_commands removeAllObjects];
+    WriteRecentAppGroupCommand(test_case.command,
+                               app_group::kOpenCommandSourceShareExtension, nil,
+                               CreateDecodableImageData());
+
+    base::test::TestFuture<void> future;
+    TaskRequestURLContextTestTabOpener* tab_opener =
+        ExecuteAppGroupCommandRequestWithLens(future.GetCallback());
+
+    EXPECT_EQ(tab_opener.targetMode, test_case.expected_mode);
+    EXPECT_EQ(tab_opener.urlLoadParams.web_params.url,
+              GURL(kChromeUINewTabURL));
+    EXPECT_TRUE(tab_opener.urlLoadParams.from_external);
+    EXPECT_TRUE(tab_opener.dismissOmnibox);
+    // The Lens search replaces the default post-opening action.
+    EXPECT_FALSE(tab_opener.completionActionExecuted);
+    // The execution completes once the image is searched with Lens.
+    EXPECT_FALSE(future.IsReady());
+    // Transcoding runs JavaScript in a web view, outside of the task
+    // environment.
+    ASSERT_TRUE(base::test::RunUntil([&] { return lens_commands.count > 0; }));
+    ASSERT_TRUE(future.Wait());
+    ASSERT_EQ(lens_commands.count, 1u);
+    EXPECT_TRUE(lens_commands.firstObject.image);
+    EXPECT_EQ(lens_commands.firstObject.entryPoint,
+              LensEntrypoint::ContextMenu);
+  }
+}
+
+// Tests that App Group image search commands open the image search results of
+// the default search engine when Lens isn't available, without the new tab
+// animation.
+TEST_F(TaskRequestForURLContextTest,
+       TestAppGroupImageSearchCommandWithDefaultSearchEngine) {
+  SetUpImageSearchDefaultSearchEngine();
+  for (const auto& test_case : kImageSearchTestCases) {
+    SCOPED_TRACE(base::SysNSStringToUTF8(test_case.command));
+    WriteRecentAppGroupCommand(test_case.command,
+                               app_group::kOpenCommandSourceShareExtension, nil,
+                               kTestImageData);
+
+    base::test::TestFuture<void> future;
+    TaskRequestURLContextTestTabOpener* tab_opener =
+        ExecuteAppGroupCommandRequest(future.GetCallback());
+    // The image is resized asynchronously before the tab is opened, so the
+    // tab opening completion can still be deferred.
+    tab_opener.defersCompletion = YES;
+    EXPECT_FALSE(future.IsReady());
+
+    ASSERT_TRUE(base::test::RunUntil(^{
+      return tab_opener.tabOpeningRequested;
+    }));
+    // The execution completes once the tab is opened.
+    EXPECT_FALSE(future.IsReady());
+    ASSERT_TRUE(tab_opener.pendingCompletion);
+    tab_opener.pendingCompletion();
+    EXPECT_TRUE(future.IsReady());
+    EXPECT_EQ(tab_opener.targetMode, test_case.expected_mode);
+    EXPECT_EQ(tab_opener.urlLoadParams.web_params.url,
+              GURL(kTestImageSearchURL));
+    EXPECT_TRUE(tab_opener.urlLoadParams.web_params.post_data);
+    EXPECT_TRUE(tab_opener.urlLoadParams.from_external);
+    EXPECT_TRUE(tab_opener.dismissOmnibox);
+  }
+}
+
+// Tests that App Group image search commands only open the NTP when neither
+// Lens nor the default search engine can search images, and that the Lens
+// availability is logged.
+TEST_F(TaskRequestForURLContextTest,
+       TestAppGroupImageSearchCommandWithoutImageSearchSupport) {
+  SetUpDefaultSearchEngine();
+  for (const auto& test_case : kImageSearchTestCases) {
+    SCOPED_TRACE(base::SysNSStringToUTF8(test_case.command));
+    base::HistogramTester histogram_tester;
+    WriteRecentAppGroupCommand(test_case.command,
+                               app_group::kOpenCommandSourceShareExtension, nil,
+                               kTestImageData);
+
+    base::test::TestFuture<void> future;
+    TaskRequestURLContextTestTabOpener* tab_opener =
+        ExecuteAppGroupCommandRequest(future.GetCallback());
+
+    EXPECT_EQ(tab_opener.targetMode, test_case.expected_mode);
+    EXPECT_EQ(tab_opener.urlLoadParams.web_params.url,
+              GURL(kChromeUINewTabURL));
+    EXPECT_TRUE(tab_opener.urlLoadParams.from_external);
+    EXPECT_TRUE(tab_opener.dismissOmnibox);
+    EXPECT_TRUE(tab_opener.completionActionExecuted);
+    // The execution completes synchronously, without an asynchronous step.
+    EXPECT_TRUE(future.IsReady());
+    histogram_tester.ExpectUniqueSample(
+        kIOSLensContextMenuSupportStatusHistogramName,
+        LensSupportStatus::ProviderUnsupported, 1);
+  }
+}
+
+// Tests that unknown App Group commands, and image search commands without an
+// image, don't open a tab.
 TEST_F(TaskRequestForURLContextTest, TestUnhandledAppGroupCommandIgnored) {
   NSString* commands[] = {
       @"unknowncommand",
@@ -1418,11 +1838,8 @@ TEST_F(TaskRequestForURLContextTest, TestAppGroupCommandExecutedOnce) {
 }
 
 // Tests that Google One deep links with an email parameter resolve the matching
-// device identity's gaiaID when kSupportGoogleOneDeepLink is enabled.
+// device identity's gaiaID.
 TEST_F(TaskRequestForURLContextTest, TestGoogleOneDeepLinkGaiaID) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(kSupportGoogleOneDeepLink);
-
   FakeSystemIdentity* identity = [FakeSystemIdentity fakeIdentity1];
   FakeSystemIdentityManager::FromSystemIdentityManager(
       GetApplicationContext()->GetSystemIdentityManager())
@@ -1450,16 +1867,6 @@ TEST_F(TaskRequestForURLContextTest, TestGoogleOneDeepLinkGaiaID) {
                                               isColdStart:YES];
   ASSERT_NE(unknown_request, nil);
   EXPECT_NSEQ(nil, unknown_request.gaiaID);
-
-  // Disabled feature returns nil gaiaID even for a matching device identity.
-  base::test::ScopedFeatureList disabled_feature_list;
-  disabled_feature_list.InitAndDisableFeature(kSupportGoogleOneDeepLink);
-  TaskRequestForURLContext* disabled_request =
-      [TaskRequestForURLContext taskRequestWithURLContext:matching_context
-                                               sceneState:scene_state_
-                                              isColdStart:YES];
-  ASSERT_NE(disabled_request, nil);
-  EXPECT_NSEQ(nil, disabled_request.gaiaID);
 }
 
 namespace {
@@ -1537,19 +1944,22 @@ class TaskRequestAppSwitcherParamsTest : public TaskRequestForURLContextTest {
   // the tab opener capturing the resulting tab opening.
   TaskRequestURLContextTestTabOpener* ExecuteStandardURLRequest(
       const GURL& url,
-      NSString* source_app_id) {
+      NSString* source_app_id,
+      base::OnceClosure completion = base::DoNothing()) {
     TaskRequestURLContextTestTabOpener* tab_opener =
         [[TaskRequestURLContextTestTabOpener alloc]
             initWithSceneState:scene_state_];
     scene_state_.controller = tab_opener;
-    // The autorelease pool ensures that the request is not retained by the
-    // test, as `TaskOrchestrator` releases it once `-execute` returns.
+    // The autorelease pool ensures that the request is only retained by
+    // `executing_request_`, so that tests can release it.
     @autoreleasepool {
       UIOpenURLContext* context =
           CreateMockURLContext(net::NSURLWithGURL(url), source_app_id);
-      [[TaskRequestForURLContext taskRequestWithURLContext:context
-                                                sceneState:scene_state_
-                                               isColdStart:YES] execute];
+      executing_request_ =
+          [TaskRequestForURLContext taskRequestWithURLContext:context
+                                                   sceneState:scene_state_
+                                                  isColdStart:YES];
+      [executing_request_ executeWithCompletion:std::move(completion)];
     }
     return tab_opener;
   }
@@ -1594,19 +2004,21 @@ TEST_F(TaskRequestAppSwitcherParamsTest, TestNotAllowlistedSourceApp) {
   histogram_tester.ExpectTotalCount("IOS.AppSwitcher.FetchOutcome", 0);
 }
 
-// Tests that no fetch occurs when incognito is forced by policy.
+// Tests that no fetch occurs when incognito is forced by policy and that the
+// unforced requested mode is forwarded to SceneController.
 TEST_F(TaskRequestAppSwitcherParamsTest, TestForcedIncognitoPolicy) {
   base::HistogramTester histogram_tester;
   SetIncognitoPolicy(IncognitoModePrefs::kForced);
   TaskRequestURLContextTestTabOpener* tab_opener =
       ExecuteStandardURLRequest(GURL(kErrorUrl), kYouTubeSourceAppID);
 
-  EXPECT_EQ(tab_opener.targetMode, ApplicationModeForTabOpening::INCOGNITO);
+  EXPECT_EQ(tab_opener.targetMode, ApplicationModeForTabOpening::UNDETERMINED);
   histogram_tester.ExpectTotalCount("IOS.AppSwitcher.FetchOutcome", 0);
 }
 
-// Tests that the fetched incognito mode is neither applied nor recorded when
-// incognito is disabled by policy.
+// Tests that the fetched mode is forwarded unmodified and recorded when
+// incognito is disabled by policy, leaving policy resolution to
+// SceneController.
 TEST_F(TaskRequestAppSwitcherParamsTest, TestDisabledIncognitoPolicy) {
   TaskRequestDeferredModeFetcherTestHelper* mode_fetcher_helper =
       UseDeferredModeFetcher();
@@ -1617,8 +2029,10 @@ TEST_F(TaskRequestAppSwitcherParamsTest, TestDisabledIncognitoPolicy) {
 
   [mode_fetcher_helper completeWithIncognito:YES];
 
-  EXPECT_EQ(tab_opener.targetMode, ApplicationModeForTabOpening::NORMAL);
-  histogram_tester.ExpectTotalCount("IOS.AppModeFetching.Outcome", 0);
+  EXPECT_EQ(tab_opener.targetMode,
+            ApplicationModeForTabOpening::APP_SWITCHER_INCOGNITO);
+  histogram_tester.ExpectUniqueSample("IOS.AppModeFetching.Outcome",
+                                      kAppModeFetchingOutcomeIncognito, 1);
 }
 
 // Tests that no fetch occurs for a caller app only allowlisted for AI
@@ -1634,21 +2048,24 @@ TEST_F(TaskRequestAppSwitcherParamsTest, TestAISummarizationOnlySourceApp) {
 }
 
 // Tests that, with AI summarization disabled, the application mode fetcher is
-// used and the tab opens once its asynchronous response arrives, even though
-// the request was released in the meantime.
-TEST_F(TaskRequestAppSwitcherParamsTest,
-       TestDeferredApplicationModeResponseAfterRequestReleased) {
+// used and the tab opens once its asynchronous response arrives.
+TEST_F(TaskRequestAppSwitcherParamsTest, TestDeferredApplicationModeResponse) {
   TaskRequestDeferredModeFetcherTestHelper* mode_fetcher_helper =
       UseDeferredModeFetcher();
   base::HistogramTester histogram_tester;
 
   const GURL url(kIncognitoModeUrl);
+  base::test::TestFuture<void> future;
   TaskRequestURLContextTestTabOpener* tab_opener =
-      ExecuteStandardURLRequest(url, kYouTubeSourceAppID);
+      ExecuteStandardURLRequest(url, kYouTubeSourceAppID, future.GetCallback());
   EXPECT_TRUE(tab_opener.urlLoadParams.web_params.url.is_empty());
+  // The execution completes once the tab is opened, after the application mode
+  // is fetched.
+  EXPECT_FALSE(future.IsReady());
 
   [mode_fetcher_helper completeWithIncognito:YES];
 
+  EXPECT_TRUE(future.IsReady());
   EXPECT_EQ(tab_opener.targetMode,
             ApplicationModeForTabOpening::APP_SWITCHER_INCOGNITO);
   EXPECT_EQ(tab_opener.urlLoadParams.web_params.url, url);
@@ -1656,21 +2073,61 @@ TEST_F(TaskRequestAppSwitcherParamsTest,
                                       kAppModeFetchingOutcomeIncognito, 1);
 }
 
+// Tests that the execution completes once the tab is opened after the
+// application mode is fetched, and not when it is fetched.
+TEST_F(TaskRequestAppSwitcherParamsTest,
+       TestDeferredApplicationModeResponseCompletesOnceTabOpened) {
+  TaskRequestDeferredModeFetcherTestHelper* mode_fetcher_helper =
+      UseDeferredModeFetcher();
+  base::test::TestFuture<void> future;
+  TaskRequestURLContextTestTabOpener* tab_opener = ExecuteStandardURLRequest(
+      GURL(kIncognitoModeUrl), kYouTubeSourceAppID, future.GetCallback());
+  tab_opener.defersCompletion = YES;
+
+  [mode_fetcher_helper completeWithIncognito:YES];
+
+  EXPECT_TRUE(tab_opener.tabOpeningRequested);
+  EXPECT_FALSE(future.IsReady());
+  ASSERT_TRUE(tab_opener.pendingCompletion);
+  tab_opener.pendingCompletion();
+  EXPECT_TRUE(future.IsReady());
+}
+
+// Tests that no tab is opened if the request is released before the
+// asynchronous application mode response arrives, as the request isn't
+// retained by the fetch.
+TEST_F(TaskRequestAppSwitcherParamsTest,
+       TestDeferredApplicationModeResponseAfterRequestReleased) {
+  TaskRequestDeferredModeFetcherTestHelper* mode_fetcher_helper =
+      UseDeferredModeFetcher();
+  base::test::TestFuture<void> future;
+  TaskRequestURLContextTestTabOpener* tab_opener = ExecuteStandardURLRequest(
+      GURL(kIncognitoModeUrl), kYouTubeSourceAppID, future.GetCallback());
+
+  executing_request_ = nil;
+  [mode_fetcher_helper completeWithIncognito:YES];
+
+  EXPECT_TRUE(tab_opener.urlLoadParams.web_params.url.is_empty());
+  EXPECT_FALSE(future.IsReady());
+}
+
 // Tests that no tab is opened, and the fetched application mode isn't
 // recorded, if the profile is unloaded while the App Switcher parameters are
-// fetched.
+// fetched, but that the execution still completes.
 TEST_F(TaskRequestAppSwitcherParamsTest, TestProfileUnloadedDuringFetch) {
   TaskRequestDeferredModeFetcherTestHelper* mode_fetcher_helper =
       UseDeferredModeFetcher();
   base::HistogramTester histogram_tester;
-  TaskRequestURLContextTestTabOpener* tab_opener =
-      ExecuteStandardURLRequest(GURL(kIncognitoModeUrl), kYouTubeSourceAppID);
+  base::test::TestFuture<void> future;
+  TaskRequestURLContextTestTabOpener* tab_opener = ExecuteStandardURLRequest(
+      GURL(kIncognitoModeUrl), kYouTubeSourceAppID, future.GetCallback());
 
   profile_state_.profile = nullptr;
   [mode_fetcher_helper completeWithIncognito:YES];
 
   EXPECT_TRUE(tab_opener.urlLoadParams.web_params.url.is_empty());
   histogram_tester.ExpectTotalCount("IOS.AppModeFetching.Outcome", 0);
+  EXPECT_TRUE(future.IsReady());
 }
 
 // Test fixture for Remote Actor credential sharing requests in the new startup
@@ -1703,7 +2160,7 @@ class TaskRequestRemoteActorTest : public TaskRequestForURLContextTest {
     tab_opener_ = [[TaskRequestURLContextTestTabOpener alloc]
         initWithSceneState:scene_state_];
     scene_state_.controller = tab_opener_;
-    [request execute];
+    [request executeWithCompletion:base::DoNothing()];
     return tab_opener_;
   }
 
@@ -1749,10 +2206,14 @@ TEST_F(TaskRequestRemoteActorTest, TestRemoteActorRequestIncomplete) {
                                     kRemoteActorPayloadQueryParam],
        ]) {
     SCOPED_TRACE(base::SysNSStringToUTF8(query));
+    base::HistogramTester histogram_tester;
     TaskRequestURLContextTestTabOpener* tab_opener =
         ExecuteURL(RemoteActorURL(query));
 
     EXPECT_FALSE(tab_opener.tabOpeningRequested);
+    histogram_tester.ExpectUniqueSample(
+        kRemoteActorRequestParsingResultHistogram,
+        IOSRemoteActorRequestParsingResult::kMissingQueryParameters, 1);
   }
 }
 

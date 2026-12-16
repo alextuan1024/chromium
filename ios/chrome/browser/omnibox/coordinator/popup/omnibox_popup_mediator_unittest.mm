@@ -4,9 +4,18 @@
 
 #import "ios/chrome/browser/omnibox/coordinator/popup/omnibox_popup_mediator.h"
 
+#import <UIKit/UIKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+
 #import <memory>
+#import <optional>
+#import <string>
+#import <utility>
 #import <vector>
 
+#import "base/functional/bind.h"
+#import "base/memory/scoped_refptr.h"
+#import "base/memory/weak_ptr.h"
 #import "base/strings/sys_string_conversions.h"
 #import "base/strings/utf_string_conversions.h"
 #import "base/test/metrics/histogram_tester.h"
@@ -41,8 +50,12 @@
 #import "ios/chrome/browser/omnibox/ui/popup/row/favicon_retriever.h"
 #import "ios/chrome/browser/omnibox/ui/popup/row/image_retriever.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state.h"
+#import "ios/chrome/browser/shared/model/pasteboard/pasteboard_service.h"
+#import "ios/chrome/browser/shared/model/pasteboard/pasteboard_write_options.h"
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_ios.h"
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_manager_ios.h"
+#import "ios/chrome/browser/shared/public/commands/open_new_tab_command.h"
+#import "ios/chrome/browser/shared/public/commands/scene_commands.h"
 #import "ios/chrome/grit/ios_strings.h"
 #import "ios/chrome/test/ios_chrome_scoped_testing_local_state.h"
 #import "services/network/public/cpp/shared_url_loader_factory.h"
@@ -52,7 +65,6 @@
 #import "third_party/ocmock/OCMock/OCMock.h"
 #import "third_party/ocmock/gtest_support.h"
 #import "ui/base/l10n/l10n_util.h"
-#import "ui/base/window_open_disposition.h"
 #import "url/gurl.h"
 
 namespace {
@@ -79,6 +91,19 @@ id<AutocompleteSuggestion> SuggestionWithReviewsAction() {
   return suggestion;
 }
 
+// Returns a suggest action of type `action_type` opening `action_uri`.
+SuggestAction* SuggestActionWithTypeAndURI(
+    omnibox::SuggestTemplateInfo::TemplateAction::ActionType action_type,
+    const std::string& action_uri) {
+  omnibox::SuggestTemplateInfo::TemplateAction template_action;
+  template_action.set_action_type(action_type);
+  template_action.set_action_uri(action_uri);
+  scoped_refptr<OmniboxActionInSuggest> action =
+      base::MakeRefCounted<OmniboxActionInSuggest>(std::move(template_action),
+                                                   std::nullopt);
+  return [SuggestAction actionWithOmniboxActionInSuggest:action.get()];
+}
+
 id<OmniboxPedal> OmniboxPedal(OmniboxPedalId pedalId) {
   return [[OmniboxPedalData alloc] initWithTitle:@""
                                         subtitle:@""
@@ -90,6 +115,24 @@ id<OmniboxPedal> OmniboxPedal(OmniboxPedalId pedalId) {
                                             type:static_cast<int>(pedalId)
                                           action:^{
                                           }];
+}
+
+// Finds the copy accessibility action for a carousel item matching `url`.
+UIAccessibilityCustomAction* FindCopyCarouselAction(
+    OmniboxPopupMediator* mediator,
+    const GURL& url) {
+  CarouselItem* item = [[CarouselItem alloc] init];
+  item.URL = [[CrURL alloc] initWithGURL:url];
+  NSArray<UIAccessibilityCustomAction*>* actions =
+      [mediator accessibilityActionsForCarouselItem:item
+                                           fromView:[[UIView alloc] init]];
+  NSString* copy_name = l10n_util::GetNSString(IDS_IOS_COPY_LINK_ACTION_TITLE);
+  for (UIAccessibilityCustomAction* action in actions) {
+    if ([action.name isEqualToString:copy_name]) {
+      return action;
+    }
+  }
+  return nil;
 }
 
 // Mock of ImageDataFetcher class.
@@ -109,27 +152,65 @@ class OmniboxPopupMediatorTest : public PlatformTest {
     std::unique_ptr<image_fetcher::ImageDataFetcher> mock_image_data_fetcher =
         std::make_unique<MockImageDataFetcher>();
 
-    feature_engagement::test::MockTracker tracker;
-
     mockResultConsumer_ = OCMProtocolMock(@protocol(OmniboxPopupConsumer));
 
     omnibox_image_fetcher_ = [[OmniboxImageFetcher alloc]
         initWithFaviconLoader:nil
                  imageFetcher:std::move(mock_image_data_fetcher)];
 
+    pasteboard_service_.emplace(
+        /*is_off_the_record=*/false,
+        base::BindRepeating(&OmniboxPopupMediatorTest::RecordPasteboardWrite,
+                            weak_factory_.GetWeakPtr()));
+
     mediator_ =
-        [[OmniboxPopupMediator alloc] initWithTracker:&tracker
-                                  omniboxImageFetcher:omnibox_image_fetcher_];
+        [[OmniboxPopupMediator alloc] initWithTracker:&mock_tracker_
+                                  omniboxImageFetcher:omnibox_image_fetcher_
+                                    pasteboardService:&*pasteboard_service_];
     mediator_.consumer = mockResultConsumer_;
+  }
+
+  void TearDown() override {
+    [mediator_ disconnect];
+    PlatformTest::TearDown();
+  }
+
+  // Sets a strict mock scene handler on the mediator, expecting `url` to be
+  // opened in a new tab, in incognito or not depending on `in_incognito`.
+  void ExpectURLOpenedInNewTab(const GURL& url, BOOL in_incognito) {
+    mock_scene_handler_ = OCMStrictProtocolMock(@protocol(SceneCommands));
+    mediator_.sceneHandler = mock_scene_handler_;
+    GURL expected_url = url;
+    OCMExpect([mock_scene_handler_
+        openURLInNewTab:[OCMArg
+                            checkWithBlock:^BOOL(OpenNewTabCommand* command) {
+                              return command.URL == expected_url &&
+                                     command.inIncognito == in_incognito;
+                            }]]);
   }
 
   // Message loop for the main test thread.
   base::test::TaskEnvironment environment_;
   IOSChromeScopedTestingLocalState scoped_testing_local_state_;
   search_engines::SearchEnginesTestEnvironment search_engines_test_environment_;
+  feature_engagement::test::MockTracker mock_tracker_;
+  NSArray<NSDictionary<NSString*, id>*>* recorded_pasteboard_items_;
+  std::optional<PasteboardService> pasteboard_service_;
   OmniboxPopupMediator* mediator_;
   OmniboxImageFetcher* omnibox_image_fetcher_;
   id mockResultConsumer_;
+  id mock_scene_handler_;
+
+ private:
+  // Records written pasteboard `items` and runs `completion`.
+  void RecordPasteboardWrite(NSArray<NSDictionary<NSString*, id>*>* items,
+                             PasteboardWriteOptions options,
+                             base::OnceClosure completion) {
+    recorded_pasteboard_items_ = [items copy];
+    std::move(completion).Run();
+  }
+
+  base::WeakPtrFactory<OmniboxPopupMediatorTest> weak_factory_{this};
 };
 
 // Tests the mediator initalisation.
@@ -248,6 +329,48 @@ TEST_F(OmniboxPopupMediatorTest, PedalMetricLogged) {
   histogram_tester.ExpectUniqueSample("Omnibox.PedalShown", 1, 1);
 }
 
+// Tests that selecting a reviews action opens its URL in a regular tab when
+// the mediator is not in incognito.
+TEST_F(OmniboxPopupMediatorTest, ReviewsActionOpensRegularTab) {
+  const GURL url("https://example.com/reviews");
+  SuggestAction* action = SuggestActionWithTypeAndURI(
+      omnibox::SuggestTemplateInfo_TemplateAction_ActionType_REVIEWS,
+      url.spec());
+  mediator_.incognito = NO;
+
+  ExpectURLOpenedInNewTab(url, NO);
+  [mediator_ selectSuggestionAction:action suggestion:nil inRow:0];
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler_);
+}
+
+// Tests that selecting a reviews action opens its URL in an incognito tab when
+// the mediator is in incognito.
+TEST_F(OmniboxPopupMediatorTest, ReviewsActionOpensIncognitoTabInIncognito) {
+  const GURL url("https://example.com/reviews");
+  SuggestAction* action = SuggestActionWithTypeAndURI(
+      omnibox::SuggestTemplateInfo_TemplateAction_ActionType_REVIEWS,
+      url.spec());
+  mediator_.incognito = YES;
+
+  ExpectURLOpenedInNewTab(url, YES);
+  [mediator_ selectSuggestionAction:action suggestion:nil inRow:0];
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler_);
+}
+
+// Tests that selecting a directions action in incognito opens its URL in an
+// incognito tab.
+TEST_F(OmniboxPopupMediatorTest, DirectionsActionOpensIncognitoTabInIncognito) {
+  const GURL url("https://example.com/directions");
+  SuggestAction* action = SuggestActionWithTypeAndURI(
+      omnibox::SuggestTemplateInfo_TemplateAction_ActionType_DIRECTIONS,
+      url.spec());
+  mediator_.incognito = YES;
+
+  ExpectURLOpenedInNewTab(url, YES);
+  [mediator_ selectSuggestionAction:action suggestion:nil inRow:0];
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler_);
+}
+
 // Test that the "Open in New Window" accessibility custom action for a carousel
 // item is included only when `sceneState.multipleScenesAvailable` is YES.
 TEST_F(OmniboxPopupMediatorTest,
@@ -282,6 +405,35 @@ TEST_F(OmniboxPopupMediatorTest,
     }
   }
   EXPECT_TRUE(found_when_available);
+}
+
+// Tests that the carousel item copy accessibility action writes the item URL.
+TEST_F(OmniboxPopupMediatorTest, CarouselCopyAccessibilityActionCopiesURL) {
+  UIAccessibilityCustomAction* copy_action =
+      FindCopyCarouselAction(mediator_, GURL("https://example.com/"));
+  ASSERT_TRUE(copy_action);
+  UIAccessibilityCustomActionHandler copy_handler = copy_action.actionHandler;
+  ASSERT_TRUE(copy_handler);
+
+  EXPECT_TRUE(copy_handler(copy_action));
+  ASSERT_EQ(1u, recorded_pasteboard_items_.count);
+  EXPECT_NSEQ([NSURL URLWithString:@"https://example.com/"],
+              recorded_pasteboard_items_[0][UTTypeURL.identifier]);
+}
+
+// Tests that the carousel item copy accessibility action returns NO and does
+// not write after `-disconnect`.
+TEST_F(OmniboxPopupMediatorTest,
+       CarouselCopyAccessibilityActionReturnsNOAfterDisconnect) {
+  UIAccessibilityCustomAction* copy_action =
+      FindCopyCarouselAction(mediator_, GURL("https://example.com/"));
+  ASSERT_TRUE(copy_action);
+  UIAccessibilityCustomActionHandler copy_handler = copy_action.actionHandler;
+  ASSERT_TRUE(copy_handler);
+
+  [mediator_ disconnect];
+  EXPECT_FALSE(copy_handler(copy_action));
+  EXPECT_EQ(0u, recorded_pasteboard_items_.count);
 }
 
 }  // namespace

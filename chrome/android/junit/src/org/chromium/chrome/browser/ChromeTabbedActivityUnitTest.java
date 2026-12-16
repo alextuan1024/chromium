@@ -4,10 +4,12 @@
 
 package org.chromium.chrome.browser;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -15,52 +17,99 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import android.app.Activity;
+import android.content.Intent;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Looper;
+import android.os.PersistableBundle;
 import android.view.Window;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
 import org.junit.After;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.junit.MockitoJUnit;
+import org.mockito.junit.MockitoRule;
+import org.mockito.quality.Strictness;
 import org.robolectric.Robolectric;
+import org.robolectric.Shadows;
+import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 
+import org.chromium.base.ApkInfo;
+import org.chromium.base.BaseSwitches;
 import org.chromium.base.DeviceInfo;
-import org.chromium.base.UserDataHost;
+import org.chromium.base.ServiceLoaderUtil;
+import org.chromium.base.supplier.MonotonicObservableSupplier;
+import org.chromium.base.supplier.ObservableSuppliers;
 import org.chromium.base.supplier.OneshotSupplier;
 import org.chromium.base.supplier.OneshotSupplierImpl;
+import org.chromium.base.supplier.SettableMonotonicObservableSupplier;
+import org.chromium.base.supplier.SettableNullableObservableSupplier;
 import org.chromium.base.test.BaseRobolectricTestRunner;
+import org.chromium.base.test.util.CommandLineFlags;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
+import org.chromium.base.test.util.UserActionTester;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.app.tabmodel.TabModelOrchestrator;
+import org.chromium.chrome.browser.app.tabwindow.TabWindowManagerSingleton;
+import org.chromium.chrome.browser.download.DownloadActivityTabHelper;
 import org.chromium.chrome.browser.educational_tip.EducationTipModuleActionDelegate;
+import org.chromium.chrome.browser.feature_engagement.TrackerFactory;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
+import org.chromium.chrome.browser.flags.ChromeSwitches;
+import org.chromium.chrome.browser.history.HistoryPane;
+import org.chromium.chrome.browser.hub.Pane;
 import org.chromium.chrome.browser.hub.PaneId;
 import org.chromium.chrome.browser.incognito.IncognitoUtils;
 import org.chromium.chrome.browser.incognito.IncognitoUtilsJni;
+import org.chromium.chrome.browser.incognito.reauth.IncognitoReauthControllerImpl;
+import org.chromium.chrome.browser.lifecycle.ActivityLifecycleDispatcher;
+import org.chromium.chrome.browser.lifecycle.NativeInitObserver;
+import org.chromium.chrome.browser.locale.LocaleManager;
+import org.chromium.chrome.browser.profiles.OtrProfileId;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.browser.profiles.ProfileManagerJni;
 import org.chromium.chrome.browser.profiles.ProfileProvider;
+import org.chromium.chrome.browser.session_crypto.SessionStateCryptor;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.tab.TabSelectionType;
+import org.chromium.chrome.browser.tabbed_mode.TabbedRootUiCoordinator;
+import org.chromium.chrome.browser.tabmodel.ChromeTabCreator;
 import org.chromium.chrome.browser.tabmodel.IncognitoTabHost;
 import org.chromium.chrome.browser.tabmodel.IncognitoTabHostRegistry;
+import org.chromium.chrome.browser.tabmodel.IncognitoTabHostUtils;
 import org.chromium.chrome.browser.tabmodel.SupportedProfileType;
 import org.chromium.chrome.browser.tabmodel.TabClosingSource;
+import org.chromium.chrome.browser.tabmodel.TabGroupMergeNotificationType;
 import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelSelectorBase;
+import org.chromium.chrome.browser.tabmodel.TabModelSelectorObserver;
+import org.chromium.chrome.browser.tabwindow.TabWindowManager;
+import org.chromium.chrome.browser.toolbar.ToolbarManager;
+import org.chromium.chrome.browser.ui.IncognitoRestoreAppLaunchDrawBlocker;
+import org.chromium.chrome.browser.ui.RootUiCoordinator;
+import org.chromium.chrome.browser.ui.messages.snackbar.SnackbarManager;
+import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
+import org.chromium.components.feature_engagement.Tracker;
+import org.chromium.ui.base.ActivityWindowAndroid;
+import org.chromium.ui.modaldialog.ModalDialogManager;
+import org.chromium.url.GURL;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -69,18 +118,110 @@ import java.util.List;
 @RunWith(BaseRobolectricTestRunner.class)
 public class ChromeTabbedActivityUnitTest {
     private static class TestChromeTabbedActivity extends ChromeTabbedActivity {
-        private boolean mAreTabModelsInitialized;
+        private Boolean mAreTabModelsInitialized;
         private boolean mIsActivityFinishingOrDestroyed;
         private boolean mIsFinishing;
+        private boolean mIsTablet;
         private boolean mDidFinishNativeInitialization;
         private boolean mTerminateIncognitoSessionCalled;
         private boolean mFinishCalled;
         private OneshotSupplier<ProfileProvider> mProfileProviderSupplier;
+        private ActivityLifecycleDispatcher mLifecycleDispatcher;
         private final List<Integer> mRequestedWindowFeatures = new ArrayList<>();
         private OnBackInvokedDispatcher mMockOnBackInvokedDispatcher;
+        private ActivityWindowAndroid mWindowAndroid;
+        private SnackbarManager mSnackbarManager;
+        private MonotonicObservableSupplier<ModalDialogManager> mModalDialogManagerSupplier;
+        private ChromeTabCreator mTabCreator;
+        private Bundle mSavedInstanceStateForTesting;
+        private PersistableBundle mPersistentInstanceStateForTesting;
+        private boolean mShouldPersistAcrossRebootsForTesting;
+        private Runnable mOnCreateRootUiCoordinatorForTesting;
+
+        public void setOnCreateRootUiCoordinatorForTesting(Runnable callback) {
+            mOnCreateRootUiCoordinatorForTesting = callback;
+        }
 
         public void setMockOnBackInvokedDispatcher(OnBackInvokedDispatcher dispatcher) {
             mMockOnBackInvokedDispatcher = dispatcher;
+        }
+
+        public void setTabCreatorForTesting(ChromeTabCreator tabCreator) {
+            mTabCreator = tabCreator;
+        }
+
+        @Override
+        public ChromeTabCreator getTabCreator(boolean incognito) {
+            return mTabCreator != null ? mTabCreator : super.getTabCreator(incognito);
+        }
+
+        public void setWindowAndroidForTesting(ActivityWindowAndroid windowAndroid) {
+            mWindowAndroid = windowAndroid;
+        }
+
+        public void setSnackbarManagerForTesting(SnackbarManager snackbarManager) {
+            mSnackbarManager = snackbarManager;
+        }
+
+        public void setModalDialogManagerSupplierForTesting(
+                MonotonicObservableSupplier<ModalDialogManager> modalDialogManagerSupplier) {
+            mModalDialogManagerSupplier = modalDialogManagerSupplier;
+        }
+
+        public void setSavedInstanceStateForTesting(Bundle savedInstanceState) {
+            mSavedInstanceStateForTesting = savedInstanceState;
+        }
+
+        public void setPersistentInstanceStateForTesting(PersistableBundle persistentState) {
+            mPersistentInstanceStateForTesting = persistentState;
+        }
+
+        public void setShouldPersistAcrossRebootsForTesting(boolean shouldPersist) {
+            mShouldPersistAcrossRebootsForTesting = shouldPersist;
+        }
+
+        @Override
+        public Bundle getSavedInstanceState() {
+            return mSavedInstanceStateForTesting != null
+                    ? mSavedInstanceStateForTesting
+                    : super.getSavedInstanceState();
+        }
+
+        @Override
+        public PersistableBundle getPersistentInstanceState() {
+            return mPersistentInstanceStateForTesting != null
+                    ? mPersistentInstanceStateForTesting
+                    : super.getPersistentInstanceState();
+        }
+
+        @Override
+        public boolean shouldPersistAcrossReboots() {
+            return mShouldPersistAcrossRebootsForTesting;
+        }
+
+        @Override
+        protected RootUiCoordinator createRootUiCoordinator() {
+            if (mOnCreateRootUiCoordinatorForTesting != null) {
+                mOnCreateRootUiCoordinatorForTesting.run();
+            }
+            return super.createRootUiCoordinator();
+        }
+
+        @Override
+        public ActivityWindowAndroid getWindowAndroid() {
+            return mWindowAndroid != null ? mWindowAndroid : super.getWindowAndroid();
+        }
+
+        @Override
+        public SnackbarManager getSnackbarManager() {
+            return mSnackbarManager != null ? mSnackbarManager : super.getSnackbarManager();
+        }
+
+        @Override
+        public MonotonicObservableSupplier<ModalDialogManager> getModalDialogManagerSupplier() {
+            return mModalDialogManagerSupplier != null
+                    ? mModalDialogManagerSupplier
+                    : super.getModalDialogManagerSupplier();
         }
 
         @Override
@@ -114,6 +255,14 @@ public class ChromeTabbedActivityUnitTest {
             mIsFinishing = isFinishing;
         }
 
+        public void setIsTablet(boolean isTablet) {
+            mIsTablet = isTablet;
+        }
+
+        public void setIsRecreating(boolean isRecreating) {
+            mIsRecreating = isRecreating;
+        }
+
         public void setDidFinishNativeInitialization(boolean didFinishNativeInitialization) {
             mDidFinishNativeInitialization = didFinishNativeInitialization;
         }
@@ -121,6 +270,15 @@ public class ChromeTabbedActivityUnitTest {
         public void setProfileProviderSupplierForTesting(
                 OneshotSupplier<ProfileProvider> profileProviderSupplier) {
             mProfileProviderSupplier = profileProviderSupplier;
+        }
+
+        public void setRootUiCoordinatorForTesting(RootUiCoordinator rootUiCoordinator) {
+            mRootUiCoordinator = rootUiCoordinator;
+        }
+
+        public void setLifecycleDispatcherForTesting(
+                ActivityLifecycleDispatcher lifecycleDispatcher) {
+            mLifecycleDispatcher = lifecycleDispatcher;
         }
 
         public boolean wasTerminateIncognitoSessionCalled() {
@@ -133,7 +291,9 @@ public class ChromeTabbedActivityUnitTest {
 
         @Override
         public boolean areTabModelsInitialized() {
-            return mAreTabModelsInitialized;
+            return mAreTabModelsInitialized != null
+                    ? mAreTabModelsInitialized
+                    : super.areTabModelsInitialized();
         }
 
         @Override
@@ -144,6 +304,11 @@ public class ChromeTabbedActivityUnitTest {
         @Override
         public boolean isFinishing() {
             return mIsFinishing;
+        }
+
+        @Override
+        public boolean isTablet() {
+            return mIsTablet;
         }
 
         @Override
@@ -159,6 +324,21 @@ public class ChromeTabbedActivityUnitTest {
         }
 
         @Override
+        public Profile getOriginalProfile() {
+            ProfileProvider profileProvider = getProfileProviderSupplier().get();
+            return profileProvider != null
+                    ? profileProvider.getOriginalProfile()
+                    : super.getOriginalProfile();
+        }
+
+        @Override
+        public ActivityLifecycleDispatcher getLifecycleDispatcher() {
+            return mLifecycleDispatcher != null
+                    ? mLifecycleDispatcher
+                    : super.getLifecycleDispatcher();
+        }
+
+        @Override
         public void terminateIncognitoSession() {
             mTerminateIncognitoSessionCalled = true;
         }
@@ -168,6 +348,9 @@ public class ChromeTabbedActivityUnitTest {
             mFinishCalled = true;
         }
     }
+
+    @Rule
+    public final MockitoRule mMockitoRule = MockitoJUnit.rule().strictness(Strictness.STRICT_STUBS);
 
     private ChromeTabbedActivity mActivity;
 
@@ -266,17 +449,39 @@ public class ChromeTabbedActivityUnitTest {
     }
 
     @Test
+    public void testDestroyTabModels_notifiesTabWindowManagerWhenRecreating() {
+        TabWindowManager tabWindowManager = mock(TabWindowManager.class);
+        TabWindowManagerSingleton.setTabWindowManagerForTesting(tabWindowManager);
+        TestChromeTabbedActivity activity = new TestChromeTabbedActivity();
+
+        activity.destroyTabModels();
+        verify(tabWindowManager, never()).notifyActivityRecreating(any());
+
+        activity.setIsRecreating(true);
+        activity.destroyTabModels();
+        verify(tabWindowManager).notifyActivityRecreating(activity);
+    }
+
+    @Test
     public void testIncognitoTabHost_uninitializedTabModels() {
         IncognitoTabHost host = mActivity.getIncognitoTabHostForTesting();
         assertFalse(mActivity.areTabModelsInitialized());
-        assertFalse(host.hasIncognitoTabs());
-        assertFalse(host.isActiveModel());
+        assertFalse(host.hasIncognitoTabs(/* otrProfile= */ null));
+        assertFalse(host.isActiveModel(mock(Profile.class)));
     }
 
     @Test
     public void testIncognitoTabHost_initializedTabModels() {
         TestChromeTabbedActivity activity = new TestChromeTabbedActivity();
         activity.setAreTabModelsInitialized(true);
+        Profile otrProfile = mock(Profile.class);
+        when(otrProfile.isOffTheRecord()).thenReturn(true);
+        ProfileProvider profileProvider = mock(ProfileProvider.class);
+        when(profileProvider.getOffTheRecordProfile()).thenReturn(otrProfile);
+        OneshotSupplierImpl<ProfileProvider> profileProviderSupplier = new OneshotSupplierImpl<>();
+        profileProviderSupplier.set(profileProvider);
+        activity.setProfileProviderSupplierForTesting(profileProviderSupplier);
+
         TabModelSelectorBase tabModelSelector = mock(TabModelSelectorBase.class);
         TabModel incognitoTabModel = mock(TabModel.class);
         when(tabModelSelector.getModel(/* incognito= */ true)).thenReturn(incognitoTabModel);
@@ -285,18 +490,21 @@ public class ChromeTabbedActivityUnitTest {
         activity.setTabModelSelectorForTesting(tabModelSelector);
 
         IncognitoTabHost host = activity.getIncognitoTabHostForTesting();
-        assertTrue(host.hasIncognitoTabs());
-        assertTrue(host.isActiveModel());
+        assertTrue(host.hasIncognitoTabs(/* otrProfile= */ null));
+        assertTrue(host.hasIncognitoTabs(otrProfile));
+        assertTrue(host.isActiveModel(otrProfile));
 
         // An activity that is finishing must still report living incognito tabs until tab models
         // are actually destroyed.
         activity.setIsActivityFinishingOrDestroyed(true);
-        assertTrue(host.hasIncognitoTabs());
+        assertTrue(host.hasIncognitoTabs(/* otrProfile= */ null));
+        assertTrue(host.hasIncognitoTabs(otrProfile));
 
         when(incognitoTabModel.getCount()).thenReturn(0);
         when(incognitoTabModel.isActiveModel()).thenReturn(false);
-        assertFalse(host.hasIncognitoTabs());
-        assertFalse(host.isActiveModel());
+        assertFalse(host.hasIncognitoTabs(/* otrProfile= */ null));
+        assertFalse(host.hasIncognitoTabs(otrProfile));
+        assertFalse(host.isActiveModel(otrProfile));
     }
 
     @Test
@@ -310,7 +518,7 @@ public class ChromeTabbedActivityUnitTest {
         activity.setTabModelSelectorForTesting(tabModelSelector);
 
         IncognitoTabHost host = activity.getIncognitoTabHostForTesting();
-        host.closeAllIncognitoTabs();
+        host.closeAllIncognitoTabs(/* originalProfile= */ null, /* otrProfileId= */ null);
 
         assertTrue(activity.wasTerminateIncognitoSessionCalled());
         assertFalse(activity.wasFinishCalled());
@@ -327,7 +535,7 @@ public class ChromeTabbedActivityUnitTest {
         activity.setTabModelSelectorForTesting(tabModelSelector);
 
         IncognitoTabHost host = activity.getIncognitoTabHostForTesting();
-        host.closeAllIncognitoTabs();
+        host.closeAllIncognitoTabs(/* originalProfile= */ null, /* otrProfileId= */ null);
 
         assertFalse(activity.wasTerminateIncognitoSessionCalled());
         assertFalse(activity.wasFinishCalled());
@@ -341,7 +549,7 @@ public class ChromeTabbedActivityUnitTest {
         activity.setIsActivityFinishingOrDestroyed(false);
 
         IncognitoTabHost host = activity.getIncognitoTabHostForTesting();
-        host.closeAllIncognitoTabs();
+        host.closeAllIncognitoTabs(/* originalProfile= */ null, /* otrProfileId= */ null);
 
         assertFalse(activity.wasTerminateIncognitoSessionCalled());
         assertTrue(activity.wasFinishCalled());
@@ -355,7 +563,7 @@ public class ChromeTabbedActivityUnitTest {
         activity.setIsActivityFinishingOrDestroyed(true);
 
         IncognitoTabHost host = activity.getIncognitoTabHostForTesting();
-        host.closeAllIncognitoTabs();
+        host.closeAllIncognitoTabs(/* originalProfile= */ null, /* otrProfileId= */ null);
 
         assertFalse(activity.wasTerminateIncognitoSessionCalled());
         assertFalse(activity.wasFinishCalled());
@@ -367,7 +575,7 @@ public class ChromeTabbedActivityUnitTest {
         activity.setIsActivityFinishingOrDestroyed(true);
 
         IncognitoTabHost host = activity.getIncognitoTabHostForTesting();
-        host.closeAllIncognitoTabsOnInit();
+        host.closeAllIncognitoTabsOnInit(/* originalProfile= */ null, /* otrProfileId= */ null);
 
         assertFalse(activity.wasTerminateIncognitoSessionCalled());
         assertFalse(activity.wasFinishCalled());
@@ -383,7 +591,7 @@ public class ChromeTabbedActivityUnitTest {
         activity.setTabModelSelectorForTesting(tabModelSelector);
 
         IncognitoTabHost host = activity.getIncognitoTabHostForTesting();
-        host.closeAllIncognitoTabsOnInit();
+        host.closeAllIncognitoTabsOnInit(/* originalProfile= */ null, /* otrProfileId= */ null);
 
         assertTrue(activity.wasTerminateIncognitoSessionCalled());
         assertFalse(activity.wasFinishCalled());
@@ -419,6 +627,7 @@ public class ChromeTabbedActivityUnitTest {
         activity.setDidFinishNativeInitialization(true);
 
         Profile otrProfile = mock(Profile.class);
+        when(otrProfile.isOffTheRecord()).thenReturn(true);
         when(otrProfile.shutdownStarted()).thenReturn(false);
         ProfileProvider profileProvider = mock(ProfileProvider.class);
         when(profileProvider.getOffTheRecordProfile()).thenReturn(otrProfile);
@@ -445,6 +654,7 @@ public class ChromeTabbedActivityUnitTest {
         activity.setDidFinishNativeInitialization(true);
 
         Profile otrProfile = mock(Profile.class);
+        when(otrProfile.isOffTheRecord()).thenReturn(true);
         when(otrProfile.shutdownStarted()).thenReturn(false);
         ProfileProvider profileProvider = mock(ProfileProvider.class);
         when(profileProvider.getOffTheRecordProfile()).thenReturn(otrProfile);
@@ -453,7 +663,7 @@ public class ChromeTabbedActivityUnitTest {
         activity.setProfileProviderSupplierForTesting(profileProviderSupplier);
 
         IncognitoTabHost otherHost = mock(IncognitoTabHost.class);
-        when(otherHost.isActiveModel()).thenReturn(true);
+        when(otherHost.isActiveModel(otrProfile)).thenReturn(true);
         IncognitoTabHostRegistry.getInstance().register(otherHost);
 
         activity.maybeRegisterIncognitoTabHost();
@@ -461,6 +671,130 @@ public class ChromeTabbedActivityUnitTest {
         activity.onPostDestroy();
 
         verify(profileManagerJni, never()).destroyWhenAppropriate(any());
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.ENFORCE_INCOGNITO_ISOLATION)
+    public void testIncognitoTabHost_multiProfileIsolation() {
+        ProfileManager.Natives profileManagerJni = mock(ProfileManager.Natives.class);
+        ProfileManagerJni.setInstanceForTesting(profileManagerJni);
+
+        Profile regularProfileA = mock(Profile.class);
+        Profile otrProfileA = mock(Profile.class);
+        when(otrProfileA.isOffTheRecord()).thenReturn(true);
+        when(regularProfileA.getPrimaryOtrProfile(/* createIfNeeded= */ false))
+                .thenReturn(otrProfileA);
+        Profile regularProfileB = mock(Profile.class);
+        Profile otrProfileB = mock(Profile.class);
+        when(otrProfileB.isOffTheRecord()).thenReturn(true);
+
+        ProfileProvider profileProviderA = mock(ProfileProvider.class);
+        when(profileProviderA.getOriginalProfile()).thenReturn(regularProfileA);
+        when(profileProviderA.getOffTheRecordProfile()).thenReturn(otrProfileA);
+        OneshotSupplierImpl<ProfileProvider> profileProviderSupplier = new OneshotSupplierImpl<>();
+        profileProviderSupplier.set(profileProviderA);
+
+        TabModelSelectorBase tabModelSelector = mock(TabModelSelectorBase.class);
+        TabModel incognitoTabModel = mock(TabModel.class);
+        when(tabModelSelector.getModel(/* incognito= */ true)).thenReturn(incognitoTabModel);
+        when(incognitoTabModel.getCount()).thenReturn(1);
+        when(incognitoTabModel.isActiveModel()).thenReturn(true);
+
+        TestChromeTabbedActivity activity = new TestChromeTabbedActivity();
+        activity.setSupportedProfileTypeForTesting(SupportedProfileType.OFF_THE_RECORD);
+        activity.setDidFinishNativeInitialization(true);
+        activity.setAreTabModelsInitialized(true);
+        activity.setProfileProviderSupplierForTesting(profileProviderSupplier);
+        activity.setTabModelSelectorForTesting(tabModelSelector);
+
+        IncognitoTabHost host = activity.getIncognitoTabHostForTesting();
+
+        assertTrue(host.hasIncognitoTabs(otrProfileA));
+        assertFalse(host.hasIncognitoTabs(otrProfileB));
+
+        assertTrue(host.isActiveModel(otrProfileA));
+        assertFalse(host.isActiveModel(otrProfileB));
+
+        host.closeAllIncognitoTabs(regularProfileB, OtrProfileId.getPrimaryOtrProfileId());
+        host.closeAllIncognitoTabs(regularProfileA, new OtrProfileId("cct::unique"));
+        assertFalse(activity.wasTerminateIncognitoSessionCalled());
+
+        host.closeAllIncognitoTabs(regularProfileA, OtrProfileId.getPrimaryOtrProfileId());
+        assertTrue(activity.wasTerminateIncognitoSessionCalled());
+
+        IncognitoTabHost otherHost = mock(IncognitoTabHost.class);
+        when(otherHost.hasIncognitoTabs(otrProfileA)).thenReturn(false);
+        when(otherHost.isActiveModel(otrProfileA)).thenReturn(false);
+        when(otherHost.isActiveModel(otrProfileB)).thenReturn(true);
+        IncognitoTabHostRegistry.getInstance().register(otherHost);
+
+        activity.setIsFinishing(true);
+        activity.maybeRegisterIncognitoTabHost();
+        assertEquals(0, IncognitoTabHostUtils.getActiveIncognitoHostCount(/* profile= */ null));
+        assertEquals(1, IncognitoTabHostUtils.getActiveIncognitoHostCount(otrProfileA));
+        assertEquals(1, IncognitoTabHostUtils.getActiveIncognitoHostCount(regularProfileA));
+        assertEquals(1, IncognitoTabHostUtils.getActiveIncognitoHostCount(otrProfileB));
+        assertEquals(0, IncognitoTabHostUtils.getActiveIncognitoHostCount(regularProfileB));
+        activity.destroyTabModels();
+        activity.onPostDestroy();
+
+        verify(profileManagerJni).destroyWhenAppropriate(otrProfileA);
+    }
+
+    @Test
+    public void testIncognitoTabHost_deferredCloseSurvivesPrimaryOtrDestruction() {
+        Profile regularProfileA = mock(Profile.class);
+        Profile otrProfileA = createPrimaryOtrProfileMock(regularProfileA);
+        Profile nonPrimaryOtrA = mock(Profile.class);
+        when(nonPrimaryOtrA.isOffTheRecord()).thenReturn(true);
+        when(nonPrimaryOtrA.getOtrProfileId()).thenReturn(new OtrProfileId("cct::unique"));
+        when(nonPrimaryOtrA.getOriginalProfile()).thenReturn(regularProfileA);
+
+        Profile regularProfileB = mock(Profile.class);
+        Profile otrProfileB = createPrimaryOtrProfileMock(regularProfileB);
+
+        ProfileProvider profileProviderA = mock(ProfileProvider.class);
+        when(profileProviderA.getOriginalProfile()).thenReturn(regularProfileA);
+        OneshotSupplierImpl<ProfileProvider> profileProviderSupplier = new OneshotSupplierImpl<>();
+        profileProviderSupplier.set(profileProviderA);
+
+        ActivityLifecycleDispatcher lifecycleDispatcher = mock(ActivityLifecycleDispatcher.class);
+        TestChromeTabbedActivity activity = new TestChromeTabbedActivity();
+        activity.setDidFinishNativeInitialization(false);
+        activity.setProfileProviderSupplierForTesting(profileProviderSupplier);
+        activity.setLifecycleDispatcherForTesting(lifecycleDispatcher);
+
+        IncognitoTabHostRegistry.getInstance().register(activity.getIncognitoTabHostForTesting());
+
+        IncognitoTabHostUtils.closeAllIncognitoTabsForProfile(nonPrimaryOtrA);
+        verify(lifecycleDispatcher, never()).register(any());
+
+        ArgumentCaptor<NativeInitObserver> observerCaptor =
+                ArgumentCaptor.forClass(NativeInitObserver.class);
+
+        IncognitoTabHostUtils.closeAllIncognitoTabsForProfile(otrProfileB);
+        verify(lifecycleDispatcher).register(observerCaptor.capture());
+        NativeInitObserver observerB = observerCaptor.getValue();
+
+        clearInvocations(lifecycleDispatcher);
+        IncognitoTabHostUtils.closeAllIncognitoTabsForProfile(otrProfileA);
+        verify(lifecycleDispatcher).register(observerCaptor.capture());
+        NativeInitObserver observerA = observerCaptor.getValue();
+
+        // profileProviderA.getOffTheRecordProfile() returns null by default, simulating another
+        // window destroying otrProfileA before native init finishes.
+
+        TabModelSelectorBase tabModelSelector = mock(TabModelSelectorBase.class);
+        when(tabModelSelector.isTabStateInitialized()).thenReturn(true);
+        activity.setTabModelSelectorForTesting(tabModelSelector);
+        activity.setDidFinishNativeInitialization(true);
+        activity.setAreTabModelsInitialized(true);
+
+        observerB.onFinishNativeInitialization();
+        assertFalse(activity.wasTerminateIncognitoSessionCalled());
+
+        observerA.onFinishNativeInitialization();
+        assertTrue(activity.wasTerminateIncognitoSessionCalled());
     }
 
     @Test
@@ -592,6 +926,9 @@ public class ChromeTabbedActivityUnitTest {
         TabModelOrchestrator orchestrator = mock(TabModelOrchestrator.class);
         TabModelSelectorBase tabModelSelector = mock(TabModelSelectorBase.class);
         TabModel tabModel = mock(TabModel.class);
+        Tab tab = mock(Tab.class);
+        when(tab.getUrl()).thenReturn(GURL.emptyGURL());
+        when(tabModel.getTabAt(anyInt())).thenReturn(tab);
         when(orchestrator.getTabModelSelector()).thenReturn(tabModelSelector);
         when(tabModelSelector.getCurrentModel()).thenReturn(tabModel);
         when(tabModel.getCount()).thenReturn(tabCount);
@@ -617,6 +954,148 @@ public class ChromeTabbedActivityUnitTest {
         when(tabModel.getCount()).thenReturn(0);
         assertTrue(activity.onMenuOrKeyboardAction(R.id.select_last_tab, /* fromMenu= */ false));
         verify(tabModel, never()).setIndex(anyInt(), anyInt());
+    }
+
+    @Test
+    public void testOnMenuOrKeyboardAction_newTab_recordsAppMenuUserAction() {
+        TestChromeTabbedActivity activity = createActivityForMenuActionTest();
+        UserActionTester userActionTester = new UserActionTester();
+        try {
+            assertTrue(
+                    activity.onMenuOrKeyboardAction(
+                            R.id.new_tab_menu_id,
+                            /* fromMenu= */ true,
+                            /* menuItemData= */ null,
+                            /* triggeringMotion= */ null));
+            assertEquals(1, userActionTester.getActionCount("MobileMenuNewTab"));
+            assertEquals(1, userActionTester.getActionCount("MobileNewTabOpened"));
+            assertEquals(1, userActionTester.getActionCount("MobileMenuNewTab.AppMenu"));
+
+            assertTrue(
+                    activity.onMenuOrKeyboardAction(
+                            R.id.new_incognito_tab_menu_id,
+                            /* fromMenu= */ true,
+                            /* menuItemData= */ null,
+                            /* triggeringMotion= */ null));
+            assertEquals(1, userActionTester.getActionCount("MobileMenuNewIncognitoTab"));
+            assertEquals(2, userActionTester.getActionCount("MobileNewTabOpened"));
+            assertEquals(1, userActionTester.getActionCount("MobileMenuNewIncognitoTab.AppMenu"));
+
+            // A non-null Bundle without FROM_TAB_SWITCHER_LONG_TAP_MENU_BUNDLE_KEY still records
+            // .AppMenu actions.
+            Bundle emptyBundle = new Bundle();
+            assertTrue(
+                    activity.onMenuOrKeyboardAction(
+                            R.id.new_tab_menu_id,
+                            /* fromMenu= */ true,
+                            emptyBundle,
+                            /* triggeringMotion= */ null));
+            assertEquals(2, userActionTester.getActionCount("MobileMenuNewTab"));
+            assertEquals(3, userActionTester.getActionCount("MobileNewTabOpened"));
+            assertEquals(2, userActionTester.getActionCount("MobileMenuNewTab.AppMenu"));
+
+            assertTrue(
+                    activity.onMenuOrKeyboardAction(
+                            R.id.new_incognito_tab_menu_id,
+                            /* fromMenu= */ true,
+                            emptyBundle,
+                            /* triggeringMotion= */ null));
+            assertEquals(2, userActionTester.getActionCount("MobileMenuNewIncognitoTab"));
+            assertEquals(4, userActionTester.getActionCount("MobileNewTabOpened"));
+            assertEquals(2, userActionTester.getActionCount("MobileMenuNewIncognitoTab.AppMenu"));
+        } finally {
+            userActionTester.tearDown();
+        }
+    }
+
+    @Test
+    public void testOnMenuOrKeyboardAction_newTab_skipsAppMenuUserActionForLongTapMenu() {
+        TestChromeTabbedActivity activity = createActivityForMenuActionTest();
+        UserActionTester userActionTester = new UserActionTester();
+        try {
+            Bundle longTapData = new Bundle();
+            longTapData.putBoolean(ToolbarManager.FROM_TAB_SWITCHER_LONG_TAP_MENU_BUNDLE_KEY, true);
+
+            assertTrue(
+                    activity.onMenuOrKeyboardAction(
+                            R.id.new_tab_menu_id,
+                            /* fromMenu= */ true,
+                            longTapData,
+                            /* triggeringMotion= */ null));
+            assertEquals(1, userActionTester.getActionCount("MobileMenuNewTab"));
+            assertEquals(1, userActionTester.getActionCount("MobileNewTabOpened"));
+            assertEquals(0, userActionTester.getActionCount("MobileMenuNewTab.AppMenu"));
+
+            assertTrue(
+                    activity.onMenuOrKeyboardAction(
+                            R.id.new_incognito_tab_menu_id,
+                            /* fromMenu= */ true,
+                            longTapData,
+                            /* triggeringMotion= */ null));
+            assertEquals(1, userActionTester.getActionCount("MobileMenuNewIncognitoTab"));
+            assertEquals(2, userActionTester.getActionCount("MobileNewTabOpened"));
+            assertEquals(0, userActionTester.getActionCount("MobileMenuNewIncognitoTab.AppMenu"));
+        } finally {
+            userActionTester.tearDown();
+        }
+    }
+
+    @Test
+    public void testOnMenuOrKeyboardAction_newTab_skipsAppMenuUserActionForKeyboardShortcut() {
+        TestChromeTabbedActivity activity = createActivityForMenuActionTest();
+        UserActionTester userActionTester = new UserActionTester();
+        try {
+            assertTrue(
+                    activity.onMenuOrKeyboardAction(
+                            R.id.new_tab_menu_id,
+                            /* fromMenu= */ false,
+                            /* menuItemData= */ null,
+                            /* triggeringMotion= */ null));
+            assertEquals(1, userActionTester.getActionCount("MobileMenuNewTab"));
+            assertEquals(1, userActionTester.getActionCount("MobileNewTabOpened"));
+            assertEquals(0, userActionTester.getActionCount("MobileMenuNewTab.AppMenu"));
+
+            assertTrue(
+                    activity.onMenuOrKeyboardAction(
+                            R.id.new_incognito_tab_menu_id,
+                            /* fromMenu= */ false,
+                            /* menuItemData= */ null,
+                            /* triggeringMotion= */ null));
+            assertEquals(1, userActionTester.getActionCount("MobileMenuNewIncognitoTab"));
+            assertEquals(2, userActionTester.getActionCount("MobileNewTabOpened"));
+            assertEquals(0, userActionTester.getActionCount("MobileMenuNewIncognitoTab.AppMenu"));
+        } finally {
+            userActionTester.tearDown();
+        }
+    }
+
+    private static TestChromeTabbedActivity createActivityForMenuActionTest() {
+        TestChromeTabbedActivity activity =
+                Robolectric.buildActivity(TestChromeTabbedActivity.class).get();
+        activity.setAreTabModelsInitialized(true);
+        TabModelOrchestrator orchestrator = mock(TabModelOrchestrator.class);
+        TabModelSelectorBase tabModelSelector = mock(TabModelSelectorBase.class);
+        TabModel regularTabModel = mock(TabModel.class);
+        Profile profile = mock(Profile.class);
+        ProfileProvider profileProvider = mock(ProfileProvider.class);
+        when(profileProvider.getOriginalProfile()).thenReturn(profile);
+        OneshotSupplierImpl<ProfileProvider> profileProviderSupplier = new OneshotSupplierImpl<>();
+        profileProviderSupplier.set(profileProvider);
+        when(orchestrator.getTabModelSelector()).thenReturn(tabModelSelector);
+        when(tabModelSelector.isTabStateInitialized()).thenReturn(true);
+        when(tabModelSelector.getModel(false)).thenReturn(regularTabModel);
+        when(tabModelSelector.getCurrentModel()).thenReturn(regularTabModel);
+        when(regularTabModel.getProfile()).thenReturn(profile);
+
+        activity.setTabModelOrchestratorForTesting(orchestrator);
+        activity.setTabModelSelectorForTesting(tabModelSelector);
+        activity.setProfileProviderSupplierForTesting(profileProviderSupplier);
+        activity.setTabCreatorForTesting(mock(ChromeTabCreator.class));
+        activity.setLocaleManagerForTesting(mock(LocaleManager.class));
+
+        IncognitoUtils.setEnabledForTesting(true);
+        TrackerFactory.setTrackerForTests(mock(Tracker.class));
+        return activity;
     }
 
     @Test
@@ -742,7 +1221,6 @@ public class ChromeTabbedActivityUnitTest {
         when(linkTab.isClosing()).thenReturn(false);
         when(linkTab.isDestroyed()).thenReturn(false);
         when(linkTab.getLaunchType()).thenReturn(TabLaunchType.FROM_LINK);
-        when(linkTab.getUserDataHost()).thenReturn(new UserDataHost());
 
         assertTrue(activity.backShouldCloseTab(linkTab));
         assertFalse(activity.minimizationShouldCloseTab(linkTab));
@@ -792,5 +1270,420 @@ public class ChromeTabbedActivityUnitTest {
         when(incognitoUtilsJni.getIncognitoModeForced(regularProfile)).thenReturn(true);
         activity.setSupportedProfileTypeForTesting(SupportedProfileType.MIXED);
         assertTrue(activity.shouldIgnoreRegularFiles());
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.CROSS_WINDOW_TAB_GROUP_OPERATIONS)
+    public void testMaybeScheduleTabGroupMerge_regularTab_waitsForTabGroupSyncReady() {
+        int destTabId = 42;
+        TabModelSelectorBase tabModelSelector = mock(TabModelSelectorBase.class);
+        TabModel tabModel = mock(TabModel.class);
+        Tab destTab = mock(Tab.class);
+        Tab pushedTab = mock(Tab.class);
+        TabbedRootUiCoordinator tabbedRootUiCoordinator = mock(TabbedRootUiCoordinator.class);
+        OneshotSupplierImpl<Boolean> tabGroupSyncReadySupplier = new OneshotSupplierImpl<>();
+        when(tabbedRootUiCoordinator.getTabGroupSyncReadySupplier())
+                .thenReturn(tabGroupSyncReadySupplier);
+        when(tabModelSelector.isTabStateInitialized()).thenReturn(false);
+        when(tabModelSelector.getModel(false)).thenReturn(tabModel);
+        when(tabModel.getTabById(destTabId)).thenReturn(destTab);
+        when(tabModel.indexOf(pushedTab)).thenReturn(0);
+        ArgumentCaptor<TabModelSelectorObserver> observerCaptor =
+                ArgumentCaptor.forClass(TabModelSelectorObserver.class);
+        doNothing().when(tabModelSelector).addObserver(observerCaptor.capture());
+
+        TestChromeTabbedActivity activity =
+                createTabMergeActivity(tabModelSelector, tabbedRootUiCoordinator);
+        Intent intent = createTabMergeIntent(destTabId);
+        activity.maybeScheduleTabGroupMerge(intent, List.of(pushedTab));
+
+        assertFalse(intent.hasExtra(IntentHandler.EXTRA_DEST_TAB_ID));
+        verify(tabbedRootUiCoordinator, never()).getTabGroupSyncReadySupplier();
+        verify(tabModel, never()).mergeListOfTabsToGroup(any(), any(), anyInt());
+
+        observerCaptor.getValue().onTabStateInitialized();
+
+        verify(tabbedRootUiCoordinator).getTabGroupSyncReadySupplier();
+        verify(tabModel, never()).mergeListOfTabsToGroup(any(), any(), anyInt());
+
+        tabGroupSyncReadySupplier.set(true);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        verify(tabModel)
+                .mergeListOfTabsToGroup(
+                        eq(List.of(pushedTab)),
+                        eq(destTab),
+                        eq(TabGroupMergeNotificationType.NOTIFY_IF_NOT_NEW_GROUP));
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.CROSS_WINDOW_TAB_GROUP_OPERATIONS)
+    public void testMaybeScheduleTabGroupMerge_whenTabStateAlreadyInitialized_waitsForSync() {
+        int destTabId = 42;
+        TabModelSelectorBase tabModelSelector = mock(TabModelSelectorBase.class);
+        TabModel tabModel = mock(TabModel.class);
+        Tab destTab = mock(Tab.class);
+        Tab pushedTab = mock(Tab.class);
+        TabbedRootUiCoordinator tabbedRootUiCoordinator = mock(TabbedRootUiCoordinator.class);
+        OneshotSupplierImpl<Boolean> tabGroupSyncReadySupplier = new OneshotSupplierImpl<>();
+        when(tabbedRootUiCoordinator.getTabGroupSyncReadySupplier())
+                .thenReturn(tabGroupSyncReadySupplier);
+        when(tabModelSelector.isTabStateInitialized()).thenReturn(true);
+        when(tabModelSelector.getModel(false)).thenReturn(tabModel);
+        when(tabModel.getTabById(destTabId)).thenReturn(destTab);
+        when(tabModel.indexOf(pushedTab)).thenReturn(0);
+
+        TestChromeTabbedActivity activity =
+                createTabMergeActivity(tabModelSelector, tabbedRootUiCoordinator);
+        activity.maybeScheduleTabGroupMerge(createTabMergeIntent(destTabId), List.of(pushedTab));
+
+        verify(tabbedRootUiCoordinator).getTabGroupSyncReadySupplier();
+        verify(tabModel, never()).mergeListOfTabsToGroup(any(), any(), anyInt());
+
+        tabGroupSyncReadySupplier.set(true);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        verify(tabModel)
+                .mergeListOfTabsToGroup(
+                        eq(List.of(pushedTab)),
+                        eq(destTab),
+                        eq(TabGroupMergeNotificationType.NOTIFY_IF_NOT_NEW_GROUP));
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.CROSS_WINDOW_TAB_GROUP_OPERATIONS)
+    public void testMaybeScheduleTabGroupMerge_whenSyncAlreadyReady_mergesSynchronously() {
+        int destTabId = 42;
+        TabModelSelectorBase tabModelSelector = mock(TabModelSelectorBase.class);
+        TabModel tabModel = mock(TabModel.class);
+        Tab destTab = mock(Tab.class);
+        Tab pushedTab = mock(Tab.class);
+        TabbedRootUiCoordinator tabbedRootUiCoordinator = mock(TabbedRootUiCoordinator.class);
+        OneshotSupplierImpl<Boolean> tabGroupSyncReadySupplier = new OneshotSupplierImpl<>();
+        tabGroupSyncReadySupplier.set(true);
+        when(tabbedRootUiCoordinator.getTabGroupSyncReadySupplier())
+                .thenReturn(tabGroupSyncReadySupplier);
+        when(tabModelSelector.isTabStateInitialized()).thenReturn(true);
+        when(tabModelSelector.getModel(false)).thenReturn(tabModel);
+        when(tabModel.getTabById(destTabId)).thenReturn(destTab);
+        when(tabModel.indexOf(pushedTab)).thenReturn(0);
+
+        TestChromeTabbedActivity activity =
+                createTabMergeActivity(tabModelSelector, tabbedRootUiCoordinator);
+        activity.maybeScheduleTabGroupMerge(createTabMergeIntent(destTabId), List.of(pushedTab));
+
+        verify(tabModel)
+                .mergeListOfTabsToGroup(
+                        eq(List.of(pushedTab)),
+                        eq(destTab),
+                        eq(TabGroupMergeNotificationType.NOTIFY_IF_NOT_NEW_GROUP));
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.CROSS_WINDOW_TAB_GROUP_OPERATIONS)
+    public void testMaybeScheduleTabGroupMerge_incognitoTab_mergesWithoutWaitingForSync() {
+        int destTabId = 42;
+        TabModelSelectorBase tabModelSelector = mock(TabModelSelectorBase.class);
+        TabModel tabModel = mock(TabModel.class);
+        Tab destTab = mock(Tab.class);
+        Tab pushedTab = mock(Tab.class);
+        TabbedRootUiCoordinator tabbedRootUiCoordinator = mock(TabbedRootUiCoordinator.class);
+        when(pushedTab.isIncognito()).thenReturn(true);
+        when(tabModelSelector.isTabStateInitialized()).thenReturn(true);
+        when(tabModelSelector.getModel(true)).thenReturn(tabModel);
+        when(tabModel.getTabById(destTabId)).thenReturn(destTab);
+        when(tabModel.indexOf(pushedTab)).thenReturn(0);
+
+        TestChromeTabbedActivity activity =
+                createTabMergeActivity(tabModelSelector, tabbedRootUiCoordinator);
+        activity.maybeScheduleTabGroupMerge(createTabMergeIntent(destTabId), List.of(pushedTab));
+
+        verify(tabbedRootUiCoordinator, never()).getTabGroupSyncReadySupplier();
+        verify(tabModel)
+                .mergeListOfTabsToGroup(
+                        eq(List.of(pushedTab)),
+                        eq(destTab),
+                        eq(TabGroupMergeNotificationType.NOTIFY_IF_NOT_NEW_GROUP));
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.CROSS_WINDOW_TAB_GROUP_OPERATIONS)
+    public void testMaybeScheduleTabGroupMerge_activityDestroyedBeforeSyncReady_doesNotMerge() {
+        int destTabId = 42;
+        TabModelSelectorBase tabModelSelector = mock(TabModelSelectorBase.class);
+        Tab pushedTab = mock(Tab.class);
+        TabbedRootUiCoordinator tabbedRootUiCoordinator = mock(TabbedRootUiCoordinator.class);
+        OneshotSupplierImpl<Boolean> tabGroupSyncReadySupplier = new OneshotSupplierImpl<>();
+        when(tabbedRootUiCoordinator.getTabGroupSyncReadySupplier())
+                .thenReturn(tabGroupSyncReadySupplier);
+        when(tabModelSelector.isTabStateInitialized()).thenReturn(true);
+
+        TestChromeTabbedActivity activity =
+                createTabMergeActivity(tabModelSelector, tabbedRootUiCoordinator);
+        activity.maybeScheduleTabGroupMerge(createTabMergeIntent(destTabId), List.of(pushedTab));
+        activity.setIsActivityFinishingOrDestroyed(true);
+        tabGroupSyncReadySupplier.set(true);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+
+        verify(tabModelSelector, never()).getModel(anyBoolean());
+    }
+
+    @Test
+    public void testCreateHistoryPane_usesRegularTabModelSupplierWhenIncognitoSelected() {
+        TestChromeTabbedActivity activity =
+                Robolectric.buildActivity(TestChromeTabbedActivity.class).get();
+        activity.setAreTabModelsInitialized(true);
+        activity.setWindowAndroidForTesting(mock(ActivityWindowAndroid.class));
+        activity.setSnackbarManagerForTesting(mock(SnackbarManager.class));
+        OneshotSupplierImpl<ProfileProvider> profileProviderSupplier = new OneshotSupplierImpl<>();
+        activity.setProfileProviderSupplierForTesting(profileProviderSupplier);
+
+        RootUiCoordinator rootUiCoordinator = mock(RootUiCoordinator.class);
+        SettableMonotonicObservableSupplier<BottomSheetController> bottomSheetControllerSupplier =
+                ObservableSuppliers.createMonotonic();
+        bottomSheetControllerSupplier.set(mock(BottomSheetController.class));
+        when(rootUiCoordinator.getBottomSheetControllerSupplier())
+                .thenReturn(bottomSheetControllerSupplier);
+        activity.setRootUiCoordinatorForTesting(rootUiCoordinator);
+
+        SettableMonotonicObservableSupplier<ModalDialogManager> modalDialogManagerSupplier =
+                ObservableSuppliers.createMonotonic();
+        modalDialogManagerSupplier.set(mock(ModalDialogManager.class));
+        activity.setModalDialogManagerSupplierForTesting(modalDialogManagerSupplier);
+
+        TabModelOrchestrator orchestrator = mock(TabModelOrchestrator.class);
+        TabModelSelectorBase tabModelSelector = mock(TabModelSelectorBase.class);
+        TabModel regularTabModel = mock(TabModel.class);
+        SettableNullableObservableSupplier<Tab> regularTabSupplier =
+                ObservableSuppliers.createNullable();
+        when(orchestrator.getTabModelSelector()).thenReturn(tabModelSelector);
+        when(tabModelSelector.getModel(/* incognito= */ false)).thenReturn(regularTabModel);
+        when(regularTabModel.getCurrentTabSupplier()).thenReturn(regularTabSupplier);
+        activity.setTabModelOrchestratorForTesting(orchestrator);
+        activity.setTabModelSelectorForTesting(tabModelSelector);
+
+        Pane pane = activity.createHistoryPane();
+
+        assertTrue(pane instanceof HistoryPane);
+        assertEquals(PaneId.HISTORY, pane.getPaneId());
+        assertSame(regularTabSupplier, ((HistoryPane) pane).getTabSupplierForTesting());
+        verify(tabModelSelector).getModel(/* incognito= */ false);
+        verify(regularTabModel).getCurrentTabSupplier();
+        verify(tabModelSelector, never()).getModel(/* incognito= */ true);
+        verify(tabModelSelector, never()).getCurrentModel();
+    }
+
+    @Test
+    public void testDownloadActivityTabHelper_ServiceLoaderResolvesAndDelegates() {
+        DownloadActivityTabHelper helper =
+                ServiceLoaderUtil.maybeCreate(DownloadActivityTabHelper.class);
+        assertNotNull(helper);
+        assertTrue(helper instanceof ChromeTabbedActivity.DownloadActivityTabHelperImpl);
+
+        Activity nonTabbedActivity = Robolectric.buildActivity(Activity.class).get();
+        assertFalse(helper.isTabbedActivity(nonTabbedActivity));
+        assertNull(helper.getActivityTab(nonTabbedActivity));
+        assertFalse(helper.isTablet(nonTabbedActivity));
+
+        Tab tab = mock(Tab.class);
+        TabModel tabModel = mock(TabModel.class);
+        when(tabModel.index()).thenReturn(0);
+        when(tabModel.getTabAt(0)).thenReturn(tab);
+        TabModelSelectorBase tabModelSelector = mock(TabModelSelectorBase.class);
+        when(tabModelSelector.getCurrentModel()).thenReturn(tabModel);
+        TabModelOrchestrator orchestrator = mock(TabModelOrchestrator.class);
+        when(orchestrator.getTabModelSelector()).thenReturn(tabModelSelector);
+
+        TestChromeTabbedActivity tabbedActivity = new TestChromeTabbedActivity();
+        tabbedActivity.setAreTabModelsInitialized(true);
+        tabbedActivity.setTabModelOrchestratorForTesting(orchestrator);
+        tabbedActivity.setTabModelSelectorForTesting(tabModelSelector);
+        tabbedActivity.setIsTablet(false);
+
+        assertTrue(helper.isTabbedActivity(tabbedActivity));
+        assertSame(tab, helper.getActivityTab(tabbedActivity));
+        assertFalse(helper.isTablet(tabbedActivity));
+
+        tabbedActivity.setIsTablet(true);
+        assertTrue(helper.isTablet(tabbedActivity));
+    }
+
+    @Test
+    public void testRestoreSessionStateCryptor_restoresFromSavedInstanceState() {
+        byte[] plaintext = new byte[] {1, 2, 3, 4};
+        byte[] tabStateKey = new byte[48];
+        tabStateKey[0] = 42;
+        Bundle savedState = new Bundle();
+        byte[] ciphertext = createSavedCryptorBundle(plaintext, tabStateKey, savedState);
+
+        TestChromeTabbedActivity activity =
+                Robolectric.buildActivity(TestChromeTabbedActivity.class).get();
+        activity.setSavedInstanceStateForTesting(savedState);
+
+        SessionStateCryptor restored = new SessionStateCryptor();
+        ChromeTabbedActivity.setSessionStateCryptorForTesting(restored);
+        activity.restoreSessionStateCryptor();
+        assertTrue(activity.getHadCipherDataForTesting());
+        assertArrayEquals(plaintext, restored.decrypt(ciphertext));
+        assertArrayEquals(tabStateKey, restored.getKeyForTabStateStorage());
+    }
+
+    @Test
+    @CommandLineFlags.Add({
+        ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE,
+        BaseSwitches.DISABLE_NATIVE_INITIALIZATION
+    })
+    public void testPerformPreInflationStartup_restoresCryptorBeforeRootUiCoordinator() {
+        byte[] plaintext = new byte[] {1, 2, 3, 4};
+        byte[] tabStateKey = new byte[48];
+        tabStateKey[0] = 42;
+        Bundle savedState = new Bundle();
+        byte[] ciphertext = createSavedCryptorBundle(plaintext, tabStateKey, savedState);
+        PersistableBundle persistentState = createRebootPersistentState();
+
+        SessionStateCryptor activityCryptor = new SessionStateCryptor();
+        ChromeTabbedActivity.setSessionStateCryptorForTesting(activityCryptor);
+
+        ActivityController<TestChromeTabbedActivity> controller =
+                Robolectric.buildActivity(TestChromeTabbedActivity.class);
+        TestChromeTabbedActivity activity = controller.get();
+        activity.setTheme(R.style.Theme_Chromium_TabbedMode);
+        activity.setPersistentInstanceStateForTesting(persistentState);
+        activity.setShouldPersistAcrossRebootsForTesting(true);
+
+        boolean[] checkedBeforeRootUi = new boolean[1];
+        activity.setOnCreateRootUiCoordinatorForTesting(
+                () -> {
+                    checkedBeforeRootUi[0] = true;
+                    assertArrayEquals(plaintext, activityCryptor.decrypt(ciphertext));
+                    assertArrayEquals(tabStateKey, activityCryptor.getKeyForTabStateStorage());
+                    assertTrue(activity.getHadCipherDataForTesting());
+                    assertFalse(
+                            persistentState.containsKey(
+                                    IncognitoReauthControllerImpl.KEY_IS_INCOGNITO_REAUTH_PENDING));
+                    assertFalse(
+                            persistentState.containsKey(
+                                    IncognitoRestoreAppLaunchDrawBlocker.IS_INCOGNITO_SELECTED));
+                });
+
+        try {
+            controller.create(savedState);
+            assertTrue(checkedBeforeRootUi[0]);
+            assertFalse(activity.shouldIgnoreIncognitoFiles(activity.getHadCipherDataForTesting()));
+        } finally {
+            controller.destroy();
+        }
+    }
+
+    @Test
+    public void testRestoreSessionStateCryptor_restoresFromPersistableBundleOnUpdate() {
+        byte[] plaintext = new byte[] {9, 8, 7};
+        SessionStateCryptor source = new SessionStateCryptor();
+        byte[] ciphertext = source.encrypt(plaintext);
+
+        PersistableBundle persistentState = new PersistableBundle();
+        source.saveToPersistableBundle(persistentState);
+        persistentState.putLong(
+                IncognitoReauthControllerImpl.PREVIOUS_VERSION_CODE,
+                ApkInfo.getPackageVersionCodeAsLong() - 1);
+
+        TestChromeTabbedActivity activity =
+                Robolectric.buildActivity(TestChromeTabbedActivity.class).get();
+        activity.setShouldPersistAcrossRebootsForTesting(true);
+        activity.setPersistentInstanceStateForTesting(persistentState);
+
+        SessionStateCryptor restored = new SessionStateCryptor();
+        ChromeTabbedActivity.setSessionStateCryptorForTesting(restored);
+        activity.restoreSessionStateCryptor();
+        assertTrue(activity.getHadCipherDataForTesting());
+        assertArrayEquals(plaintext, restored.decrypt(ciphertext));
+    }
+
+    @Test
+    public void testRestoreSessionStateCryptor_clearsPersistableBundleOnRebootAndFallsBack() {
+        byte[] plaintext = new byte[] {5, 6, 7};
+        SessionStateCryptor persistentSource = new SessionStateCryptor();
+        persistentSource.ensureGcmKey();
+        PersistableBundle persistentState = createRebootPersistentState();
+        persistentSource.saveToPersistableBundle(persistentState);
+
+        SessionStateCryptor bundleSource = new SessionStateCryptor();
+        byte[] ciphertext = bundleSource.encrypt(plaintext);
+        Bundle savedState = new Bundle();
+        bundleSource.saveToBundle(savedState);
+
+        TestChromeTabbedActivity activity =
+                Robolectric.buildActivity(TestChromeTabbedActivity.class).get();
+        activity.setShouldPersistAcrossRebootsForTesting(true);
+        activity.setPersistentInstanceStateForTesting(persistentState);
+        activity.setSavedInstanceStateForTesting(savedState);
+
+        SessionStateCryptor restored = new SessionStateCryptor();
+        ChromeTabbedActivity.setSessionStateCryptorForTesting(restored);
+        activity.restoreSessionStateCryptor();
+        assertTrue(activity.getHadCipherDataForTesting());
+        assertArrayEquals(plaintext, restored.decrypt(ciphertext));
+        assertFalse(
+                persistentState.containsKey(
+                        IncognitoReauthControllerImpl.KEY_IS_INCOGNITO_REAUTH_PENDING));
+        assertFalse(
+                persistentState.containsKey(
+                        IncognitoRestoreAppLaunchDrawBlocker.IS_INCOGNITO_SELECTED));
+        assertFalse(new SessionStateCryptor().restoreFromPersistableBundle(persistentState));
+    }
+
+    @Test
+    public void testRestoreSessionStateCryptor_returnsFalseWhenNoState() {
+        TestChromeTabbedActivity activity =
+                Robolectric.buildActivity(TestChromeTabbedActivity.class).get();
+        ChromeTabbedActivity.setSessionStateCryptorForTesting(new SessionStateCryptor());
+        activity.restoreSessionStateCryptor();
+        assertFalse(activity.getHadCipherDataForTesting());
+    }
+
+    private static byte[] createSavedCryptorBundle(
+            byte[] plaintext, byte[] tabStateKey, Bundle outSavedState) {
+        SessionStateCryptor source = new SessionStateCryptor();
+        byte[] ciphertext = source.encrypt(plaintext);
+        source.setKeyForTabStateStorage(tabStateKey);
+        source.saveToBundle(outSavedState);
+        return ciphertext;
+    }
+
+    private static PersistableBundle createRebootPersistentState() {
+        PersistableBundle persistentState = new PersistableBundle();
+        persistentState.putLong(
+                IncognitoReauthControllerImpl.PREVIOUS_VERSION_CODE,
+                ApkInfo.getPackageVersionCodeAsLong());
+        persistentState.putBoolean(
+                IncognitoReauthControllerImpl.KEY_IS_INCOGNITO_REAUTH_PENDING, true);
+        persistentState.putBoolean(
+                IncognitoRestoreAppLaunchDrawBlocker.IS_INCOGNITO_SELECTED, true);
+        return persistentState;
+    }
+
+    private static TestChromeTabbedActivity createTabMergeActivity(
+            TabModelSelectorBase tabModelSelector,
+            TabbedRootUiCoordinator tabbedRootUiCoordinator) {
+        TabModelOrchestrator orchestrator = mock(TabModelOrchestrator.class);
+        when(orchestrator.getTabModelSelector()).thenReturn(tabModelSelector);
+        TestChromeTabbedActivity activity = new TestChromeTabbedActivity();
+        activity.setAreTabModelsInitialized(true);
+        activity.setTabModelOrchestratorForTesting(orchestrator);
+        activity.setTabModelSelectorForTesting(tabModelSelector);
+        activity.setRootUiCoordinatorForTesting(tabbedRootUiCoordinator);
+        return activity;
+    }
+
+    private static Intent createTabMergeIntent(int destTabId) {
+        Intent intent = new Intent();
+        IntentHandler.setDestTabId(intent, destTabId);
+        return intent;
+    }
+
+    private static Profile createPrimaryOtrProfileMock(Profile regularProfile) {
+        Profile otrProfile = mock(Profile.class);
+        when(otrProfile.isOffTheRecord()).thenReturn(true);
+        when(otrProfile.getOtrProfileId()).thenReturn(OtrProfileId.getPrimaryOtrProfileId());
+        when(otrProfile.getOriginalProfile()).thenReturn(regularProfile);
+        return otrProfile;
     }
 }

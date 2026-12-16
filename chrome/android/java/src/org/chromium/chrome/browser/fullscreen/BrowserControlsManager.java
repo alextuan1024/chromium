@@ -11,6 +11,7 @@ import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.view.View;
+import android.view.animation.PathInterpolator;
 
 import androidx.annotation.ColorInt;
 import androidx.annotation.VisibleForTesting;
@@ -28,6 +29,7 @@ import org.chromium.build.annotations.EnsuresNonNullIf;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.NullUnmarked;
 import org.chromium.build.annotations.Nullable;
+import org.chromium.cc.input.BrowserControlsSnapHintAction;
 import org.chromium.cc.input.BrowserControlsState;
 import org.chromium.chrome.browser.ActivityTabProvider;
 import org.chromium.chrome.browser.ActivityTabProvider.ActivityTabTabObserver;
@@ -70,6 +72,47 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
      */
     private static final int CONTROLS_ANIMATION_DURATION_MS = 200;
 
+    private static final class SnapHint {
+        public final @BrowserControlsSnapHintAction int action;
+        public final float slowness;
+        public final boolean isScrollEndOrInertial;
+
+        SnapHint(
+                @BrowserControlsSnapHintAction int action,
+                float slowness,
+                boolean isScrollEndOrInertial) {
+            this.action = action;
+            this.slowness = slowness;
+            this.isScrollEndOrInertial = isScrollEndOrInertial;
+        }
+    }
+
+    /**
+     * Minimum duration of the snap animation triggered by a snap hint with CIB, for the fastest
+     * scrolls. The slowest scrolls use {@link #CONTROLS_ANIMATION_DURATION_MS}. Matches the
+     * renderer-driven snap animation in browser_controls_offset_manager.cc.
+     */
+    private static final int SNAP_ANIMATION_MIN_DURATION_MS = 75;
+
+    /**
+     * Control points of the cubic bezier easing curve, from (0, 0) to (1, 1), for browser controls
+     * animations with CIB. The Android controls and the renderer viewport both use this curve so
+     * that they move together. Linear for now.
+     */
+    private static final float CIB_ANIMATION_CURVE_X1 = 0.f;
+
+    private static final float CIB_ANIMATION_CURVE_Y1 = 0.f;
+    private static final float CIB_ANIMATION_CURVE_X2 = 1.f;
+    private static final float CIB_ANIMATION_CURVE_Y2 = 1.f;
+
+    /** Interpolator for the Android controls following the CIB easing curve above. */
+    private static final PathInterpolator CIB_ANIMATION_INTERPOLATOR =
+            new PathInterpolator(
+                    CIB_ANIMATION_CURVE_X1,
+                    CIB_ANIMATION_CURVE_Y1,
+                    CIB_ANIMATION_CURVE_X2,
+                    CIB_ANIMATION_CURVE_Y2);
+
     private final Activity mActivity;
     private final BrowserStateBrowserControlsVisibilityDelegate mBrowserVisibilityDelegate;
     @ControlsPosition private int mControlsPosition;
@@ -101,8 +144,33 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
     private int mRendererTopContentOffset;
     private int mRendererTopControlsMinHeightOffset;
     private int mRendererBottomControlsMinHeightOffset;
+
+    // With CIB, the heights of the controls when the offsets above were last applied. The offsets
+    // are relative to the heights, so the controls move when the heights change even if the
+    // offsets don't, and the renderer, which positions its viewport in pixels, must be told.
+    private int mAppliedTopControlsHeight;
+    private int mAppliedBottomControlsHeight;
     private boolean mRendererTopControlsMinHeightChanged;
     private boolean mRendererBottomControlsMinHeightChanged;
+
+    // With CIB, the last snap hint that wasn't applied yet because an animation was running. The
+    // renderer doesn't report the same hint again during a scroll, so it's applied when the
+    // animation ends instead.
+    // TODO(crbug.com/591869945): Polish how snap hints interact with other animations, e.g.
+    // whether a hint should interrupt a running animation instead of waiting for it to end.
+    private @Nullable SnapHint mSnapHint;
+
+    // Whether a snap hint hid the controls during the current scroll.
+    private boolean mDidHideThisScroll;
+
+    // With CIB, the browser controls visible heights that the running
+    // mControlsAnimator animates to.
+    private int mControlsAnimatorTargetTopVisibleHeight;
+    private int mControlsAnimatorTargetBottomVisibleHeight;
+
+    // With CIB, whether the renderer was sent an animation during the current
+    // browser controls state update.
+    private boolean mRendererAnimationSentDuringUpdate;
 
     private @Nullable ActivityTabTabObserver mActiveTabObserver;
 
@@ -113,8 +181,11 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
 
     /** The animator for the Android browser controls. */
     private @Nullable ValueAnimator mControlsAnimator;
+
     private @Nullable ValueAnimator mBrowserDrivenHideAnimator;
 
+    // Whether mControlsAnimator, if running, ends with the controls fully shown: a show or a height
+    // change animation, as opposed to a hide.
     private boolean mIsAnimatingToShow;
 
     /**
@@ -270,6 +341,10 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                             return;
                         }
                         maybeSyncOffsetsFromTab(tab);
+                        // E.g. a web page replaced a native page. Its renderer wasn't told where
+                        // the controls are, since the state updates for the navigation arrived
+                        // while the native page was showing.
+                        syncRendererWithControls(tab);
                     }
 
                     @Override
@@ -285,6 +360,16 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                             int contentOffset,
                             int topControlsMinHeightOffset,
                             int bottomControlsMinHeightOffset) {
+                        // This observer method responds to updates to the renderer's offsets.
+                        // With CIB, the renderer's offsets aren't calculated in the renderer
+                        // anymore. They are calculated and updated in the browser, so
+                        // BrowserControlsManager shouldn't be notified anymore, but there is
+                        // another observer, MediaCaptureOverlayController, that still needs the
+                        // notification.
+                        // TODO(crbug.com/592279081): Once CIB launches, have the other observers
+                        // listen to BrowserControlsStateProvider.Observer instead, and remove
+                        // this function from TabObserver.
+                        if (BrowserControlsUtils.isBrowserPositioningControls()) return;
                         if (tab == getTab() && tab.isUserInteractable() && !tab.isNativePage()) {
                             onOffsetsChanged(
                                     topControlsOffset,
@@ -292,6 +377,33 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                                     contentOffset,
                                     topControlsMinHeightOffset,
                                     bottomControlsMinHeightOffset);
+                        }
+                    }
+
+                    @Override
+                    public void onBrowserControlsSnapHintChanged(
+                            Tab tab,
+                            @BrowserControlsSnapHintAction int action,
+                            float slowness,
+                            boolean isScrollEndOrInertial) {
+                        if (tab == getTab() && tab.isUserInteractable() && !tab.isNativePage()) {
+                            onSnapHintChanged(action, slowness, isScrollEndOrInertial);
+                        }
+                    }
+
+                    @Override
+                    public void onBrowserControlsStateUpdated(
+                            Tab tab,
+                            @BrowserControlsState int constraints,
+                            @BrowserControlsState int current,
+                            boolean animate) {
+                        if (!BrowserControlsUtils.isBrowserPositioningControls()) return;
+                        // Unlike offsets and snap hints, state updates aren't repeated, so don't
+                        // drop them for a tab that isn't interactable yet, e.g. one whose view
+                        // isn't attached when it's shown. Tabs in non-browsing layouts are already
+                        // excluded, as getTab() is null then.
+                        if (tab == getTab() && !tab.isNativePage()) {
+                            applyConstraintsToControlsAndRenderer(constraints, current, animate);
                         }
                     }
 
@@ -305,9 +417,11 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                         offsetTagsInfo.mTopControlsAdditionalHeight = hairlineHeight;
                         offsetTagsInfo.mContentConstraints =
                                 new OffsetTagConstraints(0, 0, -mTopControlsHeight, 0);
-                        offsetTagsInfo.mTopControlsConstraints =
-                                new OffsetTagConstraints(
-                                        0, 0, -(mTopControlsHeight + hairlineHeight), 0);
+                        if (!BrowserControlsUtils.isBrowserPositioningControls()) {
+                            offsetTagsInfo.mTopControlsConstraints =
+                                    new OffsetTagConstraints(
+                                            0, 0, -(mTopControlsHeight + hairlineHeight), 0);
+                        }
 
                         onConstraintsChanged(constraints);
                         // Notify observers of changes before passing tags to native so observers
@@ -326,6 +440,8 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                     @Override
                     public void onContentViewScrollingStateChanged(boolean scrolling) {
                         mContentViewScrolling = scrolling;
+                        // A new scroll may hide the controls again.
+                        if (scrolling) mDidHideThisScroll = false;
                         if (!scrolling
                                 && shouldShowAndroidControls()
                                 && mControlContainer.getView().getVisibility() != View.VISIBLE) {
@@ -349,6 +465,8 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                 break;
         }
         mRendererTopContentOffset = mTopControlsHeight;
+        mAppliedTopControlsHeight = mTopControlsHeight;
+        mAppliedBottomControlsHeight = mBottomControlsHeight;
         scheduleVisibilityUpdate();
     }
 
@@ -372,13 +490,155 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
         return mTab;
     }
 
+    private void onSnapHintChanged(
+            @BrowserControlsSnapHintAction int action,
+            float slowness,
+            boolean isScrollEndOrInertial) {
+        mSnapHint = new SnapHint(action, slowness, isScrollEndOrInertial);
+        if (!BrowserControlsUtils.isBrowserPositioningControls()) return;
+
+        // Like the renderer-driven snap animation in BrowserControlsOffsetManager, don't interrupt
+        // a running animation. Unlike the renderer, which applies the latest hint on every scroll
+        // update, the browser is only sent each hint once per scroll, so keep it in mSnapHint and
+        // apply it when the animation ends, see onControlsAnimatorEnded().
+        if (mControlsAnimator != null) return;
+        applySnapHint();
+    }
+
+    /**
+     * Snaps the controls fully shown or hidden as {@link #mSnapHint} suggests, following the same
+     * rules as the renderer-driven snap animation in BrowserControlsOffsetManager. The animation
+     * also animates the renderer viewport, see startControlsAnimator().
+     */
+    private void applySnapHint() {
+        SnapHint snapHint = mSnapHint;
+        if (snapHint == null) return;
+        mSnapHint = null;
+        assert mControlsAnimator == null;
+
+        boolean hide = snapHint.action == BrowserControlsSnapHintAction.CAN_HIDE;
+        // Hide at most once per scroll until the user lifts their finger.
+        if (hide && mDidHideThisScroll && !snapHint.isScrollEndOrInertial) return;
+
+        // Respect the visibility constraints, e.g. the controls locked shown while a page loads.
+        @BrowserControlsState
+        int constraints = TabBrowserControlsConstraintsHelper.getConstraints(getTab());
+        if (hide && constraints == BrowserControlsState.SHOWN) return;
+        if (!hide && constraints == BrowserControlsState.HIDDEN) return;
+
+        // A faster scroll animates the controls faster.
+        long fullDurationMs =
+                Math.round(
+                        SNAP_ANIMATION_MIN_DURATION_MS
+                                + snapHint.slowness
+                                        * (CONTROLS_ANIMATION_DURATION_MS
+                                                - SNAP_ANIMATION_MIN_DURATION_MS));
+        if (hide) {
+            runBrowserDrivenHideAnimation(fullDurationMs);
+            if (mControlsAnimator != null) mDidHideThisScroll = true;
+        } else {
+            runBrowserDrivenShowAnimation(fullDurationMs, /* scaleDuration= */ true);
+        }
+    }
+
+    /**
+     * Called when a browser-driven controls animation ends. With CIB, applies the snap hint that
+     * arrived while it was running, if any.
+     */
+    private void onControlsAnimatorEnded() {
+        if (!BrowserControlsUtils.isBrowserPositioningControls()) return;
+        // Don't interrupt an animation that started in the meantime.
+        if (mControlsAnimator != null) return;
+        // The animation that moved the controls into place, e.g. after a position change, is over,
+        // so are the height change animations.
+        endBrowserDrivenHeightChangeAnimations();
+        applySnapHint();
+    }
+
+    private void applyConstraintsToControlsAndRenderer(
+            @BrowserControlsState int constraints,
+            @BrowserControlsState int current,
+            boolean animate) {
+        if (constraints == BrowserControlsState.BOTH && current == BrowserControlsState.BOTH) {
+            return;
+        }
+        // The state update decides where the controls go, so drop the snap hint that is waiting
+        // for a running animation to end.
+        mSnapHint = null;
+        // An animation that was already running before this update, as opposed to one this update
+        // starts, which startControlsAnimator() sends to the renderer.
+        ValueAnimator runningAnimator = mControlsAnimator;
+        mRendererAnimationSentDuringUpdate = false;
+        boolean hide =
+                constraints == BrowserControlsState.HIDDEN
+                        || current == BrowserControlsState.HIDDEN;
+        // A non-animated change replaces any running animation without letting it move the
+        // controls.
+        if (!animate) cancelControlsAnimator();
+        if (hide) {
+            hideAndroidControlsInternal(animate);
+        } else {
+            showAndroidControls(animate);
+        }
+
+        // If no animation is running because the Android controls were already in place, the
+        // renderer might not be. This happens during every cross process navigation, where we
+        // create a new renderer with default heights and shown ratios. If this happens, snap the
+        // renderer to the browser's position, unless moving the Android controls above already did.
+        if (mControlsAnimator == null) {
+            if (!mRendererAnimationSentDuringUpdate) {
+                startRendererControlsAnimation(
+                        getTopControlsHeight() + getTopControlOffset(),
+                        getBottomControlsHeight() - getBottomControlOffset(),
+                        /* durationMs= */ 0);
+            }
+        } else if (mControlsAnimator == runningAnimator) {
+            // An animation is already running, e.g. a show started when a navigation began. The
+            // renderer it was sent to might have been replaced since, e.g. by the new document's
+            // after the navigation commits, so send the animation to the renderer again for the
+            // time left. The Android controls keep animating as they are.
+            sendControlsAnimatorToRenderer();
+        }
+    }
+
+    /** Cancels {@link #mControlsAnimator} without letting it move the controls. */
+    private void cancelControlsAnimator() {
+        if (mControlsAnimator == null) return;
+        mControlsAnimator.removeAllListeners();
+        mControlsAnimator.cancel();
+        mControlsAnimator = null;
+        mBrowserDrivenHideAnimator = null;
+        // Its onAnimationEnd() isn't called.
+        endBrowserDrivenHeightChangeAnimations();
+    }
+
+    /**
+     * With CIB, ends the height change animations, which the browser runs with {@link
+     * #mControlsAnimator}, when it ends or is cancelled.
+     */
+    private void endBrowserDrivenHeightChangeAnimations() {
+        if (!BrowserControlsUtils.isBrowserPositioningControls()) return;
+        if (mHasTopControlsHeightAnimation) topControlsAnimationEnded();
+        if (mHasBottomControlsHeightAnimation) bottomControlsAnimationEnded();
+    }
+
     private void setTab(@Nullable Tab tab) {
         Tab previousTab = getTab();
+        // With CIB, stop the previous tab's animation without letting it move the controls. Its
+        // cancel listeners would otherwise record its end position for the new tab before
+        // restoreControlsPositions() reads the new tab's offsets.
+        if (BrowserControlsUtils.isBrowserPositioningControls() && previousTab != tab) {
+            cancelControlsAnimator();
+        }
         mTab = tab;
         if (previousTab != tab) {
+            mSnapHint = null;
             if (tab != null) {
                 mBrowserVisibilityDelegate.showControlsTransient();
                 if (tab.isUserInteractable()) restoreControlsPositions();
+                // The tab's renderer might not know where the controls are, e.g. if its state
+                // updates arrived before the tab became the current tab.
+                syncRendererWithControls(tab);
             }
         }
 
@@ -434,9 +694,20 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
         return mControlsAtMinHeight.get();
     }
 
+    /**
+     * Returns whether the height change that was just made is animated. With CIB, the browser
+     * animates it, so only if it started {@link #mControlsAnimator}: it moves hidden controls to
+     * the new heights without animation, and the animator ends right away if animators are
+     * disabled. Otherwise, nothing would end the height change animation.
+     */
+    private boolean isHeightChangeAnimationRunning() {
+        if (!shouldAnimateBrowserControlsHeightChanges()) return false;
+        return !BrowserControlsUtils.isBrowserPositioningControls() || mControlsAnimator != null;
+    }
+
     private void bottomControlsAnimationMaybeStarted(
             int oldHeight, int oldMinHeight, int newHeight, int newMinHeight) {
-        mHasBottomControlsHeightAnimation = shouldAnimateBrowserControlsHeightChanges();
+        mHasBottomControlsHeightAnimation = isHeightChangeAnimationRunning();
         if (mHasBottomControlsHeightAnimation) {
             mBottomAnimationInitialOffset = getBottomControlOffset();
             for (BrowserControlsStateProvider.Observer obs : mControlsObservers) {
@@ -452,6 +723,10 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
     @Override
     public boolean hasBottomControlsHeightAnimation() {
         return mHasBottomControlsHeightAnimation;
+    }
+
+    boolean hasTopControlsHeightAnimationForTesting() {
+        return mHasTopControlsHeightAnimation;
     }
 
     private void bottomControlsAnimationEnded() {
@@ -480,10 +755,14 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
             mBottomControlsHeight = bottomControlsHeight;
             mBottomControlsMinHeight = bottomControlsMinHeight;
 
-            if (!canAnimateNativeBrowserControls()) {
+            if (browserAnimatesHeightChanges()) {
                 if (shouldAnimateBrowserControlsHeightChanges()) {
                     runBrowserDrivenBottomControlsHeightChangeAnimation(
                             oldBottomControlsHeight, oldBottomControlsMinHeight);
+                } else if (BrowserControlsUtils.isBrowserPositioningControls()) {
+                    snapControlsToNewHeights(
+                            shouldHideControlsOnHeightChange(
+                                    getTopControlsHeight(), oldBottomControlsHeight));
                 } else {
                     updateBrowserControlsOffsets(
                             /* toNonFullscreen= */ false,
@@ -497,12 +776,14 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
 
             // Signal that the animation started even if canAnimateNativeBrowserControls() returns
             // false in the previous block, in case the browser driven animation changes to a
-            // renderer driven animation.
-            bottomControlsAnimationMaybeStarted(
-                    oldBottomControlsHeight,
-                    oldBottomControlsMinHeight,
-                    bottomControlsHeight,
-                    bottomControlsMinHeight);
+            // renderer driven animation. With CIB, an animation that the browser runs already did.
+            if (!BrowserControlsUtils.isBrowserPositioningControls() || mControlsAnimator == null) {
+                bottomControlsAnimationMaybeStarted(
+                        oldBottomControlsHeight,
+                        oldBottomControlsMinHeight,
+                        bottomControlsHeight,
+                        bottomControlsMinHeight);
+            }
 
             for (BrowserControlsStateProvider.Observer obs : mControlsObservers) {
                 obs.onBottomControlsHeightChanged(mBottomControlsHeight, mBottomControlsMinHeight);
@@ -517,7 +798,7 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
 
     private void topControlsAnimationMaybeStarted(
             int oldHeight, int oldMinHeight, int newHeight, int newMinHeight) {
-        mHasTopControlsHeightAnimation = shouldAnimateBrowserControlsHeightChanges();
+        mHasTopControlsHeightAnimation = isHeightChangeAnimationRunning();
         if (mHasTopControlsHeightAnimation) {
             mTopAnimationInitialOffset = getTopControlOffset();
         }
@@ -551,18 +832,23 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
 
             if (shouldAnimateBrowserControlsHeightChanges()) {
                 // The renderer animates the change when it can; otherwise animate here.
-                if (!canAnimateNativeBrowserControls()) {
+                if (browserAnimatesHeightChanges()) {
                     runBrowserDrivenTopControlsHeightChangeAnimation(oldTopHeight, oldTopMinHeight);
                 }
+            } else if (BrowserControlsUtils.isBrowserPositioningControls()) {
+                snapControlsToNewHeights(
+                        shouldHideControlsOnHeightChange(oldTopHeight, getBottomControlsHeight()));
             } else if (!canAnimateNativeBrowserControls() || canSnapToNewHeight()) {
                 showAndroidControls(false);
             }
 
             // Signal that the animation started even if canAnimateNativeBrowserControls() returns
             // false in the previous block, in case the browser driven animation changes to a
-            // renderer driven animation.
-            topControlsAnimationMaybeStarted(
-                    oldTopHeight, oldTopMinHeight, topControlsHeight, topControlsMinHeight);
+            // renderer driven animation. With CIB, an animation that the browser runs already did.
+            if (!BrowserControlsUtils.isBrowserPositioningControls() || mControlsAnimator == null) {
+                topControlsAnimationMaybeStarted(
+                        oldTopHeight, oldTopMinHeight, topControlsHeight, topControlsMinHeight);
+            }
 
             for (BrowserControlsStateProvider.Observer obs : mControlsObservers) {
                 obs.onTopControlsHeightChanged(mTopControlsHeight, mTopControlsMinHeight);
@@ -656,6 +942,13 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
 
     @Override
     public int getTopControlsMinHeightOffset() {
+        // With CIB, the min height part of the controls never scrolls off, so it is fully shown
+        // outside of height animations. The stored offset is only updated when the browser moves
+        // the controls, so it can be outdated then, e.g. after a tab switch.
+        if (BrowserControlsUtils.isBrowserPositioningControls()
+                && !mHasTopControlsHeightAnimation) {
+            return mTopControlsMinHeight;
+        }
         return mRendererTopControlsMinHeightOffset;
     }
 
@@ -673,6 +966,11 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
 
     @Override
     public int getBottomControlsMinHeightOffset() {
+        // See getTopControlsMinHeightOffset().
+        if (BrowserControlsUtils.isBrowserPositioningControls()
+                && !mHasBottomControlsHeightAnimation) {
+            return mBottomControlsMinHeight;
+        }
         return mRendererBottomControlsMinHeightOffset;
     }
 
@@ -725,16 +1023,30 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                 : "Cannot change to ControlPosition.NONE after initialization";
         if (mControlsPosition == controlsPosition) return;
         try (TraceEvent _ = TraceEvent.scoped("BrowserControlsManager.setControlsPosition")) {
-            topControlsAnimationMaybeStarted(
-                    mTopControlsHeight,
-                    mTopControlsMinHeight,
-                    newTopControlsHeight,
-                    newTopControlsMinHeight);
-            bottomControlsAnimationMaybeStarted(
-                    mBottomControlsHeight,
-                    mBottomControlsMinHeight,
-                    newBottomControlsHeight,
-                    newBottomControlsMinHeight);
+            final int oldBottomVisibleHeight = mBottomControlsHeight - getBottomControlOffset();
+            // With CIB on web pages, the browser animates the position change, see below.
+            final boolean browserAnimatesPositionChange =
+                    BrowserControlsUtils.isBrowserPositioningControls()
+                            && canAnimateNativeBrowserControls();
+            final int oldTopControlsHeight = mTopControlsHeight;
+            final int oldTopControlsMinHeight = mTopControlsMinHeight;
+            final int oldBottomControlsHeight = mBottomControlsHeight;
+            final int oldBottomControlsMinHeight = mBottomControlsMinHeight;
+            if (browserAnimatesPositionChange) {
+                // Stop the running animation, which also ends its height change animations.
+                cancelControlsAnimator();
+            } else {
+                topControlsAnimationMaybeStarted(
+                        oldTopControlsHeight,
+                        oldTopControlsMinHeight,
+                        newTopControlsHeight,
+                        newTopControlsMinHeight);
+                bottomControlsAnimationMaybeStarted(
+                        oldBottomControlsHeight,
+                        oldBottomControlsMinHeight,
+                        newBottomControlsHeight,
+                        newBottomControlsMinHeight);
+            }
 
             // Only one pending update to browser controls params can be in-flight at once, so we
             // need to fully update all params before notifying that the params have changed via
@@ -766,6 +1078,51 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                         newBottomControlsHeight, newBottomControlsMinHeight);
             }
 
+            if (browserAnimatesPositionChange) {
+                // With CIB the renderer doesn't animate height changes and its offsets are
+                // ignored, so move the controls from the initial offsets now, then animate them
+                // into place from the browser. The animation also animates the renderer viewport.
+                // Start the bottom controls at their old visible height, so that the layers that
+                // stay at the bottom, e.g. the tab group bar, move with the toolbar when the bottom
+                // controls shrink. This is negative when they shrink. Without an animation, the
+                // controls stay at the new offsets.
+                mRendererAnimationSentDuringUpdate = false;
+                if (shouldAnimateBrowserControlsHeightChanges()) {
+                    mRendererBottomControlOffset = newBottomControlsHeight - oldBottomVisibleHeight;
+                    // Animate for the full duration in both directions. Scaling by how hidden the
+                    // controls are, as for snaps, would depend on the heights of the other
+                    // controls, e.g. a bottom controls offset well above the height of the bottom
+                    // chin.
+                    runBrowserDrivenShowAnimation(
+                            CONTROLS_ANIMATION_DURATION_MS, /* scaleDuration= */ false);
+                }
+                // Only now that the animation, if any, is running: the height change animations
+                // start with it, and end with it, see onControlsAnimatorEnded(). The new offsets
+                // also aren't taken for their last frame, see notifyControlOffsetChanged().
+                topControlsAnimationMaybeStarted(
+                        oldTopControlsHeight,
+                        oldTopControlsMinHeight,
+                        newTopControlsHeight,
+                        newTopControlsMinHeight);
+                bottomControlsAnimationMaybeStarted(
+                        oldBottomControlsHeight,
+                        oldBottomControlsMinHeight,
+                        newBottomControlsHeight,
+                        newBottomControlsMinHeight);
+                notifyControlOffsetChanged();
+                notifyControlsPositionChanged();
+                // Without an animation, snap the renderer to the controls, unless moving them
+                // already did.
+                if (mControlsAnimator == null && !mRendererAnimationSentDuringUpdate) {
+                    startRendererControlsAnimation(
+                            getTopControlsHeight() + getTopControlOffset(),
+                            getBottomControlsHeight() - getBottomControlOffset(),
+                            /* durationMs= */ 0);
+                }
+                recordBrowserOffsetsForTab();
+                return;
+            }
+
             // With BCIV, if there's an animation, updating offsets here causes incorrect animation
             // frames because the browser submits a frame with the height update before the offsets
             // in the renderer and browser are updated.
@@ -776,6 +1133,7 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                 notifyControlOffsetChanged();
             }
             notifyControlsPositionChanged();
+            recordBrowserOffsetsForTab();
         }
     }
 
@@ -849,7 +1207,6 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
         mHidingTokenHolder.releaseToken(token);
     }
 
-    @Override
     @VisibleForTesting
     public boolean hasHidingTokens() {
         return mHidingTokenHolder.hasTokens();
@@ -914,6 +1271,23 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
     }
 
     /**
+     * With CIB, the browser owns the controls position, so record it for the current tab in place
+     * of the renderer offsets. TabBrowserControlsOffsetHelper ignores unchanged offsets.
+     */
+    private void recordBrowserOffsetsForTab() {
+        if (!BrowserControlsUtils.isBrowserPositioningControls()) return;
+        Tab tab = getTab();
+        if (tab == null || tab.isDestroyed()) return;
+        TabBrowserControlsOffsetHelper.get(tab)
+                .setOffsets(
+                        getTopControlOffset(),
+                        getContentOffset(),
+                        getTopControlsMinHeightOffset(),
+                        getBottomControlOffset(),
+                        getBottomControlsMinHeightOffset());
+    }
+
+    /**
      * Updates the positions of the browser controls and content based on the desired position of
      * the current tab.
      *
@@ -943,9 +1317,16 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                 && rendererBottomControlOffset == mRendererBottomControlOffset
                 && rendererTopContentOffset == mRendererTopContentOffset
                 && topControlsMinHeightOffset == mRendererTopControlsMinHeightOffset
-                && bottomControlsMinHeightOffset == mRendererBottomControlsMinHeightOffset) {
+                && bottomControlsMinHeightOffset == mRendererBottomControlsMinHeightOffset
+                && !(BrowserControlsUtils.isBrowserPositioningControls()
+                        && haveControlsHeightsChangedSinceApplied())) {
+            // The window's offsets didn't change, but the current tab's recorded offsets might be
+            // stale, e.g. after returning from the tab switcher, or for a new tab.
+            recordBrowserOffsetsForTab();
             return;
         }
+        mAppliedTopControlsHeight = getTopControlsHeight();
+        mAppliedBottomControlsHeight = getBottomControlsHeight();
 
         mRendererTopControlsMinHeightChanged =
                 mRendererTopControlsMinHeightOffset != topControlsMinHeightOffset;
@@ -961,6 +1342,26 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                 getContentOffset() == getTopControlsMinHeight()
                         && getBottomContentOffset() == getBottomControlsMinHeight());
         notifyControlOffsetChanged();
+        recordBrowserOffsetsForTab();
+
+        // With CIB, a change that is not part of an animation snaps the renderer
+        // viewport to the new position too. Animations tell the renderer once when they start, in
+        // startControlsAnimator(), instead of on every frame.
+        if (BrowserControlsUtils.isBrowserPositioningControls() && mControlsAnimator == null) {
+            startRendererControlsAnimation(
+                    getTopControlsHeight() + getTopControlOffset(),
+                    getBottomControlsHeight() - getBottomControlOffset(),
+                    /* durationMs= */ 0);
+        }
+    }
+
+    /**
+     * Returns whether the heights of the controls changed since the offsets were last applied, so
+     * the controls moved even if the offsets didn't.
+     */
+    private boolean haveControlsHeightsChangedSinceApplied() {
+        return getTopControlsHeight() != mAppliedTopControlsHeight
+                || getBottomControlsHeight() != mAppliedBottomControlsHeight;
     }
 
     private void notifyControlOffsetChanged() {
@@ -994,12 +1395,20 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                         isVisibilityForced());
             }
 
+            // Detect the last frame of a renderer-driven height change animation. With CIB,
+            // browser-driven animations end the height change animations themselves when they end,
+            // see endBrowserDrivenHeightChangeAnimations(), as their frames, or other moves of the
+            // controls during them, could look like the last one.
+            boolean mustGuessLastFrame =
+                    !BrowserControlsUtils.isBrowserPositioningControls()
+                            || mControlsAnimator == null;
             boolean atTopInitialOffset = getTopControlOffset() == mTopAnimationInitialOffset;
             boolean atFinalTopMinHeightOffset =
                     mRendererTopControlsMinHeightChanged
                             && (mTopControlsMinHeight == mRendererTopControlsMinHeightOffset);
             boolean topControlsLastAnimationFrame =
                     mHasTopControlsHeightAnimation
+                            && mustGuessLastFrame
                             && (atTopInitialOffset || atFinalTopMinHeightOffset);
             if (topControlsLastAnimationFrame) {
                 topControlsAnimationEnded();
@@ -1012,6 +1421,7 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                             && (mBottomControlsMinHeight == mRendererBottomControlsMinHeightOffset);
             boolean bottomControlsLastAnimationFrame =
                     mHasBottomControlsHeightAnimation
+                            && mustGuessLastFrame
                             && (atBottomInitialOffset || atFinalBottomMinHeightOffset);
             if (bottomControlsLastAnimationFrame) {
                 bottomControlsAnimationEnded();
@@ -1088,7 +1498,44 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                         || offsetHelper.bottomControlsOffset() != 0);
     }
 
+    /**
+     * With Controls-in-Browser, moves the tab's renderer viewport to the position of the controls,
+     * or sends it the running animation for the time left. The renderer is otherwise only told
+     * about changes to the position, so a renderer that missed them would keep the wrong viewport.
+     */
+    private void syncRendererWithControls(Tab tab) {
+        if (!BrowserControlsUtils.isBrowserPositioningControls()) return;
+        if (tab != getTab() || tab.isNativePage()) return;
+        if (mControlsAnimator != null) {
+            sendControlsAnimatorToRenderer();
+            return;
+        }
+        startRendererControlsAnimation(
+                getTopControlsHeight() + getTopControlOffset(),
+                getBottomControlsHeight() - getBottomControlOffset(),
+                /* durationMs= */ 0);
+    }
+
+    /**
+     * With Controls-in-Browser, sends the running {@link #mControlsAnimator} to the renderer for
+     * the time left, e.g. if the renderer it was sent to was replaced since.
+     */
+    private void sendControlsAnimatorToRenderer() {
+        assert mControlsAnimator != null;
+        long remainingMs =
+                Math.max(
+                        0,
+                        mControlsAnimator.getDuration() - mControlsAnimator.getCurrentPlayTime());
+        startRendererControlsAnimation(
+                mControlsAnimatorTargetTopVisibleHeight,
+                mControlsAnimatorTargetBottomVisibleHeight,
+                getRendererAnimationDurationMs(remainingMs));
+    }
+
     private void maybeSyncOffsetsFromTab(Tab tab) {
+        // With CIB, the tab's offsets were recorded by this class, so there is
+        // nothing to sync, and replaying them would cancel a running animation.
+        if (BrowserControlsUtils.isBrowserPositioningControls()) return;
         if (tab != getTab() || !tab.isUserInteractable()) return;
         TabBrowserControlsOffsetHelper helper = TabBrowserControlsOffsetHelper.get(tab);
         if (!helper.offsetInitialized()) return;
@@ -1200,6 +1647,7 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
 
     @Override
     public boolean offsetOverridden() {
+        if (BrowserControlsUtils.isBrowserPositioningControls()) return true;
         return mOffsetOverridden;
     }
 
@@ -1216,13 +1664,30 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
     private void resetControlsOffsetOverridden() {
         if (!offsetOverridden()) return;
         if (mControlsAnimator != null) {
-            mControlsAnimator.cancel();
+            // Clear the animator before cancelling it, so the move made by its cancel listeners
+            // isn't treated as an animation frame. With CIB, setPositionsForTabInternal() then
+            // snaps the renderer to the new position like any other non-animated change.
+            ValueAnimator animator = mControlsAnimator;
+            mControlsAnimator = null;
             mBrowserDrivenHideAnimator = null;
+            // The new position replaces the animation, so don't apply the snap hint waiting for it
+            // to end.
+            mSnapHint = null;
+            animator.cancel();
         }
         setOffsetOverridden(/* flag= */ false);
     }
 
     private void runBrowserDrivenShowAnimation() {
+        runBrowserDrivenShowAnimation(CONTROLS_ANIMATION_DURATION_MS, /* scaleDuration= */ true);
+    }
+
+    /**
+     * @param durationMs Duration of the animation, or when {@code scaleDuration}, of the animation
+     *     when the controls start fully hidden.
+     * @param scaleDuration Whether to scale the duration by how much of the controls is hidden.
+     */
+    private void runBrowserDrivenShowAnimation(long durationMs, boolean scaleDuration) {
         if (mControlsAnimator != null) {
             if (mIsAnimatingToShow) return;
             mControlsAnimator.removeAllListeners();
@@ -1248,12 +1713,13 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
 
         mControlsAnimator = ValueAnimator.ofFloat(1.f, 0.f);
         mControlsAnimator.setDuration(
-                (long) Math.abs(hiddenRatio * CONTROLS_ANIMATION_DURATION_MS));
+                scaleDuration ? (long) Math.abs(hiddenRatio * durationMs) : durationMs);
         mControlsAnimator.addListener(
                 new AnimatorListenerAdapter() {
                     @Override
                     public void onAnimationEnd(Animator animation) {
                         mControlsAnimator = null;
+                        onControlsAnimatorEnded();
                     }
 
                     @Override
@@ -1278,15 +1744,21 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                             getTopControlsMinHeight(),
                             getBottomControlsMinHeight());
                 });
-        mControlsAnimator.start();
+        startControlsAnimator(getTopControlsHeight(), getBottomControlsHeight());
     }
 
     private void runBrowserDrivenHideAnimation() {
+        runBrowserDrivenHideAnimation(CONTROLS_ANIMATION_DURATION_MS);
+    }
+
+    /**
+     * @param fullDurationMs Duration of the animation when the controls start fully shown. The
+     *     actual duration is scaled by how much of the controls is still shown.
+     */
+    private void runBrowserDrivenHideAnimation(long fullDurationMs) {
         if (mControlsAnimator != null) {
             if (!mIsAnimatingToShow) return;
-            mControlsAnimator.removeAllListeners();
-            mControlsAnimator.cancel();
-            mControlsAnimator = null;
+            cancelControlsAnimator();
         }
         mIsAnimatingToShow = false;
 
@@ -1330,13 +1802,14 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
 
         mControlsAnimator = ValueAnimator.ofFloat(0.f, 1.f);
         mBrowserDrivenHideAnimator = mControlsAnimator;
-        mControlsAnimator.setDuration((long) Math.abs(remaining * CONTROLS_ANIMATION_DURATION_MS));
+        mControlsAnimator.setDuration((long) Math.abs(remaining * fullDurationMs));
         mControlsAnimator.addListener(
                 new AnimatorListenerAdapter() {
                     @Override
                     public void onAnimationEnd(Animator animation) {
                         mControlsAnimator = null;
                         mBrowserDrivenHideAnimator = null;
+                        onControlsAnimatorEnded();
                     }
 
                     @Override
@@ -1368,7 +1841,8 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                             getTopControlsMinHeight(),
                             getBottomControlsMinHeight());
                 });
-        mControlsAnimator.start();
+        startControlsAnimator(
+                topControlHeight + targetTopOffset, bottomControlHeight - targetBottomOffset);
     }
 
     private void cancelBrowserDrivenHideAnimation() {
@@ -1394,7 +1868,10 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
         if (assumeNonNull(mBrowserVisibilityDelegate.get()) == BrowserControlsState.SHOWN) {
             return;
         }
+        hideAndroidControlsInternal(animate);
+    }
 
+    private void hideAndroidControlsInternal(boolean animate) {
         if (animate) {
             runBrowserDrivenHideAnimation();
         } else {
@@ -1426,22 +1903,98 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                 oldBottomControlsMinHeight);
     }
 
+    /**
+     * With CIB, returns whether the controls should be hidden after their heights change, like
+     * BrowserControlsOffsetManager decides without CIB: hidden if they are constrained hidden, or
+     * where the running animation was taking them, or otherwise unless they were fully shown.
+     *
+     * @param oldTopControlsHeight The top controls height before the change.
+     * @param oldBottomControlsHeight The bottom controls height before the change.
+     */
+    private boolean shouldHideControlsOnHeightChange(
+            int oldTopControlsHeight, int oldBottomControlsHeight) {
+        if (TabBrowserControlsConstraintsHelper.getConstraints(getTab())
+                == BrowserControlsState.HIDDEN) {
+            return true;
+        }
+        if (mControlsAnimator != null) return !mIsAnimatingToShow;
+        // Whether the controls were fully shown before the change. This uses the old heights, as
+        // getTopControlOffset() and getBottomControlOffset() clamp the offsets to the new ones,
+        // which would e.g. make hidden controls that shrink to a height of 0 look fully shown.
+        boolean wereFullyShown =
+                Math.max(mRendererTopControlOffset, -oldTopControlsHeight) == 0
+                        && Math.min(mRendererBottomControlOffset, oldBottomControlsHeight) == 0;
+        return !wereFullyShown;
+    }
+
+    /**
+     * With CIB, moves the controls to their new heights without animation, and the renderer with
+     * them.
+     *
+     * @param hidden Whether to move the controls to their min-heights rather than fully shown.
+     */
+    private void snapControlsToNewHeights(boolean hidden) {
+        // Stop the running animation, so that it doesn't move the controls based on the old
+        // heights, and so that setPositionsForTabInternal() snaps the renderer. The snap hint
+        // waiting for it to end is dropped, as the controls move to the new heights instead.
+        cancelControlsAnimator();
+        mSnapHint = null;
+        setOffsetOverridden(true);
+        if (hidden) {
+            // On the NTP with scroll off, only the bottom controls hide and the top controls stay
+            // fully shown, as in runBrowserDrivenHideAnimation().
+            boolean keepTopControlsShown =
+                    BottomBarConfigUtils.isNtpScrollOffEnabled(getTab(), mActivity);
+            updateBrowserControlsOffsets(
+                    false,
+                    keepTopControlsShown ? 0 : getTopControlsMinHeight() - getTopControlsHeight(),
+                    getBottomControlsHeight() - getBottomControlsMinHeight(),
+                    keepTopControlsShown ? getTopControlsHeight() : getTopControlsMinHeight(),
+                    getTopControlsMinHeight(),
+                    getBottomControlsMinHeight());
+        } else {
+            updateBrowserControlsOffsets(
+                    false,
+                    0,
+                    0,
+                    getTopControlsHeight(),
+                    getTopControlsMinHeight(),
+                    getBottomControlsMinHeight());
+        }
+    }
+
     private void runBrowserDrivenControlsAnimation(
             int oldTopControlsHeight,
             int oldTopControlsMinHeight,
             int oldBottomControlsHeight,
             int oldBottomControlsMinHeight) {
+        if (BrowserControlsUtils.isBrowserPositioningControls()) {
+            // With CIB the controls can be hidden or animating on web pages when the heights
+            // change. Height change animations are only implemented for fully shown controls, so
+            // move hidden controls to the new heights without animation.
+            if (shouldHideControlsOnHeightChange(oldTopControlsHeight, oldBottomControlsHeight)) {
+                snapControlsToNewHeights(/* hidden= */ true);
+                return;
+            }
+            // Replace a running animation, e.g. a show, with the height change animation.
+            cancelControlsAnimator();
+        }
         if (mControlsAnimator != null) return;
-        assert getContentOffset() == oldTopControlsHeight
+        assert BrowserControlsUtils.isBrowserPositioningControls()
+                        || getContentOffset() == oldTopControlsHeight
                 : "Height change animations are implemented for fully shown controls only!";
 
         setOffsetOverridden(true);
+        // Height change animations end with the controls fully shown.
+        mIsAnimatingToShow = true;
 
         final int newTopControlsHeight = getTopControlsHeight();
         final int newTopControlsMinHeight = getTopControlsMinHeight();
         final int newBottomControlsHeight = getBottomControlsHeight();
         final int newBottomControlsMinHeight = getBottomControlsMinHeight();
 
+        final boolean isBrowserPositioningControls =
+                BrowserControlsUtils.isBrowserPositioningControls();
         mControlsAnimator = ValueAnimator.ofFloat(0.f, 1.f);
         mControlsAnimator.addUpdateListener(
                 (animator) -> {
@@ -1452,18 +2005,36 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                             interpolate(topValue, oldTopControlsHeight, newTopControlsHeight);
                     final float topControlsOffset = topContentOffset - newTopControlsHeight;
 
-                    // Bottom controls offsets need to change in the opposite direction, so use the
-                    // same calculations but with animation progress going from 1 to 0 instead of 0
-                    // to 1.
-                    final float bottomValue = 1.f - topValue;
-                    final float bottomControlsMinHeightOffset =
-                            interpolate(
-                                    bottomValue,
-                                    oldBottomControlsMinHeight,
-                                    newBottomControlsMinHeight);
-                    final float bottomControlsOffset =
-                            interpolate(
-                                    bottomValue, oldBottomControlsHeight, newBottomControlsHeight);
+                    final float bottomControlsMinHeightOffset;
+                    final float bottomControlsOffset;
+                    if (isBrowserPositioningControls) {
+                        // The bottom controls offset is how much of them is hidden, so derive it
+                        // from their visible height, like the top content offset above.
+                        bottomControlsMinHeightOffset =
+                                interpolate(
+                                        topValue,
+                                        oldBottomControlsMinHeight,
+                                        newBottomControlsMinHeight);
+                        final float bottomContentOffset =
+                                interpolate(
+                                        topValue, oldBottomControlsHeight, newBottomControlsHeight);
+                        bottomControlsOffset = newBottomControlsHeight - bottomContentOffset;
+                    } else {
+                        // Bottom controls offsets need to change in the opposite direction, so use
+                        // the same calculations but with animation progress going from 1 to 0
+                        // instead of 0 to 1.
+                        final float bottomValue = 1.f - topValue;
+                        bottomControlsMinHeightOffset =
+                                interpolate(
+                                        bottomValue,
+                                        oldBottomControlsMinHeight,
+                                        newBottomControlsMinHeight);
+                        bottomControlsOffset =
+                                interpolate(
+                                        bottomValue,
+                                        oldBottomControlsHeight,
+                                        newBottomControlsHeight);
+                    }
 
                     updateBrowserControlsOffsets(
                             false,
@@ -1486,9 +2057,82 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
                                 getTopControlsMinHeight(),
                                 getBottomControlsMinHeight());
                         mControlsAnimator = null;
+                        endBrowserDrivenHeightChangeAnimations();
+                        onControlsAnimatorEnded();
                     }
                 });
+        if (isBrowserPositioningControls) {
+            // Starting the animator runs its first frame right away, so notify that the height
+            // change animations started first. The callers do it after the animation otherwise.
+            if (oldTopControlsHeight != newTopControlsHeight
+                    || oldTopControlsMinHeight != newTopControlsMinHeight) {
+                topControlsAnimationMaybeStarted(
+                        oldTopControlsHeight,
+                        oldTopControlsMinHeight,
+                        newTopControlsHeight,
+                        newTopControlsMinHeight);
+            }
+            if (oldBottomControlsHeight != newBottomControlsHeight
+                    || oldBottomControlsMinHeight != newBottomControlsMinHeight) {
+                bottomControlsAnimationMaybeStarted(
+                        oldBottomControlsHeight,
+                        oldBottomControlsMinHeight,
+                        newBottomControlsHeight,
+                        newBottomControlsMinHeight);
+            }
+        }
+        startControlsAnimator(newTopControlsHeight, newBottomControlsHeight);
+    }
+
+    /**
+     * Starts {@link #mControlsAnimator}. With CIB, also starts the same animation of the viewport
+     * in the renderer: the renderer animates to the same visible heights with the same duration and
+     * easing curve as the Android controls, so they move together.
+     *
+     * @param targetTopVisibleHeight Top controls visible height at the end of the animation.
+     * @param targetBottomVisibleHeight Bottom controls visible height at the end of the animation.
+     */
+    private void startControlsAnimator(int targetTopVisibleHeight, int targetBottomVisibleHeight) {
+        assert mControlsAnimator != null;
+        if (BrowserControlsUtils.isBrowserPositioningControls()) {
+            mControlsAnimatorTargetTopVisibleHeight = targetTopVisibleHeight;
+            mControlsAnimatorTargetBottomVisibleHeight = targetBottomVisibleHeight;
+            mControlsAnimator.setInterpolator(CIB_ANIMATION_INTERPOLATOR);
+            startRendererControlsAnimation(
+                    targetTopVisibleHeight,
+                    targetBottomVisibleHeight,
+                    getRendererAnimationDurationMs(mControlsAnimator.getDuration()));
+        }
         mControlsAnimator.start();
+    }
+
+    /**
+     * Returns the duration of the renderer's animation that matches an Android controls animation
+     * of {@code durationMs}. When animations are disabled, e.g. with "Remove animations", Android
+     * animators end right away even though their duration isn't 0, so the renderer must jump too.
+     */
+    private static long getRendererAnimationDurationMs(long durationMs) {
+        return ValueAnimator.areAnimatorsEnabled() ? durationMs : 0;
+    }
+
+    /**
+     * With CIB, tells the renderer to animate its viewport to the given browser controls visible
+     * heights, using the same easing curve as the Android controls.
+     */
+    private void startRendererControlsAnimation(
+            int targetTopVisibleHeight, int targetBottomVisibleHeight, long durationMs) {
+        Tab tab = getTab();
+        if (tab == null || tab.isNativePage()) return;
+        mRendererAnimationSentDuringUpdate = true;
+        TabBrowserControlsConstraintsHelper.startBrowserControlsAnimation(
+                tab,
+                targetTopVisibleHeight,
+                targetBottomVisibleHeight,
+                durationMs,
+                CIB_ANIMATION_CURVE_X1,
+                CIB_ANIMATION_CURVE_Y1,
+                CIB_ANIMATION_CURVE_X2,
+                CIB_ANIMATION_CURVE_Y2);
     }
 
     private static float interpolate(float progress, float oldValue, float newValue) {
@@ -1509,6 +2153,16 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
     private boolean canAnimateNativeBrowserControls() {
         final Tab tab = getTab();
         return tab != null && tab.isUserInteractable() && !tab.isNativePage();
+    }
+
+    /**
+     * Returns whether the browser animates browser controls height changes itself, instead of the
+     * renderer. With Controls-in-Browser the renderer doesn't animate height changes and its
+     * offsets are ignored, so the browser animates them for web pages too.
+     */
+    private boolean browserAnimatesHeightChanges() {
+        return !canAnimateNativeBrowserControls()
+                || BrowserControlsUtils.isBrowserPositioningControls();
     }
 
     private void updateOffsetTagDefinitions(BrowserControlsOffsetTagDefinitions newDefinitions) {
@@ -1545,8 +2199,13 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
             }
         }
 
+        // With CIB the browser moves the top controls, so they don't need OffsetTag constraints.
+        // The content OffsetTag is still registered, so its constraints are still updated.
         OffsetTagConstraints newTopConstraints =
-                new OffsetTagConstraints(0, 0, minY - getTopControlsHairlineHeight(), maxY);
+                BrowserControlsUtils.isBrowserPositioningControls()
+                        ? null
+                        : new OffsetTagConstraints(
+                                0, 0, minY - getTopControlsHairlineHeight(), maxY);
         OffsetTagConstraints newContentConstraints = new OffsetTagConstraints(0, 0, minY, maxY);
         BrowserControlsOffsetTagConstraints constraints =
                 new BrowserControlsOffsetTagConstraints(
@@ -1561,6 +2220,10 @@ public class BrowserControlsManager implements ActivityStateListener, BrowserCon
 
     private void updateBottomControlsOffsetTagConstraints(
             int oldHeight, int oldMinHeight, int newHeight, int newMinHeight) {
+        if (BrowserControlsUtils.isBrowserPositioningControls()) {
+            return;
+        }
+
         int minY = 0;
         int maxY = newHeight - newMinHeight;
 

@@ -17,15 +17,12 @@
 #include "base/logging.h"
 #include "base/memory/weak_ptr.h"
 #include "base/strings/stringprintf.h"
-#include "base/task/bind_post_task.h"
 #include "base/threading/thread_checker.h"
 #include "base/trace_event/trace_event.h"
-#include "base/unguessable_token.h"
 #include "components/webrtc/net_address_utils.h"
 #include "net/base/ip_address.h"
 #include "net/base/port_util.h"
 #include "third_party/blink/public/platform/modules/webrtc/webrtc_logging.h"
-#include "third_party/blink/renderer/platform/heap/cross_thread_persistent.h"
 #include "third_party/blink/renderer/platform/p2p/host_address_request.h"
 #include "third_party/blink/renderer/platform/p2p/socket_client_delegate.h"
 #include "third_party/blink/renderer/platform/p2p/socket_client_impl.h"
@@ -121,18 +118,14 @@ class IpcPacketSocket : public webrtc::AsyncPacketSocket,
   typedef std::list<InFlightPacketRecord> InFlightPacketList;
 
   // Always takes ownership of client even if initialization fails.
-  bool Init(
-      P2PSocketDispatcher* dispatcher,
-      const net::NetworkTrafficAnnotationTag& traffic_annotation,
-      network::P2PSocketType type,
-      std::unique_ptr<P2PSocketClientImpl> client,
-      const webrtc::SocketAddress& local_address,
-      uint16_t min_port,
-      uint16_t max_port,
-      const webrtc::SocketAddress& remote_address,
-      CrossThreadFunction<void(
-          base::OnceCallback<void(std::optional<base::UnguessableToken>)>)>&
-          devtools_token);
+  bool Init(scoped_refptr<P2PSocketDispatcher> dispatcher,
+            const net::NetworkTrafficAnnotationTag& traffic_annotation,
+            network::P2PSocketType type,
+            std::unique_ptr<P2PSocketClientImpl> client,
+            const webrtc::SocketAddress& local_address,
+            uint16_t min_port,
+            uint16_t max_port,
+            const webrtc::SocketAddress& remote_address);
 
   // webrtc::AsyncPacketSocket interface.
   webrtc::SocketAddress GetLocalAddress() const override;
@@ -163,17 +156,6 @@ class IpcPacketSocket : public webrtc::AsyncPacketSocket,
                       webrtc::EcnMarking ecn) override;
 
  private:
-  static void DoCreateSocket(
-      network::P2PSocketType type,
-      P2PSocketDispatcher* dispatcher,
-      net::IPEndPoint local_endpoint,
-      uint16_t min_port,
-      uint16_t max_port,
-      network::P2PHostAndIPEndPoint remote_info,
-      net::NetworkTrafficAnnotationTag traffic_annotation,
-      mojo::PendingRemote<network::mojom::blink::P2PSocketClient> remote,
-      mojo::PendingReceiver<network::mojom::blink::P2PSocket> receiver,
-      std::optional<base::UnguessableToken> devtools_token);
   int SendToInternal(const void* pv,
                      size_t cb,
                      const webrtc::SocketAddress& addr,
@@ -254,7 +236,8 @@ class IpcPacketSocket : public webrtc::AsyncPacketSocket,
 class AsyncDnsAddressResolverImpl : public webrtc::AsyncDnsResolverInterface,
                                     public webrtc::AsyncDnsResolverResult {
  public:
-  explicit AsyncDnsAddressResolverImpl(P2PSocketDispatcher* dispatcher);
+  explicit AsyncDnsAddressResolverImpl(
+      scoped_refptr<P2PSocketDispatcher> dispatcher);
   ~AsyncDnsAddressResolverImpl() override;
 
   // webrtc::AsyncDnsResolverInterface interface.
@@ -320,17 +303,14 @@ void IpcPacketSocket::IncrementDiscardCounters(size_t bytes_discarded) {
 }
 
 bool IpcPacketSocket::Init(
-    P2PSocketDispatcher* dispatcher,
+    scoped_refptr<P2PSocketDispatcher> dispatcher,
     const net::NetworkTrafficAnnotationTag& traffic_annotation,
     network::P2PSocketType type,
     std::unique_ptr<P2PSocketClientImpl> client,
     const webrtc::SocketAddress& local_address,
     uint16_t min_port,
     uint16_t max_port,
-    const webrtc::SocketAddress& remote_address,
-    CrossThreadFunction<
-        void(base::OnceCallback<void(std::optional<base::UnguessableToken>)>)>&
-        devtools_token_getter) {
+    const webrtc::SocketAddress& remote_address) {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
   DCHECK_EQ(state_, kIsUninitialized);
 
@@ -366,34 +346,19 @@ bool IpcPacketSocket::Init(
   network::P2PHostAndIPEndPoint remote_info(remote_address.hostname(),
                                             remote_endpoint);
 
-  devtools_token_getter.Run(base::BindPostTaskToCurrentDefault(blink::BindOnce(
-      &IpcPacketSocket::DoCreateSocket, type_,
-      WrapCrossThreadPersistent(dispatcher), local_endpoint, min_port, max_port,
-      remote_info, traffic_annotation, client_->CreatePendingRemote(),
-      client_->CreatePendingReceiver())));
+  auto socket_manager = dispatcher->GetP2PSocketManager();
+  if (!socket_manager) {
+    return false;
+  }
+
+  socket_manager->CreateSocket(
+      type_, local_endpoint, network::P2PPortRange(min_port, max_port),
+      remote_info, net::MutableNetworkTrafficAnnotationTag(traffic_annotation),
+      client_->CreatePendingRemote(), client_->CreatePendingReceiver());
 
   client_->Init(this);
 
   return true;
-}
-
-void IpcPacketSocket::DoCreateSocket(
-    network::P2PSocketType type,
-    P2PSocketDispatcher* dispatcher,
-    net::IPEndPoint local_endpoint,
-    uint16_t min_port,
-    uint16_t max_port,
-    network::P2PHostAndIPEndPoint remote_info,
-    net::NetworkTrafficAnnotationTag traffic_annotation,
-    mojo::PendingRemote<network::mojom::blink::P2PSocketClient> remote,
-    mojo::PendingReceiver<network::mojom::blink::P2PSocket> receiver,
-    std::optional<base::UnguessableToken> devtools_token) {
-  CHECK(dispatcher);
-
-  dispatcher->GetP2PSocketManager()->CreateSocket(
-      type, local_endpoint, network::P2PPortRange(min_port, max_port),
-      remote_info, net::MutableNetworkTrafficAnnotationTag(traffic_annotation),
-      devtools_token, std::move(remote), std::move(receiver));
 }
 
 // webrtc::AsyncPacketSocket interface.
@@ -712,8 +677,9 @@ void IpcPacketSocket::OnDataReceived(const net::IPEndPoint& address,
 }
 
 AsyncDnsAddressResolverImpl::AsyncDnsAddressResolverImpl(
-    P2PSocketDispatcher* dispatcher)
-    : resolver_(base::MakeRefCounted<P2PAsyncAddressResolver>(dispatcher)) {}
+    scoped_refptr<P2PSocketDispatcher> dispatcher)
+    : resolver_(base::MakeRefCounted<P2PAsyncAddressResolver>(
+          std::move(dispatcher))) {}
 
 AsyncDnsAddressResolverImpl::~AsyncDnsAddressResolverImpl() {
   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
@@ -789,16 +755,14 @@ void AsyncDnsAddressResolverImpl::OnAddressResolved(
 }  // namespace
 
 IpcPacketSocketFactory::IpcPacketSocketFactory(
-    CrossThreadFunction<
-        void(base::OnceCallback<void(std::optional<base::UnguessableToken>)>)>
-        devtools_token_getter,
-    P2PSocketDispatcher* socket_dispatcher,
+    scoped_refptr<P2PSocketDispatcher> socket_dispatcher,
     const net::NetworkTrafficAnnotationTag& traffic_annotation,
     bool batch_udp_packets)
-    : devtools_token_getter_(std::move(devtools_token_getter)),
-      batch_udp_packets_(batch_udp_packets),
-      socket_dispatcher_(socket_dispatcher),
-      traffic_annotation_(traffic_annotation) {}
+    : batch_udp_packets_(batch_udp_packets),
+      socket_dispatcher_(std::move(socket_dispatcher)),
+      traffic_annotation_(traffic_annotation) {
+  DCHECK(socket_dispatcher_);
+}
 
 IpcPacketSocketFactory::~IpcPacketSocketFactory() {}
 
@@ -808,16 +772,14 @@ IpcPacketSocketFactory::CreateUdpSocket(
     const webrtc::SocketAddress& local_address,
     uint16_t min_port,
     uint16_t max_port) {
-  auto socket_dispatcher = socket_dispatcher_.Lock();
-  DCHECK(socket_dispatcher);
   auto socket_client =
       std::make_unique<P2PSocketClientImpl>(batch_udp_packets_);
   auto socket = std::make_unique<IpcPacketSocket>();
 
-  if (!socket->Init(socket_dispatcher, traffic_annotation_,
+  if (!socket->Init(socket_dispatcher_, traffic_annotation_,
                     network::P2P_SOCKET_UDP, std::move(socket_client),
-                    local_address, min_port, max_port, webrtc::SocketAddress(),
-                    devtools_token_getter_)) {
+                    local_address, min_port, max_port,
+                    webrtc::SocketAddress())) {
     return nullptr;
   }
   return socket;
@@ -857,14 +819,12 @@ IpcPacketSocketFactory::CreateClientTcpSocket(
                ? network::P2P_SOCKET_STUN_TCP_CLIENT
                : network::P2P_SOCKET_TCP_CLIENT;
   }
-  auto socket_dispatcher = socket_dispatcher_.Lock();
-  DCHECK(socket_dispatcher);
   auto socket_client =
       std::make_unique<P2PSocketClientImpl>(/*batch_packets=*/false);
   std::unique_ptr<IpcPacketSocket> socket(new IpcPacketSocket());
-  if (!socket->Init(socket_dispatcher, traffic_annotation_, type,
+  if (!socket->Init(socket_dispatcher_, traffic_annotation_, type,
                     std::move(socket_client), local_address, 0, 0,
-                    remote_address, devtools_token_getter_)) {
+                    remote_address)) {
     return nullptr;
   }
   return socket;
@@ -872,9 +832,7 @@ IpcPacketSocketFactory::CreateClientTcpSocket(
 
 std::unique_ptr<webrtc::AsyncDnsResolverInterface>
 IpcPacketSocketFactory::CreateAsyncDnsResolver() {
-  auto socket_dispatcher = socket_dispatcher_.Lock();
-  DCHECK(socket_dispatcher);
-  return absl::make_unique<AsyncDnsAddressResolverImpl>(socket_dispatcher);
+  return absl::make_unique<AsyncDnsAddressResolverImpl>(socket_dispatcher_);
 }
 
 }  // namespace blink

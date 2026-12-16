@@ -7,10 +7,12 @@ import {VisualBrowserProxyImpl} from '../app/visual_browser_proxy.js';
 import type {AudioBrowserProxy} from '../read_aloud/audio_browser_proxy.js';
 import {AudioBrowserProxyImpl} from '../read_aloud/audio_browser_proxy.js';
 import {hasEspeakIdentifier, hasNaturalIdentifier} from '../read_aloud/voice_language_conversions.js';
+import {ReadAnythingWebUiOwner} from '../read_anything_webui_enums.mojom-webui.js';
+import type {HighlightGranularity} from '../read_anything_webui_enums.mojom-webui.js';
 
 import {isDistilledByReadability} from './common.js';
 import {MetricsBrowserProxyImpl, ReadAnythingMathMlDistillationStatus, ReadAnythingSpeechError, ReadAnythingVoiceType, UmaName} from './metrics_browser_proxy.js';
-import type {MetricsBrowserProxy, ReadAloudSettingsChange, ReadAnythingSettingsAction, ReadAnythingSettingsChange} from './metrics_browser_proxy.js';
+import type {MetricsBrowserProxy, ReadAloudSettingsChange, ReadAnythingAiPlaybackFeedbackDialogOutcome, ReadAnythingSettingsAction, ReadAnythingSettingsChange} from './metrics_browser_proxy.js';
 
 export enum TimeFrom {
   APP = 'App',
@@ -34,7 +36,7 @@ export enum LinkStatus {
 }
 
 export enum PageType {
-  PDF = 'PDF',
+  PDF = 'Pdf',
   WEB_PAGE = 'WebPage',
 }
 
@@ -57,7 +59,13 @@ export class ReadAnythingLogger {
   private savedWordCountContainer_: Element|null = null;
   private keyPointsRegex_: RegExp|null = null;
 
-  setHidden(hidden: boolean) {
+  constructor() {
+    this.visualBrowserProxy_.setIsShown.addListener((isShown: boolean) => {
+      this.setHidden_(!isShown);
+    });
+  }
+
+  private setHidden_(hidden: boolean) {
     const wasHidden = this.isHidden_;
     this.isHidden_ = hidden;
 
@@ -78,6 +86,11 @@ export class ReadAnythingLogger {
 
   logSpeechStopSource(source: number) {
     this.metrics.recordSpeechStopSource(source);
+  }
+
+  logAiFeedbackDialogOutcome(
+      outcome: ReadAnythingAiPlaybackFeedbackDialogOutcome) {
+    this.metrics.recordAiFeedbackDialogOutcome(outcome);
   }
 
   logSpeechError(errorCode: string) {
@@ -140,7 +153,7 @@ export class ReadAnythingLogger {
                    this.metrics.recordNewPage();
   }
 
-  logHighlightGranularity(highlight: number) {
+  logHighlightGranularity(highlight: HighlightGranularity) {
     this.metrics.recordHighlightGranularity(highlight);
   }
 
@@ -221,20 +234,18 @@ export class ReadAnythingLogger {
     const playbackTime = Date.now() - startTime;
     this.metrics.recordSpeechPlaybackLengthLegacy(playbackTime);
 
-    const activePresentationState =
-        this.visualBrowserProxy_.getActivePresentationState();
-    const isImmersiveState = activePresentationState ===
-        this.visualBrowserProxy_.getInImmersiveOverlayPresentationState();
-    if (!isImmersiveState &&
-        activePresentationState !==
-            this.visualBrowserProxy_.getInSidePanelPresentationState()) {
+    const webUiOwner = this.visualBrowserProxy_.getWebUiOwner();
+    const isImmersiveOverlay =
+        webUiOwner === ReadAnythingWebUiOwner.kImmersiveOverlay;
+    if (!isImmersiveOverlay &&
+        webUiOwner !== ReadAnythingWebUiOwner.kSidePanel) {
       return;
     }
 
     const pageType =
         this.visualBrowserProxy_.isPdf() ? PageType.PDF : PageType.WEB_PAGE;
     const viewMode =
-        isImmersiveState ? ViewMode.FULL_PAGE : ViewMode.SIDE_PANEL;
+        isImmersiveOverlay ? ViewMode.FULL_PAGE : ViewMode.SIDE_PANEL;
     const umaName = `${UmaName.SPEECH_PLAYBACK}.${pageType}In${viewMode}`;
     this.metrics.recordSpeechPlaybackLength(umaName, playbackTime);
   }

@@ -10,7 +10,10 @@
 #include <string_view>
 #include <vector>
 
+#include "base/i18n/language_tag.h"
+#include "components/on_device_translation/installer.h"
 #include "components/on_device_translation/public/language_pack.h"
+#include "components/on_device_translation/service_controller.h"
 #include "components/prefs/pref_service.h"
 #include "content/public/browser/browser_context.h"
 
@@ -30,31 +33,33 @@ bool IsTranslatorAllowed(content::BrowserContext* browser_context);
 // Implementation of LookupMatchingLocaleByBestFit
 // (https://tc39.es/ecma402/#sec-lookupmatchinglocalebybestfit) as
 // LookupMatchingLocaleByPrefix
-// (https://tc39.es/ecma402/#sec-lookupmatchinglocalebyprefix) assuming
-// `available_languages` contains no extension.
-template <typename SetType>
-std::optional<std::string> LookupMatchingLocaleByBestFit(
-    const SetType& available_languages,
-    std::string_view requested_language) {
-  std::string_view prefix = requested_language;
-  while (prefix != "") {
-    if (available_languages.contains(prefix)) {
-      return std::string(prefix);
-    }
-    int pos = prefix.rfind('-');
-    if (pos == -1) {
-      break;
-    }
-    prefix = prefix.substr(0, pos);
-  }
-  return std::nullopt;
-}
+// (https://tc39.es/ecma402/#sec-lookupmatchinglocalebyprefix): returns the
+// first tag in the lineage of `requested_language` (see
+// `base::i18n::LanguageTag::GetParentTag()`) that is in
+// `kSupportedLanguageTags`, or `std::nullopt` if none is.
+std::optional<base::i18n::LanguageTag> LookupMatchingLocaleByBestFit(
+    const base::i18n::LanguageTag& requested_language);
 
 // Returns the supported language code that best fits language_code, or nullopt
 // if none fits. Maps he to iw, and maps Chinese region codes to the script of
 // that region, such as zh-TW to zh-Hant.
 std::optional<std::string> GetBestFitLanguageCode(
     std::string_view language_code);
+
+// Computes the required, missing, and unregistered language packs for
+// translating between `source_lang` and `target_lang`.
+LanguagePackRequirements GetLanguagePackRequirements(
+    const OnDeviceTranslationInstaller& installer,
+    const std::string& source_lang,
+    const std::string& target_lang);
+
+// Checks whether `installer` can translate from `source_lang` to `target_lang`
+// without requiring an `OnDeviceTranslationServiceController`.
+void CanTranslateWithInstaller(
+    OnDeviceTranslationInstaller& installer,
+    const std::string& source_lang,
+    const std::string& target_lang,
+    OnDeviceTranslationController::CanTranslateCallback callback);
 
 }  // namespace on_device_translation
 

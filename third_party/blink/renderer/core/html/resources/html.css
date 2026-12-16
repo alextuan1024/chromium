@@ -840,6 +840,65 @@ input[type="checkbox" i] {
     }
 }
 
+@supports blink-feature(HTMLSwitchAttribute) {
+    input[type="checkbox" i][switch] {
+        cursor: pointer;
+        margin: 3px;
+        padding: 0;
+        border: none;
+        background: none;
+        display: inline;
+        vertical-align: middle;
+    }
+
+    input[type="checkbox" i][switch]::-internal-switch-track {
+        display: none;
+        container-type: size;
+        position: relative;
+        inline-size: 100%;
+        block-size: 100%;
+        box-sizing: border-box;
+        border-radius: 9999px;
+        overflow: hidden;
+        background-color: light-dark(#767676, #5a5a5a);
+        transition: if(media(prefers-reduced-motion: reduce): none; else: background-color 0.3s ease);
+    }
+
+    input[type="checkbox" i][switch]::-internal-switch-track:-internal-shadow-host-has-non-auto-appearance {
+        display: block;
+    }
+
+    input[type="checkbox" i][switch]:checked::-internal-switch-track {
+        background-color: #005fcc;
+        background-color: AccentColor;
+    }
+
+    input[type="checkbox" i][switch]::-internal-switch-thumb {
+        position: absolute;
+        inset-block: 0;
+        margin-block: auto;
+        inset-inline-start: 2px;
+        inline-size: calc(100cqb - 4px);
+        block-size: calc(100cqb - 4px);
+        border-radius: 50%;
+        background-color: white;
+        transition: if(media(prefers-reduced-motion: reduce): none; else: inset-inline-start 0.3s ease);
+    }
+
+    input[type="checkbox" i][switch]:checked::-internal-switch-thumb {
+        inset-inline-start: calc(100% - 100cqb + 2px);
+        background-color: AccentColorText;
+    }
+
+    input[type="checkbox" i][switch]:disabled {
+        cursor: default;
+    }
+
+    input[type="checkbox" i][switch]:disabled::-internal-switch-track {
+        opacity: 0.4;
+    }
+}
+
 input[type="radio" i] {
     @supports not blink-feature(AppearanceBase) {
         margin:3px 3px 0 5px;
@@ -1354,7 +1413,7 @@ select:-internal-list-box:focus-visible option:-internal-multi-select-focus {
     outline-offset: -1px;
 }
 
-select option:enabled:hover {
+select option:where(:not(selectedcontent > option)):enabled:hover {
     background-color: -internal-auto-base(initial, color-mix(currentColor 10%, transparent));
 }
 
@@ -1370,6 +1429,10 @@ optgroup::-internal-optgroup-label {
 
 option {
     font-weight: -internal-auto-base(normal, inherit);
+    display: block;
+}
+
+option:where(:not(selectedcontent > option)) {
     display: -internal-auto-base(block, flex);
     padding-inline: -internal-auto-base(2px, 0.5em);
     padding-block-start: 0;
@@ -1416,7 +1479,7 @@ select:disabled {
 
 select:disabled,
 optgroup:disabled,
-option:disabled,
+option:where(:not(selectedcontent > option)):disabled,
 select[disabled]>option {
     color: -internal-auto-base(
         light-dark(GrayText, #aaa),
@@ -1736,23 +1799,39 @@ button[interestfor] {
 }
 
 [interestfor]::interest-button {
+  /* Specific to ::interest-button */
   display: inline-block;
   vertical-align: middle;
-  color: inherit;
-  background-color: transparent;
-  box-sizing: border-box;
-  min-inline-size: 24px;
-  min-block-size: max(24px, 1lh);
+  color: ButtonText;
+  background-color: ButtonFace;
+  padding-inline: 0.25em;
   align-content: center;
   text-align: center;
-  user-select: none;
   cursor: help;
+
+  /* From appearance: base button styling */
+  box-sizing: border-box;
+  border: 1px solid color-mix(currentColor 50%, transparent);
+  border-radius: 4px;
+  min-inline-size: 24px;
+  min-block-size: max(24px, 1lh);
+  user-select: none;
+
+  /* Inherited property resets */
+  text-transform: initial;
+  text-indent: initial;
+  line-height: normal;
 }
-[interestfor]::interest-button:hover {
-  background-color: color-mix(currentColor 10%, transparent);
+/* State styling from appearance: base
+ * (https://github.com/w3c/csswg-drafts/issues/14496) */
+[interestfor]::interest-button:is(:hover, :focus) {
+  border-color: color-mix(currentColor 80%, transparent);
 }
 [interestfor]::interest-button:active {
-  background-color: color-mix(currentColor 20%, transparent);
+  background-color: color-mix(currentColor 8%, ButtonFace);
+}
+[interestfor]::interest-button:focus-visible {
+  outline: auto 1px -webkit-focus-ring-color;
 }
 
 html:focus-visible, body:focus-visible {
@@ -2336,7 +2415,7 @@ select:not(:-internal-list-box)::picker(select) {
     self-block-start span-self-inline-start;
 }
 
-select:not(:-internal-list-box) option {
+select:not(:-internal-list-box) option:where(:not(selectedcontent > option)) {
   /* min-size rules ensure that we meet accessibility guidelines for minimum target size.
    * https://github.com/openui/open-ui/issues/1026
    * https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum.html */
@@ -2351,36 +2430,36 @@ select:not(:-internal-list-box) option {
   align-items: center;
   gap: 0.5em;
 }
-select:not(:-internal-list-box):not([multiple]) option {
+select:not(:-internal-list-box):not([multiple]) option:where(:not(selectedcontent > option)) {
   padding-inline: -internal-auto-base(2px, 0.5em);
   padding-block-end: -internal-auto-base(1px, 0);
   display: -internal-auto-base(block, flex);
 }
 /* In the multiple case, we want to use the same styles as base appearance
  * because the picker is rendered as a popover. */
-select:not(:-internal-list-box)[multiple] option {
+select:not(:-internal-list-box)[multiple] option:where(:not(selectedcontent > option)) {
   padding-inline: 0.5em;
   padding-block-end: 0;
   display: flex;
 }
 
-select:not(:-internal-list-box) option:enabled:hover {
+select:not(:-internal-list-box) option:where(:not(selectedcontent > option)):enabled:hover {
   background-color: color-mix(currentColor 10%, transparent);
 }
-select:not(:-internal-list-box) option:enabled:active {
+select:not(:-internal-list-box) option:where(:not(selectedcontent > option)):enabled:active {
   background-color: color-mix(currentColor 20%, transparent);
 }
-select:not(:-internal-list-box) option:disabled {
+select:not(:-internal-list-box) option:where(:not(selectedcontent > option)):disabled {
   color: -internal-auto-base(inherit, color-mix(currentColor 50%, transparent));
 }
-select:not(:-internal-list-box)[multiple] option:disabled {
+select:not(:-internal-list-box)[multiple] option:where(:not(selectedcontent > option)):disabled {
 /* This rule applies appearance:base styles to the appearance:auto
  * <select multiple size=1>. Without it, disabled options would not appear disabled. */
   color: color-mix(currentColor 50%, transparent);
 }
 /* :-internal-list-box is needed here in order to get precedence over this
  * selector: select:-internal-list-box option:enabled:hover */
-select:-internal-list-box option:enabled:active {
+select:-internal-list-box option:where(:not(selectedcontent > option)):enabled:active {
   background-color: color-mix(currentColor 20%, transparent);
 }
 
@@ -2409,6 +2488,10 @@ select[multiple] option:checked:disabled::checkmark {
 select option:not(:checked)::checkmark {
   /* appearance:auto renders an unchecked box instead of empty space. */
   visibility: -internal-auto-base(visible, hidden);
+}
+
+select selectedcontent > option:not(:checked) {
+  display: none;
 }
 
 select:-internal-autofill-selected,

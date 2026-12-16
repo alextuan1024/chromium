@@ -6,8 +6,11 @@
 
 #include <deque>
 #include <optional>
+#include <utility>
+#include <variant>
+#include <vector>
 
-#include "base/check_op.h"
+#include "base/check.h"
 #include "base/memory/raw_ptr.h"
 #include "base/strings/stringprintf.h"
 #include "base/test/scoped_feature_list.h"
@@ -21,6 +24,7 @@
 #include "chrome/browser/ui/tabs/tab_group_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_test_utils.h"
+#include "chrome/browser/ui/tabs/test_tab_strip_model_delegate.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/ui_test_utils.h"
 #include "components/sessions/core/session_id.h"
@@ -42,32 +46,58 @@ namespace {
 // Represents an event reported via `TabListInterfaceObserver`.
 struct Event {
   enum class Type {
-    TAB_ADDED,
-    ACTIVE_TAB_CHANGED,
-    TAB_REMOVED,
-    TAB_MOVED,
+    TAB_CLOSE_CANCELLED,
     TAB_REPLACED,
+    SPLIT_TAB_ADDED,
+    SPLIT_TAB_REMOVED,
+    SPLIT_TAB_VISUALS_CHANGED,
+    SPLIT_TAB_CONTENTS_CHANGED,
   };
 
-  Event(Type type, raw_ptr<tabs::TabInterface> tab)
+  struct SplitTabAddedEvent {
+    split_tabs::SplitTabId split_id;
+    std::vector<raw_ptr<tabs::TabInterface>> tabs;
+    split_tabs::SplitTabVisualData visual_data;
+  };
+
+  struct SplitTabRemovedEvent {
+    split_tabs::SplitTabId split_id;
+    std::vector<raw_ptr<tabs::TabInterface>> tabs;
+  };
+
+  struct SplitTabVisualsChangedEvent {
+    split_tabs::SplitTabId split_id;
+    split_tabs::SplitTabVisualData old_visual_data;
+    split_tabs::SplitTabVisualData new_visual_data;
+  };
+
+  struct SplitTabContentsChangedEvent {
+    split_tabs::SplitTabId split_id;
+    std::vector<raw_ptr<tabs::TabInterface>> prev_tabs;
+    std::vector<raw_ptr<tabs::TabInterface>> new_tabs;
+  };
+
+  using SplitTabChangedEvent = std::variant<std::monostate,
+                                            SplitTabAddedEvent,
+                                            SplitTabRemovedEvent,
+                                            SplitTabVisualsChangedEvent,
+                                            SplitTabContentsChangedEvent>;
+
+  explicit Event(Type type) : type(type) {}
+  Event(Type type, raw_ptr<tabs::TabInterface> tab) : type(type), tab(tab) {}
+  Event(Type type, SplitTabChangedEvent split_tab_changed_event)
       : type(type),
-        tab(tab),
-        tab_url(tab->GetContents()->GetLastCommittedURL()) {}
+        split_tab_changed_event(std::move(split_tab_changed_event)) {}
 
   Type type;
-  raw_ptr<tabs::TabInterface> tab;
-
-  // The URL of the tab at the time of the event. This is stored separately
-  // because `tab` may be null (for removed tabs) or destroyed later.
-  GURL tab_url;
-
-  // Used for TAB_MOVED events.
-  int from_index = -1;
-  int to_index = -1;
+  raw_ptr<tabs::TabInterface> tab = nullptr;
 
   // Used for TAB_REPLACED events.
   raw_ptr<content::WebContents> old_contents = nullptr;
   raw_ptr<content::WebContents> new_contents = nullptr;
+
+  // Used for SPLIT_TAB_* events.
+  SplitTabChangedEvent split_tab_changed_event;
 };
 
 // A fake implementation of TabListInterfaceObserver that records callback
@@ -92,45 +122,61 @@ class FakeObserver : public TabListInterfaceObserver {
   }
 
   // TabListInterfaceObserver:
-  void OnTabAdded(TabListInterface& tab_list,
-                  tabs::TabInterface* tab,
-                  int index) override {
-    events_.emplace_back(Event::Type::TAB_ADDED, tab);
-  }
-
-  void OnActiveTabChanged(TabListInterface& tab_list,
-                          tabs::TabInterface* tab) override {
-    events_.emplace_back(Event::Type::ACTIVE_TAB_CHANGED, tab);
-  }
-
-  void OnTabRemoved(TabListInterface& tab_list,
-                    tabs::TabInterface* tab,
-                    TabRemovedReason removed_reason) override {
-    Event event(Event::Type::TAB_REMOVED, tab);
-
-    // The tab may be destroyed after removal, so we avoid accessing it later.
-    event.tab = nullptr;
-    events_.push_back(std::move(event));
-  }
-
-  void OnTabMoved(TabListInterface& tab_list,
-                  tabs::TabInterface* tab,
-                  int from_index,
-                  int to_index) override {
-    Event event(Event::Type::TAB_MOVED, tab);
-    event.from_index = from_index;
-    event.to_index = to_index;
-    events_.push_back(std::move(event));
+  void OnTabCloseCancelled(TabListInterface& tab_list,
+                           tabs::TabInterface* tab) override {
+    events_.emplace_back(Event::Type::TAB_CLOSE_CANCELLED, tab);
   }
 
   void OnWebContentsReplaced(TabListInterface& tab_list,
                              tabs::TabInterface* tab,
                              content::WebContents* old_contents,
                              content::WebContents* new_contents) override {
-    Event event(Event::Type::TAB_REPLACED, tab);
+    Event event(Event::Type::TAB_REPLACED);
     event.old_contents = old_contents;
     event.new_contents = new_contents;
     events_.push_back(std::move(event));
+  }
+
+  void OnSplitTabAdded(
+      TabListInterface& tab_list,
+      split_tabs::SplitTabId split_id,
+      const std::vector<tabs::TabInterface*>& tabs,
+      const split_tabs::SplitTabVisualData& visual_data) override {
+    events_.emplace_back(
+        Event::Type::SPLIT_TAB_ADDED,
+        Event::SplitTabAddedEvent{
+            split_id, {tabs.begin(), tabs.end()}, visual_data});
+  }
+
+  void OnSplitTabRemoved(
+      TabListInterface& tab_list,
+      split_tabs::SplitTabId split_id,
+      const std::vector<tabs::TabInterface*>& tabs) override {
+    events_.emplace_back(
+        Event::Type::SPLIT_TAB_REMOVED,
+        Event::SplitTabRemovedEvent{split_id, {tabs.begin(), tabs.end()}});
+  }
+
+  void OnSplitTabVisualsChanged(
+      TabListInterface& tab_list,
+      split_tabs::SplitTabId split_id,
+      const split_tabs::SplitTabVisualData& old_visual_data,
+      const split_tabs::SplitTabVisualData& new_visual_data) override {
+    events_.emplace_back(Event::Type::SPLIT_TAB_VISUALS_CHANGED,
+                         Event::SplitTabVisualsChangedEvent{
+                             split_id, old_visual_data, new_visual_data});
+  }
+
+  void OnSplitTabContentsChanged(
+      TabListInterface& tab_list,
+      split_tabs::SplitTabId split_id,
+      const std::vector<tabs::TabInterface*>& prev_tabs,
+      const std::vector<tabs::TabInterface*>& new_tabs) override {
+    events_.emplace_back(Event::Type::SPLIT_TAB_CONTENTS_CHANGED,
+                         Event::SplitTabContentsChangedEvent{
+                             split_id,
+                             {prev_tabs.begin(), prev_tabs.end()},
+                             {new_tabs.begin(), new_tabs.end()}});
   }
 
  private:
@@ -190,186 +236,6 @@ class TabListBridgeBrowserTest : public InProcessBrowserTest {
 };
 
 }  // namespace
-
-IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, GetTab) {
-  const GURL url1("http://one.example");
-  const GURL url2("http://two.example");
-
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url1, ui::mojom::WindowOpenDisposition::kCurrentTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url2, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-
-  TabListInterface* tab_list_interface = TabListInterface::From(browser());
-  ASSERT_TRUE(tab_list_interface);
-
-  tabs::TabInterface* tab1 = tab_list_interface->GetTab(0);
-  ASSERT_TRUE(tab1);
-  EXPECT_THAT(tab1, MatchesTab(url1));
-
-  tabs::TabInterface* tab2 = tab_list_interface->GetTab(1);
-  ASSERT_TRUE(tab2);
-  EXPECT_THAT(tab2, MatchesTab(url2));
-}
-
-IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, GetActiveIndex) {
-  const GURL url("http://one.example");
-
-  TabListInterface* tab_list_interface = TabListBridge::From(browser());
-  ASSERT_TRUE(tab_list_interface);
-
-  EXPECT_EQ(0, tab_list_interface->GetActiveIndex());
-
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-  EXPECT_EQ(1, tab_list_interface->GetActiveIndex());
-}
-
-IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, ActivateTab) {
-  const GURL url("http://one.example");
-
-  TabListInterface* tab_list_interface = TabListBridge::From(browser());
-  ASSERT_TRUE(tab_list_interface);
-
-  // Add a second tab, which should be active (it opens in the foreground).
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-  EXPECT_EQ(2, tab_list_interface->GetTabCount());
-  EXPECT_EQ(1, tab_list_interface->GetActiveIndex());
-
-  // Focus the first tab.
-  tab_list_interface->ActivateTab(tab_list_interface->GetTab(0)->GetHandle());
-  EXPECT_EQ(0, tab_list_interface->GetActiveIndex());
-
-  // (Re)-Focus the second tab.
-  tab_list_interface->ActivateTab(tab_list_interface->GetTab(1)->GetHandle());
-  EXPECT_EQ(1, tab_list_interface->GetActiveIndex());
-}
-
-IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, GetTabCount) {
-  const GURL url("http://one.example");
-
-  TabListInterface* tab_list_interface = TabListBridge::From(browser());
-  ASSERT_TRUE(tab_list_interface);
-
-  EXPECT_EQ(1, tab_list_interface->GetTabCount());
-
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-  EXPECT_EQ(2, tab_list_interface->GetTabCount());
-}
-
-IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, GetAllTabs) {
-  const GURL url1("http://one.example");
-  const GURL url2("http://two.example");
-  const GURL url3("http://three.example");
-
-  TabListInterface* tab_list_interface = TabListBridge::From(browser());
-  ASSERT_TRUE(tab_list_interface);
-
-  // Navigate to one.example. This should be the only tab, initially.
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url1, ui::mojom::WindowOpenDisposition::kCurrentTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-  EXPECT_THAT(tab_list_interface->GetAllTabs(),
-              testing::ElementsAre(MatchesTab(url1)));
-
-  // Open two more tabs, for a total of three. All should be returned (in
-  // order).
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url2, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url3, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-
-  EXPECT_THAT(tab_list_interface->GetAllTabs(),
-              testing::ElementsAre(MatchesTab(url1), MatchesTab(url2),
-                                   MatchesTab(url3)));
-}
-
-IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, GetOpenerForTab) {
-  const GURL url1("http://one.example");
-  const GURL url2("http://two.example");
-  const GURL url3("http://three.example");
-
-  TabListInterface* tab_list_interface = TabListBridge::From(browser());
-  ASSERT_TRUE(tab_list_interface);
-
-  // Open three tabs. All should be returned (in order).
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url1, ui::mojom::WindowOpenDisposition::kCurrentTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url2, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url3, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-
-  // Focus the first tab.
-  tab_list_interface->ActivateTab(tab_list_interface->GetTab(0)->GetHandle());
-  EXPECT_EQ(0, tab_list_interface->GetActiveIndex());
-
-  // Set Opener for the first tab
-  tab_list_interface->SetOpenerForTab(
-      tab_list_interface->GetTab(0)->GetHandle(),
-      tab_list_interface->GetTab(1)->GetHandle());
-
-  // Get Opener for the first tab
-  EXPECT_THAT(tab_list_interface->GetOpenerForTab(
-                  tab_list_interface->GetTab(0)->GetHandle()),
-              MatchesTab(url2));
-}
-
-IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, GetActiveTab) {
-  const GURL url1("http://one.example");
-  const GURL url2("http://two.example");
-  const GURL url3("http://three.example");
-
-  TabListInterface* tab_list_interface = TabListBridge::From(browser());
-  ASSERT_TRUE(tab_list_interface);
-
-  // Navigate to one.example. This should be the only tab, initially.
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url1, ui::mojom::WindowOpenDisposition::kCurrentTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-  EXPECT_THAT(tab_list_interface->GetActiveTab(), MatchesTab(url1));
-
-  // Open a new tab in the background. The active tab should be unchanged.
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url2, ui::mojom::WindowOpenDisposition::kNewBackgroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-  EXPECT_THAT(tab_list_interface->GetActiveTab(), MatchesTab(url1));
-
-  // Open a new tab in the foreground. Now, the active tab should be the new
-  // tab.
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url3, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-  EXPECT_THAT(tab_list_interface->GetActiveTab(), MatchesTab(url3));
-}
-
-IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, PinAndUnpin) {
-  TabListInterface* tab_list_interface = TabListBridge::From(browser());
-  ASSERT_TRUE(tab_list_interface);
-
-  tabs::TabInterface* tab = tab_list_interface->GetActiveTab();
-  ASSERT_TRUE(tab);
-
-  EXPECT_FALSE(tab->IsPinned());
-
-  tab_list_interface->PinTab(tab->GetHandle());
-  EXPECT_TRUE(tab->IsPinned());
-
-  tab_list_interface->UnpinTab(tab->GetHandle());
-  EXPECT_FALSE(tab->IsPinned());
-}
 
 IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, GetIndexOfTab) {
   const GURL url("http://example.com");
@@ -432,87 +298,6 @@ IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, DuplicateTab) {
                                    MatchesTab(url2)));
 }
 
-IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, CloseTab) {
-  TabListInterface* tab_list_interface = TabListBridge::From(browser());
-  ASSERT_TRUE(tab_list_interface);
-
-  EXPECT_EQ(1, tab_list_interface->GetTabCount());
-
-  const GURL url("http://one.example");
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-  EXPECT_EQ(2, tab_list_interface->GetTabCount());
-
-  tabs::TabInterface* tab_to_close = tab_list_interface->GetActiveTab();
-  ASSERT_TRUE(tab_to_close);
-
-  tab_list_interface->CloseTab(tab_to_close->GetHandle());
-  EXPECT_EQ(1, tab_list_interface->GetTabCount());
-}
-
-IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, DetachWebContents) {
-  TabListInterface* tab_list_interface = TabListBridge::From(browser());
-  ASSERT_TRUE(tab_list_interface);
-
-  EXPECT_EQ(1, tab_list_interface->GetTabCount());
-
-  const GURL url("http://one.example");
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-  EXPECT_EQ(2, tab_list_interface->GetTabCount());
-
-  tabs::TabInterface* tab_to_detach = tab_list_interface->GetActiveTab();
-  ASSERT_TRUE(tab_to_detach);
-  content::WebContents* expected_contents = tab_to_detach->GetContents();
-
-  std::unique_ptr<content::WebContents> detached_contents =
-      tab_list_interface->DetachWebContents(tab_to_detach->GetHandle());
-
-  EXPECT_EQ(1, tab_list_interface->GetTabCount());
-  EXPECT_TRUE(detached_contents);
-  EXPECT_EQ(expected_contents, detached_contents.get());
-}
-
-IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, MoveTab) {
-  const GURL url1("http://one.example");
-  const GURL url2("http://two.example");
-  const GURL url3("http://three.example");
-
-  // Open three tabs.
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url1, ui::mojom::WindowOpenDisposition::kCurrentTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url2, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url3, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-
-  TabListInterface* tab_list_interface = TabListInterface::From(browser());
-  ASSERT_TRUE(tab_list_interface);
-
-  EXPECT_THAT(tab_list_interface->GetAllTabs(),
-              testing::ElementsAre(MatchesTab(url1), MatchesTab(url2),
-                                   MatchesTab(url3)));
-
-  // Move the first tab to the end.
-  tabs::TabInterface* tab_to_move = tab_list_interface->GetTab(0);
-  tab_list_interface->MoveTab(tab_to_move->GetHandle(), 2);
-  EXPECT_THAT(tab_list_interface->GetAllTabs(),
-              testing::ElementsAre(MatchesTab(url2), MatchesTab(url3),
-                                   MatchesTab(url1)));
-
-  // Move the new first tab (originally second) to the middle.
-  tab_to_move = tab_list_interface->GetTab(0);
-  tab_list_interface->MoveTab(tab_to_move->GetHandle(), 1);
-  EXPECT_THAT(tab_list_interface->GetAllTabs(),
-              testing::ElementsAre(MatchesTab(url3), MatchesTab(url2),
-                                   MatchesTab(url1)));
-}
-
 IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, MoveTabToWindow) {
   const GURL url1("http://one.example");
   const GURL url2("http://two.example");
@@ -551,129 +336,6 @@ IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, MoveTabToWindow) {
               testing::ElementsAre(MatchesTab(url1)));
   EXPECT_THAT(destination_list_interface->GetAllTabs(),
               testing::ElementsAre(testing::_, MatchesTab(url2)));
-}
-
-IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, Observer_OnTabAdded) {
-  const GURL url1("http://one.example");
-  const GURL url2("http://two.example");
-  const GURL url3("http://three.example");
-
-  TabListInterface* tab_list_interface = TabListBridge::From(browser());
-  ASSERT_TRUE(tab_list_interface);
-
-  FakeObserver observer(tab_list_interface);
-
-  // Navigate to one.example in the current tab.
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url1, ui::mojom::WindowOpenDisposition::kCurrentTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-
-  // Open a new tab in the background.
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url2, ui::mojom::WindowOpenDisposition::kNewBackgroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-
-  // Open a new tab in the foreground.
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url3, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-
-  // We should have received two TAB_ADDED events.
-  EXPECT_THAT(observer.ReadEvent(Event::Type::TAB_ADDED).tab, MatchesTab(url2));
-  EXPECT_THAT(observer.ReadEvent(Event::Type::TAB_ADDED).tab, MatchesTab(url3));
-}
-
-IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, Observer_OnActiveTabChanged) {
-  const GURL url1("http://one.example");
-  const GURL url2("http://two.example");
-  const GURL url3("http://three.example");
-
-  TabListInterface* tab_list_interface = TabListBridge::From(browser());
-  ASSERT_TRUE(tab_list_interface);
-
-  FakeObserver observer(tab_list_interface);
-
-  // Navigate to one.example in the current tab.
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url1, ui::mojom::WindowOpenDisposition::kCurrentTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-
-  // Open a new tab in the background.
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url2, ui::mojom::WindowOpenDisposition::kNewBackgroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-
-  // Open a new tab in the foreground.
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url3, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-
-  // We should have received single ACTIVE_TAB_CHANGED event.
-  EXPECT_THAT(observer.ReadEvent(Event::Type::ACTIVE_TAB_CHANGED).tab,
-              MatchesTab(url3));
-}
-
-IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, HighlightTabs) {
-  // Create four tabs: initially the tab with `url4` is active.
-  const GURL url1("http://one.example");
-  const GURL url2("http://two.example");
-  const GURL url3("http://three.example");
-  const GURL url4("http://four.example");
-
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url1, ui::mojom::WindowOpenDisposition::kCurrentTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url2, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url3, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url4, ui::mojom::WindowOpenDisposition::kNewForegroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-
-  TabStripModel* tab_strip_model = browser()->tab_strip_model();
-  ASSERT_TRUE(tab_strip_model);
-  EXPECT_EQ(3, tab_strip_model->active_index());
-
-  // Initially, only the active tab is selected.
-  EXPECT_FALSE(tab_strip_model->IsTabSelected(0));
-  EXPECT_FALSE(tab_strip_model->IsTabSelected(1));
-  EXPECT_FALSE(tab_strip_model->IsTabSelected(2));
-  EXPECT_TRUE(tab_strip_model->IsTabSelected(3));
-
-  TabListInterface* tab_list_interface = TabListInterface::From(browser());
-  ASSERT_TRUE(tab_list_interface);
-  EXPECT_THAT(tab_list_interface->GetHighlightedTabs(),
-              testing::ElementsAre(MatchesTab(url4)));
-
-  // Select the tabs with `url1` and `url2` and make the tab with `url2` the
-  // active tab.
-  std::set<tabs::TabHandle> tabs_to_select;
-  tabs_to_select.insert(tab_list_interface->GetTab(0)->GetHandle());
-  tabs_to_select.insert(tab_list_interface->GetTab(1)->GetHandle());
-
-  tab_list_interface->HighlightTabs(tab_list_interface->GetTab(1)->GetHandle(),
-                                    tabs_to_select);
-
-  EXPECT_EQ(1, tab_strip_model->active_index());
-
-  // Verify that only tab indices 0 and 1 are selected.
-  EXPECT_TRUE(tab_strip_model->IsTabSelected(0));
-  EXPECT_TRUE(tab_strip_model->IsTabSelected(1));
-  EXPECT_FALSE(tab_strip_model->IsTabSelected(2));
-  EXPECT_FALSE(tab_strip_model->IsTabSelected(3));
-  EXPECT_THAT(tab_list_interface->GetHighlightedTabs(),
-              testing::ElementsAre(MatchesTab(url1), MatchesTab(url2)));
-
-  // Highlight non-contiguous tabs and verify ascending strip index order.
-  tab_list_interface->HighlightTabs(
-      tab_list_interface->GetTab(2)->GetHandle(),
-      {tab_list_interface->GetTab(0)->GetHandle(),
-       tab_list_interface->GetTab(2)->GetHandle()});
-  EXPECT_THAT(tab_list_interface->GetHighlightedTabs(),
-              testing::ElementsAre(MatchesTab(url1), MatchesTab(url3)));
 }
 
 IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest,
@@ -1131,68 +793,105 @@ IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, ListSplits) {
   EXPECT_TRUE(tab_list_interface->ListSplits().empty());
 }
 
-IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, OpenTab) {
-  const GURL url1("about:blank?q=1");
-  const GURL url2("about:blank?q=2");
-  const GURL url3("about:blank?q=3");
-  const GURL url4("about:blank?q=4");
+IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest,
+                       OpenTabReturnsNullWhenCreationRefused) {
+  // TestTabStripModelDelegate::AddTabAt() is a no-op, simulating refused tab
+  // creation (such as ChromeOS locked fullscreen mode or shutdown).
+  TestTabStripModelDelegate delegate;
+  delegate.SetBrowserWindowInterface(browser());
+  TabStripModel tab_strip_model(&delegate, browser()->GetProfile());
+  ui::UnownedUserDataHost user_data_host;
+  TabListBridge tab_list_bridge(tab_strip_model, user_data_host);
 
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url1, ui::mojom::WindowOpenDisposition::kCurrentTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
+  // Verify refused creation on an empty tab strip returns nullptr cleanly.
+  ASSERT_EQ(0, tab_list_bridge.GetTabCount());
+  EXPECT_EQ(nullptr, tab_list_bridge.OpenTab(GURL("about:blank"), -1,
+                                             /*foreground=*/false));
+  EXPECT_EQ(nullptr, tab_list_bridge.OpenTab(GURL("about:blank"), 0,
+                                             /*foreground=*/false));
+  EXPECT_EQ(0, tab_list_bridge.GetTabCount());
 
-  TabStripModel* tab_strip_model = browser()->tab_strip_model();
-  ASSERT_TRUE(tab_strip_model);
+  // Seed one existing tab so OpenTab() would previously have returned it.
+  auto existing_contents = content::WebContents::Create(
+      content::WebContents::CreateParams(browser()->GetProfile()));
+  tab_strip_model.AppendWebContents(std::move(existing_contents),
+                                    /*foreground=*/true);
+  ASSERT_EQ(1, tab_list_bridge.GetTabCount());
 
-  TabListInterface* tab_list_interface = TabListInterface::From(browser());
-  ASSERT_TRUE(tab_list_interface);
+  EXPECT_EQ(nullptr, tab_list_bridge.OpenTab(GURL("about:blank"), -1,
+                                             /*foreground=*/false));
+  EXPECT_EQ(nullptr, tab_list_bridge.OpenTab(GURL("about:blank"), 0,
+                                             /*foreground=*/false));
+  EXPECT_EQ(nullptr, tab_list_bridge.OpenTab(GURL("about:blank"),
+                                             tab_list_bridge.GetTabCount(),
+                                             /*foreground=*/false));
+  EXPECT_EQ(1, tab_list_bridge.GetTabCount());
 
-  // Open a tab at the start of the tab strip.
-  tab_list_interface->OpenTab(url2, 0);
-  EXPECT_EQ(0, tab_list_interface->GetActiveIndex());
-  EXPECT_TRUE(content::WaitForLoadStop(tab_strip_model->GetWebContentsAt(0)));
-  EXPECT_THAT(tab_list_interface->GetAllTabs(),
-              testing::ElementsAre(MatchesTab(url2), MatchesTab(url1)));
-
-  // Open a tab at the end of the tab strip by specifying -1 as the index.
-  tab_list_interface->OpenTab(url3, -1);
-  EXPECT_EQ(2, tab_list_interface->GetActiveIndex());
-  EXPECT_TRUE(content::WaitForLoadStop(tab_strip_model->GetWebContentsAt(2)));
-  EXPECT_THAT(tab_list_interface->GetAllTabs(),
-              testing::ElementsAre(MatchesTab(url2), MatchesTab(url1),
-                                   MatchesTab(url3)));
-
-  // Open a tab at the end of the tab strip by specifying the tab strip size
-  // as the index.
-  tab_list_interface->OpenTab(url4, tab_list_interface->GetTabCount());
-  EXPECT_EQ(3, tab_list_interface->GetActiveIndex());
-  EXPECT_TRUE(content::WaitForLoadStop(tab_strip_model->GetWebContentsAt(3)));
-  EXPECT_THAT(tab_list_interface->GetAllTabs(),
-              testing::ElementsAre(MatchesTab(url2), MatchesTab(url1),
-                                   MatchesTab(url3), MatchesTab(url4)));
+  tab_strip_model.CloseAllTabs();
 }
 
-IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, InsertWebContentsAt) {
-  SetupTabs(browser(), 3);
+class NonClosableTabStripModelDelegate : public TestTabStripModelDelegate {
+ public:
+  void set_tab_closable(bool tab_closable) { tab_closable_ = tab_closable; }
 
-  TabListInterface* tab_list_interface = TabListInterface::From(browser());
-  ASSERT_TRUE(tab_list_interface);
-  EXPECT_EQ(3, tab_list_interface->GetTabCount());
+  bool IsTabClosable(const tabs::TabInterface* tab) const override {
+    return tab_closable_;
+  }
 
-  // Insert WebContents to a new tab.
-  auto web_contents =
-      content::WebContents::Create(content::WebContents::CreateParams(
-          browser()->GetProfile(),
-          content::SiteInstance::Create(browser()->GetProfile())));
-  auto* web_contents_ptr = web_contents.get();
-  tabs::TabInterface* new_tab = tab_list_interface->InsertWebContentsAt(
-      2, std::move(web_contents), false, std::nullopt);
+ private:
+  bool tab_closable_ = true;
+};
 
-  // Now we should have 4 tabs.
-  EXPECT_EQ(4, tab_list_interface->GetTabCount());
-  ASSERT_TRUE(new_tab);
-  EXPECT_EQ(new_tab, tab_list_interface->GetTab(2));
-  EXPECT_EQ(web_contents_ptr, new_tab->GetContents());
+IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest,
+                       CloseTabNotifiesObserverWhenTabNotClosable) {
+  NonClosableTabStripModelDelegate delegate;
+  delegate.SetBrowserWindowInterface(browser());
+  TabStripModel tab_strip_model(&delegate, browser()->GetProfile());
+  ui::UnownedUserDataHost user_data_host;
+  TabListBridge tab_list_bridge(tab_strip_model, user_data_host);
+
+  tab_strip_model.AppendWebContents(
+      content::WebContents::Create(
+          content::WebContents::CreateParams(browser()->GetProfile())),
+      /*foreground=*/true);
+  tabs::TabInterface* tab = tab_list_bridge.GetTab(0);
+  ASSERT_NE(tab, nullptr);
+
+  delegate.set_tab_closable(false);
+  FakeObserver observer(&tab_list_bridge);
+
+  tab_list_bridge.CloseTab(tab->GetHandle());
+
+  EXPECT_EQ(observer.ReadEvent(Event::Type::TAB_CLOSE_CANCELLED).tab, tab);
+
+  delegate.set_tab_closable(true);
+  tab_strip_model.CloseAllTabs();
+}
+
+IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest,
+                       CloseTabNotifiesObserverWhenBeforeUnloadCancelled) {
+  TestTabStripModelDelegate delegate;
+  delegate.SetBrowserWindowInterface(browser());
+  TabStripModel tab_strip_model(&delegate, browser()->GetProfile());
+  ui::UnownedUserDataHost user_data_host;
+  TabListBridge tab_list_bridge(tab_strip_model, user_data_host);
+
+  tab_strip_model.AppendWebContents(
+      content::WebContents::Create(
+          content::WebContents::CreateParams(browser()->GetProfile())),
+      /*foreground=*/true);
+  tabs::TabInterface* tab = tab_list_bridge.GetTab(0);
+  ASSERT_NE(tab, nullptr);
+
+  FakeObserver observer(&tab_list_bridge);
+
+  tab_strip_model.NotifyTabCloseCancelled(
+      tab->GetHandle(),
+      TabStripModelObserver::TabCloseCancelReason::kDeniedByUser);
+
+  EXPECT_EQ(observer.ReadEvent(Event::Type::TAB_CLOSE_CANCELLED).tab, tab);
+
+  tab_strip_model.CloseAllTabs();
 }
 
 IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, DiscardTab) {
@@ -1322,67 +1021,176 @@ IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest,
       GetTabStripStateString(destination_model, /*annotate_groups=*/true));
 }
 
-IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, Observer_OnTabRemoved) {
-  const GURL url1("http://one.example");
-  const GURL url2("http://two.example");
-
-  TabListInterface* tab_list_interface = TabListBridge::From(browser());
+IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, Observer_OnSplitTabAdded) {
+  // Arrange:
+  SetupTabs(browser(), 3);
+  TabListInterface* tab_list_interface = TabListInterface::From(browser());
   ASSERT_TRUE(tab_list_interface);
 
-  // Navigate to one.example in the current tab.
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url1, ui::mojom::WindowOpenDisposition::kCurrentTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-
-  // Open a new tab in the background.
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url2, ui::mojom::WindowOpenDisposition::kNewBackgroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
+  tabs::TabInterface* tab0 = tab_list_interface->GetTab(/*index=*/0);
+  tabs::TabInterface* tab1 = tab_list_interface->GetTab(/*index=*/1);
+  ASSERT_TRUE(tab0);
+  ASSERT_TRUE(tab1);
 
   FakeObserver observer(tab_list_interface);
 
-  // Close the second tab.
-  tab_list_interface->CloseTab(tab_list_interface->GetTab(1)->GetHandle());
+  const split_tabs::SplitTabVisualData expected_visual_data(
+      split_tabs::SplitTabLayout::kSideBySide, /*split_ratio=*/0.4);
 
-  // We should have received one TAB_CLOSED event corresponding to the second
-  // tab.
-  EXPECT_EQ(url2, observer.ReadEvent(Event::Type::TAB_REMOVED).tab_url);
+  // Act:
+  std::optional<split_tabs::SplitTabId> split_id =
+      tab_list_interface->CreateSplit({tab0->GetHandle(), tab1->GetHandle()},
+                                      expected_visual_data);
+
+  // Assert:
+  ASSERT_TRUE(split_id.has_value());
+  Event event = observer.ReadEvent(Event::Type::SPLIT_TAB_ADDED);
+  const auto* split_added_event =
+      std::get_if<Event::SplitTabAddedEvent>(&event.split_tab_changed_event);
+  ASSERT_TRUE(split_added_event);
+  EXPECT_EQ(split_added_event->split_id, *split_id);
+  EXPECT_THAT(split_added_event->tabs, testing::ElementsAre(tab0, tab1));
+  EXPECT_EQ(split_added_event->visual_data, expected_visual_data);
 }
 
-IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, Observer_OnTabMoved) {
-  // Create three tabs.
-  const GURL url1("http://one.example");
-  const GURL url2("http://two.example");
-  const GURL url3("http://three.example");
-
-  TabListInterface* tab_list_interface = TabListBridge::From(browser());
+IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, Observer_OnSplitTabRemoved) {
+  // Arrange:
+  SetupTabs(browser(), 3);
+  TabListInterface* tab_list_interface = TabListInterface::From(browser());
   ASSERT_TRUE(tab_list_interface);
 
-  // Navigate to one.example in the current tab.
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url1, ui::mojom::WindowOpenDisposition::kCurrentTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
+  tabs::TabInterface* tab0 = tab_list_interface->GetTab(/*index=*/0);
+  tabs::TabInterface* tab1 = tab_list_interface->GetTab(/*index=*/1);
+  ASSERT_TRUE(tab0);
+  ASSERT_TRUE(tab1);
 
-  // Open a new tab in the background.
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url2, ui::mojom::WindowOpenDisposition::kNewBackgroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
-
-  // Open a third tab in the background.
-  ASSERT_TRUE(ui_test_utils::NavigateToURLWithDisposition(
-      browser(), url3, ui::mojom::WindowOpenDisposition::kNewBackgroundTab,
-      ui_test_utils::BROWSER_TEST_WAIT_FOR_LOAD_STOP));
+  std::optional<split_tabs::SplitTabId> split_id =
+      tab_list_interface->CreateSplit({tab0->GetHandle(), tab1->GetHandle()},
+                                      split_tabs::SplitTabVisualData());
+  ASSERT_TRUE(split_id.has_value());
 
   FakeObserver observer(tab_list_interface);
 
-  // Move the first tab to the end.
-  tab_list_interface->MoveTab(tab_list_interface->GetTab(0)->GetHandle(), 2);
+  // Act:
+  tab_list_interface->Unsplit(*split_id);
 
-  // We should have received one TAB_MOVED event corresponding to the first tab.
-  auto event = observer.ReadEvent(Event::Type::TAB_MOVED);
-  EXPECT_EQ(url1, event.tab_url);
-  EXPECT_EQ(0, event.from_index);
-  EXPECT_EQ(2, event.to_index);
+  // Assert:
+  Event event = observer.ReadEvent(Event::Type::SPLIT_TAB_REMOVED);
+  const auto* split_removed_event =
+      std::get_if<Event::SplitTabRemovedEvent>(&event.split_tab_changed_event);
+  ASSERT_TRUE(split_removed_event);
+  EXPECT_EQ(split_removed_event->split_id, *split_id);
+  EXPECT_THAT(split_removed_event->tabs, testing::ElementsAre(tab0, tab1));
+}
+
+IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest,
+                       Observer_OnSplitTabVisualsChanged_SplitRatio) {
+  // Arrange:
+  SetupTabs(browser(), 3);
+  TabListInterface* tab_list_interface = TabListInterface::From(browser());
+  ASSERT_TRUE(tab_list_interface);
+  TabStripModel* tab_strip_model = browser()->tab_strip_model();
+  ASSERT_TRUE(tab_strip_model);
+
+  const split_tabs::SplitTabVisualData initial_visual_data(
+      split_tabs::SplitTabLayout::kSideBySide, /*split_ratio=*/0.5);
+  std::optional<split_tabs::SplitTabId> split_id =
+      tab_list_interface->CreateSplit(
+          {tab_list_interface->GetTab(/*index=*/0)->GetHandle(),
+           tab_list_interface->GetTab(/*index=*/1)->GetHandle()},
+          initial_visual_data);
+  ASSERT_TRUE(split_id.has_value());
+
+  FakeObserver observer(tab_list_interface);
+
+  // Act:
+  tab_strip_model->UpdateSplitRatio(*split_id, /*start_content_ratio=*/0.3);
+
+  // Assert:
+  Event event = observer.ReadEvent(Event::Type::SPLIT_TAB_VISUALS_CHANGED);
+  const auto* visuals_changed_event =
+      std::get_if<Event::SplitTabVisualsChangedEvent>(
+          &event.split_tab_changed_event);
+  ASSERT_TRUE(visuals_changed_event);
+  EXPECT_EQ(visuals_changed_event->split_id, *split_id);
+  EXPECT_EQ(visuals_changed_event->old_visual_data, initial_visual_data);
+  EXPECT_EQ(visuals_changed_event->new_visual_data,
+            split_tabs::SplitTabVisualData(
+                split_tabs::SplitTabLayout::kSideBySide, /*split_ratio=*/0.3));
+}
+
+IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest,
+                       Observer_OnSplitTabVisualsChanged_SplitLayout) {
+  // Arrange:
+  SetupTabs(browser(), 3);
+  TabListInterface* tab_list_interface = TabListInterface::From(browser());
+  ASSERT_TRUE(tab_list_interface);
+  TabStripModel* tab_strip_model = browser()->tab_strip_model();
+  ASSERT_TRUE(tab_strip_model);
+
+  const split_tabs::SplitTabVisualData initial_visual_data(
+      split_tabs::SplitTabLayout::kSideBySide, /*split_ratio=*/0.5);
+  std::optional<split_tabs::SplitTabId> split_id =
+      tab_list_interface->CreateSplit(
+          {tab_list_interface->GetTab(/*index=*/0)->GetHandle(),
+           tab_list_interface->GetTab(/*index=*/1)->GetHandle()},
+          initial_visual_data);
+  ASSERT_TRUE(split_id.has_value());
+
+  FakeObserver observer(tab_list_interface);
+
+  // Act:
+  tab_strip_model->UpdateSplitLayout(*split_id,
+                                     split_tabs::SplitTabLayout::kStacked);
+
+  // Assert:
+  Event event = observer.ReadEvent(Event::Type::SPLIT_TAB_VISUALS_CHANGED);
+  const auto* visuals_changed_event =
+      std::get_if<Event::SplitTabVisualsChangedEvent>(
+          &event.split_tab_changed_event);
+  ASSERT_TRUE(visuals_changed_event);
+  EXPECT_EQ(visuals_changed_event->split_id, *split_id);
+  EXPECT_EQ(visuals_changed_event->old_visual_data, initial_visual_data);
+  EXPECT_EQ(visuals_changed_event->new_visual_data,
+            split_tabs::SplitTabVisualData(split_tabs::SplitTabLayout::kStacked,
+                                           /*split_ratio=*/0.5));
+}
+
+IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest,
+                       Observer_OnSplitTabContentsChanged) {
+  // Arrange:
+  SetupTabs(browser(), 3);
+  TabListInterface* tab_list_interface = TabListInterface::From(browser());
+  ASSERT_TRUE(tab_list_interface);
+  TabStripModel* tab_strip_model = browser()->tab_strip_model();
+  ASSERT_TRUE(tab_strip_model);
+
+  tabs::TabInterface* tab0 = tab_list_interface->GetTab(/*index=*/0);
+  tabs::TabInterface* tab1 = tab_list_interface->GetTab(/*index=*/1);
+  ASSERT_TRUE(tab0);
+  ASSERT_TRUE(tab1);
+
+  std::optional<split_tabs::SplitTabId> split_id =
+      tab_list_interface->CreateSplit({tab0->GetHandle(), tab1->GetHandle()},
+                                      split_tabs::SplitTabVisualData());
+  ASSERT_TRUE(split_id.has_value());
+
+  FakeObserver observer(tab_list_interface);
+
+  // Act:
+  tab_strip_model->ReverseTabsInSplit(*split_id);
+
+  // Assert:
+  Event event = observer.ReadEvent(Event::Type::SPLIT_TAB_CONTENTS_CHANGED);
+  const auto* contents_changed_event =
+      std::get_if<Event::SplitTabContentsChangedEvent>(
+          &event.split_tab_changed_event);
+  ASSERT_TRUE(contents_changed_event);
+  EXPECT_EQ(contents_changed_event->split_id, *split_id);
+  EXPECT_THAT(contents_changed_event->prev_tabs,
+              testing::ElementsAre(tab0, tab1));
+  EXPECT_THAT(contents_changed_event->new_tabs,
+              testing::ElementsAre(tab1, tab0));
 }
 
 IN_PROC_BROWSER_TEST_F(TabListBridgeBrowserTest, IsTabListEditable) {

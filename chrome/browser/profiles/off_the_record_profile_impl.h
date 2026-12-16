@@ -88,7 +88,6 @@ class OffTheRecordProfileImpl : public Profile {
   void SetCreationTimeForTesting(base::Time creation_time) override;
 
   // content::BrowserContext implementation:
-  base::FilePath GetPath() const override;
   base::Time GetCreationTime() const override;
   std::unique_ptr<content::ZoomLevelDelegate> CreateZoomLevelDelegate(
       const base::FilePath& partition_path) override;
@@ -108,8 +107,6 @@ class OffTheRecordProfileImpl : public Profile {
   content::BackgroundFetchDelegate* GetBackgroundFetchDelegate() override;
   content::BackgroundSyncController* GetBackgroundSyncController() override;
   content::BrowsingDataRemoverDelegate* GetBrowsingDataRemoverDelegate()
-      override;
-  std::unique_ptr<media::VideoDecodePerfHistory> CreateVideoDecodePerfHistory()
       override;
   content::FileSystemAccessPermissionContext*
   GetFileSystemAccessPermissionContext() override;

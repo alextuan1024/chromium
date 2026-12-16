@@ -71,6 +71,8 @@ class WaylandInputMethodContext : public LinuxInputMethodContext,
                    TextInputClient::FocusReason reason) override;
   void Reset() override;
   VirtualKeyboardController* GetVirtualKeyboardController() override;
+  bool SynthesizeKeylessCommitPress(std::optional<char16_t> ch,
+                                    KeyEvent* event) const override;
 
   // VirtualKeyboardController overrides:
   bool DisplayVirtualKeyboard() override;
@@ -150,6 +152,7 @@ class WaylandInputMethodContext : public LinuxInputMethodContext,
                            const gfx::Range& text_range,
                            const gfx::Range& composition_range,
                            const gfx::Range& selection_range);
+  bool IsPasswordInput() const;
 
   const raw_ptr<WaylandConnection>
       connection_;  // TODO(jani) Handle this better
@@ -179,6 +182,10 @@ class WaylandInputMethodContext : public LinuxInputMethodContext,
   // Tracks whether a request to activate InputMethod is sent to wayland
   // compositor.
   bool activated_ = false;
+
+  // Whether DisplayVirtualKeyboard() was called for text-input-v3 while
+  // focused but not yet activated.
+  bool pending_display_virtual_keyboard_ = false;
 
   // Cache of current TextInputClient's attributes.
   TextInputClientAttributes attributes_;

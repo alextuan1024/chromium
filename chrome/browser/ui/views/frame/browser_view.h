@@ -5,6 +5,7 @@
 #ifndef CHROME_BROWSER_UI_VIEWS_FRAME_BROWSER_VIEW_H_
 #define CHROME_BROWSER_UI_VIEWS_FRAME_BROWSER_VIEW_H_
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
@@ -103,11 +104,16 @@ class TopControlsSlideControllerTest;
 class VerticalTabStripRegionView;
 class WebAppFrameToolbarView;
 
+namespace agents {
+class AgentToolbarButtonsContainer;
+}  // namespace agents
+
 namespace gfx {
 class AnimationRunner;
 }  // namespace gfx
 
 namespace tabs {
+class TabInterface;
 class VerticalTabStripStateController;
 }  // namespace tabs
 
@@ -156,13 +162,7 @@ class BrowserView : public BrowserWindow,
   ~BrowserView() override;
   using views::View::OnEvent;
 
-  void set_browser_widget(std::unique_ptr<BrowserWidget> widget) {
-    browser_widget_ = std::move(widget);
-    paint_as_active_subscription_ =
-        browser_widget_->RegisterPaintAsActiveChangedCallback(
-            base::BindRepeating(&BrowserView::PaintAsActiveChanged,
-                                base::Unretained(this)));
-  }
+  void SetBrowserWidget(std::unique_ptr<BrowserWidget> widget);
   BrowserWidget* browser_widget() const { return browser_widget_.get(); }
 
   // Returns a pointer to the BrowserView* interface implementation (an
@@ -220,8 +220,7 @@ class BrowserView : public BrowserWindow,
   SidePanelAnimationContentView* GetSidePanelAnimationContent();
 
   // Returns all the ContentsContainerViews that belong to this browser.
-  std::vector<raw_ptr<ContentsContainerView, DanglingUntriaged>>
-  GetContentsContainerViews();
+  std::vector<raw_ptr<ContentsContainerView>> GetContentsContainerViews();
 
   // Returns the ContentsContainerView for the active tab.
   ContentsContainerView* GetActiveContentsContainerView();
@@ -290,6 +289,15 @@ class BrowserView : public BrowserWindow,
 
   // Accessor for the TabStrip.
   TabStrip* horizontal_tab_strip_for_testing();
+
+  // Returns the agent buttons container hosted in the horizontal tab strip, or
+  // nullptr if none exists.
+  agents::AgentToolbarButtonsContainer*
+  GetTabStripAgentToolbarButtonsContainer();
+
+  // Synchronizes toolbar agent buttons visibility with the horizontal tab
+  // strip's Glic/agent button state.
+  void UpdateAgentButtonsVisibility();
 
   // Accessor for the Toolbar.
   const ToolbarView* toolbar() const { return toolbar_; }
@@ -729,6 +737,10 @@ class BrowserView : public BrowserWindow,
   views::CloseRequestResult OnWindowCloseRequested() override;
   int NonClientHitTest(const gfx::Point& point) override;
   gfx::Size GetMinimumSize() const override;
+#if BUILDFLAG(IS_LINUX)
+  void UpdateWindowRoundedCorners(
+      const gfx::RoundedCornersF& window_radii) override;
+#endif
 
   // infobars::InfoBarContainer::Delegate:
   void InfoBarContainerStateChanged(bool is_animating) override;
@@ -900,6 +912,14 @@ class BrowserView : public BrowserWindow,
   // tabs that are already in a split-view configuration.
   bool IsTabChangeInSplitView(content::WebContents* old_contents,
                               content::WebContents* new_contents);
+
+  // Returns true if split view should be displayed for `tab`. `tab` may be
+  // null, in which case `false` is returned.
+  bool ShouldShowSplitView(const tabs::TabInterface* tab) const;
+
+  // Returns true if the browser is in ChromeOS extension locked fullscreen
+  // mode, excluding OnTask sessions (always `false` on non-ChromeOS platforms).
+  bool IsExtensionLockedFullscreen() const;
 
   void UpdateTabModalDialogHost();
 
@@ -1075,6 +1095,10 @@ class BrowserView : public BrowserWindow,
   // is shown or not.
   void UpdateWindowManagementPermission(content::PermissionResult result);
 
+  // Notifies the native widget that the frame insets changed if
+  // `IsUnframedModeEnabled()` no longer equals `was_unframed_mode_enabled`.
+  void MaybeNotifyUnframedModeChanged(bool was_unframed_mode_enabled);
+
   // Sets the callback which is called when the status of the Window Management
   // permission changes.
   void SetWindowManagementPermissionSubscriptionForUnframedMode(
@@ -1084,6 +1108,7 @@ class BrowserView : public BrowserWindow,
   const WebAppFrameToolbarView* web_app_frame_toolbar() const;
 
   void PaintAsActiveChanged();
+  void TreeActiveChanged();
   void FrameColorsChanged();
 
   // Called by BrowserWindowThemeObserver when the theme changes.
@@ -1359,10 +1384,19 @@ class BrowserView : public BrowserWindow,
           base::BindRepeating(&BrowserView::TouchModeChanged,
                               base::Unretained(this)));
 
-  // If the Window Placement experiment is enabled and fullscreen is requested
-  // on a particular display, this closure will be called after fullscreen is
-  // exited to restore the original pre-fullscreen bounds of the window.
-  base::OnceClosure restore_pre_fullscreen_bounds_callback_;
+#if BUILDFLAG(IS_LINUX)
+  // Captures the browser window's pre-fullscreen placement and origin display
+  // so cross-screen fullscreen transitions can restore the window onto its
+  // original display even if display origins shift while in fullscreen.
+  struct PreFullscreenState {
+    gfx::Rect bounds;
+    int64_t display_id;
+    gfx::Rect display_bounds;
+    bool was_maximized = false;
+    bool restore_on_exit = false;
+  };
+  std::optional<PreFullscreenState> pre_fullscreen_state_;
+#endif
 
   base::ScopedObservation<views::FocusManager, views::FocusChangeListener>
       focus_manager_observation_{this};
@@ -1398,6 +1432,8 @@ class BrowserView : public BrowserWindow,
   // True if the browser window has been shown at least once.
   bool window_has_shown_ = false;
 
+  bool document_pip_create_result_recorded_ = false;
+
 #if BUILDFLAG(IS_WIN)
   class PipExclusionObserverImpl;
   std::unique_ptr<PipExclusionObserverImpl> pip_exclusion_observer_;
@@ -1408,6 +1444,7 @@ class BrowserView : public BrowserWindow,
   std::optional<bool> resizable_from_web_api_;
 
   base::CallbackListSubscription paint_as_active_subscription_;
+  base::CallbackListSubscription tree_active_subscription_;
 
   PrefChangeRegistrar registrar_;
 

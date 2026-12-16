@@ -1588,8 +1588,7 @@ public class TabbedAppMenuPropertiesDelegate extends AppMenuPropertiesDelegateIm
     }
 
     private boolean shouldShowDefaultBrowserPromo() {
-        return DefaultBrowserPromoUtils.getInstance().shouldShowAppMenuItemEntryPoint()
-                && ChromeFeatureList.sDefaultBrowserPromoEntryPointShowAppMenu.getValue();
+        return DefaultBrowserPromoUtils.getInstance().shouldShowAppMenuItemEntryPoint();
     }
 
     private ListItem buildDefaultBrowserPromoItem() {
@@ -1646,7 +1645,6 @@ public class TabbedAppMenuPropertiesDelegate extends AppMenuPropertiesDelegateIm
         if (currentTab == null
                 || currentTab.isIncognito()
                 || currentTab.getWebContents() == null
-                || !TtcSessionCoordinator.usesMobileSessionUi(mContext)
                 || TtcSessionCoordinator.getServiceIfAvailable(currentTab.getProfile()) == null) {
             return null;
         }

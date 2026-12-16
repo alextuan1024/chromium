@@ -23,6 +23,7 @@
 #include "base/time/time.h"
 #include "base/timer/elapsed_timer.h"
 #include "base/values.h"
+#include "build/build_config.h"
 #include "chrome/browser/history/profile_based_browsing_history_driver.h"
 #include "components/signin/public/identity_manager/identity_manager.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
@@ -31,19 +32,11 @@
 #include "mojo/public/cpp/bindings/remote.h"
 #include "ui/webui/resources/cr_components/history/history.mojom.h"
 
-#if !BUILDFLAG(IS_ANDROID)
-#include "chrome/browser/ui/webui/top_chrome/top_chrome_web_ui_controller.h"  // nogncheck
-#endif
-
 class GURL;
 
 namespace content {
 class WebContents;
 }  // namespace content
-
-namespace critical_actions {
-struct CriticalActionEntry;
-}  // namespace critical_actions
 
 class HistoryIdentityStateWatcher;
 
@@ -62,14 +55,7 @@ class BrowsingHistoryHandler : public history::mojom::PageHandler,
 
   ~BrowsingHistoryHandler() override;
 
-#if !BUILDFLAG(IS_ANDROID)
-  void SetSidePanelUIEmbedder(
-      base::WeakPtr<TopChromeWebUIController::Embedder> side_panel_embedder);
-#endif
-
   void SetPage(mojo::PendingRemote<history::mojom::Page> pending_page) override;
-
-  void ShowSidePanelUI() override;
 
   void QueryHistory(const std::string& query,
                     int max_count,
@@ -83,6 +69,8 @@ class BrowsingHistoryHandler : public history::mojom::PageHandler,
 
   void QueryHistoryContinuation(
       QueryHistoryContinuationCallback callback) override;
+
+  void RetryPendingWebHistoryNow() override;
 
   void RemoveVisits(const std::vector<history::mojom::RemovalItemPtr> items,
                     RemoveVisitsCallback callback) override;
@@ -118,6 +106,10 @@ class BrowsingHistoryHandler : public history::mojom::PageHandler,
   void NavigateToUrl(const GURL& url,
                      bool open_in_new_tab,
                      ui::mojom::ClickModifiersPtr modifiers) override;
+#if !BUILDFLAG(IS_ANDROID)
+  void OpenHistoryEntry(const GURL& url,
+                        ui::mojom::ClickModifiersPtr modifiers) override;
+#endif
   void OpenCriticalActionConversation(
       const std::string& critical_action_id,
       history::mojom::OpenConversationSource source,
@@ -161,6 +153,11 @@ class BrowsingHistoryHandler : public history::mojom::PageHandler,
                                 const std::vector<std::string>& client_ids,
                                 const std::string& domain);
 
+#if BUILDFLAG(IS_ANDROID)
+  // Opens the native Android Password Manager UI. Virtual for testing.
+  virtual void ShowPasswordSettings();
+#endif
+
  private:
   FRIEND_TEST_ALL_PREFIXES(BrowsingHistoryHandlerTest,
                            ObservingWebHistoryDeletions);
@@ -178,17 +175,8 @@ class BrowsingHistoryHandler : public history::mojom::PageHandler,
   void SetHistoryPageHistorySyncPromoShownAfterDismissal();
 #endif
 
-#if !BUILDFLAG(IS_ANDROID)
-  base::WeakPtr<TopChromeWebUIController::Embedder> side_panel_embedder_;
-#endif
-
   // signin::IdentityManager::Observer:
   void OnExtendedAccountInfoUpdated(const AccountInfo& info) override;
-
-  void OnCriticalActionRetrievedForLinkout(
-      history::mojom::OpenConversationSource source,
-      OpenCriticalActionConversationCallback callback,
-      std::optional<critical_actions::CriticalActionEntry> entry);
 
   history::mojom::HistoryIdentityStatePtr GetHistoryIdentityStateMojo() const;
   void IdentityStateChanged();

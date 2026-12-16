@@ -23,6 +23,7 @@
 #include "base/test/bind.h"
 #include "base/test/gtest_util.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/test/test_future.h"
 #include "base/unguessable_token.h"
 #include "build/build_config.h"
 #include "content/common/features.h"
@@ -31,6 +32,7 @@
 #include "content/public/common/content_switches.h"
 #include "content/public/common/extra_mojo_js_features.mojom.h"
 #include "content/public/renderer/content_renderer_client.h"
+#include "content/public/renderer/render_frame_observer.h"
 #include "content/public/test/frame_load_waiter.h"
 #include "content/public/test/local_frame_host_interceptor.h"
 #include "content/public/test/policy_container_utils.h"
@@ -63,6 +65,7 @@
 #include "third_party/blink/public/mojom/frame/viewport_intersection_state.mojom.h"
 #include "third_party/blink/public/mojom/widget/platform_widget.mojom.h"
 #include "third_party/blink/public/platform/web_runtime_features.h"
+#include "third_party/blink/public/platform/web_security_origin.h"
 #include "third_party/blink/public/platform/web_string.h"
 #include "third_party/blink/public/platform/web_url.h"
 #include "third_party/blink/public/platform/web_url_request.h"
@@ -72,19 +75,25 @@
 #include "third_party/blink/public/web/web_history_item.h"
 #include "third_party/blink/public/web/web_local_frame.h"
 #include "third_party/blink/public/web/web_local_frame_observer.h"
+#include "third_party/blink/public/web/web_script_source.h"
 #include "third_party/blink/public/web/web_v8_features.h"
 #include "third_party/blink/public/web/web_view.h"
 #include "ui/display/screen_info.h"
 #include "ui/display/screen_infos.h"
 #include "ui/gfx/geometry/point.h"
 #include "ui/native_theme/native_theme.h"
+#include "url/origin.h"
 
 #if BUILDFLAG(ENABLE_LIBRARY_CDMS) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
-#include "base/test/test_future.h"
+#include "content/public/common/content_client.h"
 #include "content/public/renderer/key_system_support.h"
+#include "content/public/renderer/key_system_support_client.h"
+#include "content/public/renderer/render_frame_observer.h"
 #include "media/base/cdm_capability.h"
 #include "media/base/key_system_capability.h"
+#include "media/base/key_system_info.h"
 #include "media/mojo/mojom/key_system_support.mojom.h"
+#include "third_party/blink/public/mojom/permissions/permission.mojom.h"
 #endif
 
 using blink::WebURLRequest;
@@ -197,7 +206,7 @@ class RenderFrameImplTest : public RenderViewTest {
         std::move(frame_replication_state), std::move(widget_params),
         blink::mojom::FrameOwnerProperties::New(),
         /*has_committed_real_load=*/true, blink::DocumentToken(),
-        blink::InitiatorStateToken(),
+        base::UnguessableToken::Create(), blink::InitiatorStateToken(),
         blink::mojom::PolicyContainer::New(
             blink::mojom::PolicyContainerPolicies::New(),
             mock_policy_container_host.BindNewEndpointAndPassDedicatedRemote()),
@@ -262,20 +271,12 @@ class RenderFrameTestObserver : public RenderFrameObserver,
   explicit RenderFrameTestObserver(RenderFrame* render_frame)
       : RenderFrameObserver(render_frame),
         blink::WebLocalFrameObserver(render_frame->GetWebFrame()),
-        visible_(false),
-        last_main_frame_rect_(-1, -1, -1, -1) {}
+        visible_(false) {}
 
   ~RenderFrameTestObserver() override {}
 
   // RenderFrameObserver implementation.
   void OnDestruct() override { delete this; }
-  void OnMainFrameRectangleChanged(const gfx::Rect& main_frame_rect) override {
-    last_main_frame_rect_ = main_frame_rect;
-  }
-  void OnMainFrameViewportRectangleChanged(
-      const gfx::Rect& main_frame_viewport_rect) override {
-    last_main_frame_viewport_rect_ = main_frame_viewport_rect;
-  }
 
   // blink::WebLocalFrameObserver implementation.
   void OnFrameDetached() override {}
@@ -283,15 +284,9 @@ class RenderFrameTestObserver : public RenderFrameObserver,
   void WasHidden() override { visible_ = false; }
 
   bool visible() const { return visible_; }
-  gfx::Rect last_main_frame_rect() const { return last_main_frame_rect_; }
-  gfx::Rect last_main_frame_viewport_rect() const {
-    return last_main_frame_viewport_rect_;
-  }
 
  private:
   bool visible_;
-  gfx::Rect last_main_frame_rect_;
-  gfx::Rect last_main_frame_viewport_rect_;
 };
 
 // Verify that a frame with a WebRemoteFrame as a parent has its own
@@ -557,37 +552,6 @@ TEST_F(RenderFrameImplTest, FileUrlPathAlias) {
   }
 }
 
-TEST_F(RenderFrameImplTest, MainFrameRectRecorded) {
-  RenderFrameTestObserver observer(GetMainRenderFrame());
-  gfx::Rect main_frame_rect(0, 0, 200, 140);
-  GetMainRenderFrame()->OnMainFrameRectangleChanged(main_frame_rect);
-  EXPECT_EQ(observer.last_main_frame_rect(), main_frame_rect);
-
-  // After a navigation, the notification of `main_frame_rect` should be
-  // propagated to `RenderFrameTestObserver` again for the new document.
-  LoadHTML(kParentFrameHTML);
-  RenderFrameTestObserver observer2(GetMainRenderFrame());
-  GetMainRenderFrame()->OnMainFrameRectangleChanged(main_frame_rect);
-  EXPECT_EQ(observer2.last_main_frame_rect(), main_frame_rect);
-}
-
-TEST_F(RenderFrameImplTest, MainFrameViewportRectRecorded) {
-  RenderFrameTestObserver observer(GetMainRenderFrame());
-  gfx::Rect main_frame_viewport_rect(0, 0, 200, 140);
-  GetMainRenderFrame()->OnMainFrameViewportRectangleChanged(
-      main_frame_viewport_rect);
-  EXPECT_EQ(observer.last_main_frame_viewport_rect(), main_frame_viewport_rect);
-
-  // After a navigation, the notification of `main_frame_viewport_rect` should
-  // be propagated to `RenderFrameTestObserver` again for the new document.
-  LoadHTML(kParentFrameHTML);
-  RenderFrameTestObserver observer2(GetMainRenderFrame());
-  GetMainRenderFrame()->OnMainFrameViewportRectangleChanged(
-      main_frame_viewport_rect);
-  EXPECT_EQ(observer2.last_main_frame_viewport_rect(),
-            main_frame_viewport_rect);
-}
-
 // Used to annotate the source of an interface request.
 struct SourceAnnotation {
   // The URL of the active document in the frame, at the time the interface was
@@ -616,7 +580,7 @@ namespace {
 
 constexpr char kTestFirstURL[] = "http://foo.com/1";
 constexpr char kTestSecondURL[] = "http://foo.com/2";
-// constexpr char kTestCrossOriginURL[] = "http://bar.com/";
+constexpr char kTestCrossOriginURL[] = "http://bar.com/";
 constexpr char kAboutBlankURL[] = "about:blank";
 
 constexpr char kFrameEventDidCreateNewFrame[] = "did-create-new-frame";
@@ -930,22 +894,14 @@ void ExpectPendingInterfaceReceiversFromSources(
 
 class RenderFrameRemoteInterfacesTest : public RenderViewTest {
  public:
-  RenderFrameRemoteInterfacesTest() {
-    scoped_feature_list_.InitAndEnableFeature(
-        features::kAllowContentInitiatedDataUrlNavigations);
-    blink::WebRuntimeFeatures::EnableFeatureFromString(
-        "AllowContentInitiatedDataUrlNavigations", true);
-  }
+  RenderFrameRemoteInterfacesTest() = default;
 
   RenderFrameRemoteInterfacesTest(const RenderFrameRemoteInterfacesTest&) =
       delete;
   RenderFrameRemoteInterfacesTest& operator=(
       const RenderFrameRemoteInterfacesTest&) = delete;
 
-  ~RenderFrameRemoteInterfacesTest() override {
-    blink::WebRuntimeFeatures::EnableFeatureFromString(
-        "AllowContentInitiatedDataUrlNavigations", false);
-  }
+  ~RenderFrameRemoteInterfacesTest() override = default;
 
  protected:
   void SetUp() override {
@@ -980,7 +936,6 @@ class RenderFrameRemoteInterfacesTest : public RenderViewTest {
   // Owned by RenderViewTest.
   raw_ptr<FrameCreationObservingRendererClient> frame_creation_observer_ =
       nullptr;
-  base::test::ScopedFeatureList scoped_feature_list_;
 };
 
 // Expect that |remote_interfaces_| is bound before the first committed load in
@@ -1019,12 +974,11 @@ TEST_F(RenderFrameRemoteInterfacesTest, ChildFrameAtFirstCommittedLoad) {
 // the main frame of an opened window, and then re-bound on the first commit.
 TEST_F(RenderFrameRemoteInterfacesTest,
        MainFrameOfOpenedWindowAtFirstCommittedLoad) {
-  const GURL new_window_url("data:text/html,NewWindow");
+  const GURL new_window_url(kTestCrossOriginURL);
   ScopedNewFrameInterfaceProviderExerciser main_frame_exerciser(
       frame_creation_observer(), std::string("foo"));
-  const std::string html =
-      base::StringPrintf("<script>window.open(\"%s\", \"_blank\")</script>",
-                         "data:text/html,NewWindow");
+  const std::string html = base::StringPrintf(
+      "<script>window.open(\"%s\", \"_blank\")</script>", kTestCrossOriginURL);
   LoadHTMLWithUrlOverride(html.c_str(), kTestSecondURL);
   ASSERT_NO_FATAL_FAILURE(
       main_frame_exerciser.ExpectNewFrameAndWaitForLoad(new_window_url));
@@ -1275,7 +1229,114 @@ class FakeContentSettingsClient : public blink::WebContentSettingsClient {
   raw_ptr<content::RenderFrame> render_frame_;
 };
 
+constexpr char kGeneratedDocumentOwnerOrigin[] = "https://owner.example.com";
+
+// Commits a document showing "generated" that the browser reports as
+// generated for `owner`.
+void NavigateToGeneratedDocument(content::TestRenderFrame* frame,
+                                 const url::Origin& owner,
+                                 blink::WebView* web_view) {
+  auto common_params = blink::CreateCommonNavigationParams();
+  common_params->url = GURL("data:text/html,<body>generated</body>");
+  common_params->navigation_type =
+      blink::mojom::NavigationType::DIFFERENT_DOCUMENT;
+  blink::mojom::CommitNavigationParamsPtr commit_params =
+      blink::CreateCommitNavigationParams();
+  commit_params->generated_document_owner_origin = owner;
+  NavigateAndWait(frame, std::move(common_params), std::move(commit_params),
+                  web_view);
+}
+
+std::optional<url::Origin> GetGeneratedDocumentOwnerOrigin(
+    content::TestRenderFrame* frame) {
+  blink::WebSecurityOrigin owner =
+      frame->GetWebFrame()->GetGeneratedDocumentOwnerOrigin();
+  if (owner.IsNull()) {
+    return std::nullopt;
+  }
+  return url::Origin(owner);
+}
+
 }  // namespace
+
+// A javascript: URL result replaces the document inside the renderer, with no
+// commit from the browser. It must not keep the owner of the document it
+// replaced.
+TEST_F(RenderFrameImplTest,
+       GeneratedDocumentOwnerOriginDroppedForJavascriptUrlResult) {
+  const url::Origin kOwner =
+      url::Origin::Create(GURL(kGeneratedDocumentOwnerOrigin));
+  TestRenderFrame* frame = GetMainRenderFrame();
+  NavigateToGeneratedDocument(frame, kOwner, web_view_);
+  ASSERT_TRUE(HasText(frame->GetWebFrame(), "generated"));
+  EXPECT_EQ(kOwner, GetGeneratedDocumentOwnerOrigin(frame));
+
+  FrameLoadWaiter waiter(frame);
+  ExecuteJavaScriptForTests("location = \"javascript:'<body>page</body>'\";");
+  waiter.Wait();
+  ASSERT_TRUE(HasText(frame->GetWebFrame(), "page"));
+  EXPECT_EQ(std::nullopt, GetGeneratedDocumentOwnerOrigin(frame));
+}
+
+// `document.open()` rewrites the document in place, without a new commit, so
+// the document keeps the owner it was committed with.
+TEST_F(RenderFrameImplTest, GeneratedDocumentOwnerOriginKeptAfterDocumentOpen) {
+  const url::Origin kOwner =
+      url::Origin::Create(GURL(kGeneratedDocumentOwnerOrigin));
+  TestRenderFrame* frame = GetMainRenderFrame();
+  NavigateToGeneratedDocument(frame, kOwner, web_view_);
+  ASSERT_TRUE(HasText(frame->GetWebFrame(), "generated"));
+  EXPECT_EQ(kOwner, GetGeneratedDocumentOwnerOrigin(frame));
+
+  ExecuteJavaScriptForTests(
+      "document.open(); document.write('<body>page</body>'); "
+      "document.close();");
+  ASSERT_TRUE(HasText(frame->GetWebFrame(), "page"));
+  EXPECT_EQ(kOwner, GetGeneratedDocumentOwnerOrigin(frame));
+}
+
+// A same-document navigation keeps the document, so the owner stays too.
+TEST_F(RenderFrameImplTest,
+       GeneratedDocumentOwnerOriginKeptAfterSameDocumentNavigation) {
+  const url::Origin kOwner =
+      url::Origin::Create(GURL(kGeneratedDocumentOwnerOrigin));
+  TestRenderFrame* frame = GetMainRenderFrame();
+  NavigateToGeneratedDocument(frame, kOwner, web_view_);
+  ASSERT_TRUE(HasText(frame->GetWebFrame(), "generated"));
+  EXPECT_EQ(kOwner, GetGeneratedDocumentOwnerOrigin(frame));
+
+  // Model a browser-driven fragment navigation within the loaded data URL.
+  // Its commit params carry no owner.
+  auto common_params = blink::CreateCommonNavigationParams();
+  common_params->url = GURL("data:text/html,<body>generated</body>#section");
+  common_params->navigation_type = blink::mojom::NavigationType::SAME_DOCUMENT;
+  base::test::TestFuture<blink::mojom::CommitResult> commit_result;
+  static_cast<mojom::Frame*>(frame)->CommitSameDocumentNavigation(
+      std::move(common_params), blink::CreateCommitNavigationParams(),
+      commit_result.GetCallback());
+  ASSERT_EQ(blink::mojom::CommitResult::Ok, commit_result.Get());
+  ASSERT_EQ("section", GURL(frame->GetWebFrame()->GetDocument().Url()).ref());
+  EXPECT_EQ(kOwner, GetGeneratedDocumentOwnerOrigin(frame));
+}
+
+TEST_F(RenderFrameImplTest,
+       GeneratedDocumentOwnerOriginDroppedAfterCrossDocumentNavigation) {
+  const url::Origin owner =
+      url::Origin::Create(GURL(kGeneratedDocumentOwnerOrigin));
+  TestRenderFrame* frame = GetMainRenderFrame();
+  NavigateToGeneratedDocument(frame, owner, web_view_);
+  ASSERT_TRUE(HasText(frame->GetWebFrame(), "generated"));
+  ASSERT_EQ(owner, GetGeneratedDocumentOwnerOrigin(frame));
+
+  auto common_params = blink::CreateCommonNavigationParams();
+  common_params->url = GURL("data:text/html,<body>replacement</body>");
+  common_params->navigation_type =
+      blink::mojom::NavigationType::DIFFERENT_DOCUMENT;
+  NavigateAndWait(frame, std::move(common_params),
+                  blink::CreateCommitNavigationParams(), web_view_);
+  ASSERT_TRUE(HasText(frame->GetWebFrame(), "replacement"));
+  EXPECT_EQ(std::nullopt, GetGeneratedDocumentOwnerOrigin(frame));
+}
 
 // Checks that when images are blocked, the ContentSettingsAgent receives a
 // callback.
@@ -1417,14 +1478,132 @@ TEST_F(RenderFrameImplTest, ContentSettingsSameDocumentNavigation) {
   EXPECT_TRUE(HasText(GetMainFrame(), "JS_ENABLED"));
 }
 
+namespace {
+
+class ReadyToCommitCallbackObserver : public RenderFrameObserver {
+ public:
+  ReadyToCommitCallbackObserver(RenderFrame* render_frame,
+                                base::RepeatingClosure callback)
+      : RenderFrameObserver(render_frame), callback_(std::move(callback)) {}
+
+  void ReadyToCommitNavigation(
+      blink::WebDocumentLoader* document_loader) override {
+    if (callback_) {
+      callback_.Run();
+    }
+  }
+
+  void OnDestruct() override {}
+
+ private:
+  base::RepeatingClosure callback_;
+};
+
+}  // namespace
+
+// Regression test for crbug.com/568719363: if script runs inside a
+// RenderFrameObserver during DidCommitNavigation and rejects a same-document
+// navigation's precommitHandler (or triggers DidFailAsyncSameDocumentCommit),
+// the in-flight cross-document NavigationState must not be destroyed.
+TEST_F(RenderFrameImplTest,
+       SameDocumentPrecommitFailureDuringCrossDocumentCommit) {
+  TestRenderFrame* frame = static_cast<TestRenderFrame*>(GetMainRenderFrame());
+
+  bool observer_ran = false;
+  ReadyToCommitCallbackObserver observer(
+      frame, base::BindLambdaForTesting([&]() {
+        observer_ran = true;
+        GetMainFrame()->ExecuteScript(
+            blink::WebScriptSource(blink::WebString::FromUtf8(
+                "window.precommitRan = false;"
+                "navigation.addEventListener('navigate', e => {"
+                "  e.intercept({"
+                "    precommitHandler: () => {"
+                "      window.precommitRan = true;"
+                "      return Promise.reject(new Error('abort'));"
+                "    }"
+                "  });"
+                "}, { once: true });"
+                "history.pushState(null, '', '#rejected');")));
+        // Also exercise RenderFrameImpl::DidFailAsyncSameDocumentCommit()
+        // directly while the cross-document commit is still on the stack.
+        frame->DidFailAsyncSameDocumentCommit();
+      }));
+
+  auto common_params = blink::CreateCommonNavigationParams();
+  common_params->url = GURL("https://example.com/");
+  common_params->navigation_type =
+      blink::mojom::NavigationType::DIFFERENT_DOCUMENT;
+  auto commit_params = blink::CreateCommitNavigationParams();
+  commit_params->origin_to_commit = url::Origin::Create(common_params->url);
+  const base::UnguessableToken expected_token =
+      base::UnguessableToken::Create();
+  commit_params->navigation_token = expected_token;
+
+  NavigateAndWait(frame, std::move(common_params), std::move(commit_params),
+                  web_view_);
+
+  EXPECT_TRUE(observer_ran);
+  int precommit_ran = 0;
+  EXPECT_TRUE(ExecuteJavaScriptAndReturnIntValue(
+      u"Number(window.precommitRan === true)", &precommit_ran));
+  EXPECT_EQ(1, precommit_ran);
+  auto last_commit_params = frame->TakeLastCommitParams();
+  ASSERT_TRUE(last_commit_params);
+  EXPECT_EQ(expected_token, last_commit_params->navigation_token);
+}
+
+TEST_F(RenderFrameImplTest, BrowserInitiatedAsyncSameDocumentPrecommitFailure) {
+  TestRenderFrame* frame = static_cast<TestRenderFrame*>(GetMainRenderFrame());
+
+  auto common_params = blink::CreateCommonNavigationParams();
+  common_params->url = GURL("https://example.com/");
+  common_params->navigation_type =
+      blink::mojom::NavigationType::DIFFERENT_DOCUMENT;
+  auto commit_params = blink::CreateCommitNavigationParams();
+  commit_params->origin_to_commit = url::Origin::Create(common_params->url);
+  NavigateAndWait(frame, std::move(common_params), std::move(commit_params),
+                  web_view_);
+
+  ExecuteJavaScriptForTests(
+      "window.rejectPrecommit = null;"
+      "navigation.addEventListener('navigate', e => {"
+      "  e.intercept({"
+      "    precommitHandler: () => new Promise((_, reject) => {"
+      "      window.rejectPrecommit = reject;"
+      "    })"
+      "  });"
+      "}, { once: true });");
+
+  auto same_doc_common = blink::CreateCommonNavigationParams();
+  same_doc_common->url = GURL("https://example.com/#hash");
+  same_doc_common->navigation_type =
+      blink::mojom::NavigationType::SAME_DOCUMENT;
+  same_doc_common->should_replace_current_entry = false;
+  auto same_doc_commit = blink::CreateCommitNavigationParams();
+  same_doc_commit->is_browser_initiated = true;
+
+  std::optional<blink::mojom::CommitResult> callback_result;
+  static_cast<mojom::Frame*>(frame)->CommitSameDocumentNavigation(
+      std::move(same_doc_common), std::move(same_doc_commit),
+      base::BindLambdaForTesting([&](blink::mojom::CommitResult result) {
+        callback_result = result;
+      }));
+
+  // Deferred by precommitHandler, so the callback should not have run yet.
+  EXPECT_FALSE(callback_result.has_value());
+
+  ExecuteJavaScriptForTests("window.rejectPrecommit(new Error('abort'));");
+  EXPECT_EQ(blink::mojom::CommitResult::Aborted, callback_result);
+}
+
 TEST_F(RenderFrameImplTest, SubframeMojoJSDisabledByDefault) {
   v8::Isolate* isolate = Isolate();
   v8::HandleScope handle_scope(isolate);
 
   v8::Local<v8::Context> child_context =
       child_frame().GetWebFrame()->MainWorldScriptContext();
-  EXPECT_FALSE(
-      blink::WebV8Features::IsMojoJSEnabledForTesting(child_context));
+  EXPECT_FALSE(blink::WebV8Features::IsMojoJSEnabledForTesting(child_context));
 }
 
 TEST_F(RenderFrameImplTest, SubframeMojoJSEnabled) {
@@ -1436,8 +1615,7 @@ TEST_F(RenderFrameImplTest, SubframeMojoJSEnabled) {
   v8::HandleScope handle_scope(isolate);
   v8::Local<v8::Context> child_context =
       child_frame().GetWebFrame()->MainWorldScriptContext();
-  EXPECT_TRUE(
-      blink::WebV8Features::IsMojoJSEnabledForTesting(child_context));
+  EXPECT_TRUE(blink::WebV8Features::IsMojoJSEnabledForTesting(child_context));
 }
 
 #if BUILDFLAG(ENABLE_LIBRARY_CDMS) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
@@ -1454,10 +1632,26 @@ class FakeKeySystemSupport : public media::mojom::KeySystemSupport {
         std::move(handle)));
   }
 
+  bool is_bound() const { return receiver_.is_bound(); }
+
   // Closes both connections, as the browser does when the document changes.
   void Disconnect() {
     receiver_.reset();
     observer_.reset();
+  }
+
+  void UpdateCapabilities(KeySystemCapabilities capabilities) {
+    capabilities_ = std::move(capabilities);
+    observer_->OnKeySystemSupportUpdated(capabilities_);
+  }
+
+  void set_on_request_cb(
+      base::RepeatingCallback<void(std::string)> on_request_cb) {
+    on_request_cb_ = std::move(on_request_cb);
+  }
+
+  const std::vector<std::string>& requested_key_systems() const {
+    return requested_key_systems_;
   }
 
   // media::mojom::KeySystemSupport
@@ -1466,11 +1660,98 @@ class FakeKeySystemSupport : public media::mojom::KeySystemSupport {
     observer_.Bind(std::move(observer));
     observer_->OnKeySystemSupportUpdated(capabilities_);
   }
+  void RequestKeySystemCapabilities(const std::string& key_system) override {
+    requested_key_systems_.push_back(key_system);
+    if (on_request_cb_) {
+      on_request_cb_.Run(key_system);
+    }
+  }
 
  private:
-  const KeySystemCapabilities capabilities_;
+  KeySystemCapabilities capabilities_;
+  std::vector<std::string> requested_key_systems_;
+  base::RepeatingCallback<void(std::string)> on_request_cb_;
   mojo::Receiver<media::mojom::KeySystemSupport> receiver_{this};
   mojo::Remote<media::mojom::KeySystemSupportObserver> observer_;
+};
+
+class TestKeySystemInfo : public media::KeySystemInfo {
+ public:
+  explicit TestKeySystemInfo(std::string key_system)
+      : key_system_(std::move(key_system)) {}
+
+  std::string GetBaseKeySystemName() const override { return key_system_; }
+  bool IsSupportedInitDataType(media::EmeInitDataType) const override {
+    return true;
+  }
+  media::EmeConfig::Rule GetEncryptionSchemeConfigRule(
+      media::EncryptionScheme) const override {
+    return media::EmeConfig::SupportedRule();
+  }
+  media::SupportedCodecs GetSupportedCodecs() const override {
+    return media::EME_CODEC_ALL;
+  }
+  media::EmeConfig::Rule GetRobustnessConfigRule(const std::string&,
+                                                 media::EmeMediaType,
+                                                 const std::string&,
+                                                 const bool*) const override {
+    return media::EmeConfig::SupportedRule();
+  }
+  media::EmeConfig::Rule GetPersistentLicenseSessionSupport() const override {
+    return media::EmeConfig::UnsupportedRule();
+  }
+  media::EmeFeatureSupport GetPersistentStateSupport() const override {
+    return media::EmeFeatureSupport::NOT_SUPPORTED;
+  }
+  media::EmeFeatureSupport GetDistinctiveIdentifierSupport() const override {
+    return media::EmeFeatureSupport::REQUESTABLE;
+  }
+  bool UseAesDecryptor() const override { return true; }
+
+ private:
+  const std::string key_system_;
+};
+
+class KeySystemSupportContentRendererClient : public ContentRendererClient {
+ public:
+  std::unique_ptr<KeySystemSupportClient> GetSupportedKeySystems(
+      RenderFrame* render_frame,
+      media::GetSupportedKeySystemsCB cb) override {
+    return ObserveKeySystemSupportUpdate(
+        render_frame,
+        base::BindRepeating(
+            [](media::GetSupportedKeySystemsCB cb,
+               KeySystemCapabilities capabilities) {
+              media::KeySystemInfos key_systems;
+              base::flat_set<std::string> pending_key_systems;
+              for (const auto& [key_system, capability] : capabilities) {
+                if (capability.IsPending()) {
+                  pending_key_systems.insert(key_system);
+                  continue;
+                }
+                if (capability.sw_cdm_capability_or_status.has_value()) {
+                  key_systems.push_back(
+                      std::make_unique<TestKeySystemInfo>(key_system));
+                }
+              }
+              cb.Run(std::move(key_systems), std::move(pending_key_systems));
+            },
+            std::move(cb)));
+  }
+};
+
+class SameDocumentNavigationWaiter : public RenderFrameObserver {
+ public:
+  explicit SameDocumentNavigationWaiter(RenderFrame* render_frame)
+      : RenderFrameObserver(render_frame) {}
+
+  void Wait() { run_loop_.Run(); }
+
+  void DidFinishSameDocumentNavigation() override { run_loop_.Quit(); }
+  void OnDestruct() override {}
+
+ private:
+  base::RunLoop run_loop_;
 };
 
 }  // namespace
@@ -1491,11 +1772,17 @@ TEST_F(RenderFrameImplTest, KeySystemSupportDisconnectResolvesPending) {
       base::BindRepeating(&FakeKeySystemSupport::Bind,
                           base::Unretained(&key_system_support)));
 
+  base::test::TestFuture<std::string> requested;
+  key_system_support.set_on_request_cb(requested.GetRepeatingCallback());
+
   base::test::TestFuture<KeySystemCapabilities> update;
-  std::unique_ptr<media::KeySystemSupportRegistration> registration =
+  std::unique_ptr<KeySystemSupportClient> client =
       ObserveKeySystemSupportUpdate(GetMainRenderFrame(),
                                     update.GetRepeatingCallback());
   EXPECT_TRUE(update.Take().at(kKeySystem).IsPending());
+
+  client->RequestKeySystemCapabilities(kKeySystem);
+  EXPECT_EQ(kKeySystem, requested.Take());
 
   key_system_support.Disconnect();
   const media::KeySystemCapability capability = update.Take().at(kKeySystem);
@@ -1504,8 +1791,254 @@ TEST_F(RenderFrameImplTest, KeySystemSupportDisconnectResolvesPending) {
   EXPECT_EQ(capability.hw_cdm_capability_or_status.error(),
             media::CdmCapabilityQueryStatus::kDisconnectionError);
 
+  // Requesting after disconnect is a safe no-op.
+  client->RequestKeySystemCapabilities(kKeySystem);
+
   GetMainRenderFrame()->GetBrowserInterfaceBroker().SetBinderForTesting(
       media::mojom::KeySystemSupport::Name_, {});
+}
+
+// Navigating to a new document in the same RenderFrameImpl (both from the
+// initial empty document to a same-origin document with reused
+// BrowserInterfaceBroker, and across subsequent commits that reset
+// BrowserInterfaceBroker) drops the old document's KeySystemSupport connection.
+// Requests in flight and objects retained from the old document keep working,
+// and the new document rebinds and requests previously unqueried key systems.
+TEST_F(RenderFrameImplTest, KeySystemSupportRebindsAfterNavigation) {
+  constexpr char kLazyKeySystem[] = "com.example.foo";
+  constexpr char kPermKeySystem[] = "com.example.perm";
+  KeySystemSupportContentRendererClient renderer_client;
+  ContentRendererClient* old_renderer_client =
+      SetRendererClientForTesting(&renderer_client);
+
+  // `src='javascript:void 0'` keeps `sub` on its initial empty document so the
+  // first same-origin commit reuses `LocalDOMWindow` and
+  // `BrowserInterfaceBroker`.
+  LoadHTMLWithUrlOverride(
+      "<iframe id='sub' src='javascript:void 0' "
+      "allow='encrypted-media *'></iframe>",
+      kAutoplayTestOrigin);
+  blink::WebLocalFrame* sub_web_frame =
+      GetMainFrame()->FirstChild()->ToWebLocalFrame();
+  RenderFrame* sub_frame = RenderFrame::FromWebFrame(sub_web_frame);
+  mojo::ScopedMessagePipeHandle held_permission_pipe;
+
+  base::ScopedClosureRunner cleanup(base::BindLambdaForTesting([&] {
+    sub_frame->GetBrowserInterfaceBroker().SetBinderForTesting(
+        media::mojom::KeySystemSupport::Name_, {});
+    sub_frame->GetBrowserInterfaceBroker().SetBinderForTesting(
+        blink::mojom::PermissionService::Name_, {});
+    SetRendererClientForTesting(old_renderer_client);
+  }));
+
+  // Hold the PermissionService pipe open so an in-flight RequestPermission()
+  // call stays suspended until the navigation fails it.
+  base::test::TestFuture<void> permission_requested;
+  sub_frame->GetBrowserInterfaceBroker().SetBinderForTesting(
+      blink::mojom::PermissionService::Name_,
+      base::BindLambdaForTesting([&](mojo::ScopedMessagePipeHandle pipe) {
+        held_permission_pipe = std::move(pipe);
+        if (!permission_requested.IsReady()) {
+          permission_requested.SetValue();
+        }
+      }));
+
+  auto make_capabilities = [&](bool lazy_finalized) {
+    KeySystemCapabilities capabilities;
+    capabilities.emplace(
+        kLazyKeySystem,
+        media::KeySystemCapability(
+            lazy_finalized
+                ? media::CdmCapabilityOrStatus(media::CdmCapability())
+                : base::unexpected(media::CdmCapabilityQueryStatus::kPending),
+            base::unexpected(media::CdmCapabilityQueryStatus::kUnknown)));
+    capabilities.emplace(
+        kPermKeySystem,
+        media::KeySystemCapability(
+            media::CdmCapability(),
+            base::unexpected(media::CdmCapabilityQueryStatus::kUnknown)));
+    return capabilities;
+  };
+
+  // Document 1 (`sub_frame`'s initial empty document `about:blank`, inheriting
+  // `kAutoplayTestOrigin`): retain a ClearKey MediaKeySystemAccess in the
+  // parent window and leave a `kPermKeySystem` permission check in flight,
+  // without ever querying `kLazyKeySystem`.
+  FakeKeySystemSupport doc1_support(
+      make_capabilities(/*lazy_finalized=*/false));
+  base::test::TestFuture<std::string> requested_in_doc1;
+  doc1_support.set_on_request_cb(requested_in_doc1.GetRepeatingCallback());
+  sub_frame->GetBrowserInterfaceBroker().SetBinderForTesting(
+      media::mojom::KeySystemSupport::Name_,
+      base::BindRepeating(&FakeKeySystemSupport::Bind,
+                          base::Unretained(&doc1_support)));
+  v8::HandleScope handle_scope(Isolate());
+  v8::Local<v8::Context> doc1_context = sub_web_frame->MainWorldScriptContext();
+  {
+    SameDocumentNavigationWaiter waiter(GetMainRenderFrame());
+    ExecuteJavaScriptForTests(
+        "const subWin = document.getElementById('sub').contentWindow;"
+        "subWin.navigator.requestMediaKeySystemAccess('org.w3.clearkey', [{"
+        "  initDataTypes: ['webm'],"
+        "  audioCapabilities: [{contentType: 'audio/webm; codecs=\"opus\"'}]"
+        "}]).then((access) => {"
+        "  window.doc1Access = access;"
+        "  return access.createMediaKeys();"
+        "}).then((mediaKeys) => {"
+        "  window.doc1MediaKeys = mediaKeys;"
+        "  location.hash = 'DOC1_CLEARKEY_OK';"
+        "}, () => { location.hash = 'DOC1_ERR'; });");
+    waiter.Wait();
+  }
+  ASSERT_EQ("DOC1_CLEARKEY_OK",
+            GURL(GetMainFrame()->GetDocument().Url()).GetRef());
+  // Clear Key-only pages should not connect to KeySystemSupport.
+  EXPECT_FALSE(doc1_support.is_bound());
+
+  ExecuteJavaScriptForTests(
+      "document.getElementById('sub').contentWindow.navigator"
+      ".requestMediaKeySystemAccess('com.example.perm', [{"
+      "  initDataTypes: ['cenc'],"
+      "  distinctiveIdentifier: 'required',"
+      "  audioCapabilities: [{contentType: 'audio/webm; codecs=\"opus\"'}]"
+      "}]).then(() => { window.doc1PermResult = 'OK'; },"
+      "         () => { window.doc1PermResult = 'REJECTED'; });");
+  EXPECT_EQ(kPermKeySystem, requested_in_doc1.Take());
+  ASSERT_TRUE(permission_requested.Wait());
+  EXPECT_TRUE(doc1_support.is_bound());
+  EXPECT_THAT(doc1_support.requested_key_systems(),
+              testing::ElementsAre(kPermKeySystem));
+
+  // Commit a same-origin document in `sub_frame` (from the initial empty
+  // document, so `should_reset_browser_interface_broker` is false).
+  FakeKeySystemSupport doc2_support(
+      make_capabilities(/*lazy_finalized=*/false));
+  base::test::TestFuture<std::string> requested_in_doc2;
+  doc2_support.set_on_request_cb(requested_in_doc2.GetRepeatingCallback());
+  sub_frame->GetBrowserInterfaceBroker().SetBinderForTesting(
+      media::mojom::KeySystemSupport::Name_, {});
+  sub_frame->GetBrowserInterfaceBroker().SetBinderForTesting(
+      media::mojom::KeySystemSupport::Name_,
+      base::BindRepeating(&FakeKeySystemSupport::Bind,
+                          base::Unretained(&doc2_support)));
+  doc1_support.Disconnect();
+  {
+    // Within the same document after disconnect, the KeySystemSupport remote
+    // stays bound (disconnected) without rebinding `doc2_support`, and
+    // unqueried pending key systems reject cleanly instead of hanging.
+    SameDocumentNavigationWaiter waiter(GetMainRenderFrame());
+    ExecuteJavaScriptForTests(
+        "document.getElementById('sub').contentWindow.navigator"
+        ".requestMediaKeySystemAccess('com.example.foo', [{"
+        "  initDataTypes: ['cenc'],"
+        "  audioCapabilities: [{contentType: 'audio/webm; codecs=\"opus\"'}]"
+        "}]).then(() => { location.hash = 'DOC1_DISCONNECTED_UNEXPECTED_OK'; },"
+        "         () => { location.hash = 'DOC1_DISCONNECTED_REJECTED'; });");
+    waiter.Wait();
+  }
+  EXPECT_EQ("DOC1_DISCONNECTED_REJECTED",
+            GURL(GetMainFrame()->GetDocument().Url()).GetRef());
+  EXPECT_FALSE(requested_in_doc2.IsReady());
+
+  auto* test_sub_frame = static_cast<TestRenderFrame*>(sub_frame);
+  std::ignore = test_sub_frame->TakeLastBrowserInterfaceBrokerReceiver();
+  {
+    FrameLoadWaiter load_waiter(sub_frame);
+    test_sub_frame->SetHTMLOverrideForNextNavigation("<html></html>");
+    ExecuteJavaScriptForTests(
+        "document.getElementById('sub').src = 'https://www.google.com/doc2';");
+    load_waiter.Wait();
+  }
+  ASSERT_FALSE(
+      test_sub_frame->TakeLastBrowserInterfaceBrokerReceiver().is_valid());
+  ASSERT_EQ(doc1_context, sub_web_frame->MainWorldScriptContext());
+
+  // The navigation failed the permission check that was in flight in Document
+  // 1, so that request is rejected instead of being left unsettled. The
+  // MediaKeySystemAccess retained from Document 1 can still create MediaKeys.
+  {
+    SameDocumentNavigationWaiter waiter(GetMainRenderFrame());
+    ExecuteJavaScriptForTests(
+        "window.doc1Access.createMediaKeys().then("
+        "  () => { location.hash = 'CDM_OK_PERM_' + window.doc1PermResult; },"
+        "  () => { location.hash = 'CDM_ERR'; });");
+    waiter.Wait();
+  }
+  EXPECT_EQ("CDM_OK_PERM_REJECTED",
+            GURL(GetMainFrame()->GetDocument().Url()).GetRef());
+
+  // A MediaKeys created in Document 1 survives in the reused LocalDOMWindow and
+  // can still call createSession() + generateRequest() without dangling
+  // KeySystems pointers.
+  {
+    SameDocumentNavigationWaiter waiter(GetMainRenderFrame());
+    ExecuteJavaScriptForTests(
+        "window.doc1MediaKeys.createSession()"
+        "  .generateRequest('webm', new Uint8Array([1])).then("
+        "    () => { location.hash = 'OLD_SESSION_OK'; },"
+        "    () => { location.hash = 'OLD_SESSION_ERR'; });");
+    waiter.Wait();
+  }
+  EXPECT_EQ("OLD_SESSION_OK",
+            GURL(GetMainFrame()->GetDocument().Url()).GetRef());
+
+  // Document 2 queries `kLazyKeySystem`, rebinding KeySystemSupport and
+  // resolving once capabilities arrive.
+  {
+    SameDocumentNavigationWaiter waiter(sub_frame);
+    ExecuteJavaScriptForTests(
+        "const subWin2 = document.getElementById('sub').contentWindow;"
+        "subWin2.navigator.requestMediaKeySystemAccess('com.example.foo', [{"
+        "  initDataTypes: ['cenc'],"
+        "  audioCapabilities: [{contentType: 'audio/webm; codecs=\"opus\"'}]"
+        "}]).then(() => { subWin2.location.hash = 'DOC2_OK'; },"
+        "         () => { subWin2.location.hash = 'DOC2_ERR'; });");
+    EXPECT_EQ(kLazyKeySystem, requested_in_doc2.Take());
+    doc2_support.UpdateCapabilities(make_capabilities(/*lazy_finalized=*/true));
+    waiter.Wait();
+  }
+  EXPECT_EQ("DOC2_OK", GURL(sub_web_frame->GetDocument().Url()).GetRef());
+
+  // Commit a third document in `sub_frame` (no longer on the initial empty
+  // document, so `should_reset_browser_interface_broker` is true) and verify
+  // rebinding works there too.
+  FakeKeySystemSupport doc3_support(
+      make_capabilities(/*lazy_finalized=*/false));
+  base::test::TestFuture<std::string> requested_in_doc3;
+  doc3_support.set_on_request_cb(requested_in_doc3.GetRepeatingCallback());
+  sub_frame->GetBrowserInterfaceBroker().SetBinderForTesting(
+      media::mojom::KeySystemSupport::Name_, {});
+  sub_frame->GetBrowserInterfaceBroker().SetBinderForTesting(
+      media::mojom::KeySystemSupport::Name_,
+      base::BindRepeating(&FakeKeySystemSupport::Bind,
+                          base::Unretained(&doc3_support)));
+  doc2_support.Disconnect();
+  {
+    FrameLoadWaiter load_waiter(sub_frame);
+    test_sub_frame->SetHTMLOverrideForNextNavigation("<html></html>");
+    ExecuteJavaScriptForTests(
+        "document.getElementById('sub').src = 'https://www.google.com/doc3';");
+    load_waiter.Wait();
+  }
+  ASSERT_TRUE(
+      test_sub_frame->TakeLastBrowserInterfaceBrokerReceiver().is_valid());
+  ASSERT_NE(doc1_context, sub_web_frame->MainWorldScriptContext());
+  {
+    SameDocumentNavigationWaiter waiter(sub_frame);
+    ExecuteJavaScriptForTests(
+        "const subWin3 = document.getElementById('sub').contentWindow;"
+        "subWin3.navigator.requestMediaKeySystemAccess('com.example.foo', [{"
+        "  initDataTypes: ['cenc'],"
+        "  audioCapabilities: [{contentType: 'audio/webm; codecs=\"opus\"'}]"
+        "}]).then(() => { subWin3.location.hash = 'DOC3_OK'; },"
+        "         () => { subWin3.location.hash = 'DOC3_ERR'; });");
+    EXPECT_EQ(kLazyKeySystem, requested_in_doc3.Take());
+    doc3_support.UpdateCapabilities(make_capabilities(/*lazy_finalized=*/true));
+    waiter.Wait();
+  }
+  EXPECT_EQ("DOC3_OK", GURL(sub_web_frame->GetDocument().Url()).GetRef());
+  EXPECT_THAT(doc3_support.requested_key_systems(),
+              testing::ElementsAre(kLazyKeySystem));
 }
 #endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS) || BUILDFLAG(IS_WIN) ||
         // BUILDFLAG(IS_ANDROID)

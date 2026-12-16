@@ -201,7 +201,7 @@ IN_PROC_BROWSER_TEST_F(WebUIHomeControlOldIconsBrowserTest,
   content::WebContents* web_contents = web_view->GetWebContents();
 
   std::string get_icon_js = base::StrCat(
-      {GetButtonIconJS(kHomeSelector), ".getAttribute('iron-icon')"});
+      {GetButtonIconJS(kHomeSelector), ".querySelector('cr-icon').icon"});
   std::string get_button_height_js =
       base::StrCat({GetButtonIconJS(kHomeSelector), ".offsetHeight"});
 
@@ -465,6 +465,28 @@ IN_PROC_BROWSER_TEST_F(WebUIHomeControlBrowserTest,
                        DropPrivilegedUrlLink_FromWebPage) {
   ASSERT_NO_FATAL_FAILURE(SetUpHomeButtonDropTest());
   SimulateLinkDrop("chrome://settings", DragOrigin::kWebPage);
+
+  ExpectDropIgnored();
+}
+
+// The home page is later loaded as a browser-initiated navigation, which skips
+// the web_accessible_resources check. A web page must not be able to point it
+// at an arbitrary extension page.
+IN_PROC_BROWSER_TEST_F(WebUIHomeControlBrowserTest,
+                       DropExtensionUrlLink_FromWebPage) {
+  ASSERT_NO_FATAL_FAILURE(SetUpHomeButtonDropTest());
+  SimulateLinkDrop("chrome-extension://aaaabbbbccccddddeeeeffffgggghhhh/",
+                   DragOrigin::kWebPage);
+
+  ExpectDropIgnored();
+}
+
+// A browser-initiated navigation may commit a data: URL in the main frame, so a
+// web page must not be able to set one as the home page.
+IN_PROC_BROWSER_TEST_F(WebUIHomeControlBrowserTest,
+                       DropDataUrlLink_FromWebPage) {
+  ASSERT_NO_FATAL_FAILURE(SetUpHomeButtonDropTest());
+  SimulateLinkDrop("data:text/html,hello", DragOrigin::kWebPage);
 
   ExpectDropIgnored();
 }

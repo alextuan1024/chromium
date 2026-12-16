@@ -21,6 +21,8 @@
 #include "base/files/scoped_temp_dir.h"
 #include "base/logging.h"
 #include "base/nix/xdg_util.h"
+#include "base/scoped_environment_variable_override.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/test/bind.h"
@@ -28,6 +30,8 @@
 #include "base/test/scoped_path_override.h"
 #include "base/test/test_future.h"
 #include "base/test/with_feature_override.h"
+#include "base/version_info/nix/version_extra_utils.h"
+#include "build/config/linux/dbus/buildflags.h"
 #include "chrome/browser/shell_integration_linux.h"
 #include "chrome/browser/web_applications/os_integration/os_integration_test_override.h"
 #include "chrome/browser/web_applications/os_integration/web_app_shortcut.h"
@@ -35,6 +39,7 @@
 #include "chrome/browser/web_applications/test/os_integration_test_override_impl.h"
 #include "chrome/browser/web_applications/test/web_app_test.h"
 #include "chrome/browser/web_applications/web_app_constants.h"
+#include "chrome/browser/web_applications/web_app_helpers.h"
 #include "chrome/browser/web_applications/web_app_install_info.h"
 #include "chrome/common/chrome_constants.h"
 #include "components/webapps/common/web_app_id.h"
@@ -45,6 +50,10 @@
 #include "ui/gfx/image/image_family.h"
 #include "ui/gfx/image/image_skia.h"
 #include "url/gurl.h"
+
+#if BUILDFLAG(USE_DBUS)
+#include "components/dbus/utils/variant.h"
+#endif
 
 namespace web_app {
 
@@ -756,6 +765,28 @@ TEST_P(WebAppShortcutLinuxTest,
   }
 }
 
+TEST_P(WebAppShortcutLinuxTest,
+       CreateApplicationsMenuShortcutCreatesApplicationsDir) {
+  ASSERT_TRUE(base::DeletePathRecursively(GetApplicationsPath()));
+
+  bool applications_dir_existed_on_install = false;
+  SetLaunchXdgUtilityForTesting(base::BindLambdaForTesting(
+      [&](const std::vector<std::string>& argv, int* exit_code) -> bool {
+        if (argv[0] == "xdg-desktop-menu" && argv[1] == "install") {
+          applications_dir_existed_on_install =
+              base::DirectoryExists(GetApplicationsPath());
+        }
+        *exit_code = 0;
+        return true;
+      }));
+
+  ShortcutLocations locations;
+  locations.applications_menu_location = APP_MENU_LOCATION_SUBDIR_CHROMEAPPS;
+  EXPECT_TRUE(CreateDesktopShortcutForTest(*GetShortcutInfo(), locations));
+  EXPECT_TRUE(applications_dir_existed_on_install);
+  SetLaunchXdgUtilityForTesting(LaunchXdgUtilityForTesting());
+}
+
 TEST_P(WebAppShortcutLinuxTest, CreateDesktopShortcutEmptyExtension) {
   int invoke_count = 0;
   LaunchXdgUtilityForTesting CreateDesktopShortcutLaunchXdgUtility =
@@ -1130,6 +1161,49 @@ TEST_P(WebAppShortcutLinuxTest, GetPortalDesktopFileIdAvoidsDoublePrefixing) {
   EXPECT_EQ(portal_id, double_portal_id);
 }
 
+TEST(WebAppShortcutLinuxPortalIdTest, GetPortalDesktopFileIdPrefersFlatpakId) {
+  const base::FilePath kShortcutFilename("chrome-app_id-Default.desktop");
+  FakeEnvironment env;
+  const std::string fallback_app_name = version_info::nix::GetAppName(env);
+  ASSERT_FALSE(fallback_app_name.empty());
+  const std::string expected_fallback =
+      base::StrCat({fallback_app_name, ".", kShortcutFilename.value()});
+
+  // Unset or empty $FLATPAK_ID falls back to GetAppName().
+  EXPECT_EQ(internals::GetPortalDesktopFileId(&env, kShortcutFilename),
+            expected_fallback);
+  env.Set("FLATPAK_ID", "");
+  EXPECT_EQ(internals::GetPortalDesktopFileId(&env, kShortcutFilename),
+            expected_fallback);
+
+  // Valid $FLATPAK_ID is preferred and avoids double-prefixing.
+  env.Set("FLATPAK_ID", "com.google.ChromeDev");
+  const std::string prefixed =
+      internals::GetPortalDesktopFileId(&env, kShortcutFilename);
+  EXPECT_EQ(prefixed, "com.google.ChromeDev.chrome-app_id-Default.desktop");
+  EXPECT_EQ(internals::GetPortalDesktopFileId(&env, base::FilePath(prefixed)),
+            prefixed);
+
+  // Valid characters including underscores, hyphens, and digits are accepted.
+  env.Set("FLATPAK_ID", "org.app_1.my-app");
+  EXPECT_EQ(internals::GetPortalDesktopFileId(&env, kShortcutFilename),
+            "org.app_1.my-app.chrome-app_id-Default.desktop");
+
+  // Malformed $FLATPAK_ID values fall back to GetAppName().
+  const std::string too_long = base::StrCat({"a.", std::string(254, 'b')});
+  for (const std::string& invalid_id :
+       {std::string("/etc/passwd"), std::string("../escape"),
+        std::string("-flag.app"), std::string("com.-bad"),
+        std::string("com..bad"), std::string(".com.bad"),
+        std::string("com.bad."), std::string("single"),
+        std::string("com.bad\xFF"), std::string("com.bad app"), too_long}) {
+    env.Set("FLATPAK_ID", invalid_id);
+    EXPECT_EQ(internals::GetPortalDesktopFileId(&env, kShortcutFilename),
+              expected_fallback)
+        << "FLATPAK_ID=" << invalid_id;
+  }
+}
+
 // Without a portal token (e.g. for silent manifest updates), an existing
 // portal-installed launcher must be kept when the portal is enabled, and
 // replaced with a legacy launcher when it is disabled.
@@ -1244,6 +1318,50 @@ TEST_P(WebAppShortcutLinuxTest, DeleteDesktopShortcutsRemovesPortalLauncher) {
   EXPECT_THAT(uninstalled, testing::Contains(portal_id));
 }
 
+TEST_P(WebAppShortcutLinuxTest, GetInstalledAppDesktopEntryId) {
+  base::Environment* env = OsIntegrationTestOverrideImpl::Get()->environment();
+  ASSERT_TRUE(base::CreateDirectory(GetApplicationsPath()));
+
+  // Empty profile path or empty/prefix-only app ID.
+  EXPECT_EQ("",
+            GetInstalledAppDesktopEntryId(env, base::FilePath(), GetAppId()));
+  EXPECT_EQ("", GetInstalledAppDesktopEntryId(env, GetProfilePath(), ""));
+  EXPECT_EQ(
+      "", GetInstalledAppDesktopEntryId(env, GetProfilePath(), kCrxAppPrefix));
+
+  // No file exists.
+  EXPECT_EQ("",
+            GetInstalledAppDesktopEntryId(env, GetProfilePath(), GetAppId()));
+
+  // A file for another profile basename does not match.
+  const base::FilePath other_profile_file =
+      GetAppDesktopShortcutFilename(base::FilePath("Profile 2"), GetAppId());
+  ASSERT_TRUE(base::WriteFile(GetApplicationsPath().Append(other_profile_file),
+                              "[Desktop Entry]\n"));
+  EXPECT_EQ("",
+            GetInstalledAppDesktopEntryId(env, GetProfilePath(), GetAppId()));
+
+  // Only the portal file exists.
+  const base::FilePath shortcut_file(GetTemplateFilename());
+  const base::FilePath portal_file(
+      internals::GetPortalDesktopFileId(env, shortcut_file));
+  ASSERT_NE(portal_file, shortcut_file);
+  ASSERT_TRUE(base::WriteFile(GetApplicationsPath().Append(portal_file),
+                              "[Desktop Entry]\n"));
+  EXPECT_EQ(portal_file.RemoveFinalExtension().value(),
+            GetInstalledAppDesktopEntryId(env, GetProfilePath(), GetAppId()));
+
+  // CHROME_WEB_APP_DESKTOP_ID_PREFIX is set and only the unprefixed file
+  // exists.
+  ASSERT_TRUE(base::DeleteFile(GetApplicationsPath().Append(portal_file)));
+  base::ScopedEnvironmentVariableOverride prefix_override(
+      "CHROME_WEB_APP_DESKTOP_ID_PREFIX", "org.example.");
+  ASSERT_TRUE(base::WriteFile(GetApplicationsPath().Append(shortcut_file),
+                              "[Desktop Entry]\n"));
+  EXPECT_EQ(shortcut_file.RemoveFinalExtension().value(),
+            GetInstalledAppDesktopEntryId(env, GetProfilePath(), GetAppId()));
+}
+
 // The portal is only used in Flatpak. It doesn't support snaps, and isn't
 // needed outside of an app sandbox.
 TEST_P(WebAppShortcutLinuxTest, ShouldUseDynamicLauncherPortalOnlyInFlatpak) {
@@ -1344,6 +1462,27 @@ TEST_P(WebAppShortcutLinuxTest, GetShortcutIconBytesDoesNotUpscale) {
 }
 
 INSTANTIATE_FEATURE_OVERRIDE_TEST_SUITE(WebAppShortcutLinuxTest);
+
+// Verifies the default state of kWebAppsUseDynamicLauncherPortal without
+// WithFeatureOverride: enabled in Flatpak, disabled in Snap and on the host.
+TEST(WebAppShortcutLinuxDefaultFeatureTest,
+     ShouldUseDynamicLauncherPortalEnabledByDefaultInFlatpak) {
+  {
+    base::nix::ScopedAppSandboxOverrideForTesting flatpak(
+        base::nix::AppSandbox::kFlatpak);
+    EXPECT_TRUE(ShouldUseDynamicLauncherPortal());
+  }
+  {
+    base::nix::ScopedAppSandboxOverrideForTesting snap(
+        base::nix::AppSandbox::kSnap);
+    EXPECT_FALSE(ShouldUseDynamicLauncherPortal());
+  }
+  {
+    base::nix::ScopedAppSandboxOverrideForTesting none(
+        base::nix::AppSandbox::kNone);
+    EXPECT_FALSE(ShouldUseDynamicLauncherPortal());
+  }
+}
 
 // Runs in a snap with a fake $SNAP_REAL_HOME.
 class WebAppShortcutLinuxSnapTest : public WebAppShortcutLinuxTest {
@@ -1489,5 +1628,25 @@ TEST_P(WebAppShortcutLinuxSnapTest, RelativeRealHomeUsesXdgUtils) {
 }
 
 INSTANTIATE_FEATURE_OVERRIDE_TEST_SUITE(WebAppShortcutLinuxSnapTest);
+
+#if BUILDFLAG(USE_DBUS)
+TEST(WebAppShortcutLinuxDesktopIconsTest, HasActiveDesktopIconsExtension) {
+  auto list_extensions = [](const std::string& uuid, double state) {
+    std::map<std::string, std::map<std::string, dbus_utils::Variant>>
+        extensions;
+    extensions["status-icons@gnome-shell-extensions.gcampax.github.com"]
+              ["state"] = dbus_utils::Variant::Wrap<"d">(1.0);
+    extensions[uuid]["state"] = dbus_utils::Variant::Wrap<"d">(state);
+    return extensions;
+  };
+  // GNOME Shell's ExtensionState is 1 for active and 2 for inactive.
+  EXPECT_TRUE(internals::HasActiveDesktopIconsExtension(
+      list_extensions("ding@rastersoft.com", 1)));
+  EXPECT_FALSE(internals::HasActiveDesktopIconsExtension(
+      list_extensions("ding@rastersoft.com", 2)));
+  EXPECT_FALSE(internals::HasActiveDesktopIconsExtension(
+      list_extensions("other@example.com", 1)));
+}
+#endif  // BUILDFLAG(USE_DBUS)
 
 }  // namespace web_app

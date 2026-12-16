@@ -13,7 +13,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -31,7 +31,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -45,7 +45,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -64,7 +64,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -82,7 +82,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -96,7 +96,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -115,7 +115,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -133,7 +133,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -147,7 +147,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -166,7 +166,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -184,7 +184,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -198,7 +198,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -217,7 +217,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -235,7 +235,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -249,7 +249,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -268,7 +268,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -286,7 +286,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -300,7 +300,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -319,7 +319,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -337,7 +337,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -351,7 +351,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -370,7 +370,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -388,7 +388,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -402,7 +402,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -421,7 +421,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -439,7 +439,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -453,7 +453,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -472,7 +472,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -490,7 +490,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -504,7 +504,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -523,7 +523,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -541,7 +541,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -555,7 +555,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -574,7 +574,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -592,7 +592,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -606,7 +606,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -625,7 +625,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -643,7 +643,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -657,7 +657,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -676,7 +676,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -694,7 +694,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -708,7 +708,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -727,7 +727,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -745,7 +745,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -759,7 +759,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -778,7 +778,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -796,7 +796,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -810,7 +810,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -829,7 +829,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -847,7 +847,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -861,7 +861,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -880,7 +880,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -898,7 +898,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -912,7 +912,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -931,7 +931,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -949,7 +949,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -963,7 +963,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -982,7 +982,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1000,7 +1000,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1014,7 +1014,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1033,7 +1033,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1051,7 +1051,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1065,7 +1065,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1084,7 +1084,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1102,7 +1102,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1116,7 +1116,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1135,7 +1135,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1153,7 +1153,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1167,7 +1167,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1187,7 +1187,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1205,7 +1205,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1219,7 +1219,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1240,7 +1240,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1258,7 +1258,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1272,7 +1272,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1295,7 +1295,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1313,7 +1313,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1327,7 +1327,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1350,7 +1350,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1368,7 +1368,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1382,7 +1382,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1405,7 +1405,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1423,7 +1423,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1437,7 +1437,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1460,7 +1460,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1478,7 +1478,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1492,7 +1492,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1513,7 +1513,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1531,7 +1531,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1545,7 +1545,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1566,7 +1566,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1584,7 +1584,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1598,7 +1598,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1619,7 +1619,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1637,7 +1637,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1651,7 +1651,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1671,7 +1671,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1689,7 +1689,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1703,7 +1703,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1725,7 +1725,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1743,7 +1743,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1757,7 +1757,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1780,7 +1780,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1798,7 +1798,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1812,7 +1812,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1832,7 +1832,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1850,7 +1850,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1864,7 +1864,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1883,7 +1883,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1901,7 +1901,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1915,7 +1915,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1934,7 +1934,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -1952,7 +1952,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -1966,7 +1966,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -1986,7 +1986,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2004,7 +2004,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2018,7 +2018,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2039,7 +2039,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2057,7 +2057,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2071,7 +2071,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2091,7 +2091,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2109,7 +2109,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2123,7 +2123,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2142,7 +2142,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2160,7 +2160,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2174,7 +2174,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2193,7 +2193,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2211,7 +2211,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2225,7 +2225,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2244,7 +2244,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2262,7 +2262,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2276,7 +2276,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2295,7 +2295,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2313,7 +2313,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2327,7 +2327,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2346,7 +2346,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2364,7 +2364,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2378,7 +2378,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2398,7 +2398,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2416,7 +2416,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2430,7 +2430,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2450,7 +2450,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2468,7 +2468,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2482,7 +2482,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2501,7 +2501,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2519,7 +2519,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2533,7 +2533,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2552,7 +2552,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2570,7 +2570,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2584,7 +2584,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2603,7 +2603,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2621,7 +2621,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2635,7 +2635,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2654,7 +2654,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2672,7 +2672,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2686,7 +2686,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2706,7 +2706,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2724,7 +2724,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2738,7 +2738,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2758,7 +2758,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2776,7 +2776,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2790,7 +2790,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2809,7 +2809,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2827,7 +2827,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2841,7 +2841,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2860,7 +2860,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2878,7 +2878,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2892,7 +2892,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2911,7 +2911,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2929,7 +2929,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2943,7 +2943,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -2962,7 +2962,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -2980,7 +2980,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -2994,7 +2994,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3013,7 +3013,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3031,7 +3031,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3045,7 +3045,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3064,7 +3064,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3082,7 +3082,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3096,7 +3096,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3115,7 +3115,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3133,7 +3133,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3147,7 +3147,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3166,7 +3166,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3184,7 +3184,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3198,7 +3198,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3217,7 +3217,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3235,7 +3235,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3249,7 +3249,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3268,7 +3268,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3286,7 +3286,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3300,7 +3300,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3319,7 +3319,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3337,7 +3337,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3351,7 +3351,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3370,7 +3370,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3388,7 +3388,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3402,7 +3402,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3421,7 +3421,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3439,7 +3439,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3453,7 +3453,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3472,7 +3472,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3490,7 +3490,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3504,7 +3504,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3523,7 +3523,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3541,7 +3541,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3555,7 +3555,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3574,7 +3574,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3592,7 +3592,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3606,7 +3606,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3625,7 +3625,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3643,7 +3643,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3657,7 +3657,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3676,7 +3676,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3694,7 +3694,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3708,7 +3708,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3727,7 +3727,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3745,7 +3745,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3759,7 +3759,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3778,7 +3778,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3796,7 +3796,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3810,7 +3810,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3829,7 +3829,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3847,7 +3847,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3861,7 +3861,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3880,7 +3880,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3898,7 +3898,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3912,7 +3912,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3931,7 +3931,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -3949,7 +3949,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -3963,7 +3963,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -3982,7 +3982,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -4000,7 +4000,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -4014,7 +4014,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],
@@ -4033,7 +4033,7 @@
           "--out-dir",
           "${ISOLATED_OUTDIR}",
           "--xcode-build-version",
-          "27c5035i",
+          "27c47",
           "--xctest"
         ],
         "merge": {
@@ -4051,7 +4051,7 @@
             {
               "cipd_package": "infra/tools/mac_toolchain/${platform}",
               "location": ".",
-              "revision": "git_revision:bc2eb815d4eb1d66007cc1f19dcbe57f59a76b2d"
+              "revision": "git_revision:052c60afad74af770f11bf6650ea52483c974078"
             }
           ],
           "dimensions": {
@@ -4065,7 +4065,7 @@
               "path": "Runtime-ios-27.3"
             },
             {
-              "name": "xcode_ios_27c5035i",
+              "name": "xcode_ios_27c47",
               "path": "Xcode.app"
             }
           ],

@@ -192,28 +192,28 @@ class BringAndroidTabsToIOSServiceTest : public PlatformTest {
   // loads the user's tabs. Also records that the prompt is displayed if at
   // least one tab is loaded.
   void SetUpBringAndroidTabsServiceAndLoadTabs(bool is_android_switcher) {
-    // Create BringAndroidTabsToIOSService dependencies. These dependencies are
-    // only used in `LoadTabs()`, therefore they can be scoped within this
-    // method.
-    auto session_sync_service =
+    // Reset any existing service first before recreating its dependencies
+    // (e.g., when called a second time to simulate a restart).
+    bring_android_tabs_service_.reset();
+    dispatcher_.reset();
+    session_sync_service_ =
         std::make_unique<sync_sessions::MockSessionSyncService>();
-    ON_CALL(*session_sync_service, GetOpenTabsUIDelegate)
+    ON_CALL(*session_sync_service_, GetOpenTabsUIDelegate)
         .WillByDefault(testing::Return(open_ui_delegate_.get()));
     const char* classification_label =
         is_android_switcher
             ? segmentation_platform::DeviceSwitcherModel::kAndroidPhoneLabel
             : segmentation_platform::DeviceSwitcherModel::kIosPhoneChromeLabel;
-    segmentation_platform::IOSFieldTrialRegisterImpl field_trial_register_ =
-        segmentation_platform::IOSFieldTrialRegisterImpl();
-    bring_android_tabs::FakeDeviceSwitcherResultDispatcher dispatcher(
+    dispatcher_ = std::make_unique<
+        bring_android_tabs::FakeDeviceSwitcherResultDispatcher>(
         &segmentation_platform_service_, device_info_tracker_.get(),
         prefs_.get(), &field_trial_register_, classification_label);
 
-    // Create the BringAndroidTabsToIOSService and load tabs.
+    // Create the `BringAndroidTabsToIOSService` and load tabs.
     bring_android_tabs_service_ =
         std::make_unique<BringAndroidTabsToIOSService>(
-            &dispatcher, test_sync_service_.get(), session_sync_service.get(),
-            prefs_.get());
+            dispatcher_.get(), test_sync_service_.get(),
+            session_sync_service_.get(), prefs_.get());
     bring_android_tabs_service_->LoadTabs();
     // Record that the prompt has displayed.
     if (bring_android_tabs_service_->GetNumberOfAndroidTabs() > 0) {
@@ -257,13 +257,24 @@ class BringAndroidTabsToIOSServiceTest : public PlatformTest {
   std::unique_ptr<TestProfileIOS> profile_;
   std::unique_ptr<TestBrowser> browser_;
   std::unique_ptr<sync_sessions::FakeOpenTabsUIDelegate> open_ui_delegate_;
-  std::unique_ptr<BringAndroidTabsToIOSService> bring_android_tabs_service_;
   // Service dependencies.
   testing::NiceMock<segmentation_platform::MockSegmentationPlatformService>
       segmentation_platform_service_;
   std::unique_ptr<syncer::TestSyncService> test_sync_service_;
   std::unique_ptr<syncer::FakeDeviceInfoTracker> device_info_tracker_;
   std::unique_ptr<TestingPrefServiceSimple> prefs_;
+  segmentation_platform::IOSFieldTrialRegisterImpl field_trial_register_;
+  std::unique_ptr<sync_sessions::MockSessionSyncService> session_sync_service_;
+  // Declared after `segmentation_platform_service_`, `device_info_tracker_`,
+  // `prefs_`, and `field_trial_register_` so it is destroyed before the
+  // dependencies it holds `raw_ptr`s to.
+  std::unique_ptr<bring_android_tabs::FakeDeviceSwitcherResultDispatcher>
+      dispatcher_;
+
+  // Service under test. Declared after all service dependencies so it is
+  // destroyed before them.
+  std::unique_ptr<BringAndroidTabsToIOSService> bring_android_tabs_service_;
+
   base::HistogramTester histogram_tester_;
 };
 
@@ -437,4 +448,53 @@ TEST_F(BringAndroidTabsToIOSServiceTest, AvoidOpenDuplicateTabs) {
             url_loader->last_params.web_params.url.spec());
   EXPECT_EQ(GetTestTitle(last_tab_index),
             url_loader->last_params.placeholder_title);
+}
+
+// Tests that calling `OpenTabsAtIndices` after `LoadTabs()` has cleared the
+// cached tabs (e.g. after user interaction with the prompt) does not crash and
+// opens no tabs.
+TEST_F(BringAndroidTabsToIOSServiceTest,
+       OpenTabsAtIndicesAfterCacheClearedDoesNotCrash) {
+  if (ui::GetDeviceFormFactor() != ui::DEVICE_FORM_FACTOR_PHONE) {
+    GTEST_SKIP() << "Feature unsupported on iPad";
+  }
+  int tab_per_session = 2;
+  SetUpOpenTabsUIDelegate(tab_per_session, /*tabs_recently_active=*/true);
+  SetUpBringAndroidTabsServiceAndLoadTabs(/*is_android_switcher=*/true);
+  ASSERT_EQ(bring_android_tabs_to_ios_service()->GetNumberOfAndroidTabs(),
+            static_cast<size_t>(tab_per_session * kPhoneSessionCount));
+
+  // Simulate user tapping "Review" on the prompt, followed by a subsequent
+  // `LoadTabs()` call (such as tapping "Cancel", swiping to dismiss, or Tab
+  // Grid re-entry) clearing the cached tab list.
+  bring_android_tabs_to_ios_service()
+      ->OnUserInteractWithBringAndroidTabsPrompt();
+  bring_android_tabs_to_ios_service()->LoadTabs();
+  ASSERT_EQ(bring_android_tabs_to_ios_service()->GetNumberOfAndroidTabs(), 0u);
+
+  FakeUrlLoadingBrowserAgent* url_loader = GetTestUrlLoader();
+  bring_android_tabs_to_ios_service()->OpenTabsAtIndices({0, 1}, url_loader);
+  EXPECT_EQ(0, url_loader->load_new_tab_call_count);
+}
+
+// Tests that `OpenTabsAtIndices` ignores out-of-bounds indices without
+// crashing while still opening valid indices.
+TEST_F(BringAndroidTabsToIOSServiceTest,
+       OpenTabsAtIndicesSkipsOutOfBoundsIndices) {
+  if (ui::GetDeviceFormFactor() != ui::DEVICE_FORM_FACTOR_PHONE) {
+    GTEST_SKIP() << "Feature unsupported on iPad";
+  }
+  int tab_per_session = 2;
+  SetUpOpenTabsUIDelegate(tab_per_session, /*tabs_recently_active=*/true);
+  SetUpBringAndroidTabsServiceAndLoadTabs(/*is_android_switcher=*/true);
+  size_t tab_count =
+      bring_android_tabs_to_ios_service()->GetNumberOfAndroidTabs();
+  ASSERT_EQ(tab_count,
+            static_cast<size_t>(tab_per_session * kPhoneSessionCount));
+
+  FakeUrlLoadingBrowserAgent* url_loader = GetTestUrlLoader();
+  bring_android_tabs_to_ios_service()->OpenTabsAtIndices(
+      {tab_count, 0, tab_count + 5}, url_loader);
+  EXPECT_EQ(1, url_loader->load_new_tab_call_count);
+  EXPECT_EQ(GetTestURLSpec(0), url_loader->last_params.web_params.url.spec());
 }

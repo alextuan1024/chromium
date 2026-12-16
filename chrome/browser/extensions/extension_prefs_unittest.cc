@@ -15,7 +15,6 @@
 #include "base/scoped_observation.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/task/single_thread_task_runner.h"
-#include "base/test/scoped_feature_list.h"
 #include "base/time/time.h"
 #include "base/values.h"
 #include "chrome/browser/extensions/install_tracker_factory.h"
@@ -24,8 +23,7 @@
 #include "chrome/test/base/testing_profile.h"
 #include "components/content_settings/core/browser/content_settings_registry.h"
 #include "components/content_settings/core/common/content_settings.h"
-#include "components/enterprise/isolated_mode/isolated_mode_features.h"
-#include "components/enterprise/isolated_mode/prefs.h"
+#include "components/enterprise/isolated_mode/scoped_isolated_mode_override_for_testing.h"
 #include "components/pref_registry/pref_registry_syncable.h"
 #include "components/prefs/mock_pref_change_callback.h"
 #include "components/prefs/pref_change_registrar.h"
@@ -53,6 +51,7 @@
 #include "extensions/common/manifest_constants.h"
 #include "extensions/common/permissions/permission_set.h"
 #include "extensions/common/permissions/permissions_info.h"
+#include "services/preferences/public/cpp/dictionary_value_update.h"
 #include "testing/gmock/include/gmock/gmock.h"
 
 #if BUILDFLAG(ENABLE_EXTENSIONS)
@@ -1365,53 +1364,6 @@ TEST_F(ExtensionPrefsSimpleTest, CleanUpCdpInstalledExtensions) {
   EXPECT_FALSE(extension_prefs->HasPrefForExtension(cdp_extension->id()));
 }
 
-// Tests that duplicate sub-event filters accumulated in prefs from prior
-// sessions are deduplicated, keeping the last filter. See crbug.com/502402731.
-// TODO(andreaorru): remove this after M156, once non-duplicating webRequest
-// behavior has been stable for a while.
-TEST_F(ExtensionPrefsSimpleTest, CleanUpDuplicateSubEventFilters) {
-  content::BrowserTaskEnvironment task_environment;
-  TestExtensionPrefs prefs(base::SingleThreadTaskRunner::GetCurrentDefault(),
-                           std::make_unique<TestingProfile>());
-  std::string extension_id = prefs.AddExtension("Test Extension")->id();
-  ExtensionPrefs* extension_prefs = prefs.prefs();
-  const std::string kEventName = "webRequest.onBeforeRequest/s0";
-
-  for (const char* pref_key : {EventRouter::kFilteredEvents,
-                               EventRouter::kFilteredServiceWorkerEvents}) {
-    // Populate prefs with two filters under the sub-event name.
-    {
-      ExtensionPrefs::ScopedDictionaryUpdate update(extension_prefs,
-                                                    extension_id, pref_key);
-      auto filtered_events = update.Create();
-      base::ListValue filter_list;
-      base::DictValue filter1;
-      filter1.Set("hostSuffix", "foo.com");
-      base::DictValue filter2;
-      filter2.Set("hostSuffix", "bar.com");
-      filter_list.Append(std::move(filter1));
-      filter_list.Append(std::move(filter2));
-      filtered_events->SetKey(kEventName, base::Value(std::move(filter_list)));
-    }
-
-    extension_prefs->CleanUpDuplicateSubEventFilters();
-
-    // Verify that only the last filter (bar.com) remains.
-    const base::DictValue* dict =
-        extension_prefs->ReadPrefAsDict(extension_id, pref_key);
-    ASSERT_TRUE(dict);
-    const base::Value* value = dict->Find(kEventName);
-    ASSERT_TRUE(value);
-    ASSERT_TRUE(value->is_list());
-    const auto& filter_list = value->GetList();
-    EXPECT_EQ(1u, filter_list.size());
-    const std::string* host_suffix =
-        filter_list[0].GetDict().FindString("hostSuffix");
-    EXPECT_TRUE(host_suffix);
-    EXPECT_EQ("bar.com", *host_suffix);
-  }
-}
-
 // Tests that ExtensionPrefs initialization prunes empty filter lists and
 // malformed non-list values from preferences, preserves non-empty lists, and
 // removes the preference dictionary entirely when no valid entries remain (for
@@ -1759,13 +1711,15 @@ TEST_F(ExtensionPrefsSimpleTest, IncognitoSettingStoredInIncognitoPref) {
   std::string extension_id = prefs.AddExtension("Test Extension")->id();
 
   EXPECT_FALSE(prefs.prefs()->IsIncognitoEnabled(extension_id));
-  EXPECT_FALSE(prefs.prefs()->IsIsolatedModeEnabled(extension_id));
+  EXPECT_EQ(prefs.prefs()->GetIsolatedModeEnabledPref(extension_id),
+            std::nullopt);
   EXPECT_FALSE(prefs.extension_pref_value_map()->CanExtensionControlPref(
       extension_id, "a_pref", /*incognito=*/true));
 
   prefs.prefs()->SetIsIncognitoEnabled(extension_id, true);
   EXPECT_TRUE(prefs.prefs()->IsIncognitoEnabled(extension_id));
-  EXPECT_FALSE(prefs.prefs()->IsIsolatedModeEnabled(extension_id));
+  EXPECT_EQ(prefs.prefs()->GetIsolatedModeEnabledPref(extension_id),
+            std::nullopt);
   EXPECT_TRUE(prefs.extension_pref_value_map()->CanExtensionControlPref(
       extension_id, "a_pref", /*incognito=*/true));
 
@@ -1779,34 +1733,31 @@ TEST_F(ExtensionPrefsSimpleTest, IncognitoSettingStoredInIncognitoPref) {
   prefs.prefs()->SetIsIncognitoEnabled(extension_id, false);
   prefs.prefs()->SetIsIsolatedModeEnabled(extension_id, true);
   EXPECT_FALSE(prefs.prefs()->IsIncognitoEnabled(extension_id));
-  EXPECT_TRUE(prefs.prefs()->IsIsolatedModeEnabled(extension_id));
+  EXPECT_EQ(prefs.prefs()->GetIsolatedModeEnabledPref(extension_id), true);
   EXPECT_FALSE(prefs.extension_pref_value_map()->CanExtensionControlPref(
       extension_id, "a_pref", /*incognito=*/true));
 }
 
-// Tests that IsIsolatedModeEnabled/SetIsIsolatedModeEnabled read and write
+// Tests that GetIsolatedModeEnabledPref/SetIsIsolatedModeEnabled read and write
 // the "isolated_mode" pref, and that ExtensionPrefValueMap uses the Isolated
 // Mode setting when Enterprise Isolated Mode replaces Incognito.
 TEST_F(ExtensionPrefsSimpleTest, IsolatedModeSettingStoredInIsolatedModePref) {
-  base::test::ScopedFeatureList scoped_feature_list(
-      enterprise_isolated_mode::kEnableEnterpriseIsolatedMode);
+  enterprise_isolated_mode::ScopedIsolatedModeOverrideForTesting
+      scoped_isolated_mode;
   content::BrowserTaskEnvironment task_environment;
   auto profile = std::make_unique<TestingProfile>();
-  profile->GetPrefs()->SetInteger(
-      enterprise_isolated_mode::kEnterpriseIsolatedModeSettings,
-      static_cast<int>(
-          enterprise_isolated_mode::IsolatedModeSetting::kEnabled));
   TestExtensionPrefs prefs(base::SingleThreadTaskRunner::GetCurrentDefault(),
                            std::move(profile));
   std::string extension_id = prefs.AddExtension("Test Extension")->id();
 
   EXPECT_FALSE(prefs.prefs()->IsIncognitoEnabled(extension_id));
-  EXPECT_FALSE(prefs.prefs()->IsIsolatedModeEnabled(extension_id));
+  EXPECT_EQ(prefs.prefs()->GetIsolatedModeEnabledPref(extension_id),
+            std::nullopt);
   EXPECT_FALSE(prefs.extension_pref_value_map()->CanExtensionControlPref(
       extension_id, "a_pref", /*incognito=*/true));
 
   prefs.prefs()->SetIsIsolatedModeEnabled(extension_id, true);
-  EXPECT_TRUE(prefs.prefs()->IsIsolatedModeEnabled(extension_id));
+  EXPECT_EQ(prefs.prefs()->GetIsolatedModeEnabledPref(extension_id), true);
   EXPECT_FALSE(prefs.prefs()->IsIncognitoEnabled(extension_id));
   EXPECT_TRUE(prefs.extension_pref_value_map()->CanExtensionControlPref(
       extension_id, "a_pref", /*incognito=*/true));
@@ -1820,10 +1771,28 @@ TEST_F(ExtensionPrefsSimpleTest, IsolatedModeSettingStoredInIsolatedModePref) {
   // Isolated Mode is active.
   prefs.prefs()->SetIsIsolatedModeEnabled(extension_id, false);
   prefs.prefs()->SetIsIncognitoEnabled(extension_id, true);
-  EXPECT_FALSE(prefs.prefs()->IsIsolatedModeEnabled(extension_id));
+  EXPECT_EQ(prefs.prefs()->GetIsolatedModeEnabledPref(extension_id), false);
   EXPECT_TRUE(prefs.prefs()->IsIncognitoEnabled(extension_id));
   EXPECT_FALSE(prefs.extension_pref_value_map()->CanExtensionControlPref(
       extension_id, "a_pref", /*incognito=*/true));
+}
+
+// Tests that `GetIsolatedModeEnabledPref` returns `std::nullopt` when the
+// "isolated_mode" pref is unset, and returns the stored value once set.
+TEST_F(ExtensionPrefsSimpleTest, GetIsolatedModeEnabledPref) {
+  content::BrowserTaskEnvironment task_environment;
+  TestExtensionPrefs prefs(base::SingleThreadTaskRunner::GetCurrentDefault(),
+                           std::make_unique<TestingProfile>());
+  std::string extension_id = prefs.AddExtension("Test Extension")->id();
+
+  EXPECT_EQ(prefs.prefs()->GetIsolatedModeEnabledPref(extension_id),
+            std::nullopt);
+
+  prefs.prefs()->SetIsIsolatedModeEnabled(extension_id, true);
+  EXPECT_EQ(prefs.prefs()->GetIsolatedModeEnabledPref(extension_id), true);
+
+  prefs.prefs()->SetIsIsolatedModeEnabled(extension_id, false);
+  EXPECT_EQ(prefs.prefs()->GetIsolatedModeEnabledPref(extension_id), false);
 }
 
 }  // namespace extensions

@@ -7,10 +7,14 @@ package org.chromium.components.payments.browser_binding;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Build.VERSION_CODES;
+import android.security.KeyChain;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyInfo;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
+
+import androidx.annotation.IntDef;
+import androidx.annotation.RequiresApi;
 
 import org.jni_zero.CalledByNative;
 import org.jni_zero.CalledByNativeForTesting;
@@ -20,6 +24,7 @@ import org.jni_zero.JniType;
 import org.chromium.base.ContextUtils;
 import org.chromium.base.Log;
 import org.chromium.base.ResettersForTesting;
+import org.chromium.base.metrics.RecordHistogram;
 import org.chromium.blink.mojom.PublicKeyCredentialParameters;
 import org.chromium.blink.mojom.PublicKeyCredentialType;
 import org.chromium.build.BuildConfig;
@@ -28,6 +33,8 @@ import org.chromium.build.annotations.Nullable;
 import org.chromium.components.payments.PaymentFeatureList;
 
 import java.io.IOException;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
 import java.security.InvalidAlgorithmParameterException;
 import java.security.KeyFactory;
 import java.security.KeyPair;
@@ -62,7 +69,41 @@ public final class BrowserBoundKeyStore {
     public static final String ANDROID_KEY_STORE = "AndroidKeyStore";
     public static final String KEYSTORE_ALIAS_PREFIX = "spcbbk_sha256ecdsa_";
 
+    // The outcome of a browser bound key creation attempt, including the storage used for the key.
+    // These values are persisted to logs. Entries should not be renumbered and numeric values
+    // should never be reused.
+    // LINT.IfChange(SecurePaymentConfirmationBrowserBoundKeyAndroidCreateKeyResult)
+    @IntDef({
+        CreateKeyResult.STRONG_BOX,
+        CreateKeyResult.TRUSTED_ENVIRONMENT,
+        CreateKeyResult.UNKNOWN_SECURE,
+        CreateKeyResult.SOFTWARE,
+        CreateKeyResult.KEY_INFO_UNAVAILABLE,
+        CreateKeyResult.UNEXPECTED_SECURITY_LEVEL,
+        CreateKeyResult.STRONG_BOX_CREATION_FAILED,
+        CreateKeyResult.NON_STRONG_BOX_CREATION_FAILED,
+    })
+    @Retention(RetentionPolicy.SOURCE)
+    @interface CreateKeyResult {
+        int STRONG_BOX = 0;
+        int TRUSTED_ENVIRONMENT = 1;
+        int UNKNOWN_SECURE = 2;
+        int SOFTWARE = 3;
+        int KEY_INFO_UNAVAILABLE = 4;
+        int UNEXPECTED_SECURITY_LEVEL = 5;
+        int STRONG_BOX_CREATION_FAILED = 6;
+        int NON_STRONG_BOX_CREATION_FAILED = 7;
+        int NUM_ENTRIES = 8;
+    }
+
+    // LINT.ThenChange(//tools/metrics/histograms/metadata/payment/enums.xml:SecurePaymentConfirmationBrowserBoundKeyAndroidCreateKeyResult)
+
+    private static final String CREATE_KEY_RESULT_HISTOGRAM =
+            "PaymentRequest.SecurePaymentConfirmation.BrowserBoundKeyStore.Android.CreateKeyResult";
+
     private static boolean sAllowSoftwareKeysForTesting;
+
+    private static @Nullable Boolean sIsKeyStoreHardwareBackedPreS;
 
     private BrowserBoundKeyStore() {}
 
@@ -165,17 +206,28 @@ public final class BrowserBoundKeyStore {
      * Returns whether hardware key storage (StrongBox or Trusted Execution Environment) is
      * supported on this device.
      *
-     * <p>This only checks the declared system features, so it can return true on devices that
-     * misdeclare FEATURE_HARDWARE_KEYSTORE (e.g. emulators), where key creation then fails.
+     * <p>This only checks the declared system features (or, below Android S, whether keystore
+     * considers EC keys hardware-backed), so it can return true on devices without secure hardware
+     * (e.g. emulators). Key creation then succeeds, but the created key's security level check
+     * rejects and deletes software-backed keys.
      */
     @CalledByNative
     public static boolean getDeviceSupportsHardwareKeys() {
         if (hasStrongBox()) {
             return true;
         }
-        return hasHardwareKeyStore()
+        if (Build.VERSION.SDK_INT >= VERSION_CODES.S) {
+            return hasHardwareKeyStore()
+                    && PaymentFeatureList.isEnabled(
+                            PaymentFeatureList.SECURE_PAYMENT_CONFIRMATION_BBKS_ALLOW_TEE_STORAGE);
+        }
+        // FEATURE_HARDWARE_KEYSTORE was only introduced in Android S, so older versions ask
+        // keystore directly. The pre-S path is gated separately for independent rollback.
+        return PaymentFeatureList.isEnabled(
+                        PaymentFeatureList.SECURE_PAYMENT_CONFIRMATION_BBKS_ALLOW_TEE_STORAGE)
                 && PaymentFeatureList.isEnabled(
-                        PaymentFeatureList.SECURE_PAYMENT_CONFIRMATION_BBKS_ALLOW_TEE_STORAGE);
+                        PaymentFeatureList.SECURE_PAYMENT_CONFIRMATION_BBKS_ALLOW_TEE_STORAGE_PRE_S)
+                && isKeyStoreHardwareBackedPreS();
     }
 
     private static boolean hasStrongBox() {
@@ -184,11 +236,30 @@ public final class BrowserBoundKeyStore {
                 .hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE);
     }
 
+    @RequiresApi(VERSION_CODES.S)
     private static boolean hasHardwareKeyStore() {
-        return Build.VERSION.SDK_INT >= VERSION_CODES.S
-                && ContextUtils.getApplicationContext()
-                        .getPackageManager()
-                        .hasSystemFeature(PackageManager.FEATURE_HARDWARE_KEYSTORE);
+        return ContextUtils.getApplicationContext()
+                .getPackageManager()
+                .hasSystemFeature(PackageManager.FEATURE_HARDWARE_KEYSTORE);
+    }
+
+    /**
+     * Returns whether keystore may support hardware-backed EC keys on Android versions below S.
+     *
+     * <p>Below S, {@link KeyChain#isBoundKeyAlgorithm} reports whether keystore considers EC keys
+     * hardware-backed (meaning StrongBox is present, or the TEE-slot Keymaster supports EC). On
+     * devices without secure hardware that Keymaster may be software-backed, so false positives can
+     * occur and created keys must be checked for hardware backing.
+     */
+    @SuppressWarnings("deprecation")
+    private static boolean isKeyStoreHardwareBackedPreS() {
+        assert Build.VERSION.SDK_INT < VERSION_CODES.S;
+        if (sIsKeyStoreHardwareBackedPreS == null) {
+            sIsKeyStoreHardwareBackedPreS =
+                    KeyChain.isBoundKeyAlgorithm(KeyProperties.KEY_ALGORITHM_EC);
+            ResettersForTesting.register(() -> sIsKeyStoreHardwareBackedPreS = null);
+        }
+        return sIsKeyStoreHardwareBackedPreS;
     }
 
     /**
@@ -268,13 +339,31 @@ public final class BrowserBoundKeyStore {
             // StrongBoxUnavailableException is a ProviderException.
             // TODO(crbug.com/377278827): Return a reason for the failure.
             Log.e(TAG, "Could not create a browser bound key (StrongBox: %s).", useStrongBox, e);
+            recordCreateKeyResult(
+                    useStrongBox
+                            ? CreateKeyResult.STRONG_BOX_CREATION_FAILED
+                            : CreateKeyResult.NON_STRONG_BOX_CREATION_FAILED);
             return null;
         }
 
-        // StrongBox requests fail rather than silently producing a software key, but non-StrongBox
-        // requests can silently produce a software key on devices that misdeclare
-        // FEATURE_HARDWARE_KEYSTORE, such as software emulators.
-        if (!useStrongBox && !isTeeBacked(keyPair.getPrivate())) {
+        if (useStrongBox) {
+            // StrongBox requests fail rather than silently producing a non-StrongBox key, so there
+            // is no need to read the key's security level.
+            recordCreateKeyResult(CreateKeyResult.STRONG_BOX);
+            return new BrowserBoundKey(identifier, keyPair);
+        }
+
+        // Non-StrongBox requests can silently produce a software key on devices without secure
+        // hardware that pass getDeviceSupportsHardwareKeys(), such as software emulators.
+        @CreateKeyResult int result = getNonStrongBoxCreateKeyResult(keyPair.getPrivate());
+        recordCreateKeyResult(result);
+        boolean isAcceptable =
+                result == CreateKeyResult.TRUSTED_ENVIRONMENT
+                        || result == CreateKeyResult.UNKNOWN_SECURE
+                        || (result == CreateKeyResult.SOFTWARE
+                                && BuildConfig.IS_FOR_TEST
+                                && sAllowSoftwareKeysForTesting);
+        if (!isAcceptable) {
             Log.e(TAG, "The browser bound key is not backed by a hardware TEE.");
             deleteBrowserBoundKey(identifier);
             return null;
@@ -283,41 +372,62 @@ public final class BrowserBoundKeyStore {
         return new BrowserBoundKey(identifier, keyPair);
     }
 
-    /**
-     * Returns whether {@code privateKey} is backed by a hardware TEE (or software when {@link
-     * #setAllowSoftwareKeysForTesting} is enabled).
-     */
-    private static boolean isTeeBacked(PrivateKey privateKey) {
-        // The TEE path requires Android S (see hasHardwareKeyStore()); this check is for lint.
-        if (Build.VERSION.SDK_INT < VERSION_CODES.S) {
-            return false;
-        }
+    private static void recordCreateKeyResult(@CreateKeyResult int result) {
+        RecordHistogram.recordEnumeratedHistogram(
+                CREATE_KEY_RESULT_HISTOGRAM, result, CreateKeyResult.NUM_ENTRIES);
+    }
 
-        int securityLevel;
+    /**
+     * Returns the creation result for a {@code privateKey} that was requested without StrongBox,
+     * based on the key's reported security level (or, below Android S, whether it is inside secure
+     * hardware).
+     */
+    private static @CreateKeyResult int getNonStrongBoxCreateKeyResult(PrivateKey privateKey) {
         try {
             KeyInfo keyInfo =
                     KeyFactory.getInstance(privateKey.getAlgorithm(), ANDROID_KEY_STORE)
                             .getKeySpec(privateKey, KeyInfo.class);
-            securityLevel = keyInfo.getSecurityLevel();
+            if (Build.VERSION.SDK_INT >= VERSION_CODES.S) {
+                @CreateKeyResult int result = toCreateKeyResult(keyInfo.getSecurityLevel());
+                // Android never places a key requested without StrongBox in StrongBox.
+                assert result != CreateKeyResult.STRONG_BOX;
+                return result;
+            }
+            // isInsideSecureHardware() is deprecated in S, but it is the only signal below S.
+            @SuppressWarnings("deprecation")
+            boolean isInsideSecureHardware = keyInfo.isInsideSecureHardware();
+            return isInsideSecureHardware
+                    ? CreateKeyResult.UNKNOWN_SECURE
+                    : CreateKeyResult.SOFTWARE;
         } catch (NoSuchAlgorithmException
                 | NoSuchProviderException
                 | InvalidKeySpecException
                 | ProviderException e) {
             Log.e(TAG, "Could not read the browser bound key's security level.", e);
-            return false;
+            return CreateKeyResult.KEY_INFO_UNAVAILABLE;
         }
+    }
+
+    /**
+     * Maps the {@link KeyInfo#getSecurityLevel()} of a key that was requested without StrongBox to
+     * its creation result.
+     */
+    @RequiresApi(VERSION_CODES.S)
+    static @CreateKeyResult int toCreateKeyResult(int securityLevel) {
         switch (securityLevel) {
+            case KeyProperties.SECURITY_LEVEL_STRONGBOX:
+                return CreateKeyResult.STRONG_BOX;
             case KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT:
-                return true;
+                return CreateKeyResult.TRUSTED_ENVIRONMENT;
             case KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE:
                 // KeyStore reports UNKNOWN_SECURE when it knows the key is in secure hardware (e.g.
                 // from a legacy Keymaster HAL or a key upgraded from pre-Android S) but cannot
                 // distinguish TEE from StrongBox, which still satisfies our hardware requirement.
-                return true;
+                return CreateKeyResult.UNKNOWN_SECURE;
             case KeyProperties.SECURITY_LEVEL_SOFTWARE:
-                return BuildConfig.IS_FOR_TEST && sAllowSoftwareKeysForTesting;
+                return CreateKeyResult.SOFTWARE;
             default:
-                return false;
+                return CreateKeyResult.UNEXPECTED_SECURITY_LEVEL;
         }
     }
 

@@ -20,14 +20,17 @@
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_ui_manager.h"
 #include "components/prefs/pref_member.h"
+#include "components/search_engines/template_url_service_observer.h"
 #include "ui/base/accelerators/global_accelerator_listener/global_accelerator_listener.h"
 #include "ui/gfx/native_ui_types.h"
 
 class Profile;
 class ScopedKeepAlive;
+class TemplateURLService;
 
 namespace omnibox_everywhere {
 
+class DesktopWindowService;
 class OmniboxEverywhereBackgroundModeManager;
 
 // The source of the Omnibox Everywhere invocation.
@@ -55,7 +58,8 @@ enum class InvocationSource {
 class OmniboxEverywhereController
     : public ui::GlobalAcceleratorListener::Observer,
       public ProfileManagerObserver,
-      public BrowserCollectionObserver {
+      public BrowserCollectionObserver,
+      public TemplateURLServiceObserver {
  public:
   explicit OmniboxEverywhereController(
       OmniboxEverywhereUIManager::ContentsWrapperFactory
@@ -89,6 +93,11 @@ class OmniboxEverywhereController
     return background_mode_manager_.get();
   }
 
+  // Null unless smart chips are enabled.
+  DesktopWindowService* desktop_window_service() {
+    return desktop_window_service_.get();
+  }
+
   // Dismisses the Omnibox Everywhere widget according to the active persistence
   // model:
   // - In ephemeral mode: Closes and hides the widget synchronously.
@@ -109,6 +118,18 @@ class OmniboxEverywhereController
   // Shows Chrome's native Profile Picker to switch profiles for Omnibox
   // Everywhere.
   void ShowProfilePicker();
+
+  // Invokes UI for the provided profile path.
+  // Returns true if launch was initiated/handled, false if the path didn't
+  // resolve into a valid profile. If asynchronous loading completes with an
+  // ineligible profile, `on_ineligible` is invoked if provided.
+  bool InvokeForProfilePath(const base::FilePath& profile_path,
+                            InvocationSource source,
+                            gfx::NativeWindow context = gfx::NativeWindow(),
+                            base::OnceClosure on_ineligible = {});
+
+  // Returns true if `profile` is eligible to be set as the target profile.
+  bool IsProfileEligible(Profile* profile) const;
 
   // Called during profile teardown to synchronously close the widget.
   void ShutdownForProfile(Profile* profile);
@@ -137,6 +158,10 @@ class OmniboxEverywhereController
   // BrowserCollectionObserver:
   void OnBrowserActivated(BrowserWindowInterface* browser) override;
 
+  // TemplateURLServiceObserver:
+  void OnTemplateURLServiceChanged() override;
+  void OnTemplateURLServiceShuttingDown() override;
+
   // ui::GlobalAcceleratorListener::Observer:
   void OnKeyPressed(const ui::Accelerator& accelerator) override;
   void ExecuteCommand(const std::string& accelerator_group_id,
@@ -150,18 +175,8 @@ class OmniboxEverywhereController
   // Closes and hides the Omnibox Everywhere widget synchronously.
   void Close();
 
-  // Invokes UI for the provided profile path.
-  // Returns true if launch was initiated/handled, false if the path didn't
-  // resolve into a valid profile.
-  bool InvokeForProfilePath(const base::FilePath& profile_path,
-                            InvocationSource source,
-                            gfx::NativeWindow context = gfx::NativeWindow());
-
   // Returns the current target profile for Omnibox Everywhere.
   Profile* GetTargetProfile() const;
-
-  // Returns true if `profile` is eligible to be set as the target profile.
-  bool IsProfileEligible(Profile* profile) const;
 
   // Reads the persisted profile path from Local State preferences.
   base::FilePath GetPersistedTargetProfilePath() const;
@@ -189,18 +204,27 @@ class OmniboxEverywhereController
 
   // Asynchronously loads the profile at `profile_path` and runs `on_loaded` on
   // success while holding a startup ScopedKeepAlive. `on_loaded` is always
-  // invoked asynchronously.
+  // invoked asynchronously. If `CreateProfileAsync` finishes with a null or
+  // ineligible profile, `on_ineligible` is invoked if provided.
   // Returns true if profile exists and loading/invocation was initiated.
   bool LoadProfileAsync(const base::FilePath& profile_path,
-                        base::OnceCallback<void(Profile*)> on_loaded);
+                        base::OnceCallback<void(Profile*)> on_loaded,
+                        base::OnceClosure on_ineligible = {});
 
   // Asynchronously loads the persisted target profile when in background mode
   // and no target profile is currently loaded.
   void MaybeLoadPersistedTargetProfile();
 
+  // Notifies `ui_manager_` of the target profile's default search engine when
+  // the feature is enabled.
+  void NotifyUIManagerDefaultSearchEngineChanged();
+
   BooleanPrefMember enabled_pref_member_;
   BooleanPrefMember hotkey_pref_member_;
   StringPrefMember hotkey_string_pref_member_;
+  // Declared before `ui_manager_` so that it outlives the Loomnibox WebUI,
+  // which keeps a reference to it.
+  std::unique_ptr<DesktopWindowService> desktop_window_service_;
   std::unique_ptr<OmniboxEverywhereUIManager> ui_manager_;
   std::unique_ptr<OmniboxEverywhereBackgroundModeManager>
       background_mode_manager_;
@@ -209,6 +233,8 @@ class OmniboxEverywhereController
       profile_manager_observation_{this};
   base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver>
       browser_collection_observation_{this};
+  base::ScopedObservation<TemplateURLService, TemplateURLServiceObserver>
+      template_url_service_observation_{this};
   raw_ptr<ui::GlobalAcceleratorListener> listener_ = nullptr;
 
   base::WeakPtrFactory<OmniboxEverywhereController> weak_factory_{this};

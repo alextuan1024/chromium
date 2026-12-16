@@ -6,11 +6,13 @@
 
 #import <algorithm>
 #import <optional>
+#import <string>
 #import <string_view>
 #import <vector>
 
 #import "base/apple/foundation_util.h"
 #import "base/feature_list.h"
+#import "base/i18n/language_tag.h"
 #import "base/ios/block_types.h"
 #import "base/ios/ios_util.h"
 #import "base/memory/raw_ptr.h"
@@ -19,9 +21,11 @@
 #import "base/metrics/user_metrics.h"
 #import "base/metrics/user_metrics_action.h"
 #import "base/strings/sys_string_conversions.h"
+#import "components/application_locale_storage/application_locale_storage.h"
 #import "components/commerce/core/commerce_feature_list.h"
 #import "components/commerce/core/shopping_service.h"
 #import "components/feed/core/v2/public/ios/pref_names.h"
+#import "components/google/core/common/google_util.h"
 #import "components/image_fetcher/core/image_data_fetcher.h"
 #import "components/ntp_tiles/most_visited_sites.h"
 #import "components/ntp_tiles/pref_names.h"
@@ -106,6 +110,8 @@
 #import "ios/chrome/browser/home_customization/coordinator/home_customization_delegate.h"
 #import "ios/chrome/browser/home_customization/model/home_background_customization_service_factory.h"
 #import "ios/chrome/browser/home_customization/utils/home_customization_constants.h"
+#import "ios/chrome/browser/intelligence/bwg/utils/gemini_constants.h"
+#import "ios/chrome/browser/intelligence/bwg/utils/gemini_entry_flow_result.h"
 #import "ios/chrome/browser/lens/ui_bundled/lens_entrypoint.h"
 #import "ios/chrome/browser/level_up/model/level_up_service_factory.h"
 #import "ios/chrome/browser/menu/public/menu_histograms.h"
@@ -148,19 +154,21 @@
 #import "ios/chrome/browser/shared/model/prefs/pref_backed_boolean.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
+#import "ios/chrome/browser/shared/model/url/chrome_url_constants.h"
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_list.h"
 #import "ios/chrome/browser/shared/public/commands/browser_coordinator_commands.h"
 #import "ios/chrome/browser/shared/public/commands/command_dispatcher.h"
 #import "ios/chrome/browser/shared/public/commands/credential_provider_promo_commands.h"
+#import "ios/chrome/browser/shared/public/commands/gemini_commands.h"
 #import "ios/chrome/browser/shared/public/commands/help_commands.h"
 #import "ios/chrome/browser/shared/public/commands/lens_commands.h"
 #import "ios/chrome/browser/shared/public/commands/level_up_commands.h"
+#import "ios/chrome/browser/shared/public/commands/notifications_opt_in_commands.h"
 #import "ios/chrome/browser/shared/public/commands/omnibox_commands.h"
 #import "ios/chrome/browser/shared/public/commands/open_lens_input_selection_command.h"
 #import "ios/chrome/browser/shared/public/commands/open_new_tab_command.h"
 #import "ios/chrome/browser/shared/public/commands/picture_in_picture_commands.h"
 #import "ios/chrome/browser/shared/public/commands/price_tracked_items_commands.h"
-#import "ios/chrome/browser/shared/public/commands/promos_manager_commands.h"
 #import "ios/chrome/browser/shared/public/commands/scene_commands.h"
 #import "ios/chrome/browser/shared/public/commands/search_image_with_lens_command.h"
 #import "ios/chrome/browser/shared/public/commands/settings_commands.h"
@@ -191,6 +199,23 @@ namespace {
 
 // The identifier for the pin site form height detent.
 NSString* const kPinSiteFormDetentIdentifier = @"kPinSiteFormDetentIdentifier";
+
+// Returns the localized target URL for the Magic Stack Gemini tip, falling back
+// to the unlocalized URL when application locale storage is unavailable or has
+// an empty language tag.
+GURL GetGeminiMagicStackTipTargetURL() {
+  GURL targetURL(kGeminiMagicStackTipURL);
+  ApplicationLocaleStorage* localeStorage =
+      GetApplicationContext()->GetApplicationLocaleStorage();
+  if (!localeStorage) {
+    return targetURL;
+  }
+  std::string_view locale = localeStorage->GetTag().tag_string();
+  if (locale.empty()) {
+    return targetURL;
+  }
+  return google_util::AppendGoogleLocaleParam(targetURL, std::string(locale));
+}
 
 // Logs the user's decision to opt-in or opt-out of Safety Check notifications
 // from the Magic Stack. Determines the source based on the `viaContextMenu`
@@ -225,16 +250,16 @@ using segmentation_platform::TipIdentifier;
     SetUpListDefaultBrowserPromoCoordinatorDelegate,
     SetUpListTapDelegate,
     ShopCardActionDelegate,
-    TipsNTPCustomizationCoordinatorDelegate>
+    TipsNTPCustomizationCoordinatorDelegate,
+    UIAdaptivePresentationControllerDelegate>
 
 @property(nonatomic, strong)
     ContentSuggestionsViewController* contentSuggestionsViewController;
-// Authentication Service for the user's signed-in state.
-@property(nonatomic, assign) AuthenticationService* authService;
 // The mediator used by this coordinator.
 @property(nonatomic, strong)
     ContentSuggestionsMediator* contentSuggestionsMediator;
 @property(nonatomic, strong) SetUpListMediator* setUpListMediator;
+@property(nonatomic, strong) TipsMagicStackMediator* tipsMediator;
 
 @end
 
@@ -255,7 +280,6 @@ using segmentation_platform::TipIdentifier;
   // Module mediators.
   ShortcutsMediator* _shortcutsMediator;
   SafetyCheckMagicStackMediator* _safetyCheckMediator;
-  TipsMagicStackMediator* _tipsMediator;
   AppBundlePromoMediator* _appBundlePromoMediator;
   MostVisitedTilesMediator* _mostVisitedTilesMediator;
   TabResumptionMediator* _tabResumptionMediator;
@@ -269,6 +293,10 @@ using segmentation_platform::TipIdentifier;
 
   raw_ptr<segmentation_platform::SegmentationPlatformService>
       _segmentationService;
+  raw_ptr<web::WebState> _webState;
+
+  // Authentication Service for the user's signed-in state.
+  raw_ptr<AuthenticationService> _authService;
 
   // Ephemeral card whose visibility logging was deferred because the NTP was
   // bypassed when the card was initially shown.
@@ -277,6 +305,9 @@ using segmentation_platform::TipIdentifier;
   // YES when a tap or inline interaction has already been recorded for the
   // current Tips card impression.
   BOOL _hasRecordedTipInteraction;
+
+  // YES while a Magic Stack Gemini tip tap has an entry flow in progress.
+  BOOL _geminiTipFlowInProgress;
 }
 
 - (void)start {
@@ -298,7 +329,7 @@ using segmentation_platform::TipIdentifier;
       segmentation_platform::SegmentationPlatformServiceFactory::GetForProfile(
           profile);
 
-  self.authService = AuthenticationServiceFactory::GetForProfile(profile);
+  _authService = AuthenticationServiceFactory::GetForProfile(profile);
 
   // TODO(crbug.com/366182129): Move Safety Check provisional notification
   // enrollment to `SafetyCheckNotificationClient` once
@@ -396,8 +427,7 @@ using segmentation_platform::TipIdentifier;
   _tabResumptionMediator.NTPActionsDelegate = self.NTPActionsDelegate;
 
   [moduleMediators addObject:_tabResumptionMediator];
-  if (IsPriceTrackingPromoCardEnabled(shoppingService, self.authService,
-                                      prefs)) {
+  if (IsPriceTrackingPromoCardEnabled(shoppingService, _authService, prefs)) {
     _priceTrackingPromoMediator = [[PriceTrackingPromoMediator alloc]
         initWithShoppingService:commerce::ShoppingServiceFactory::GetForProfile(
                                     profile)
@@ -410,7 +440,7 @@ using segmentation_platform::TipIdentifier;
                      localState:GetApplicationContext()->GetLocalState()
         pushNotificationService:GetApplicationContext()
                                     ->GetPushNotificationService()
-          authenticationService:self.authService
+          authenticationService:_authService
                   faviconLoader:IOSChromeFaviconLoaderFactory::GetForProfile(
                                     profile)];
     _priceTrackingPromoMediator.dispatcher =
@@ -525,9 +555,8 @@ using segmentation_platform::TipIdentifier;
          initWithSegmentationService:_segmentationService
                      shoppingService:commerce::ShoppingServiceFactory::
                                          GetForProfile(profile)
-                         authService:self.authService
+                         authService:_authService
                          prefService:prefs
-                          localState:GetApplicationContext()->GetLocalState()
                      moduleMediators:moduleMediators
                          tipsManager:TipsManagerIOSFactory::GetForProfile(
                                          profile)
@@ -577,7 +606,10 @@ using segmentation_platform::TipIdentifier;
 - (void)stop {
   _deferredEphemeralCard = std::nullopt;
   _hasRecordedTipInteraction = NO;
+  _geminiTipFlowInProgress = NO;
   _segmentationService = nullptr;
+  _authService = nullptr;
+  _webState = nullptr;
   [_shortcutsMediator disconnect];
   _shortcutsMediator = nil;
   [_safetyCheckMediator disconnect];
@@ -607,6 +639,7 @@ using segmentation_platform::TipIdentifier;
   [self.contentSuggestionsMediator disconnect];
   self.contentSuggestionsMediator = nil;
   self.contentSuggestionsViewController.audience = nil;
+  self.contentSuggestionsViewController.urlLoadingBrowserAgent = nullptr;
   self.contentSuggestionsViewController = nil;
   [self clearPresentedState];
   [self.browser->GetCommandDispatcher()
@@ -619,6 +652,7 @@ using segmentation_platform::TipIdentifier;
 }
 
 - (void)clearPresentedState {
+  _geminiTipFlowInProgress = NO;
   [_defaultBrowserPromoCoordinator stop];
   _defaultBrowserPromoCoordinator = nil;
   [_notificationsOptInAlertCoordinator stop];
@@ -626,6 +660,10 @@ using segmentation_platform::TipIdentifier;
   [self stopSigninCoordinator];
   [_tipsNTPCustomizationCoordinator stop];
   _tipsNTPCustomizationCoordinator = nil;
+  [_setUpListShowMoreViewController.presentingViewController
+      dismissViewControllerAnimated:NO
+                         completion:nil];
+  _setUpListShowMoreViewController = nil;
 }
 
 #pragma mark - Public methods
@@ -643,6 +681,10 @@ using segmentation_platform::TipIdentifier;
         segmentation_platform::kNTPThemeEphemeralModule);
   }
   [_tipsMediator removeModuleWithCompletion:nil];
+}
+
+- (web::WebState*)webState {
+  return _webState.get();
 }
 
 - (void)setWebState:(web::WebState*)webState {
@@ -688,12 +730,13 @@ using segmentation_platform::TipIdentifier;
   NSArray<SetUpListItemViewData*>* items = [self.setUpListMediator allItems];
 
   _setUpListShowMoreViewController =
-      [[SetUpListShowMoreViewController alloc] initWithItems:items
-                                                 tapDelegate:self];
+      [[SetUpListShowMoreViewController alloc] initWithItems:items];
+  _setUpListShowMoreViewController.tapDelegate = self;
 
   UINavigationController* navController = [[UINavigationController alloc]
       initWithRootViewController:_setUpListShowMoreViewController];
   navController.modalPresentationStyle = UIModalPresentationPageSheet;
+  navController.presentationController.delegate = self;
 
   UISheetPresentationController* presentationController =
       navController.sheetPresentationController;
@@ -775,6 +818,11 @@ using segmentation_platform::TipIdentifier;
 
 - (void)didSelectTip:(segmentation_platform::TipIdentifier)tip {
   CHECK(_tipsMediator);
+
+  if (tip == TipIdentifier::kGemini) {
+    [self handleGeminiTipSelected];
+    return;
+  }
 
   // Log the Tips (Magic Stack) Module tap immediately before starting the
   // removal animation so click metrics are not dropped if the animation is
@@ -889,7 +937,7 @@ using segmentation_platform::TipIdentifier;
       CHECK(!segmentation_platform::features::
                 IsMagicStackTipsNotificationTipIosActionableEnabled());
       [HandlerForProtocol(self.browser->GetCommandDispatcher(),
-                          BrowserCoordinatorCommands)
+                          NotificationsOptInCommands)
           showNotificationsOptInFromAccessPoint:NotificationOptInAccessPoint::
                                                     kTips
                              baseViewController:self.magicStackCollectionView];
@@ -911,6 +959,9 @@ using segmentation_platform::TipIdentifier;
                                                        scrollToBottom:YES];
       break;
     }
+    case TipIdentifier::kGemini:
+      // Handled directly in `-didSelectTip:` via `-handleGeminiTipSelected`.
+      NOTREACHED();
   }
 }
 
@@ -1221,7 +1272,7 @@ using segmentation_platform::TipIdentifier;
 
   LogSafetyCheckNotificationOptIn(viaContextMenu);
 
-  id<SystemIdentity> identity = self.authService->GetPrimaryIdentity();
+  id<SystemIdentity> identity = _authService->GetPrimaryIdentity();
 
   const PushNotificationClientId clientId =
       [self pushNotificationClientId:type];
@@ -1356,10 +1407,25 @@ using segmentation_platform::TipIdentifier;
   _setUpListShowMoreViewController = nil;
 }
 
+#pragma mark - UIAdaptivePresentationControllerDelegate
+
+- (void)presentationControllerDidDismiss:
+    (UIPresentationController*)presentationController {
+  UIViewController* dismissedViewController =
+      presentationController.presentedViewController;
+  if (dismissedViewController ==
+      _setUpListShowMoreViewController.navigationController) {
+    _setUpListShowMoreViewController = nil;
+  }
+}
+
 #pragma mark - SetUpList Helpers
 
 // Displays the UI for the given SetUpListItemType.
 - (void)showUIForSelectedSetUpListItem:(SetUpListItemType)type {
+  if (!_started) {
+    return;
+  }
   switch (type) {
     case SetUpListItemType::kDefaultBrowser:
       if (IsDefaultAppsDestinationAvailable()) {
@@ -1381,7 +1447,7 @@ using segmentation_platform::TipIdentifier;
       break;
     case SetUpListItemType::kNotifications:
       [HandlerForProtocol(self.browser->GetCommandDispatcher(),
-                          BrowserCoordinatorCommands)
+                          NotificationsOptInCommands)
           showNotificationsOptInFromAccessPoint:NotificationOptInAccessPoint::
                                                     kSetUpList
                              baseViewController:self.magicStackCollectionView];
@@ -1425,7 +1491,7 @@ using segmentation_platform::TipIdentifier;
 // Shows the Credential Provider Promo using the SetUpList trigger.
 - (void)showCredentialProviderPromo {
   [HandlerForProtocol(self.browser->GetCommandDispatcher(),
-                      PromosManagerCommands)
+                      CredentialProviderPromoCommands)
       showCredentialProviderPromoWithTrigger:CredentialProviderPromoTrigger::
                                                  SetUpList];
 }
@@ -1534,6 +1600,7 @@ using segmentation_platform::TipIdentifier;
                     didFinishWithAccept:(BOOL)didAccept {
   [_tipsNTPCustomizationCoordinator stop];
   _tipsNTPCustomizationCoordinator = nil;
+  [self notifyTipInteracted:TipIdentifier::kNTPCustomization];
   base::UmaHistogramEnumeration(
       kTipsNTPCustomizationPromoActionHistogram,
       didAccept ? IOSTipsNTPCustomizationPromoAction::kAccepted
@@ -1612,7 +1679,8 @@ using segmentation_platform::TipIdentifier;
 }
 
 // Records the common Tips card interaction metrics and notifies the card
-// registry at most once per card impression.
+// registry at most once per card impression. The registry notification is
+// deferred for the actionable NTP customization tip.
 - (void)recordTipInteractionIfNeeded:(segmentation_platform::TipIdentifier)tip {
   if (_hasRecordedTipInteraction) {
     return;
@@ -1621,14 +1689,74 @@ using segmentation_platform::TipIdentifier;
   base::UmaHistogramEnumeration(kTipsMagicStackModuleTappedTypeHistogram, tip);
   [self.NTPActionsDelegate tipsOpened];
 
-  std::optional<std::string_view> name = OutputLabelForTipIdentifier(tip);
-  if (name.has_value()) {
-    segmentation_platform::home_modules::HomeModulesCardRegistry* registry =
-        segmentation_platform::SegmentationPlatformServiceFactory::
-            GetHomeCardRegistryForProfile(self.profile);
-    CHECK(registry);
-    registry->NotifyCardInteracted(std::string(name.value()).c_str());
+  // The actionable NTP customization tip is marked as interacted when its promo
+  // finishes, so that it is shown again if the app is terminated before then.
+  if (tip == TipIdentifier::kNTPCustomization &&
+      segmentation_platform::features::
+          IsMagicStackNTPCustomizationTipIosActionableEnabled()) {
+    return;
   }
+  [self notifyTipInteracted:tip];
+}
+
+// Marks `tip` as interacted, so that it is no longer shown in the Magic Stack.
+- (void)notifyTipInteracted:(TipIdentifier)tip {
+  std::optional<std::string_view> name = OutputLabelForTipIdentifier(tip);
+  if (!name.has_value()) {
+    return;
+  }
+  segmentation_platform::home_modules::HomeModulesCardRegistry* registry =
+      segmentation_platform::SegmentationPlatformServiceFactory::
+          GetHomeCardRegistryForProfile(self.profile);
+  CHECK(registry);
+  registry->NotifyCardInteracted(name.value());
+}
+
+// Routes taps on the Magic Stack Gemini tip through the Gemini entry flow.
+- (void)handleGeminiTipSelected {
+  // Ignore duplicate taps while an entry flow is already in flight.
+  if (_geminiTipFlowInProgress) {
+    return;
+  }
+  [self.customizationDelegate dismissCustomizationMenu];
+
+  GeminiStartupState* startupState = [[GeminiStartupState alloc]
+      initWithEntryPoint:gemini::EntryPoint::MagicStackTip];
+  startupState.targetURL = GetGeminiMagicStackTipTargetURL();
+
+  [self recordTipInteractionIfNeeded:TipIdentifier::kGemini];
+  _geminiTipFlowInProgress = YES;
+  __weak __typeof(self) weakSelf = self;
+  [_tipsMediator removeModuleWithCompletion:^{
+    [weakSelf startGeminiEntryFlowWithStartupState:startupState];
+  }];
+}
+
+// Invokes `GeminiCommands` to start the Gemini entry flow for `startupState`.
+- (void)startGeminiEntryFlowWithStartupState:(GeminiStartupState*)startupState {
+  // Ignore if the coordinator stopped before module removal completed.
+  if (!self.started) {
+    return;
+  }
+  id<GeminiCommands> geminiHandler =
+      HandlerForProtocol(self.browser->GetCommandDispatcher(), GeminiCommands);
+  __weak __typeof(self) weakSelf = self;
+  // Pass `nil` for `baseViewController` so `SceneCoordinator` presents on the
+  // persistent scene/browser view controller, which remains in the window
+  // hierarchy after `targetURL` opens in a new tab.
+  [geminiHandler
+      startGeminiEntryFlowWithStartupState:startupState
+                        baseViewController:nil
+                  showSnackbarOnCompletion:YES
+                                completion:^(GeminiEntryFlowResult result) {
+                                  [weakSelf handleGeminiEntryFlowResult:result];
+                                }];
+}
+
+// Handles completion of the Gemini entry flow launched from the Magic Stack
+// Gemini tip.
+- (void)handleGeminiEntryFlowResult:(GeminiEntryFlowResult)result {
+  _geminiTipFlowInProgress = NO;
 }
 
 @end

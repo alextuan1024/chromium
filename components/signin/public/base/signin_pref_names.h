@@ -33,6 +33,8 @@ COMPONENT_EXPORT(SIGNIN_SWITCHES)
 extern const char kAccountPreviewSelectionHeuristicScoresLastRecordedPref[];
 COMPONENT_EXPORT(SIGNIN_SWITCHES)
 extern const char kAccountPreviewSwitchingHeuristicLastRecordedPref[];
+COMPONENT_EXPORT(SIGNIN_SWITCHES)
+extern const char kAccountPreviewDailyStateLastRecordedPref[];
 #if BUILDFLAG(IS_ANDROID)
 COMPONENT_EXPORT(SIGNIN_SWITCHES)
 extern const char kAccountPreviewExternalAppAccount[];
@@ -66,9 +68,17 @@ extern const char kGoogleServicesSyncingUserMigrationType[];
 COMPONENT_EXPORT(SIGNIN_SWITCHES)
 extern const char kGoogleServicesUsernamePattern[];
 COMPONENT_EXPORT(SIGNIN_SWITCHES)
+extern const char kGoogleWebUnparameterizedActiveDaysBitmask[];
+COMPONENT_EXPORT(SIGNIN_SWITCHES)
+extern const char kGoogleWebUnparameterizedLastActiveDay[];
+COMPONENT_EXPORT(SIGNIN_SWITCHES)
 extern const char kHistorySyncLastDeclinedTimestamp[];
 COMPONENT_EXPORT(SIGNIN_SWITCHES)
 extern const char kHistorySyncSuccessiveDeclineCount[];
+#if BUILDFLAG(IS_ANDROID)
+COMPONENT_EXPORT(SIGNIN_SWITCHES)
+extern const char kWebSigninAccountPickerActiveDismissalCount[];
+#endif  // BUILDFLAG(IS_ANDROID)
 #if BUILDFLAG(IS_IOS)
 COMPONENT_EXPORT(SIGNIN_SWITCHES)
 extern const char kRestrictAccountsToPatterns[];

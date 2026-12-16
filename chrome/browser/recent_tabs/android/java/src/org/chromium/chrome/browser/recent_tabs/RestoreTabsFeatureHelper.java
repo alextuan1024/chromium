@@ -21,16 +21,22 @@ import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.recent_tabs.ForeignSessionHelper.ForeignSession;
 import org.chromium.chrome.browser.recent_tabs.ForeignSessionHelper.ForeignSessionWindow;
 import org.chromium.chrome.browser.recent_tabs.RestoreTabsMetricsHelper.RestoreTabsOnFREPromoShowResult;
+import org.chromium.chrome.browser.sync.SyncServiceFactory;
 import org.chromium.chrome.browser.tab_group_sync.TabGroupSyncFeatures;
 import org.chromium.chrome.browser.tab_group_sync.TabGroupSyncServiceFactory;
 import org.chromium.chrome.browser.tabmodel.TabCreatorManager;
+import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
 import org.chromium.components.feature_engagement.EventConstants;
 import org.chromium.components.feature_engagement.FeatureConstants;
 import org.chromium.components.feature_engagement.FeatureProperties;
 import org.chromium.components.feature_engagement.Tracker;
 import org.chromium.components.feature_engagement.UiFormat;
+import org.chromium.components.sync.SyncService;
+import org.chromium.components.sync.TransportState;
+import org.chromium.components.sync.UserSelectableType;
 import org.chromium.components.tab_group_sync.TabGroupSyncService;
+import org.chromium.components.tab_group_sync.TabGroupUiActionHandler;
 import org.chromium.ui.modaldialog.ModalDialogManager;
 
 import java.util.List;
@@ -69,6 +75,8 @@ public class RestoreTabsFeatureHelper {
             Activity activity,
             @Nullable Profile profile,
             TabCreatorManager tabCreatorManager,
+            @Nullable TabModel regularTabModel,
+            @Nullable Supplier<@Nullable TabGroupUiActionHandler> tabGroupUiActionHandlerSupplier,
             BottomSheetController bottomSheetController,
             Supplier<Integer> gtsTabListModelSizeSupplier,
             Callback<Integer> scrollGTSToRestoredTabsCallback,
@@ -139,6 +147,8 @@ public class RestoreTabsFeatureHelper {
                     activity,
                     profile,
                     tabCreatorManager,
+                    regularTabModel,
+                    tabGroupUiActionHandlerSupplier,
                     bottomSheetController,
                     gtsTabListModelSizeSupplier,
                     scrollGTSToRestoredTabsCallback,
@@ -163,6 +173,8 @@ public class RestoreTabsFeatureHelper {
             Activity activity,
             Profile profile,
             TabCreatorManager tabCreatorManager,
+            @Nullable TabModel regularTabModel,
+            @Nullable Supplier<@Nullable TabGroupUiActionHandler> tabGroupUiActionHandlerSupplier,
             BottomSheetController bottomSheetController,
             Supplier<Integer> gtsTabListModelSizeSupplier,
             Callback<Integer> scrollGTSToRestoredTabsCallback,
@@ -208,16 +220,51 @@ public class RestoreTabsFeatureHelper {
                             public void scrollGTSToRestoredTabs(int tabListModelSize) {
                                 scrollGTSToRestoredTabsCallback.onResult(tabListModelSize);
                             }
+
+                            @Override
+                            public @Nullable TabModel getRegularTabModel() {
+                                return regularTabModel;
+                            }
+
+                            @Override
+                            public @Nullable TabGroupUiActionHandler getTabGroupUiActionHandler() {
+                                return tabGroupUiActionHandlerSupplier != null
+                                        ? tabGroupUiActionHandlerSupplier.get()
+                                        : null;
+                            }
                         };
     }
 
-    /** Returns whether the promo can show without waiting for synced tab groups to load. */
+    /**
+     * Returns whether the promo can show without waiting for initial tab group sync to complete.
+     *
+     * <p>Waits while the local tab group store is loading or while initial sync for saved tab
+     * groups is still in progress. Fails open once initial sync completes (even across offline
+     * restarts before Sync starts) or when tab group sync cannot run (disabled, paused, tabs
+     * unselected, or sync reached {@link TransportState#ACTIVE} without starting the saved bridge).
+     */
     private boolean isTabGroupSyncReady(Profile profile) {
         if (!ChromeFeatureList.sRestoreTabGroupsOnFre.isEnabled()) return true;
         if (!TabGroupSyncFeatures.isTabGroupSyncEnabled(profile)) return true;
 
         TabGroupSyncService tabGroupSyncService = TabGroupSyncServiceFactory.getForProfile(profile);
-        return tabGroupSyncService == null || tabGroupSyncService.isInitialized();
+        if (tabGroupSyncService == null) return true;
+        // Wait until the local tab group database finishes loading into memory.
+        if (!tabGroupSyncService.isInitialized()) return false;
+        // Once the saved bridge tracks metadata, initial sync has finished and persisted to disk,
+        // so do not wait on Sync startup or incremental updates.
+        if (tabGroupSyncService.isSavedBridgeSyncing()) return true;
+
+        SyncService syncService = SyncServiceFactory.getForProfile(profile);
+        if (syncService == null) return true;
+        if (!syncService.getSelectedTypes().contains(UserSelectableType.TABS)) return true;
+
+        // Wait while Sync is starting or configuring initial data. Fail open if Sync is stopped or
+        // already reached ACTIVE without starting the saved bridge (for example, due to an error).
+        @TransportState int transportState = syncService.getTransportState();
+        return transportState == TransportState.DISABLED
+                || transportState == TransportState.PAUSED
+                || transportState == TransportState.ACTIVE;
     }
 
     private boolean hasValidSyncedDevices(List<ForeignSession> sessions) {

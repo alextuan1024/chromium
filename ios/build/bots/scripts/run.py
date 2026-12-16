@@ -270,6 +270,7 @@ class Runner:
           output_disabled_tests=self.args.output_disabled_tests,
           skip_enumerate_tests=self.args.skip_enumerate_tests,
           benchmark_name=self.args.benchmark_name,
+          reboot_device_before_test=self.args.reboot_device_before_test,
         )
       else:
         tr = test_runner.DeviceTestRunner(
@@ -284,6 +285,7 @@ class Runner:
           test_cases=self.args.test_cases,
           xctest=self.args.xctest,
           output_disabled_tests=self.args.output_disabled_tests,
+          reboot_device_before_test=self.args.reboot_device_before_test,
         )
 
       logging.info("Using test runner %s" % type(tr).__name__)
@@ -380,6 +382,13 @@ class Runner:
       '-b',
       '--xcode-build-version',
       help='Xcode build version to install.',
+      metavar='build_id',
+    )
+    parser.add_argument(
+      '--default-xcode-build-version',
+      help='Fallback Xcode build version baked into the test wrapper at build '
+      'time. Used on bots when --xcode-build-version is omitted; ignored on '
+      'local runs.',
       metavar='build_id',
     )
     parser.add_argument(
@@ -489,6 +498,15 @@ class Runner:
       '--restart',
       action='store_true',
       help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+      '--reboot-device-before-test',
+      action='store_true',
+      help=(
+        'Reboot the physical device once before running tests, so every '
+        'run starts from a freshly booted device. Used by device perf '
+        'testers, where back-to-back runs on one device skew timings.'
+      ),
     )
     parser.add_argument(
       '-r',
@@ -728,6 +746,11 @@ class Runner:
     load_from_json(args)
     if xcode.is_local_run():
       self._maybe_set_arg_defaults(args)
+    elif not args.xcode_build_version and args.default_xcode_build_version:
+      args.xcode_build_version = args.default_xcode_build_version.lower()
+      logging.info(
+        'Defaulting to Xcode build version %s', args.xcode_build_version
+      )
     validate(args)
     merge_test_cases(args)
     # TODO(crbug.com/40120476): |app| won't contain "Debug" or "Release" after

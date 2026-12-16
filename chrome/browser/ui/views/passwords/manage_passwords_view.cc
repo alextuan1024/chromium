@@ -22,7 +22,6 @@
 #include "chrome/browser/ui/views/passwords/views_utils.h"
 #include "chrome/grit/branded_strings.h"
 #include "chrome/grit/generated_resources.h"
-#include "components/password_manager/core/browser/password_manager_metrics_util.h"
 #include "components/password_manager/core/browser/password_sync_util.h"
 #include "components/password_manager/core/common/password_manager_constants.h"
 #include "components/strings/grit/components_strings.h"
@@ -34,12 +33,12 @@
 #include "ui/base/mojom/dialog_button.mojom.h"
 #include "ui/base/ui_base_features.h"
 #include "ui/gfx/favicon_size.h"
+#include "ui/views/bubble/bubble_frame_view.h"
 #include "ui/views/controls/styled_label.h"
 #include "ui/views/layout/flex_layout.h"
 #include "ui/views/layout/flex_layout_view.h"
 #include "ui/views/view_class_properties.h"
 
-using password_manager::metrics_util::PasswordManagementBubbleInteractions;
 
 ManagePasswordsView::ManagePasswordsView(content::WebContents* web_contents,
                                          views::BubbleAnchor anchor_view)
@@ -165,11 +164,6 @@ ManagePasswordsView::CreatePasswordListView() {
                 password_manager::ManagePasswordsReferrer::
                     kManagePasswordsBubble);
             view->CloseBubble();
-            // TODO(b/329572483): move this logging to the controller.
-            password_manager::metrics_util::
-                LogUserInteractionsInPasswordManagementBubble(
-                    PasswordManagementBubbleInteractions::
-                        kManagePasswordsButtonClicked);
           },
           base::Unretained(this)),
       controller_.IsAccountStorageActive());
@@ -193,8 +187,7 @@ ManagePasswordsView::CreatePasswordDetailsView() {
             view->SetButtonLabel(
                 ui::mojom::DialogButton::kOk,
                 l10n_util::GetStringUTF16(IDS_MANAGE_PASSWORDS_UPDATE));
-            view->GetBubbleFrameView()->SetFootnoteView(
-                view->CreateFooterView());
+            view->SetFootnoteView(view->CreateFooterView());
 
             // TODO(crbug.com/41493925): Remove this SizeToContents().
             // This SizeToContent() is used for immediate layout to ensure that
@@ -215,26 +208,17 @@ ManagePasswordsView::CreatePasswordDetailsView() {
                 password_manager::ManagePasswordsReferrer::
                     kManagePasswordDetailsBubble);
             view->CloseBubble();
-            // TODO(b/329572483): move this logging to the controller.
-            password_manager::metrics_util::
-                LogUserInteractionsInPasswordManagementBubble(
-                    PasswordManagementBubbleInteractions::
-                        kManagePasswordButtonClicked);
           },
           base::Unretained(this)));
 }
 
 std::unique_ptr<views::View> ManagePasswordsView::CreateFooterView() {
+  // `controller_` is owned by this view, which is destroyed together with the
+  // footer as part of the same bubble, so the callback can't run after
+  // `controller_` is gone.
   base::RepeatingClosure open_password_manager_closure = base::BindRepeating(
-      [](ManagePasswordsView* dialog) {
-        dialog->controller_.OnGooglePasswordManagerLinkClicked();
-        // TODO(b/329572483): move this logging to the controller.
-        password_manager::metrics_util::
-            LogUserInteractionsInPasswordManagementBubble(
-                PasswordManagementBubbleInteractions::
-                    kGooglePasswordManagerLinkClicked);
-      },
-      base::Unretained(this));
+      &ManagePasswordsBubbleController::OnGooglePasswordManagerLinkClicked,
+      base::Unretained(&controller_));
 
   switch (controller_.GetPasswordSyncState()) {
     case ManagePasswordsBubbleController::SyncState::kNotActive:
@@ -302,12 +286,12 @@ ManagePasswordsView::CreateMovePasswordFooterView() {
 void ManagePasswordsView::RecreateLayout() {
   views::BubbleFrameView* frame_view = GetBubbleFrameView();
   CHECK(frame_view);
-  frame_view->SetFootnoteView(nullptr);
+  SetFootnoteView(nullptr);
   if (controller_.get_details_bubble_credential().has_value()) {
     bool has_back_button =
         controller_.bubble_mode() ==
         ManagePasswordsBubbleController::BubbleMode::kCredentialList;
-    frame_view->SetTitleView(ManagePasswordsDetailsView::CreateTitleView(
+    SetTitleView(ManagePasswordsDetailsView::CreateTitleView(
         controller_.get_details_bubble_credential().value(),
         has_back_button ? std::make_optional(base::BindRepeating(
                               &ManagePasswordsView::SwitchToListView,
@@ -321,12 +305,12 @@ void ManagePasswordsView::RecreateLayout() {
         !controller_.get_details_bubble_credential()
              .value()
              .IsUsingAccountStore()) {
-      frame_view->SetFootnoteView(CreateMovePasswordFooterView());
+      SetFootnoteView(CreateMovePasswordFooterView());
       frame_view->SetProperty(views::kElementIdentifierKey, kFooterId);
     }
   } else {
     password_details_view_ = nullptr;
-    frame_view->SetTitleView(CreateTitleView(controller_.GetTitle()));
+    SetTitleView(CreateTitleView(controller_.GetTitle()));
     page_container_->SwitchToPage(CreatePasswordListView());
   }
   SetTitle(controller_.GetTitle());

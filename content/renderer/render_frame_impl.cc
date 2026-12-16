@@ -65,7 +65,6 @@
 #include "content/common/frame.mojom.h"
 #include "content/common/frame_messages.mojom.h"
 #include "content/common/lazy_shared_url_loader_factory.h"
-#include "content/common/main_frame_counter.h"
 #include "content/common/navigation_client.mojom.h"
 #include "content/common/navigation_params_utils.h"
 #include "content/common/renderer_host.mojom.h"
@@ -111,7 +110,6 @@
 #include "content/renderer/stats_collection_controller.h"
 #include "content/renderer/v8_value_converter_impl.h"
 #include "content/renderer/web_ui_extension.h"
-#include "content/renderer/web_ui_extension_data.h"
 #include "content/renderer/worker/dedicated_worker_host_factory_client.h"
 #include "crypto/sha2.h"
 #include "ipc/constants.mojom.h"
@@ -222,7 +220,6 @@
 #include "third_party/blink/public/web/web_frame_owner_properties.h"
 #include "third_party/blink/public/web/web_frame_serializer.h"
 #include "third_party/blink/public/web/web_frame_widget.h"
-#include "third_party/blink/public/web/web_input_method_controller.h"
 #include "third_party/blink/public/web/web_local_frame.h"
 #include "third_party/blink/public/web/web_navigation_control.h"
 #include "third_party/blink/public/web/web_navigation_policy.h"
@@ -234,7 +231,6 @@
 #include "third_party/blink/public/web/web_plugin_container.h"
 #include "third_party/blink/public/web/web_plugin_document.h"
 #include "third_party/blink/public/web/web_plugin_params.h"
-#include "third_party/blink/public/web/web_range.h"
 #include "third_party/blink/public/web/web_remote_frame.h"
 #include "third_party/blink/public/web/web_savable_resources_test_support.h"
 #include "third_party/blink/public/web/web_script_source.h"
@@ -276,10 +272,8 @@ using blink::WebElementCollection;
 using blink::WebFrame;
 using blink::WebFrameLoadType;
 using blink::WebFrameSerializer;
-using blink::WebFrameSerializerClient;
 using blink::WebHistoryItem;
 using blink::WebHTTPBody;
-using blink::WebInputMethodController;
 using blink::WebLocalFrame;
 using blink::WebMediaPlayer;
 using blink::WebMediaPlayerClient;
@@ -290,7 +284,6 @@ using blink::WebNavigationType;
 using blink::WebNode;
 using blink::WebPluginDocument;
 using blink::WebPluginParams;
-using blink::WebRange;
 using blink::WebScriptSource;
 using blink::WebSearchableFormData;
 using blink::WebSecurityOrigin;
@@ -311,7 +304,6 @@ namespace content {
 
 namespace {
 
-const int kExtraCharsBeforeAndAfterSelection = 100;
 const size_t kMaxURLLogChars = 1024;
 const char kCommitRenderFrame[] = "Navigation.CommitRenderFrame";
 
@@ -692,80 +684,6 @@ WebFrameLoadType NavigationTypeToLoadType(
 RenderFrameImpl::CreateRenderFrameImplFunction g_create_render_frame_impl =
     nullptr;
 
-WebString ConvertRelativePathToHtmlAttribute(const base::FilePath& path) {
-  DCHECK(!path.IsAbsolute());
-  return WebString::FromUtf8(
-      std::string("./") +
-      path.NormalizePathSeparatorsTo(FILE_PATH_LITERAL('/')).AsUTF8Unsafe());
-}
-
-class RenderFrameWebFrameSerializerClient
-    : public blink::WebFrameSerializerClient {
- public:
-  explicit RenderFrameWebFrameSerializerClient(
-      mojo::PendingRemote<mojom::FrameHTMLSerializerHandler> handler_remote)
-      : handler_remote_(std::move(handler_remote)) {}
-
-  // WebFrameSerializerClient implementation:
-  void DidSerializeDataForFrame(
-      const std::vector<char>& data,
-      WebFrameSerializerClient::FrameSerializationStatus status) override {
-    DCHECK(handler_remote_.is_bound());
-    handler_remote_->DidReceiveData(std::string(data.data(), data.size()));
-
-    // Make sure to report Done() to the browser process when receiving the last
-    // chunk of data, and reset the mojo remote so that the DCHECK above ensures
-    // this method won't be called anymore after this point.
-    if (status == WebFrameSerializerClient::kCurrentFrameIsFinished) {
-      handler_remote_->Done();
-      handler_remote_.reset();
-    }
-  }
-
- private:
-  mojo::Remote<mojom::FrameHTMLSerializerHandler> handler_remote_;
-};
-
-// Implementation of WebFrameSerializer::LinkRewritingDelegate that responds
-// based on the payload of mojom::Frame::GetSerializedHtmlWithLocalLinks().
-class LinkRewritingDelegate : public WebFrameSerializer::LinkRewritingDelegate {
- public:
-  LinkRewritingDelegate(
-      const base::flat_map<GURL, base::FilePath>& url_to_local_path,
-      const base::flat_map<blink::FrameToken, base::FilePath>&
-          frame_token_to_local_path)
-      : url_to_local_path_(url_to_local_path),
-        frame_token_to_local_path_(frame_token_to_local_path) {}
-
-  bool RewriteFrameSource(WebFrame* frame, WebString* rewritten_link) override {
-    const blink::FrameToken frame_token = frame->GetFrameToken();
-    auto it = frame_token_to_local_path_->find(frame_token);
-    if (it == frame_token_to_local_path_->end()) {
-      return false;  // This can happen because of https://crbug.com/541354.
-    }
-
-    const base::FilePath& local_path = it->second;
-    *rewritten_link = ConvertRelativePathToHtmlAttribute(local_path);
-    return true;
-  }
-
-  bool RewriteLink(const WebURL& url, WebString* rewritten_link) override {
-    auto it = url_to_local_path_->find(GURL(url));
-    if (it == url_to_local_path_->end()) {
-      return false;
-    }
-
-    const base::FilePath& local_path = it->second;
-    *rewritten_link = ConvertRelativePathToHtmlAttribute(local_path);
-    return true;
-  }
-
- private:
-  const raw_ref<const base::flat_map<GURL, base::FilePath>> url_to_local_path_;
-  const raw_ref<const base::flat_map<blink::FrameToken, base::FilePath>>
-      frame_token_to_local_path_;
-};
-
 bool IsHttpPost(const blink::WebURLRequest& request) {
   return request.HttpMethod().Utf8() == "POST";
 }
@@ -998,6 +916,10 @@ void FillMiscNavigationParams(
   navigation_params->is_browser_initiated = commit_params.is_browser_initiated;
   navigation_params->is_secure_context_root =
       commit_params.is_secure_context_root;
+  if (commit_params.generated_document_owner_origin.has_value()) {
+    navigation_params->generated_document_owner_origin =
+        commit_params.generated_document_owner_origin.value();
+  }
   navigation_params->can_use_device_bound_session_js_api =
       commit_params.can_use_device_bound_session_js_api;
 
@@ -1130,13 +1052,6 @@ void FillMiscNavigationParams(
 
   navigation_params->force_new_document_sequence_number =
       commit_params.force_new_document_sequence_number;
-}
-
-std::string GetUniqueNameOfWebFrame(WebFrame* web_frame) {
-  if (web_frame->IsWebLocalFrame()) {
-    return RenderFrameImpl::FromWebFrame(web_frame)->unique_name();
-  }
-  return web_frame->ToWebRemoteFrame()->UniqueName().Utf8();
 }
 
 perfetto::protos::pbzero::FrameDeleteIntention FrameDeleteIntentionToProto(
@@ -1544,97 +1459,6 @@ class RenderFrameImpl::MHTMLBodyLoaderClient
       done_callback_;
 };
 
-RenderFrameImpl::UniqueNameFrameAdapter::UniqueNameFrameAdapter(
-    RenderFrameImpl* render_frame)
-    : render_frame_(render_frame) {}
-
-RenderFrameImpl::UniqueNameFrameAdapter::~UniqueNameFrameAdapter() {}
-
-bool RenderFrameImpl::UniqueNameFrameAdapter::IsMainFrame() const {
-  return render_frame_->IsMainFrame();
-}
-
-bool RenderFrameImpl::UniqueNameFrameAdapter::IsCandidateUnique(
-    std::string_view name) const {
-  // This method is currently O(N), where N = number of frames in the tree.
-  DCHECK(!name.empty());
-
-  for (blink::WebFrame* frame = GetWebFrame()->Top(); frame;
-       frame = frame->TraverseNext()) {
-    if (GetUniqueNameOfWebFrame(frame) == name) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-int RenderFrameImpl::UniqueNameFrameAdapter::GetSiblingCount() const {
-  int sibling_count = 0;
-  for (blink::WebFrame* frame = GetWebFrame()->Parent()->FirstChild(); frame;
-       frame = frame->NextSibling()) {
-    if (frame == GetWebFrame()) {
-      continue;
-    }
-    ++sibling_count;
-  }
-  return sibling_count;
-}
-
-int RenderFrameImpl::UniqueNameFrameAdapter::GetChildCount() const {
-  int child_count = 0;
-  for (blink::WebFrame* frame = GetWebFrame()->FirstChild(); frame;
-       frame = frame->NextSibling()) {
-    ++child_count;
-  }
-  return child_count;
-}
-
-std::vector<std::string>
-RenderFrameImpl::UniqueNameFrameAdapter::CollectAncestorNames(
-    BeginPoint begin_point,
-    bool (*should_stop)(std::string_view)) const {
-  std::vector<std::string> result;
-  for (blink::WebFrame* frame = begin_point == BeginPoint::kParentFrame
-                                    ? GetWebFrame()->Parent()
-                                    : GetWebFrame();
-       frame; frame = frame->Parent()) {
-    result.push_back(GetUniqueNameOfWebFrame(frame));
-    if (should_stop(result.back())) {
-      break;
-    }
-  }
-  return result;
-}
-
-std::vector<int> RenderFrameImpl::UniqueNameFrameAdapter::GetFramePosition(
-    BeginPoint begin_point) const {
-  std::vector<int> result;
-  blink::WebFrame* parent = begin_point == BeginPoint::kParentFrame
-                                ? GetWebFrame()->Parent()
-                                : GetWebFrame();
-  blink::WebFrame* child =
-      begin_point == BeginPoint::kParentFrame ? GetWebFrame() : nullptr;
-  while (parent) {
-    int position_in_parent = 0;
-    blink::WebFrame* sibling = parent->FirstChild();
-    while (sibling != child) {
-      sibling = sibling->NextSibling();
-      ++position_in_parent;
-    }
-    result.push_back(position_in_parent);
-
-    child = parent;
-    parent = parent->Parent();
-  }
-  return result;
-}
-
-blink::WebLocalFrame* RenderFrameImpl::UniqueNameFrameAdapter::GetWebFrame()
-    const {
-  return render_frame_->frame_;
-}
-
 // static
 RenderFrameImpl* RenderFrameImpl::Create(
     AgentSchedulingGroup& agent_scheduling_group,
@@ -1681,7 +1505,8 @@ RenderFrameImpl* RenderFrameImpl::CreateMainFrame(
   WebLocalFrame* web_frame = WebLocalFrame::CreateMainFrame(
       web_view, render_frame, render_frame->blink_interface_registry_.get(),
       std::move(params->interface_broker), params->frame_token,
-      params->document_token, params->initiator_state_token,
+      params->document_token, params->devtools_navigation_token,
+      params->initiator_state_token,
       ToWebPolicyContainer(std::move(params->policy_container)), opener,
       // This conversion is a little sad, as this often comes from a
       // WebString...
@@ -1788,6 +1613,7 @@ void RenderFrameImpl::CreateFrame(
     blink::mojom::FrameOwnerPropertiesPtr frame_owner_properties,
     bool is_on_initial_empty_document,
     const blink::DocumentToken& document_token,
+    const base::UnguessableToken& devtools_navigation_token,
     const blink::InitiatorStateToken& initiator_state_token,
     blink::mojom::PolicyContainerPtr policy_container,
     bool is_for_nested_main_frame) {
@@ -1833,21 +1659,21 @@ void RenderFrameImpl::CreateFrame(
         agent_scheduling_group, frame_token, routing_id,
         std::move(frame_receiver), std::move(associated_interface_provider),
         devtools_frame_token, is_for_nested_main_frame);
-    render_frame->unique_name_helper_.set_propagated_name(
-        replicated_state->unique_name);
     WebFrame* opener = nullptr;
     if (opener_frame_token) {
       opener = WebFrame::FromFrameToken(opener_frame_token.value());
     }
     web_frame = parent_web_frame->ToWebRemoteFrame()->CreateLocalChild(
         tree_scope_type, WebString::FromUtf8(replicated_state->name),
+        WebString::FromUtf8(replicated_state->unique_name),
         replicated_state->frame_policy, render_frame,
         render_frame->blink_interface_registry_.get(),
         previous_sibling_web_frame,
         frame_owner_properties->To<blink::WebFrameOwnerProperties>(),
         frame_token, opener, document_token, initiator_state_token,
         std::move(browser_interface_broker),
-        ToWebPolicyContainer(std::move(policy_container)));
+        ToWebPolicyContainer(std::move(policy_container)),
+        devtools_navigation_token);
 
     // The RenderFrame is created and inserted into the frame tree in the above
     // call to createLocalChild.
@@ -1886,14 +1712,10 @@ void RenderFrameImpl::CreateFrame(
         render_frame, render_frame->blink_interface_registry_.get(),
         std::move(browser_interface_broker), frame_token, previous_web_frame,
         replicated_state->frame_policy,
-        WebString::FromUtf8(replicated_state->name), web_view);
+        WebString::FromUtf8(replicated_state->name), web_view,
+        devtools_navigation_token);
     // The new |web_frame| is a main frame iff the previous frame was.
     DCHECK_EQ(!previous_web_frame->Parent(), !web_frame->Parent());
-    // Clone the current unique name so web tests that log frame unique names
-    // output something meaningful. At `SwapIn()` time, the unique name will be
-    // updated to the latest value.
-    render_frame->unique_name_helper_.set_propagated_name(
-        GetUniqueNameOfWebFrame(previous_web_frame));
   }
 
   CHECK(web_view);
@@ -2020,14 +1842,10 @@ RenderFrameImpl::CreateParams& RenderFrameImpl::CreateParams::operator=(
 RenderFrameImpl::RenderFrameImpl(CreateParams params)
     : agent_scheduling_group_(*params.agent_scheduling_group),
       is_main_frame_(true),
-      unique_name_frame_adapter_(this),
-      unique_name_helper_(&unique_name_frame_adapter_),
       in_frame_tree_(false),
       frame_token_(params.frame_token),
       process_label_id_(
           tracing::TrackNameRecorder::GetInstance()->GetNewProcessLabelId()),
-      selection_text_offset_(0),
-      selection_range_(gfx::Range::InvalidRange()),
       render_accessibility_manager_(
           std::make_unique<RenderAccessibilityManager>(this)),
       weak_wrapper_resource_load_info_notifier_(
@@ -2079,10 +1897,6 @@ RenderFrameImpl::~RenderFrameImpl() {
 
   web_media_stream_device_observer_.reset();
 
-  if (initialized_ && is_main_frame_) {
-    MainFrameCounter::DecrementCount();
-  }
-
   tracing::TrackNameRecorder::GetInstance()->RemoveProcessLabel(
       process_label_id_);
   agent_scheduling_group_->RemoveFrameRoute(frame_token_);
@@ -2091,9 +1905,6 @@ RenderFrameImpl::~RenderFrameImpl() {
 void RenderFrameImpl::Initialize(blink::WebFrame* parent) {
   initialized_ = true;
   is_main_frame_ = !parent;
-  if (is_main_frame_) {
-    MainFrameCounter::IncrementCount();
-  }
 
   TRACE_EVENT1("navigation,rail", "RenderFrameImpl::Initialize", "frame_token",
                frame_token_);
@@ -2142,13 +1953,6 @@ void RenderFrameImpl::GetInterface(
 
 blink::WebFrameWidget* RenderFrameImpl::GetLocalRootWebFrameWidget() {
   return frame_->LocalRoot()->FrameWidget();
-}
-
-void RenderFrameImpl::ScriptedPrint() {
-  bool user_initiated = GetLocalRootWebFrameWidget()->HandlingInputEvent();
-  for (auto& observer : observers_) {
-    observer.ScriptedPrint(user_initiated);
-  }
 }
 
 void RenderFrameImpl::OnAssociatedInterfaceRequest(
@@ -2315,20 +2119,6 @@ void RenderFrameImpl::Delete(mojom::FrameDeleteIntention intent) {
   frame_->Detach();
 }
 
-void RenderFrameImpl::GetSerializedHtmlWithLocalLinks(
-    const base::flat_map<GURL, base::FilePath>& url_map,
-    const base::flat_map<blink::FrameToken, base::FilePath>& frame_token_map,
-    bool save_with_empty_url,
-    mojo::PendingRemote<mojom::FrameHTMLSerializerHandler> handler_remote) {
-  // Convert input to the canonical way of passing a map into a Blink API.
-  LinkRewritingDelegate delegate(url_map, frame_token_map);
-  RenderFrameWebFrameSerializerClient client(std::move(handler_remote));
-
-  // Serialize the frame (without recursing into subframes).
-  WebFrameSerializer::Serialize(GetWebFrame(), &client, &delegate,
-                                save_with_empty_url);
-}
-
 void RenderFrameImpl::NotifyObserversOfFailedProvisionalLoad() {
   for (auto& observer : observers_) {
     observer.DidFailProvisionalLoad();
@@ -2414,13 +2204,6 @@ RenderFrameImpl::GetRemoteAssociatedInterfaces() {
   return remote_associated_interfaces_.get();
 }
 
-void RenderFrameImpl::SetSelectedText(const std::u16string& selection_text,
-                                      size_t offset,
-                                      const gfx::Range& range) {
-  GetWebFrame()->TextSelectionChanged(WebString::FromUtf16(selection_text),
-                                      static_cast<uint32_t>(offset), range);
-}
-
 void RenderFrameImpl::AddMessageToConsole(
     blink::mojom::ConsoleMessageLevel level,
     const std::string& message) {
@@ -2500,6 +2283,11 @@ void RenderFrameImpl::AllowBindings(int64_t enabled_bindings_flags) {
   if (new_bindings.Has(BindingsPolicyValue::kMojoWebUi)) {
     blink::WebV8Features::AllowMojoJSPerContextForProcess();
   }
+
+  if (enabled_bindings_.Has(BindingsPolicyValue::kWebUi) ||
+      enabled_bindings_.Has(BindingsPolicyValue::kWebUiHistograms)) {
+    WebUIExtension::CreateIfNeeded(this);
+  }
 }
 
 void RenderFrameImpl::EnableMojoJsBindings(
@@ -2520,8 +2308,8 @@ void RenderFrameImpl::EnableMojoJsBindingsWithBroker(
 void RenderFrameImpl::BindWebUI(
     mojo::PendingAssociatedReceiver<mojom::WebUI> receiver,
     mojo::PendingAssociatedRemote<mojom::WebUIHost> remote) {
-  DCHECK(enabled_bindings_.Has(BindingsPolicyValue::kWebUi));
-  WebUIExtensionData::Create(this, std::move(receiver), std::move(remote));
+  CHECK(enabled_bindings_.Has(BindingsPolicyValue::kWebUi));
+  WebUIExtension::Get(this)->BindWebUI(std::move(receiver), std::move(remote));
 }
 
 void RenderFrameImpl::SetOldPageLifecycleStateFromNewPageCommitIfNeeded(
@@ -3293,11 +3081,12 @@ void RenderFrameImpl::CommitSameDocumentNavigation(
 
   DocumentState* document_state =
       DocumentState::FromDocumentLoader(frame_->GetDocumentLoader());
-  document_state->set_navigation_state(
+  document_state->set_same_document_navigation_state(
       NavigationState::CreateForSameDocumentCommitFromBrowser(
           std::move(common_params), std::move(commit_params),
           std::move(callback)));
-  NavigationState* navigation_state = document_state->navigation_state();
+  NavigationState* navigation_state =
+      document_state->same_document_navigation_state();
 
   blink::mojom::CommitResult commit_status = blink::mojom::CommitResult::Ok;
   WebHistoryItem item_for_history_navigation;
@@ -3391,13 +3180,13 @@ void RenderFrameImpl::CommitSameDocumentNavigation(
     // with the WebDocumentLoader. It may have been preempted by a navigation
     // started by an event handler.
     if (!weak_this || !weak_document_state ||
-        document_state->navigation_state() != navigation_state) {
+        document_state->same_document_navigation_state() != navigation_state) {
       return;
     }
   }
 
   DCHECK_NE(commit_status, blink::mojom::CommitResult::Ok);
-  document_state->TakeNavigationState()
+  document_state->TakeSameDocumentNavigationState()
       ->RunCommitSameDocumentNavigationCallback(commit_status);
 
   // The browser expects the frame to be loading this navigation. Inform it
@@ -3709,7 +3498,8 @@ struct CreateChildFrameTraceEvent {
 blink::WebLocalFrame* RenderFrameImpl::CreateChildFrame(
     blink::mojom::TreeScopeType scope,
     const blink::WebString& name,
-    const blink::WebString& fallback_name,
+    const blink::WebString& unique_name,
+    bool is_created_by_script,
     const blink::FramePolicy& frame_policy,
     const blink::WebFrameOwnerProperties& frame_owner_properties,
     blink::FrameOwnerElementType frame_owner_element_type,
@@ -3725,6 +3515,7 @@ blink::WebLocalFrame* RenderFrameImpl::CreateChildFrame(
   blink::LocalFrameToken frame_token;
   base::UnguessableToken devtools_frame_token;
   blink::DocumentToken document_token;
+  base::UnguessableToken devtools_navigation_token;
   // Stored as unique_ptr to enforce move-only semantics, ensuring the token is
   // consumed exactly once. Always populated from FrameRoutingInfo
   // (pre-allocated before we know if the frame is sandboxed), but only used if
@@ -3732,7 +3523,7 @@ blink::WebLocalFrame* RenderFrameImpl::CreateChildFrame(
   std::unique_ptr<base::UnguessableToken> sandbox_origin_token;
   if (!RenderThread::Get()->GenerateFrameRoutingID(
           child_routing_id, frame_token, devtools_frame_token, document_token,
-          sandbox_origin_token)) {
+          devtools_navigation_token, sandbox_origin_token)) {
     return nullptr;
   }
   trace_event.child_frame_token = frame_token;
@@ -3743,27 +3534,6 @@ blink::WebLocalFrame* RenderFrameImpl::CreateChildFrame(
   // navigation in the renderer process, as it is needed to retrieve state
   // associated with the initiator document in the browser process.
   blink::InitiatorStateToken initiator_state_token;
-
-  // The unique name generation logic was moved out of Blink, so for historical
-  // reasons, unique name generation needs to take something called the
-  // |fallback_name| into account. Normally, unique names are generated based on
-  // the browsing context name. For new frames, the initial browsing context
-  // name comes from the name attribute of the browsing context container
-  // element.
-  //
-  // However, when the browsing context name is null, Blink instead uses the
-  // "fallback name" to derive the unique name. The exact contents of the
-  // "fallback name" are unspecified, but may contain the value of the
-  // 'subresource attribute' of the browsing context container element.
-  //
-  // Note that Blink can't be changed to just pass |fallback_name| as |name| in
-  // the case |name| is empty: |fallback_name| should never affect the actual
-  // browsing context name, only unique name generation.
-  bool is_created_by_script = GetAgentGroupScheduler().Isolate()->InContext();
-  std::string frame_unique_name =
-      unique_name_helper_.GenerateNameForNewChildFrame(
-          name.IsEmpty() ? fallback_name.Utf8() : name.Utf8(),
-          is_created_by_script);
 
   mojo::PendingAssociatedReceiver<mojom::Frame> pending_frame_receiver;
 
@@ -3781,7 +3551,7 @@ blink::WebLocalFrame* RenderFrameImpl::CreateChildFrame(
       blink::mojom::PolicyContainerBindParams::New(
           std::move(policy_container_bind_params.receiver)),
       associated_interface_provider.InitWithNewEndpointAndPassReceiver(), scope,
-      name.Utf8(), frame_unique_name, is_created_by_script, frame_policy,
+      name.Utf8(), unique_name.Utf8(), is_created_by_script, frame_policy,
       blink::mojom::FrameOwnerProperties::From(frame_owner_properties),
       frame_owner_element_type, document_ukm_source_id);
 
@@ -3792,17 +3562,12 @@ blink::WebLocalFrame* RenderFrameImpl::CreateChildFrame(
       std::move(associated_interface_provider), devtools_frame_token,
       /*is_for_nested_main_frame=*/false);
   child_render_frame->SetLoaderFactoryBundle(CloneLoaderFactories());
-  child_render_frame->unique_name_helper_.set_propagated_name(
-      frame_unique_name);
-  if (is_created_by_script) {
-    child_render_frame->unique_name_helper_.Freeze();
-  }
   blink::WebLocalFrame* web_frame = frame_->CreateLocalChild(
       scope, child_render_frame,
       child_render_frame->blink_interface_registry_.get(), frame_token);
   finish_creation(web_frame, document_token, initiator_state_token,
                   std::move(browser_interface_broker),
-                  std::move(sandbox_origin_token));
+                  std::move(sandbox_origin_token), devtools_navigation_token);
 
   child_render_frame->in_frame_tree_ = true;
   child_render_frame->Initialize(/*parent=*/GetWebFrame());
@@ -3878,23 +3643,6 @@ void RenderFrameImpl::FrameDetached(blink::DetachReason detach_reason) {
   // Object is invalid after this point.
 }
 
-void RenderFrameImpl::DidChangeName(const blink::WebString& name) {
-  if (GetWebFrame()->GetCurrentHistoryItem().IsNull()) {
-    // Once a navigation has committed, the unique name must no longer change to
-    // avoid breaking back/forward navigations: https://crbug.com/607205
-    unique_name_helper_.UpdateName(name.Utf8());
-  }
-  GetFrameHost()->DidChangeName(name.Utf8(), unique_name_helper_.value());
-}
-
-void RenderFrameImpl::DidMatchCSS(
-    const std::vector<blink::WebString>& newly_matching_selectors,
-    const std::vector<blink::WebString>& stopped_matching_selectors) {
-  for (auto& observer : observers_) {
-    observer.DidMatchCSS(newly_matching_selectors, stopped_matching_selectors);
-  }
-}
-
 void RenderFrameImpl::DidCreateDocumentLoader(
     blink::WebDocumentLoader* document_loader) {
   DocumentState* document_state =
@@ -3946,6 +3694,10 @@ void RenderFrameImpl::DidCommitNavigation(
   DCHECK(loader_factories_);
   DCHECK(loader_factories_->HasBoundDefaultFactory());
 
+  base::WeakPtr<RenderFrameImpl> weak_this = weak_factory_.GetWeakPtr();
+  base::WeakPtr<DocumentState> weak_document_state =
+      document_state->GetWeakPtr();
+
   // TODO(dgozman): call DidStartNavigation in various places where we call
   // CommitNavigation() on the frame.
   if (!navigation_state->was_initiated_in_this_frame()) {
@@ -3963,6 +3715,10 @@ void RenderFrameImpl::DidCommitNavigation(
   for (auto& observer : observers_) {
     observer.DidCreateNewDocument();
   }
+
+  CHECK(weak_this);
+  CHECK(weak_document_state);
+  CHECK_EQ(document_state->navigation_state(), navigation_state);
 
   DVLOG(1) << "Committed provisional load: "
            << TrimURL(GetLoadingUrl().possibly_invalid_spec());
@@ -4027,6 +3783,17 @@ void RenderFrameImpl::DidCommitNavigation(
 
     render_accessibility_manager_->CloseConnection();
   }
+
+  // Drop the old document's `KeySystemSupport` connection so the new document
+  // observes its own `KeySystemSupportImpl` (`DocumentUserData`), even when
+  // `BrowserInterfaceBroker` is reused (e.g. navigating from the initial empty
+  // document to a same-origin document).
+  // TODO(crbug.com/489920801): Rebinding over a reused `BrowserInterfaceBroker`
+  // can race with `DidCommitProvisionalLoad`, and synchronous `about:blank`
+  // commits do not reset `DocumentUserData` on the browser side. Order
+  // `KeySystemSupport` binding with navigation commit and handle browser-side
+  // rebinding/reset.
+  media_factory_.ResetKeySystemSupport();
 
   // Notify the MediaPermissionDispatcher that its connection will be closed
   // due to a navigation to a different document.
@@ -4103,10 +3870,6 @@ void RenderFrameImpl::DidCommitDocumentReplacementNavigation(
 void RenderFrameImpl::DidClearWindowObject() {
   TRACE_EVENT("navigation", "RenderFrameImpl::DidClearWindowObject",
               perfetto::Flow::FromPointer(this));
-  if (enabled_bindings_.Has(BindingsPolicyValue::kWebUi) ||
-      enabled_bindings_.Has(BindingsPolicyValue::kWebUiHistograms)) {
-    WebUIExtension::Install(frame_, enabled_bindings_);
-  }
 
   const base::CommandLine& command_line =
       *base::CommandLine::ForCurrentProcess();
@@ -4215,12 +3978,6 @@ void RenderFrameImpl::DidFinishLoad() {
   }
 }
 
-void RenderFrameImpl::DidFinishLoadForPrinting() {
-  for (auto& observer : observers_) {
-    observer.DidFinishLoadForPrinting();
-  }
-}
-
 void RenderFrameImpl::DidFinishSameDocumentNavigation(
     blink::WebHistoryCommitType commit_type,
     bool is_synchronously_committed,
@@ -4240,7 +3997,7 @@ void RenderFrameImpl::DidFinishSameDocumentNavigation(
   if (is_synchronously_committed) {
     navigation_state = NavigationState::CreateForSynchronousCommit();
   } else {
-    navigation_state = document_state->TakeNavigationState();
+    navigation_state = document_state->TakeSameDocumentNavigationState();
   }
   navigation_state->set_was_within_same_document(true);
 
@@ -4287,7 +4044,8 @@ void RenderFrameImpl::DidFailAsyncSameDocumentCommit() {
   }
   DocumentState* document_state =
       DocumentState::FromDocumentLoader(frame_->GetDocumentLoader());
-  if (auto navigation_state = document_state->TakeNavigationState()) {
+  if (auto navigation_state =
+          document_state->TakeSameDocumentNavigationState()) {
     navigation_state->RunCommitSameDocumentNavigationCallback(
         blink::mojom::CommitResult::Aborted);
   }
@@ -4425,55 +4183,6 @@ void RenderFrameImpl::AbortClientNavigationImpl(bool for_new_navigation) {
   navigation_client_impl_.reset();
 }
 
-void RenderFrameImpl::DidChangeSelection(bool is_empty_selection,
-                                         blink::SyncCondition force_sync) {
-  if (!GetLocalRootWebFrameWidget()->HandlingInputEvent() &&
-      !GetLocalRootWebFrameWidget()->HandlingSelectRange()) {
-    // `EditContext::updateSelection` can be invoked from async event handlers
-    // (e.g. selectionchange) outside of an input-event scope. We must still
-    // propagate selection to the browser.
-    const bool is_editcontext_active =
-        frame_->GetInputMethodController() &&
-        frame_->GetInputMethodController()->IsEditContextActive() &&
-        base::FeatureList::IsEnabled(features::kEditContextSelectionSync);
-    if (!is_editcontext_active) {
-      return;
-    }
-  }
-
-  if (is_empty_selection) {
-    selection_text_.clear();
-  }
-
-  // UpdateTextInputState should be called before SyncSelectionIfRequired.
-  // UpdateTextInputState may send TextInputStateChanged to notify the focus
-  // was changed, and SyncSelectionIfRequired may send SelectionChanged
-  // to notify the selection was changed.  Focus change should be notified
-  // before selection change.
-  GetLocalRootWebFrameWidget()->UpdateTextInputState();
-  SyncSelectionIfRequired(force_sync);
-}
-
-void RenderFrameImpl::OnMainFrameRectangleChanged(
-    const gfx::Rect& main_frame_rect) {
-  if (main_frame_rect != main_frame_rect_) {
-    main_frame_rect_ = main_frame_rect;
-    for (auto& observer : observers_) {
-      observer.OnMainFrameRectangleChanged(main_frame_rect);
-    }
-  }
-}
-
-void RenderFrameImpl::OnMainFrameViewportRectangleChanged(
-    const gfx::Rect& main_frame_viewport_rect) {
-  if (main_frame_viewport_rect != main_frame_viewport_rect_) {
-    main_frame_viewport_rect_ = main_frame_viewport_rect;
-    for (auto& observer : observers_) {
-      observer.OnMainFrameViewportRectangleChanged(main_frame_viewport_rect);
-    }
-  }
-}
-
 void RenderFrameImpl::OnOverlayPopupAdDetected() {
   for (auto& observer : observers_) {
     observer.OnOverlayPopupAdDetected();
@@ -4589,24 +4298,6 @@ void RenderFrameImpl::FinalizeRequestInternal(
   }
 }
 
-void RenderFrameImpl::DidLoadResourceFromMemoryCache(
-    const blink::WebURLRequest& request,
-    const blink::WebURLResponse& response) {
-  if (load_from_memory_cache_callback_) {
-    load_from_memory_cache_callback_.Run(
-        request.Url(), response.RequestId(),
-        base::ByteSize(response.EncodedBodyLength()),
-        response.MimeType().Utf8(), response.FromArchive());
-  } else {
-    for (auto& observer : observers_) {
-      observer.DidLoadResourceFromMemoryCache(
-          request.Url(), response.RequestId(),
-          base::ByteSize(response.EncodedBodyLength()),
-          response.MimeType().Utf8(), response.FromArchive());
-    }
-  }
-}
-
 void RenderFrameImpl::DidStartResponse(
     const url::SchemeHostPort& final_response_url,
     int request_id,
@@ -4653,11 +4344,6 @@ void RenderFrameImpl::DidReceiveTransferSizeUpdate(
   for (auto& observer : observers_) {
     observer.DidReceiveTransferSizeUpdate(resource_id, received_data_length);
   }
-}
-
-void RenderFrameImpl::SetLoadFromMemoryCacheCallback(
-    LoadFromMemoryCacheCallback callback) {
-  load_from_memory_cache_callback_ = std::move(callback);
 }
 
 void RenderFrameImpl::SetDidStartResponseCallback(
@@ -5113,8 +4799,6 @@ void RenderFrameImpl::UpdateNavigationHistory(
       navigation_state->commit_params();
 
   GetWebFrame()->UpdateCurrentHistoryItem();
-  GetWebFrame()->SetTargetToCurrentHistoryItem(
-      blink::WebString::FromUtf8(unique_name_helper_.value()));
 
   bool is_new_navigation = commit_type == blink::kWebStandardCommit;
   blink::WebView* webview = GetWebView();
@@ -5214,13 +4898,6 @@ void RenderFrameImpl::DidCommitNavigationInternal(
       GetFrameHost()->DidCommitProvisionalLoad(std::move(params),
                                                std::move(interface_params));
     }
-  }
-
-  // Ensure we will propagate the main frame and viewport rect when the main
-  // frame commits even if the rect does not change across navigations.
-  if (IsMainFrame()) {
-    main_frame_rect_.reset();
-    main_frame_viewport_rect_.reset();
   }
 
   // Record metrics and trace events for the navigation that was just committed.
@@ -5341,12 +5018,6 @@ blink::mojom::CommitResult RenderFrameImpl::PrepareForHistoryNavigationCommit(
 
 bool RenderFrameImpl::SwapIn(WebFrame* previous_web_frame) {
   CHECK(!in_frame_tree_);
-
-  // The unique name can still change in `WebFrame::Swap()` below (due to JS
-  // changing the browsing context name), but in practice, this seems to be good
-  // enough.
-  unique_name_helper_.set_propagated_name(
-      GetUniqueNameOfWebFrame(previous_web_frame));
 
   // Swapping out a frame can dispatch JS event handlers, causing `this` to be
   // deleted.
@@ -5493,7 +5164,7 @@ void RenderFrameImpl::BeginNavigation(
     // just staying at the initial about:blank document.
     RenderFrameImpl* parent = RenderFrameImpl::FromWebFrame(frame_->Parent());
     auto iter = parent->history_subframe_unique_names_.find(
-        unique_name_helper_.value());
+        frame_->UniqueName().Utf8());
     if (iter != parent->history_subframe_unique_names_.end()) {
       bool history_item_is_about_blank = iter->second;
       is_history_navigation_in_new_child_frame =
@@ -5674,7 +5345,8 @@ void RenderFrameImpl::SynchronouslyCommitAboutBlankForBug778318(
   // TODO(dgozman): should we follow the RFI::CommitNavigation path instead?
   auto navigation_params = WebNavigationParams::CreateFromInfo(*info);
   // This quirk is internal to the renderer, so just reuse the previous
-  // DocumentToken.
+  // DocumentToken (`devtools_navigation_token` is likewise copied from the
+  // initial DocumentLoader inside WebLocalFrameImpl::CommitNavigation()).
   navigation_params->document_token = frame_->GetDocument().Token();
   // Similarly, don't update the initiator state token.
   navigation_params->initiator_state_token = frame_->GetInitiatorStateToken();
@@ -5840,6 +5512,7 @@ void RenderFrameImpl::OpenURL(std::unique_ptr<blink::WebNavigationInfo> info) {
     params->initiator_base_url = info->requestor_base_url;
   }
   params->actual_navigation_start = info->actual_navigation_start;
+  params->input_start = info->input_start;
   params->post_body = blink::GetRequestBodyForWebURLRequest(info->url_request);
   DCHECK_EQ(!!params->post_body, IsHttpPost(info->url_request));
   params->extra_headers =
@@ -5973,64 +5646,6 @@ RenderFrameImpl::CreateLoaderFactoryBundle(
   }
 
   return loader_factories;
-}
-
-void RenderFrameImpl::SyncSelectionIfRequired(blink::SyncCondition force_sync) {
-  std::u16string text;
-  size_t offset;
-  gfx::Range range;
-  {
-    WebInputMethodController* controller = frame_->GetInputMethodController();
-    WebRange selection = controller->GetSelectionOffsets();
-    if (selection.IsNull()) {
-      return;
-    }
-
-    range = gfx::Range(selection.StartOffset(), selection.EndOffset());
-
-    if (controller->TextInputType() != blink::kWebTextInputTypeNone) {
-      // If current focused element is editable, we will send 100 more chars
-      // before and after selection. It is for input method surrounding text
-      // feature.
-      if (selection.StartOffset() > kExtraCharsBeforeAndAfterSelection) {
-        offset = selection.StartOffset() - kExtraCharsBeforeAndAfterSelection;
-      } else {
-        offset = 0;
-      }
-      size_t length =
-          selection.EndOffset() - offset + kExtraCharsBeforeAndAfterSelection;
-      WebString value = controller->TextInputInfo().value;
-      text = value.IsNull() ? value.Utf16()
-                            : value.Substring(offset, length).Utf16();
-    } else {
-      offset = selection.StartOffset();
-      text = frame_->SelectionAsText().Utf16();
-      // http://crbug.com/101435
-      // In some case, frame->selectionAsText() returned text's length is not
-      // equal to the length returned from frame_->GetSelectionOffsets(). So we
-      // have to set the range according to text.length().
-      range.set_end(range.start() + text.length());
-    }
-  }
-
-  const bool has_selection = frame_->HasSelection();
-
-  // TODO(dglazkov): Investigate if and why this would be happening,
-  // and resolve this. We shouldn't be carrying selection text here.
-  // http://crbug.com/632920.
-  // Sometimes we get repeated didChangeSelection calls from webkit when
-  // the selection hasn't actually changed. We don't want to report these
-  // because it will cause us to continually claim the X clipboard.
-  if (force_sync == blink::SyncCondition::kForced ||
-      selection_text_offset_ != offset || selection_range_ != range ||
-      selection_text_ != text || has_selection_ != has_selection) {
-    selection_text_ = text;
-    selection_text_offset_ = offset;
-    selection_range_ = range;
-    has_selection_ = has_selection;
-    SetSelectedText(text, offset, range);
-  }
-  GetLocalRootWebFrameWidget()->UpdateSelectionBounds();
 }
 
 void RenderFrameImpl::CreateAudioInputStream(
@@ -6602,12 +6217,6 @@ RenderFrameImpl::MaybeGetBackgroundResourceFetchAssets() {
   return background_resource_fetch_context_;
 }
 
-void RenderFrameImpl::OnStopLoading() {
-  for (auto& observer : observers_) {
-    observer.OnStop();
-  }
-}
-
 bool RenderFrameImpl::IsRequestingNavigation() {
   return is_requesting_navigation_;
 }
@@ -6978,6 +6587,8 @@ WebView* RenderFrameImpl::CreateNewWindow(
   main_frame_params->frame = std::move(pending_frame_receiver);
   main_frame_params->interface_broker = std::move(browser_interface_broker);
   main_frame_params->document_token = reply->document_token;
+  main_frame_params->devtools_navigation_token =
+      reply->devtools_navigation_token;
   main_frame_params->sandbox_origin_token = reply->sandbox_origin_token;
   main_frame_params->initiator_state_token = reply->initiator_state_token;
   main_frame_params->policy_container = std::move(reply->policy_container);

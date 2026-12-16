@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "ash/system/mahi/test/mock_mahi_media_app_events_proxy.h"
+#include "base/command_line.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/strings/strcat.h"
@@ -69,6 +70,15 @@ class ReadWriteCardsManagerImplTest : public ChromeAshTestBase {
       const ReadWriteCardsManagerImplTest&) = delete;
 
   ~ReadWriteCardsManagerImplTest() override = default;
+
+  // ChromeAshTestBase:
+  void SetUpInitParams(ash::AshTestHelper::InitParams& init_params) override {
+    ChromeAshTestBase::SetUpInitParams(init_params);
+    // TODO(crbug.com/473653626): Migrate to AshTestHelper::LogIn(). Logging
+    // in to SessionManager requires IdentityManagerProvider, which is not
+    // set up.
+    init_params.use_legacy_login = true;
+  }
 
   void SetUp() override {
     base::CommandLine::ForCurrentProcess()->AppendSwitch(

@@ -18,6 +18,10 @@
 #include "base/android/device_info.h"
 #include "chrome/browser/flags/android/chrome_feature_list.h"
 #endif  // BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/glic/public/glic_enabling.h"
+#include "chrome/browser/glic/public/glic_feature.h"
+#include "chrome/browser/glic/public/glic_keyed_service.h"
+#include "chrome/browser/glic/public/glic_provider_spec.h"
 #include "chrome/browser/page_image_service/image_service_factory.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_avatar_icon_util.h"
@@ -38,7 +42,6 @@
 #include "components/page_image_service/image_service_handler.h"
 #include "components/signin/public/base/signin_buildflags.h"
 #include "components/strings/grit/components_strings.h"
-#include "components/sync/base/features.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_ui.h"
@@ -63,11 +66,6 @@ namespace {
 content::WebUIDataSource* CreateAndAddHistoryUIHTMLSource(Profile* profile) {
   content::WebUIDataSource* source = content::WebUIDataSource::CreateAndAdd(
       profile, chrome::kChromeUIHistoryHost);
-
-#if !BUILDFLAG(IS_CHROMEOS)
-  source->AddBoolean("unoPhase2FollowUp",
-                     base::FeatureList::IsEnabled(syncer::kUnoPhase2FollowUp));
-#endif  // !BUILDFLAG(IS_CHROMEOS)
 
   HistoryUtil::PopulateCommonSourceForHistory(source, profile);
 
@@ -98,8 +96,9 @@ content::WebUIDataSource* CreateAndAddHistoryUIHTMLSource(Profile* profile) {
   const bool is_critical_actions_enabled = base::FeatureList::IsEnabled(
       critical_actions::features::kCriticalActionHistory);
   const bool is_critical_actions_chat_linkouts_enabled =
-      is_critical_actions_enabled &&
-      critical_actions::features::kEnableChatLinkouts.Get();
+      critical_actions::features::IsChatLinkoutsEnabled();
+  const bool is_critical_actions_action_level_chat_linkouts_enabled =
+      critical_actions::features::IsActionLevelChatLinkoutsEnabled();
 
   source->AddString(
       "sidebarFooterGMAOnly",
@@ -158,12 +157,21 @@ content::WebUIDataSource* CreateAndAddHistoryUIHTMLSource(Profile* profile) {
   source->AddBoolean("isCriticalActionsEnabled", is_critical_actions_enabled);
   source->AddBoolean("isCriticalActionsChatLinkoutsEnabled",
                      is_critical_actions_chat_linkouts_enabled);
+  source->AddBoolean("isCriticalActionsActionLevelChatLinkoutsEnabled",
+                     is_critical_actions_action_level_chat_linkouts_enabled);
   source->AddBoolean("isHistoryPageRefreshEnabled",
                      features::IsHistoryPageRefreshEnabled());
+#if !BUILDFLAG(IS_ANDROID)
+  if (features::IsHistoryPageRefreshEnabled()) {
+    source->AddLocalizedString("noResults", IDS_HISTORY_EMPTY_HISTORY);
+  }
+#endif  // !BUILDFLAG(IS_ANDROID)
 
   source->AddString("webuiRefresh2026", features::IsWebuiRefresh2026Enabled()
                                             ? "webui-refresh-2026"
                                             : "");
+
+  history::PopulateGlicDataSource(source, profile);
 
   // Platform-specific data sources (e.g. history clusters).
   history::PopulatePlatformDataSource(source, profile);
@@ -172,6 +180,28 @@ content::WebUIDataSource* CreateAndAddHistoryUIHTMLSource(Profile* profile) {
 }
 
 }  // namespace
+
+namespace history {
+
+void PopulateGlicDataSource(content::WebUIDataSource* source,
+                            Profile* profile) {
+  const glic::GlicProviderSpec& provider_spec =
+      glic::GetGlicProviderSpec(profile);
+  const bool is_glic_enabled =
+      provider_spec.SupportsFeature(glic::GlicFeature::kGeminiAppsActivity) &&
+      glic::GlicEnabling::ShouldShowSettingsPage(profile);
+  auto* glic_service = glic::GlicKeyedService::Get(profile);
+  const bool is_glic_web_actuation_available =
+      provider_spec.IsActuationSupported() &&
+      glic::GlicEnabling::IsEnabledAndConsentForProfile(profile) &&
+      glic_service && glic_service->enabling().GetUserEnabledActuationOnWeb();
+
+  source->AddBoolean(kIsGlicEnabledKey, is_glic_enabled);
+  source->AddBoolean(kIsGlicWebActuationAvailableKey,
+                     is_glic_web_actuation_available);
+}
+
+}  // namespace history
 
 HistoryUIConfig::HistoryUIConfig()
     : WebUIConfig(content::kChromeUIScheme, chrome::kChromeUIHistoryHost) {}

@@ -39,9 +39,11 @@ public class NtpThemeCollectionManager {
     private final Context mContext;
     private final NtpCustomizationConfigManager mNtpCustomizationConfigManager;
     private final Callback<Bitmap> mOnThemeImageSelectedCallback;
-    private final @Nullable ImageFetcher mImageFetcher;
+    private final String mProfileBaseName;
+
+    private @Nullable ImageFetcher mImageFetcher;
     private boolean mHasActiveSelection;
-    private @Nullable Runnable mFetchNextImageRunnable;
+    private boolean mIsDestroyed;
     // Cancels the callback of the in-flight download when a newer selection starts, or when the
     // current selection is canceled or destroyed, so that any stale result is dropped when it
     // arrives.
@@ -60,17 +62,25 @@ public class NtpThemeCollectionManager {
         mNtpThemeCollectionBridge =
                 new NtpThemeCollectionBridge(profile, this::onCustomBackgroundImageUpdated);
         mOnThemeImageSelectedCallback = onThemeImageSelectedCallback;
-        mImageFetcher = NtpCustomizationUtils.createImageFetcher(profile);
+        mProfileBaseName = profile.getBaseName();
+        mImageFetcher = NtpCustomizationUtils.createNetworkImageFetcher(profile);
         mNtpCustomizationConfigManager = NtpCustomizationConfigManager.getInstance();
     }
 
     /**
-     * Cleans up the C++ side of {@link NtpThemeCollectionBridge} and cancels any in-flight
-     * download.
+     * Cleans up the C++ side of {@link NtpThemeCollectionBridge}, cancels any in-flight download,
+     * and destroys the {@link ImageFetcher}.
      */
     public void destroy() {
+        if (mIsDestroyed) return;
+
+        mIsDestroyed = true;
         mNtpThemeCollectionBridge.destroy();
         cancelPendingSelection();
+        if (mImageFetcher != null) {
+            mImageFetcher.destroy();
+            mImageFetcher = null;
+        }
     }
 
     /**
@@ -134,7 +144,6 @@ public class NtpThemeCollectionManager {
     /** Cancels any in-flight theme collection selection or download. */
     public void cancelPendingSelection() {
         mHasActiveSelection = false;
-        mFetchNextImageRunnable = null;
         resetDownloadCallbackController();
     }
 
@@ -172,17 +181,14 @@ public class NtpThemeCollectionManager {
      */
     private void handleFetchedThemeCollectionImage(
             CustomBackgroundInfo info, @Nullable Bitmap bitmap) {
-        if (bitmap == null) {
-            mFetchNextImageRunnable = null;
-            return;
-        }
+        if (bitmap == null) return;
 
         BackgroundImageInfo backgroundImageInfo =
                 NtpCustomizationUtils.getDefaultBackgroundImageInfo(mContext, bitmap);
 
         String fileId = null;
         if (NtpCustomizationUtils.isNTPCustomizationSyncEnabled()) {
-            fileId = NtpCustomizationUtils.getFileName(info.backgroundUrl.getPath());
+            fileId = NtpCustomizationUtils.getFileIdHashFromUrl(info.backgroundUrl);
         }
         NtpBackgroundDataThemeCollection backgroundData =
                 new NtpBackgroundDataThemeCollection(
@@ -191,14 +197,10 @@ public class NtpThemeCollectionManager {
                         backgroundImageInfo,
                         bitmap,
                         /* primaryColor= */ null,
-                        fileId);
+                        fileId,
+                        mProfileBaseName);
         mNtpCustomizationConfigManager.onBackgroundDataChanged(mContext, backgroundData);
         mOnThemeImageSelectedCallback.onResult(bitmap);
-
-        if (mFetchNextImageRunnable != null) {
-            mFetchNextImageRunnable.run();
-            mFetchNextImageRunnable = null;
-        }
     }
 
     /**
@@ -209,7 +211,6 @@ public class NtpThemeCollectionManager {
     public void setThemeCollectionDailyRefreshed(String themeCollectionId) {
         cancelPendingSelection();
         mHasActiveSelection = true;
-        mFetchNextImageRunnable = mNtpThemeCollectionBridge::fetchNextThemeCollectionImage;
         mNtpThemeCollectionBridge.setThemeCollectionDailyRefreshed(themeCollectionId);
     }
 

@@ -33,14 +33,17 @@ import org.chromium.base.Token;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
+import org.chromium.base.test.util.HistogramWatcher;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.layouts.LayoutManager;
 import org.chromium.chrome.browser.layouts.LayoutType;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabSelectionType;
+import org.chromium.chrome.browser.tab_ui.TabSwitcherUtils.HubShowReason;
 import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
 import org.chromium.components.tab_group_sync.LocalTabGroupId;
+import org.chromium.components.tab_group_sync.OpeningSource;
 import org.chromium.components.tab_group_sync.SavedTabGroup;
 import org.chromium.components.tab_group_sync.TabGroupSyncService;
 import org.chromium.components.tab_group_sync.TabGroupUiActionHandler;
@@ -105,7 +108,7 @@ public class TabSwitcherUtilsUnitTest {
         SavedTabGroup syncGroup1 = new SavedTabGroup();
         syncGroup1.syncId = SYNC_GROUP_ID1;
         SavedTabGroup syncGroup2 = new SavedTabGroup();
-        syncGroup2.localId = new LocalTabGroupId(TAB_GROUP_ID_1);
+        syncGroup2.localId = new LocalTabGroupId(TabGroupId.fromRawToken(TAB_GROUP_ID_1));
         when(mTabGroupSyncService.getGroup(SYNC_GROUP_ID1)).thenReturn(syncGroup1);
         when(mTabModel.containsTabGroup(TabGroupId.fromOptionalToken(TAB_GROUP_ID_1)))
                 .thenReturn(true);
@@ -114,10 +117,10 @@ public class TabSwitcherUtilsUnitTest {
                             Mockito.reset(mTabGroupSyncService);
                             when(mTabGroupSyncService.getGroup(SYNC_GROUP_ID1))
                                     .thenReturn(syncGroup2);
-                            return null;
+                            return true;
                         })
                 .when(mTabGroupUiActionHandler)
-                .openTabGroup(SYNC_GROUP_ID1);
+                .openTabGroup(SYNC_GROUP_ID1, OpeningSource.OPENED_FROM_REVISIT_UI);
 
         TabSwitcherUtils.focusTabGroup(
                 SYNC_GROUP_ID1,
@@ -132,7 +135,7 @@ public class TabSwitcherUtilsUnitTest {
     @Test
     public void testFocusTabGroup_groupDoesNotExist() {
         SavedTabGroup syncGroup = new SavedTabGroup();
-        syncGroup.localId = new LocalTabGroupId(TAB_GROUP_ID_1);
+        syncGroup.localId = new LocalTabGroupId(TabGroupId.fromRawToken(TAB_GROUP_ID_1));
         when(mTabGroupSyncService.getGroup(SYNC_GROUP_ID1)).thenReturn(syncGroup);
         when(mTabModel.containsTabGroup(TabGroupId.fromOptionalToken(TAB_GROUP_ID_1)))
                 .thenReturn(false);
@@ -151,7 +154,7 @@ public class TabSwitcherUtilsUnitTest {
     @Test
     public void testFocusTabGroup_alreadyOpen() {
         SavedTabGroup syncGroup = new SavedTabGroup();
-        syncGroup.localId = new LocalTabGroupId(TAB_GROUP_ID_1);
+        syncGroup.localId = new LocalTabGroupId(TabGroupId.fromRawToken(TAB_GROUP_ID_1));
         when(mTabGroupSyncService.getGroup(SYNC_GROUP_ID1)).thenReturn(syncGroup);
         when(mTabModel.containsTabGroup(TabGroupId.fromOptionalToken(TAB_GROUP_ID_1)))
                 .thenReturn(true);
@@ -193,11 +196,15 @@ public class TabSwitcherUtilsUnitTest {
         DeviceInfo.setIsDesktopForTesting(true);
         when(mLayoutManager.isLayoutVisible(LayoutType.HUB)).thenReturn(false);
         Runnable callback = mock(Runnable.class);
+        HistogramWatcher watcher =
+                HistogramWatcher.newBuilder().expectNoRecords("Android.Hub.ShowReason").build();
 
-        TabSwitcherUtils.navigateToTabSwitcher(mLayoutManager, /* animate= */ false, callback);
+        TabSwitcherUtils.navigateToTabSwitcher(
+                mLayoutManager, /* animate= */ false, HubShowReason.QUICK_DELETE, callback);
 
         verify(callback).run();
         verify(mLayoutManager, never()).showLayout(eq(LayoutType.HUB), anyBoolean());
+        watcher.assertExpected();
     }
 
     @Test
@@ -205,11 +212,118 @@ public class TabSwitcherUtilsUnitTest {
         DeviceInfo.setIsDesktopForTesting(false);
         when(mLayoutManager.isLayoutVisible(LayoutType.HUB)).thenReturn(false);
         Runnable callback = mock(Runnable.class);
+        HistogramWatcher watcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        "Android.Hub.ShowReason", HubShowReason.QUICK_DELETE);
 
-        TabSwitcherUtils.navigateToTabSwitcher(mLayoutManager, /* animate= */ false, callback);
+        TabSwitcherUtils.navigateToTabSwitcher(
+                mLayoutManager, /* animate= */ false, HubShowReason.QUICK_DELETE, callback);
 
         verify(mLayoutManager).showLayout(eq(LayoutType.HUB), eq(false));
         verify(callback, never()).run();
+        watcher.assertExpected();
+    }
+
+    @Test
+    public void testNavigateToTabSwitcher_alreadyVisible_doesNotRecordShowReason() {
+        DeviceInfo.setIsDesktopForTesting(false);
+        when(mLayoutManager.isLayoutVisible(LayoutType.HUB)).thenReturn(true);
+        Runnable callback = mock(Runnable.class);
+        HistogramWatcher watcher =
+                HistogramWatcher.newBuilder().expectNoRecords("Android.Hub.ShowReason").build();
+
+        TabSwitcherUtils.navigateToTabSwitcher(
+                mLayoutManager, /* animate= */ false, HubShowReason.QUICK_DELETE, callback);
+
+        verify(callback).run();
+        verify(mLayoutManager, never()).showLayout(eq(LayoutType.HUB), anyBoolean());
+        watcher.assertExpected();
+    }
+
+    @Test
+    public void testRecordHubShowReason_notVisibleAndNotQueued_records() {
+        when(mLayoutManager.isLayoutVisible(LayoutType.HUB)).thenReturn(false);
+        when(mLayoutManager.getNextLayoutType()).thenReturn(LayoutType.BROWSING);
+        HistogramWatcher watcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        "Android.Hub.ShowReason", HubShowReason.TOOLBAR_BUTTON);
+
+        TabSwitcherUtils.recordHubShowReason(mLayoutManager, HubShowReason.TOOLBAR_BUTTON);
+
+        watcher.assertExpected();
+    }
+
+    @Test
+    public void testRecordHubShowReason_visibleAndNotStartingToHide_doesNotRecord() {
+        when(mLayoutManager.isLayoutVisible(LayoutType.HUB)).thenReturn(true);
+        when(mLayoutManager.isLayoutStartingToHide(LayoutType.HUB)).thenReturn(false);
+        HistogramWatcher watcher =
+                HistogramWatcher.newBuilder().expectNoRecords("Android.Hub.ShowReason").build();
+
+        TabSwitcherUtils.recordHubShowReason(mLayoutManager, HubShowReason.TOOLBAR_BUTTON);
+
+        watcher.assertExpected();
+    }
+
+    @Test
+    public void testRecordHubShowReason_visibleAndStartingToHide_records() {
+        when(mLayoutManager.isLayoutVisible(LayoutType.HUB)).thenReturn(true);
+        when(mLayoutManager.isLayoutStartingToHide(LayoutType.HUB)).thenReturn(true);
+        when(mLayoutManager.getNextLayoutType()).thenReturn(LayoutType.BROWSING);
+        HistogramWatcher watcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        "Android.Hub.ShowReason", HubShowReason.TAB_CLOSED);
+
+        TabSwitcherUtils.recordHubShowReason(mLayoutManager, HubShowReason.TAB_CLOSED);
+
+        watcher.assertExpected();
+    }
+
+    @Test
+    public void testRecordHubShowReason_startingToHideAndHubQueued_doesNotRecord() {
+        when(mLayoutManager.isLayoutVisible(LayoutType.HUB)).thenReturn(true);
+        when(mLayoutManager.isLayoutStartingToHide(LayoutType.HUB)).thenReturn(true);
+        when(mLayoutManager.getNextLayoutType()).thenReturn(LayoutType.HUB);
+        HistogramWatcher watcher =
+                HistogramWatcher.newBuilder().expectNoRecords("Android.Hub.ShowReason").build();
+
+        TabSwitcherUtils.recordHubShowReason(mLayoutManager, HubShowReason.TAB_CLOSED);
+
+        watcher.assertExpected();
+    }
+
+    @Test
+    public void testRecordHubShowReason_notVisibleAndHubQueued_doesNotRecord() {
+        when(mLayoutManager.isLayoutVisible(LayoutType.HUB)).thenReturn(false);
+        when(mLayoutManager.getNextLayoutType()).thenReturn(LayoutType.HUB);
+        HistogramWatcher watcher =
+                HistogramWatcher.newBuilder().expectNoRecords("Android.Hub.ShowReason").build();
+
+        TabSwitcherUtils.recordHubShowReason(mLayoutManager, HubShowReason.TOOLBAR_BUTTON);
+
+        watcher.assertExpected();
+    }
+
+    @Test
+    public void testShowHubLayout_recordsBeforeShowLayoutMutatesNextLayoutType() {
+        when(mLayoutManager.isLayoutVisible(LayoutType.HUB)).thenReturn(false);
+        when(mLayoutManager.getNextLayoutType()).thenReturn(LayoutType.BROWSING);
+        doAnswer(
+                        inv -> {
+                            when(mLayoutManager.getNextLayoutType()).thenReturn(LayoutType.HUB);
+                            return null;
+                        })
+                .when(mLayoutManager)
+                .showLayout(LayoutType.HUB, true);
+        HistogramWatcher watcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        "Android.Hub.ShowReason", HubShowReason.TAB_CLOSED);
+
+        TabSwitcherUtils.showHubLayout(
+                mLayoutManager, /* animate= */ true, HubShowReason.TAB_CLOSED);
+
+        verify(mLayoutManager).showLayout(LayoutType.HUB, true);
+        watcher.assertExpected();
     }
 
     @Test
@@ -217,7 +331,7 @@ public class TabSwitcherUtilsUnitTest {
     public void testFocusTabGroup_disabledOnDesktop_selectsTabAndDoesNotOpenDialog() {
         DeviceInfo.setIsDesktopForTesting(true);
         SavedTabGroup syncGroup = new SavedTabGroup();
-        syncGroup.localId = new LocalTabGroupId(TAB_GROUP_ID_1);
+        syncGroup.localId = new LocalTabGroupId(TabGroupId.fromRawToken(TAB_GROUP_ID_1));
         when(mTabGroupSyncService.getGroup(SYNC_GROUP_ID1)).thenReturn(syncGroup);
         when(mTabModel.containsTabGroup(TabGroupId.fromOptionalToken(TAB_GROUP_ID_1)))
                 .thenReturn(true);

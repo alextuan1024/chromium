@@ -7,6 +7,7 @@
 #include <utility>
 #include <variant>
 
+#include "base/check.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/strings/utf_string_conversions.h"
@@ -44,6 +45,7 @@
 #include "ui/views/property_effects.h"
 #include "ui/views/style/platform_style.h"
 #include "ui/views/view_class_properties.h"
+#include "ui/views/view_hierarchy_changed_details.h"
 #include "ui/views/widget/widget.h"
 
 #if defined(USE_AURA)
@@ -261,8 +263,11 @@ void Button::SetState(ButtonState state) {
   GetViewAccessibility().SetIsEnabled(state_ != STATE_DISABLED);
   GetViewAccessibility().SetIsHovered(state_ == STATE_HOVERED);
   UpdateAccessibleCheckedState();
+  auto weak_this = weak_ptr_factory_.GetWeakPtr();
   StateChanged(old_state);
+  CHECK(weak_this);
   OnPropertyChanged(&state_, PropertyEffects::kPaint);
+  CHECK(weak_this);
 }
 
 int Button::GetTag() const {
@@ -377,10 +382,7 @@ void Button::SetHotTracked(bool is_hot_tracked) {
   if (state_ != STATE_DISABLED) {
     SetState(is_hot_tracked ? STATE_HOVERED : STATE_NORMAL);
     if (show_ink_drop_when_hot_tracked_) {
-      InkDrop::Get(ink_drop_view_)
-          ->AnimateToState(is_hot_tracked ? views::InkDropState::ACTIVATED
-                                          : views::InkDropState::HIDDEN,
-                           nullptr);
+      InkDrop::Get(ink_drop_view_)->GetInkDrop()->SetHovered(is_hot_tracked);
     }
   }
 

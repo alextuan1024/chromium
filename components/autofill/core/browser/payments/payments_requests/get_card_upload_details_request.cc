@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "base/functional/callback.h"
+#include "base/i18n/language_tag.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
 #include "base/notreached.h"
@@ -34,7 +35,7 @@ GetCardUploadDetailsRequest::GetCardUploadDetailsRequest(
     const int detected_values,
     const std::vector<ClientBehaviorConstants>& client_behavior_signals,
     const bool full_sync_enabled,
-    const std::string& app_locale,
+    const base::i18n::LanguageTag& app_locale,
     base::OnceCallback<void(PaymentsAutofillClient::PaymentsRpcResult,
                             const std::u16string&,
                             std::unique_ptr<base::DictValue>,
@@ -65,7 +66,7 @@ std::string GetCardUploadDetailsRequest::GetRequestContentType() {
 std::string GetCardUploadDetailsRequest::GetRequestContent() {
   base::DictValue request_dict;
   base::DictValue context;
-  context.Set("language_code", app_locale_);
+  context.Set("language_code", app_locale_.tag_string());
   context.Set("billable_service", billable_service_number_);
   if (billing_customer_number_ != 0) {
     context.Set("customer_context",
@@ -118,20 +119,16 @@ std::string GetCardUploadDetailsRequest::GetRequestContent() {
 
 void GetCardUploadDetailsRequest::ParseResponse(
     const base::DictValue& response) {
-  const auto* context_token = response.FindString("context_token");
   context_token_ =
-      context_token ? base::UTF8ToUTF16(*context_token) : std::u16string();
+      base::UTF8ToUTF16(response.FindStr("context_token").value_or(""));
 
   const base::DictValue* dictionary_value = response.FindDict("legal_message");
   if (dictionary_value)
     legal_message_ =
         std::make_unique<base::DictValue>(dictionary_value->Clone());
 
-  const auto* supported_card_bin_ranges_string =
-      response.FindString("supported_card_bin_ranges_string");
   supported_card_bin_ranges_ = ParseSupportedCardBinRangesString(
-      supported_card_bin_ranges_string ? *supported_card_bin_ranges_string
-                                       : std::string());
+      response.FindStr("supported_card_bin_ranges_string").value_or(""));
 }
 
 bool GetCardUploadDetailsRequest::IsResponseComplete() {

@@ -133,7 +133,7 @@ class LockContentsViewUnitTest : public LoginTestBase {
   void SetUpInitParams(AshTestHelper::InitParams& init_params) override {
     LoginTestBase::SetUpInitParams(init_params);
     ASSERT_TRUE(init_params.users.empty());
-    init_params.users.push_back(LoginInfo{});
+    init_params.users = AshTestHelper::InitParams::DefaultUsers();
   }
 
   // Change the active LoginBigUserView by sending a mouse click event.
@@ -3442,6 +3442,55 @@ TEST_F(LockContentsViewUnitTest, PinDelayMessageCorrectness) {
 
   // Pin becomes available again.
   AdvanceClock(base::Hours(1));
+  EXPECT_TRUE(pin_view->GetVisible());
+  EXPECT_FALSE(pin_status_message_view->GetVisible());
+}
+
+// Regression test for b/359675093. The PIN lockout ends while the refresh timer
+// of the PIN status message does not run (as during a suspend), and the auth UI
+// is laid out again before the timer catches up. Making the PIN available
+// starts an auth layout; that must not happen in the middle of the layout that
+// is already running.
+TEST_F(LockContentsViewUnitTest, PinLockoutEndsBeforeAuthLayout) {
+  ASSERT_NO_FATAL_FAILURE(ShowLockScreen());
+  LockContentsView* contents =
+      LockScreen::TestApi(LockScreen::Get()).contents_view();
+
+  AddUsers(1);
+
+  LoginBigUserView* big_view =
+      LockContentsViewTestApi(contents).primary_big_view();
+  LoginAuthUserView::TestApi auth_test_api(big_view->auth_user());
+  LoginPinView* pin_view = auth_test_api.pin_view();
+  PinStatusMessageView* pin_status_message_view =
+      auth_test_api.pin_status_message_view();
+
+  AccountId account_id = big_view->GetCurrentUser().basic_user_info.account_id;
+  contents->OnPinEnabledForUserChanged(account_id, true,
+                                       /*available_at*/ std::nullopt);
+  EXPECT_TRUE(pin_view->GetVisible());
+  EXPECT_FALSE(pin_status_message_view->GetVisible());
+
+  // Lock pin for 30 seconds.
+  contents->OnPinEnabledForUserChanged(
+      account_id, false,
+      /*available_at*/ base::Time::Now() + base::Seconds(30));
+  EXPECT_FALSE(pin_view->GetVisible());
+  EXPECT_TRUE(pin_status_message_view->GetVisible());
+
+  // The lockout ends, but the refresh timer has not run yet.
+  task_environment()->AdvanceClock(base::Seconds(31));
+
+  // Lay out the auth UI. A Smart Lock state change does this when the device
+  // resumes. The PIN is not made available from within this layout.
+  DataDispatcher()->SetSmartLockState(account_id,
+                                      SmartLockState::kConnectingToPhone);
+  EXPECT_FALSE(pin_view->GetVisible());
+  EXPECT_TRUE(pin_status_message_view->GetVisible());
+  EXPECT_TRUE(auth_test_api.GetPinStatusMessageContent().empty());
+
+  // The timer runs, and the PIN becomes available again.
+  task_environment()->FastForwardBy(base::Seconds(1));
   EXPECT_TRUE(pin_view->GetVisible());
   EXPECT_FALSE(pin_status_message_view->GetVisible());
 }

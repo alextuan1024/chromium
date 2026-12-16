@@ -49,11 +49,11 @@ import {FittingType, FormFieldFocusType} from './constants.js';
 import {SaveToDriveBubbleRequestType, SaveToDriveState} from './constants.js';
 // </if> enable_pdf_save_to_drive
 import type {MessageData} from './controller.js';
-import {PluginController} from './controller.js';
 // <if expr="enable_pdf_ink2">
 import {PluginControllerEventType} from './controller.js';
 // </if>
 // <if expr="enable_pdf_ink2">
+import {EditPdfCujTracker} from './edit_pdf_cuj_tracker.js';
 import {TextBoxState} from './elements/ink_text_box.js';
 // </if>
 import type {ChangePageAndXyDetail, ChangePageDetail, NavigateDetail} from './elements/viewer_bookmark.js';
@@ -203,8 +203,16 @@ function convertNoErrorStatusToSaveToDriveState(status: SaveToDriveStatus):
       return SaveToDriveState.UPLOADING;
     case SaveToDriveStatus.UPLOAD_COMPLETED:
       return SaveToDriveState.SUCCESS;
-    default:
+    case SaveToDriveStatus.NOT_STARTED:
+    case SaveToDriveStatus.ACCOUNT_CHOOSER_SHOWN:
+    case SaveToDriveStatus.ACCOUNT_SELECTED:
+    case SaveToDriveStatus.ACCOUNT_ADD_SELECTED:
+    case SaveToDriveStatus.ACCOUNT_ADDED:
+    case SaveToDriveStatus.UPLOAD_RETRIED:
+    case SaveToDriveStatus.UPLOAD_FAILED:
       return SaveToDriveState.UNINITIALIZED;
+    default:
+      assertNotReachedCase(status);
   }
 }
 
@@ -226,7 +234,7 @@ function convertSaveToDriveProgressToSaveToDriveState(
     case SaveToDriveErrorType.PARENT_FOLDER_SELECTION_FAILED:
       return SaveToDriveState.UNKNOWN_ERROR;
     default:
-      assertNotReached();
+      assertNotReachedCase(progress.errorType);
   }
 }
 
@@ -238,11 +246,29 @@ function saveToDriveStateIsFinalState(state: SaveToDriveState): boolean {
     case SaveToDriveState.SESSION_TIMEOUT_ERROR:
     case SaveToDriveState.UNKNOWN_ERROR:
       return true;
-    default:
+    case SaveToDriveState.UNINITIALIZED:
+    case SaveToDriveState.UPLOADING:
       return false;
+    default:
+      assertNotReachedCase(state);
   }
 }
 // </if> enable_pdf_save_to_drive
+
+/**
+ * Returns the serialized origin of `url` if it uses an allowed scheme (http,
+ * https, or chrome-extension), or null otherwise (including opaque and local
+ * schemes such as 'file:', 'externalfile:', or 'content:').
+ */
+function parseAllowedOrigin(url: string): string|null {
+  const origin = URL.parse(url)?.origin;
+  if (!origin ||
+      (!origin.startsWith('http://') && !origin.startsWith('https://') &&
+       !origin.startsWith('chrome-extension://'))) {
+    return null;
+  }
+  return origin;
+}
 
 export interface PdfViewerElement {
   $: {
@@ -371,6 +397,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
   private hasUrlHighlights_: boolean = false;
   // <if expr="enable_pdf_ink2">
   private accessor hasCommittedInk2Edits_: boolean = false;
+  private editPdfCujTracker_: EditPdfCujTracker|null = null;
   // </if>
   // <if expr="enable_pdf_ink2 or enable_pdf_save_to_drive">
   // `hasUnsavedEdits_` is set whenever the user makes edits to the PDF that
@@ -382,6 +409,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
       FormFieldFocusType.NONE;
   protected accessor loadProgress_: number = 0;
   private navigator_: PdfNavigator|null = null;
+  private originalOrigin_: string|null = null;
   protected accessor pageNo_: number = 0;
   private pdfGetSaveDataInBlocks_: boolean = false;
   // <if expr="enable_pdf_ink2">
@@ -401,7 +429,6 @@ export class PdfViewerElement extends PdfViewerBaseElement {
   // </if>
   private pdfSearchifySaveEnabled_: boolean = false;
   private pdfUseShowSaveFilePicker_: boolean = false;
-  private pluginController_: PluginController = PluginController.getInstance();
   // <if expr="enable_pdf_ink2">
   private restoreAnnotationMode_: AnnotationMode = AnnotationMode.OFF;
   // </if>
@@ -530,11 +557,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
         new NavigatorDelegateImpl(browserApi));
 
     // Listen for save commands from the browser.
-    if (this.pdfOopifEnabled) {
-      chrome.pdfViewerPrivate.onSave.addListener(this.onSave_.bind(this));
-    } else {
-      chrome.mimeHandlerPrivate.onSave.addListener(this.onSave_.bind(this));
-    }
+    chrome.pdfViewerPrivate.onSave.addListener(this.onSave_.bind(this));
 
     // Listen for hash updates from the browser.
     chrome.pdfViewerPrivate.onShouldUpdateViewport.addListener(
@@ -546,8 +569,9 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     // </if>
 
     this.embedded_ = this.browserApi!.getStreamInfo().embedded;
+    this.originalOrigin_ = parseAllowedOrigin(this.originalUrl);
 
-    if (this.pdfOopifEnabled && !this.embedded_) {
+    if (!this.embedded_) {
       // Give the full page PDF viewer focus so it can handle keyboard events
       // immediately.
       window.focus();
@@ -594,7 +618,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
         // Take over Ctrl+A (but not other combinations like Ctrl-Shift-A).
         // Note that on macOS, "Ctrl" is Command.
         if (hasCtrlModifierOnly(e)) {
-          this.pluginController_.selectAll();
+          this.pluginController.selectAll();
           // Since we do selection ourselves.
           e.preventDefault();
         }
@@ -729,7 +753,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
       case AnnotationMode.OFF:
         break;
       default:
-        assertNotReached();
+        assertNotReachedCase(this.annotationMode_);
     }
     // Record enter metrics if annotation mode is being changed to one of
     // the ink annotation modes.
@@ -746,7 +770,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
       case AnnotationMode.OFF:
         break;
       default:
-        assertNotReached();
+        assertNotReachedCase(newAnnotationMode);
     }
   }
   // </if>
@@ -776,8 +800,10 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     }
     if (this.restoreAnnotationMode_ === AnnotationMode.OFF) {
       this.recordEnterExitAnnotationModeMetrics_(newAnnotationMode);
+      this.editPdfCujTracker_?.onAnnotationModeChanged(
+          this.annotationMode_, newAnnotationMode);
     }
-    this.pluginController_.setAnnotationMode(newAnnotationMode);
+    this.pluginController.setAnnotationMode(newAnnotationMode);
     if (newAnnotationMode === AnnotationMode.DRAW &&
         !Ink2Manager.getInstance().isInitializationStarted()) {
       await Ink2Manager.getInstance().initializeBrush();
@@ -793,8 +819,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
   // </if> enable_pdf_ink2
 
   protected onDisplayAnnotationsChanged_(e: CustomEvent<boolean>) {
-    assert(this.currentController);
-    this.currentController.setDisplayAnnotations(e.detail);
+    this.pluginController.setDisplayAnnotations(e.detail);
   }
 
   private async enterPresentationMode_(): Promise<void> {
@@ -828,7 +853,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
 
     // Set presentation mode, which restricts the content to read only
     // (e.g. disable forms and links).
-    this.pluginController_.setPresentationMode(true);
+    this.pluginController.setPresentationMode(true);
 
     // Nothing else to do here. The viewport will be updated as a result
     // of a 'resize' event callback.
@@ -838,7 +863,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     // Revert back to the normal state when exiting Presentation mode.
     assert(document.fullscreenElement === null);
     this.viewport.setPresentationMode(false);
-    this.pluginController_.setPresentationMode(false);
+    this.pluginController.setPresentationMode(false);
 
     // Ensure that directional keys still work after exiting.
     this.focusPlugin_();
@@ -864,7 +889,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     this.shadowRoot.querySelector('embed')!.focus();
     // Send a 'focus' message to the plugin frame, so it internally focuses its
     // own elements.
-    this.pluginController_.focus();
+    this.pluginController.focus();
   }
 
   protected async onPresentClick_() {
@@ -918,8 +943,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
    */
   protected onTwoUpViewChanged_(e: CustomEvent<boolean>) {
     const twoUpViewEnabled = e.detail;
-    assert(this.currentController);
-    this.currentController.setTwoUpView(twoUpViewEnabled);
+    this.pluginController.setTwoUpView(twoUpViewEnabled);
     LocalStorageProxyImpl.getInstance().setItem(
         LOCAL_STORAGE_TWO_UP_VIEW_ENABLED_KEY, twoUpViewEnabled ? '1' : '0');
     record(
@@ -973,15 +997,15 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     // Handle text directives and #search= (text directives take priority).
     if (params.textFragments) {
       this.hasUrlHighlights_ = true;
-      this.pluginController_.highlightTextFragments(params.textFragments);
+      this.pluginController.highlightTextFragments(params.textFragments);
     } else if (params.searchTerms) {
       this.hasUrlHighlights_ = true;
-      this.pluginController_.highlightSearchTerms(
+      this.pluginController.highlightSearchTerms(
           params.searchTerms, params.pageIndex ?? 0);
     } else if (this.hasUrlHighlights_) {
       // Clear prior highlights if a viewport update drops both params.
       this.hasUrlHighlights_ = false;
-      this.pluginController_.highlightTextFragments([]);
+      this.pluginController.highlightTextFragments([]);
     }
   }
 
@@ -1017,7 +1041,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
    * @param event A password-submitted event.
    */
   protected onPasswordSubmitted_(event: CustomEvent<{password: string}>) {
-    this.pluginController_.getPasswordComplete(event.detail.password);
+    this.pluginController.getPasswordComplete(event.detail.password);
   }
 
   updateUiForViewportChange() {
@@ -1026,8 +1050,6 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     this.pageNo_ = this.viewport.getMostVisiblePage() + 1;
     this.twoUpViewEnabled_ = this.viewport.twoUpViewEnabled();
 
-    assert(this.currentController);
-    this.currentController.viewportChanged();
     // <if expr="enable_pdf_ink2">
     if (this.pdfInk2Enabled_) {
       const hasScrollbars = this.viewport.documentHasScrollbars();
@@ -1057,6 +1079,9 @@ export class PdfViewerElement extends PdfViewerBaseElement {
         loadTimeData.getBoolean('pdfSignaturesEnabled');
     this.pdfTextAnnotationsEnabled_ =
         loadTimeData.getBoolean('pdfTextAnnotationsEnabled');
+    if (this.pdfInk2Enabled_ && !this.embedded_) {
+      this.editPdfCujTracker_ = new EditPdfCujTracker();
+    }
     // </if>
     // <if expr="enable_pdf_save_to_drive">
     this.pdfSaveToDriveEnabled_ = loadTimeData.getBoolean('pdfSaveToDrive');
@@ -1108,11 +1133,44 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     }
   }
 
-  override handleScriptingMessage(message: MessageEvent<unknown>) {
-    if (super.handleScriptingMessage(message)) {
+  protected override shouldHandleScriptingMessage(message: MessageEvent):
+      boolean {
+    // Allow all scripting messages from the PDF extension itself or from the
+    // PDF document's own allowed origin (same-origin pages/embedders).
+    if (super.shouldHandleScriptingMessage(message) ||
+        (this.originalOrigin_ !== null &&
+         message.origin === this.originalOrigin_)) {
       return true;
     }
 
+    // Allow 'print' and 'initialize' regardless of origin from ancestor
+    // embedder frames, while restricting other commands (such as 'selectAll'
+    // and 'getSelectedText') to allowed origins:
+    // 1. The PDF embedder host (`window.parent`), which hosts the PDF
+    //    document's synthetic container frame and posts `{type: 'print'}` for
+    //    `window.print()`, including for 'file:' and 'data:' PDFs.
+    // 2. The directly embedding HTML document (`window.parent.parent`) for an
+    //    embedded PDF (`<embed>` or `<object>`).
+    const dataType = (message.data as {type: string}).type;
+    if (dataType !== 'print' && dataType !== 'initialize') {
+      return false;
+    }
+
+    if (!message.source) {
+      return false;
+    }
+    const parent = window.parent;
+    if (!parent || parent === window) {
+      return false;
+    }
+    if (message.source === parent) {
+      return true;
+    }
+    return this.embedded_ && message.source === parent.parent;
+  }
+
+  protected override handleAuthorizedScriptingMessage(
+      message: MessageEvent<unknown>): boolean {
     if (this.delayScriptingMessage(message)) {
       return true;
     }
@@ -1121,23 +1179,23 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     switch ((message.data as {type: string}).type) {
       case 'getSelectedText':
         messageType = PostMessageDataType.GET_SELECTED_TEXT;
-        this.pluginController_.getSelectedText().then(
-            this.handleSelectedTextReply.bind(this));
+        this.pluginController.getSelectedText().then(
+            this.sendScriptingMessage.bind(this));
         break;
       case 'print':
         messageType = PostMessageDataType.PRINT;
         // <if expr="enable_pdf_ink2">
         this.maybeCommitActiveTextbox_().then(() => {
-          this.pluginController_.print();
+          this.pluginController.print();
         });
         // </if>
         // <if expr="not enable_pdf_ink2">
-        this.pluginController_.print();
+        this.pluginController.print();
         // </if>
         break;
       case 'selectAll':
         messageType = PostMessageDataType.SELECT_ALL;
-        this.pluginController_.selectAll();
+        this.pluginController.selectAll();
         break;
       default:
         return false;
@@ -1287,7 +1345,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
       // <if expr="enable_pdf_ink2">
       case 'updateThumbnail':
         const thumbnailData = data as unknown as ThumbnailData;
-        this.pluginController_.getEventTarget().dispatchEvent(
+        this.pluginController.getEventTarget().dispatchEvent(
             new CustomEvent<ThumbnailData>(
                 PluginControllerEventType.UPDATE_THUMBNAIL,
                 {detail: thumbnailData}));
@@ -1314,8 +1372,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     if (!this.documentDimensions &&
         !documentDimensions.layoutOptions?.twoUpViewEnabled &&
         this.shouldRestoreTwoUpView_()) {
-      assert(this.currentController);
-      this.currentController.setTwoUpView(true);
+      this.pluginController.setTwoUpView(true);
       return;
     }
 
@@ -1330,13 +1387,13 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     }
   }
 
-  /** Handles a beep request from the current controller. */
+  /** Handles a beep request from the plugin controller. */
   private handleBeep_() {
     // Beeps are annoying, so just track count for now.
     this.beepCount += 1;
   }
 
-  /** Handles a password request from the current controller. */
+  /** Handles a password request from the plugin controller. */
   private handlePasswordRequest_() {
     // Show the password dialog if it is not already shown. Otherwise, respond
     // to an incorrect password.
@@ -1353,7 +1410,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     }
   }
 
-  /** Handles a navigation request from the current controller. */
+  /** Handles a navigation request from the plugin controller. */
   private handleNavigate_(url: string, disposition: WindowOpenDisposition):
       void {
     this.navigator_!.navigate(url, disposition);
@@ -1369,6 +1426,17 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     this.saveToDriveProgress_ = progress;
     this.saveToDriveState_ =
         convertSaveToDriveProgressToSaveToDriveState(progress);
+    // <if expr="enable_pdf_ink2">
+    if (!this.editPdfCujTracker_) {
+      return;
+    }
+    if (progress.errorType !== SaveToDriveErrorType.NO_ERROR) {
+      this.editPdfCujTracker_.onSaveFailedOrCancelled(
+          this.saveToDriveRequestType_);
+    } else if (progress.status === SaveToDriveStatus.INITIATED) {
+      this.editPdfCujTracker_.onSaveStarted(this.saveToDriveRequestType_);
+    }
+    // </if>
   }
   // </if>
 
@@ -1390,7 +1458,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
   // <if expr="enable_pdf_ink2">
   /** Handles the start of a new ink stroke in annotation mode. */
   private handleStartInkStroke_() {
-    this.pluginController_.getEventTarget().dispatchEvent(
+    this.pluginController.getEventTarget().dispatchEvent(
         new CustomEvent(PluginControllerEventType.START_INK_STROKE));
   }
 
@@ -1399,9 +1467,9 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     if (modified) {
       this.hasCommittedInk2Edits_ = true;
       this.hasUnsavedEdits_ = true;
-      this.setShowBeforeUnloadDialog_(true);
+      this.showBeforeUnloadDialog_ = true;
     }
-    this.pluginController_.getEventTarget().dispatchEvent(new CustomEvent(
+    this.pluginController.getEventTarget().dispatchEvent(new CustomEvent(
         PluginControllerEventType.FINISH_INK_STROKE, {detail: modified}));
   }
   // </if>
@@ -1428,7 +1496,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     this.bookmarks_ = bookmarks;
   }
 
-  /** Sets document metadata from the current controller. */
+  /** Sets document metadata from the plugin controller. */
   private setDocumentMetadata_(metadata: DocumentMetadata) {
     this.documentMetadata_ = metadata;
     this.title_ = this.documentMetadata_.title || this.fileName_;
@@ -1438,7 +1506,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     // the current document is the child of a top-level document, hence using a
     // private API to set the tab title.
     // NOTE: Title should only be set for full-page PDFs.
-    if (this.pdfOopifEnabled && !this.embedded_) {
+    if (!this.embedded_) {
       PdfViewerPrivateProxyImpl.getInstance().setPdfDocumentTitle(this.title_);
     } else {
       document.title = this.title_;
@@ -1464,8 +1532,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     // If the attachment size is 0, skip requesting the backend to fetch the
     // attachment data.
     if (size !== 0) {
-      assert(this.currentController);
-      const result = await this.currentController.saveAttachment(index);
+      const result = await this.pluginController.saveAttachment(index);
 
       // Cap the PDF attachment size at 100 MB. This cap should be kept in sync
       // with and is also enforced in pdf/pdf_view_web_plugin.h.
@@ -1602,6 +1669,10 @@ export class PdfViewerElement extends PdfViewerBaseElement {
       case SaveToDriveBubbleRequestType.CANCEL_UPLOAD:
         PdfViewerPrivateProxyImpl.getInstance().saveToDrive(
             /*saveRequestType=undefined*/);
+        // <if expr="enable_pdf_ink2">
+        this.editPdfCujTracker_?.onSaveFailedOrCancelled(
+            this.saveToDriveRequestType_);
+        // </if>
         this.saveToDriveState_ = SaveToDriveState.UNINITIALIZED;
         break;
       case SaveToDriveBubbleRequestType.MANAGE_STORAGE:
@@ -1635,9 +1706,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
         }
         break;
       default:
-        console.warn(
-            'Saving to Drive bubble action is not implemented yet.', e.detail);
-        break;
+        assertNotReachedCase(e.detail);
     }
   }
 
@@ -1670,7 +1739,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
 
     if (newState === SaveToDriveState.UPLOADING) {
       // Block unloading the window if upload is in progress.
-      this.setShowBeforeUnloadDialog_(true);
+      this.showBeforeUnloadDialog_ = true;
       if (isEditedSaveRequestType(this.saveToDriveRequestType_)) {
         this.hasUnsavedEdits_ = false;
       }
@@ -1681,7 +1750,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
         newState === SaveToDriveState.UNINITIALIZED,
         `Unexpected state: ${newState}`);
     if (oldState !== SaveToDriveState.UPLOADING) {
-      this.setShowBeforeUnloadDialog_(this.hasUnsavedEdits_);
+      this.showBeforeUnloadDialog_ = this.hasUnsavedEdits_;
     }
   }
   // </if> enable_pdf_save_to_drive
@@ -1736,7 +1805,8 @@ export class PdfViewerElement extends PdfViewerBaseElement {
       e: CustomEvent<UndoRedoStateChangedDetail>) {
     this.hasCommittedInk2Edits_ = e.detail.canUndo;
     this.hasUnsavedEdits_ = e.detail.hasUnsavedEdits;
-    this.setShowBeforeUnloadDialog_(this.shouldShowBeforeUnloadDialog_());
+    this.showBeforeUnloadDialog_ = this.shouldShowBeforeUnloadDialog_();
+    this.updateEditPdfCujDirtyState_();
   }
   // </if>
 
@@ -1809,15 +1879,6 @@ export class PdfViewerElement extends PdfViewerBaseElement {
    */
   private async save_(requestType: SaveRequestType) {
     this.recordSaveMetrics_(requestType);
-    // Entering annotation mode requires the local contents to ensure
-    // annotations are saved, unless the original document is specifically
-    // requested. Otherwise, the cached remote copy would be saved without
-    // annotations.
-    //
-    // Always send requests of type ORIGINAL to the plugin controller, not the
-    // ink controller. The ink controller always saves the edited document.
-    // TODO(dstockwell): Report an error to user if this fails.
-    assert(this.currentController);
 
     // <if expr="enable_pdf_ink2">
     await this.maybeCommitActiveTextbox_();
@@ -1829,6 +1890,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
       // <if expr="enable_pdf_ink2">
       if (this.pdfInk2Enabled_ && requestType === SaveRequestType.ANNOTATION) {
         Ink2Manager.getInstance().initiateSave();
+        this.editPdfCujTracker_?.onSaveStarted(requestType);
       }
       // </if>
     }
@@ -1841,9 +1903,24 @@ export class PdfViewerElement extends PdfViewerBaseElement {
       return;
     }
 
-    const result = await this.currentController.save(requestType);
+    let result;
+    try {
+      // Rejects if the plugin fails to serialize the PDF (e.g. exceeds the size
+      // limit).
+      result = await this.pluginController.save(requestType);
+    } catch {
+      // <if expr="enable_pdf_ink2">
+      this.onSaveFailedOrCancelled_(requestType);
+      // </if>
+      return;
+    }
     if (result === null) {
-      // The content controller handled the save internally.
+      // The plugin controller handled the save internally.
+      // <if expr="enable_pdf_ink2">
+      if (requestType === SaveRequestType.ORIGINAL) {
+        this.editPdfCujTracker_?.onSaveSucceeded(requestType);
+      }
+      // </if>
       this.fire('save-completed-for-testing');
       return;
     }
@@ -1907,11 +1984,11 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     // allow users to select saving original PDF or text extracted one.
     // To do so, the save type should be asked first, and then content would be
     // fetched based on the selected type.
-    assert(this.pluginController_.isActive);
+    assert(this.pluginController.isActive);
 
     // Request type is only passed for testing purposes.
     const nameResult =
-        await this.pluginController_.getSuggestedFileName(requestType);
+        await this.pluginController.getSuggestedFileName(requestType);
 
     // Make sure file extension is .pdf, avoids dangerous extensions.
     let fileName = nameResult.fileName;
@@ -1958,7 +2035,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
         const blockSize =
             Math.min(totalFileSize - offset, MAX_SAVE_BUFFER_SIZE);
 
-        const result = await this.pluginController_.getSaveDataBlock(
+        const result = await this.pluginController.getSaveDataBlock(
             requestType, offset, blockSize);
         if (offset === 0) {
           // Update `totalFileSize` after the first block of data is received.
@@ -1988,7 +2065,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
       this.onSaveSuccessful_(requestType);
       // </if>
     } catch (error: unknown) {
-      this.pluginController_.releaseSaveInBlockBuffers();
+      this.pluginController.releaseSaveInBlockBuffers();
       if (error instanceof Error && error.name !== 'AbortError') {
         console.error('window.showSaveFilePicker failed: ' + error);
       }
@@ -2003,7 +2080,10 @@ export class PdfViewerElement extends PdfViewerBaseElement {
    * Performs required tasks after a successful save.
    */
   private onSaveSuccessful_(requestType: SaveRequestType) {
-    this.setShowBeforeUnloadDialog_(this.shouldShowBeforeUnloadDialog_());
+    this.showBeforeUnloadDialog_ = this.shouldShowBeforeUnloadDialog_();
+    // Report before `saved()` clears dirty state so the browser controller
+    // still observes the session as dirty.
+    this.editPdfCujTracker_?.onSaveSucceeded(requestType);
     if (this.pdfInk2Enabled_ && requestType === SaveRequestType.ANNOTATION) {
       Ink2Manager.getInstance().saved();
     }
@@ -2016,7 +2096,7 @@ export class PdfViewerElement extends PdfViewerBaseElement {
    * Performs required tasks after a successful save.
    */
   private onSaveSuccessful_(_requestType: SaveRequestType) {
-    this.setShowBeforeUnloadDialog_(this.shouldShowBeforeUnloadDialog_());
+    this.showBeforeUnloadDialog_ = this.shouldShowBeforeUnloadDialog_();
     this.fire('save-completed-for-testing');
   }
   // </if>
@@ -2075,11 +2155,10 @@ export class PdfViewerElement extends PdfViewerBaseElement {
 
   protected async onPrint_() {
     record(UserAction.PRINT);
-    assert(this.currentController);
     // <if expr="enable_pdf_ink2">
     await this.maybeCommitActiveTextbox_();
     // </if>
-    this.currentController.print();
+    this.pluginController.print();
   }
 
   /**
@@ -2146,10 +2225,11 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     }
     // <if expr="enable_pdf_ink2">
     if (this.pdfInk2Enabled_ && requestType === SaveRequestType.ANNOTATION) {
+      this.editPdfCujTracker_?.onSaveFailedOrCancelled(requestType);
       Ink2Manager.getInstance().cancelSave();
     }
     // </if>
-    this.setShowBeforeUnloadDialog_(this.shouldShowBeforeUnloadDialog_());
+    this.showBeforeUnloadDialog_ = this.shouldShowBeforeUnloadDialog_();
     this.fire('save-completed-for-testing');
   }
 
@@ -2158,8 +2238,19 @@ export class PdfViewerElement extends PdfViewerBaseElement {
     if (e.detail === TextBoxState.INACTIVE) {
       this.focusPlugin_();
     } else if (e.detail === TextBoxState.EDITED) {
-      this.setShowBeforeUnloadDialog_(true);
+      this.showBeforeUnloadDialog_ = true;
     }
+    this.updateEditPdfCujDirtyState_();
+  }
+
+  private updateEditPdfCujDirtyState_() {
+    if (!this.editPdfCujTracker_) {
+      return;
+    }
+    this.editPdfCujTracker_.setHasUnsavedEdits(
+        this.textboxState_ === TextBoxState.EDITED ||
+        (this.hasCommittedInk2Edits_ &&
+         Ink2Manager.getInstance().hasUnsavedEdits()));
   }
 
   /**
@@ -2177,26 +2268,9 @@ export class PdfViewerElement extends PdfViewerBaseElement {
    */
   private onBeforeUnload_(event: BeforeUnloadEvent) {
     // When a user tries to leave PDF with unsaved changes or when Save to Drive
-    // is in progress, show the 'Leave site' dialog. OOPIF PDF only, since
-    // MimeHandler handles the beforeunload event instead.
-    if (this.pdfOopifEnabled && this.showBeforeUnloadDialog_) {
+    // is in progress, show the 'Leave site' dialog.
+    if (this.showBeforeUnloadDialog_) {
       BeforeUnloadProxyImpl.getInstance().preventDefault(event);
-    }
-  }
-
-  /**
-   * Sets whether to show the beforeunload dialog when navigating away from pdf.
-   * @param showDialog A boolean indicating whether to show the beforeunload
-   * dialog.
-   */
-  private setShowBeforeUnloadDialog_(showDialog: boolean) {
-    if (this.showBeforeUnloadDialog_ === showDialog) {
-      return;
-    }
-
-    this.showBeforeUnloadDialog_ = showDialog;
-    if (!this.pdfOopifEnabled) {
-      chrome.mimeHandlerPrivate.setShowBeforeUnloadDialog(showDialog);
     }
   }
   // </if>

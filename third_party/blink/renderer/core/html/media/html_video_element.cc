@@ -32,6 +32,7 @@
 #include "base/metrics/histogram_functions.h"
 #include "cc/layers/layer.h"
 #include "cc/paint/paint_canvas.h"
+#include "components/viz/common/surfaces/tracked_element_rects.h"
 #include "media/base/cdm_config.h"
 #include "media/base/key_system_names.h"
 #include "media/base/media_switches.h"
@@ -188,11 +189,9 @@ Node::InsertionNotificationRequest HTMLVideoElement::InsertedInto(
     if (LocalFrame* frame = GetDocument().GetFrame()) {
       if (AdTracker* ad_tracker = frame->GetAdTracker()) {
         AdTracker::AdScriptAncestry ad_script_ancestry;
-        if (!IsAdRelated() &&
-            ad_tracker->IsAdScriptInStack(
-                /*ignore_monkey_patch=*/
-                AdTracker::MonkeyPatchableApi::kNodeAppendChild,
-                &ad_script_ancestry)) {
+        if (!IsAdRelated() && ad_tracker->IsAdScriptInStack(
+                                  /*ignore_monkey_patches=*/kDomInsertionApis,
+                                  &ad_script_ancestry)) {
           AdProvenance ad_provenance =
               !ad_script_ancestry.ancestry_chain.empty()
                   ? AdProvenance(ad_script_ancestry.ancestry_chain[0].id)
@@ -215,7 +214,8 @@ Node::InsertionNotificationRequest HTMLVideoElement::InsertedInto(
   if (RuntimeEnabledFeatures::LazyLoadVideoAndAudioEnabled() &&
       poster_deferred_for_lazy_load_ &&
       GetLazyMediaLoadState() == LazyMediaLoadState::kNone &&
-      !HasMediaSources() && GetDocument().GetFrame()) {
+      !HasMediaSources() && !GetWebMediaPlayer() && !HasMediaSource() &&
+      !LoadIsDeferred() && GetDocument().GetFrame()) {
     SetLazyMediaLoadState(LazyMediaLoadState::kDeferred);
     LazyMediaHelper::StartMonitoring(this);
   }
@@ -316,7 +316,9 @@ void HTMLVideoElement::UpdatePosterImageInternal() {
     // starting lazy load monitoring. Start monitoring here so the poster loads
     // when the element becomes visible. Also set the deferred state so
     // LoadDeferredMediaIfNeeded doesn't return early.
-    if (!HasMediaSources() && GetDocument().GetFrame()) {
+    if (GetLazyMediaLoadState() == LazyMediaLoadState::kNone &&
+        !HasMediaSources() && !GetWebMediaPlayer() && !HasMediaSource() &&
+        !LoadIsDeferred() && GetDocument().GetFrame()) {
       SetLazyMediaLoadState(LazyMediaLoadState::kDeferred);
       LazyMediaHelper::StartMonitoring(this);
     }
@@ -448,10 +450,24 @@ void HTMLVideoElement::UpdateVideoFrameAvailability() {
   }
 }
 
+void HTMLVideoElement::UpdateHardwareSecureVideoState() {
+  const bool has_hardware_secure_video =
+      web_media_player_ && HasVideo() && IsEncrypted() && use_hw_secure_codecs_;
+  if (has_hardware_secure_video == last_reported_has_hardware_secure_video_) {
+    return;
+  }
+  last_reported_has_hardware_secure_video_ = has_hardware_secure_video;
+
+  for (auto& observer : GetMediaPlayerObserverRemoteSet()) {
+    observer->OnHasHardwareSecureVideoChanged(has_hardware_secure_video);
+  }
+}
+
 // TODO(zqzhang): this callback could be used to hide native controls instead of
 // using a settings. See `HTMLMediaElement::onMediaControlsEnabledChange`.
 void HTMLVideoElement::SetPersistentState(bool persistent) {
   SetPersistentStateInternal(persistent);
+  UpdateContentVisibilityState();
   if (auto* wmp = GetWebMediaPlayer()) {
     wmp->SetPersistentState(persistent);
   }
@@ -545,6 +561,10 @@ void HTMLVideoElement::ReportVisibility(bool meets_visibility_threshold) {
 }
 
 void HTMLVideoElement::OnCdmAttached(const media::CdmConfig& cdm_config) {
+  HTMLMediaElement::OnCdmAttached(cdm_config);
+  use_hw_secure_codecs_ = cdm_config.use_hw_secure_codecs;
+  UpdateHardwareSecureVideoState();
+
   if (!base::FeatureList::IsEnabled(media::kEncryptedMediaOcclusionTracking)) {
     return;
   }
@@ -876,8 +896,6 @@ void HTMLVideoElement::DidMoveToNewDocument(Document& old_document) {
     image_loader_->ElementDidMoveToNewDocument();
   }
 
-  wake_lock_->ElementDidMoveToNewDocument();
-
   if (visibility_tracker_) {
     // Ensure that the |visibility_tracker_| is detached when |this| is moved to
     // a new document. Calling |ElementDidMoveToNewDocument| on the tracker at
@@ -889,6 +907,9 @@ void HTMLVideoElement::DidMoveToNewDocument(Document& old_document) {
   }
 
   HTMLMediaElement::DidMoveToNewDocument(old_document);
+  // Update the wake lock after HTMLMediaElement::DidMoveToNewDocument() so it
+  // sees whether the media player was preserved (Document PiP) or torn down.
+  wake_lock_->ElementDidMoveToNewDocument();
   if (image_loader_ || FastHasAttribute(html_names::kPosterAttr)) {
     UpdatePosterImage();
   }
@@ -899,19 +920,6 @@ unsigned HTMLVideoElement::webkitDecodedFrameCount() const {
     return wmp->DecodedFrameCount();
   }
   return 0;
-}
-
-void HTMLVideoElement::DidChangeIsInCanvasSubtree(
-    CanvasSubtreePropagation propagation_behavior) {
-  // Reachable from slot assignment recalc; see "Recalc hooks" in
-  // slot_assignment.h.
-  HTMLMediaElement::DidChangeIsInCanvasSubtree(propagation_behavior);
-  if (IsInCanvasSubtree()) {
-    UpdateLayoutObject();
-    if (auto* wmp = GetWebMediaPlayer()) {
-      wmp->RequestVideoFrameCallback();
-    }
-  }
 }
 
 unsigned HTMLVideoElement::webkitDroppedFrameCount() const {
@@ -1057,6 +1065,12 @@ void HTMLVideoElement::MediaRemotingStarted(
     const WebString& remote_device_friendly_name) {
   is_remote_rendering_ = true;
   remote_device_friendly_name_ = remote_device_friendly_name;
+  if (!pending_media_redirection_target_id_.is_zero()) {
+    SetTrackedElementSubRect(viz::TrackedElementFeature::kMediaRedirection,
+                             TrackedElementSubRect(TrackedElementId(
+                                 pending_media_redirection_target_id_)));
+    pending_media_redirection_target_id_ = base::Token();
+  }
   OnRemotePlaybackMetadataChange();
   if (!remoting_interstitial_) {
     remoting_interstitial_ =
@@ -1068,11 +1082,20 @@ void HTMLVideoElement::MediaRemotingStarted(
   remoting_interstitial_->Show(remote_device_friendly_name);
 }
 
+void HTMLVideoElement::SetMediaRedirectionTargetId(
+    const base::Token& tracked_element_id) {
+  pending_media_redirection_target_id_ = tracked_element_id;
+}
+
 void HTMLVideoElement::MediaRemotingStopped(int error_code) {
   is_remote_rendering_ = false;
   remote_device_friendly_name_.Reset();
+  pending_media_redirection_target_id_ = base::Token();
   if (IsDisposing()) {
     return;
+  }
+  if (GetTrackedElementSubRect(viz::TrackedElementFeature::kMediaRedirection)) {
+    ClearTrackedElementSubRect(viz::TrackedElementFeature::kMediaRedirection);
   }
   OnRemotePlaybackMetadataChange();
   if (remoting_interstitial_) {
@@ -1146,6 +1169,7 @@ void HTMLVideoElement::OnEnteredPictureInPicture() {
   picture_in_picture_interstitial_->Show();
 
   PseudoStateChanged(CSSSelector::kPseudoPictureInPicture);
+  UpdateContentVisibilityState();
 
   DCHECK(GetWebMediaPlayer());
   GetWebMediaPlayer()->OnDisplayTypeChanged(GetDisplayType());
@@ -1157,6 +1181,7 @@ void HTMLVideoElement::OnExitedPictureInPicture() {
   }
 
   PseudoStateChanged(CSSSelector::kPseudoPictureInPicture);
+  UpdateContentVisibilityState();
 
   if (auto* wmp = GetWebMediaPlayer()) {
     wmp->OnDisplayTypeChanged(GetDisplayType());
@@ -1264,7 +1289,9 @@ void HTMLVideoElement::OnWebMediaPlayerCreated() {
     vfc_requester->OnWebMediaPlayerCreated();
   }
 
-  if (IsCanvasOrInCanvasSubtree()) {
+  // If this element is not yet styled as in a canvas subtree,
+  // `StyleDidChange` will request the callback once style is updated.
+  if (GetLayoutObject() && GetLayoutObject()->IsInCanvasSubtree()) {
     if (auto* wmp = GetWebMediaPlayer()) {
       wmp->RequestVideoFrameCallback();
     }
@@ -1281,6 +1308,9 @@ void HTMLVideoElement::OnWebMediaPlayerCleared() {
   UpdateVideoVisibilityTracker();
 
   UpdateVideoFrameAvailability();
+
+  use_hw_secure_codecs_ = false;
+  UpdateHardwareSecureVideoState();
 }
 
 void HTMLVideoElement::RecordVideoOcclusionState(
@@ -1292,7 +1322,7 @@ void HTMLVideoElement::RecordVideoOcclusionState(
 
 void HTMLVideoElement::AttributeChanged(
     const AttributeModificationParams& params) {
-  HTMLElement::AttributeChanged(params);
+  HTMLMediaElement::AttributeChanged(params);
 
   if (params.name != html_names::kDisablepictureinpictureAttr) {
     return;
@@ -1316,10 +1346,12 @@ void HTMLVideoElement::OnRequestVideoFrameCallback() {
     vfc_requester->OnRequestVideoFrameCallback();
   }
 
-  if (IsCanvasOrInCanvasSubtree()) {
-    if (GetLayoutObject()) {
-      GetLayoutObject()->SetShouldDoFullPaintInvalidation();
-    }
+  // If this element is not yet styled as in a canvas subtree,
+  // `StyleDidChange` will request the callback (and style diffing will
+  // invalidate paint) once style is updated.
+  if (LayoutObject* layout_object = GetLayoutObject();
+      layout_object && layout_object->IsInCanvasSubtree()) {
+    layout_object->SetShouldDoFullPaintInvalidation();
     if (auto* wmp = GetWebMediaPlayer()) {
       wmp->RequestVideoFrameCallback();
     }
@@ -1349,6 +1381,13 @@ void HTMLVideoElement::StyleDidChange(const ComputedStyle* old_style,
     if (auto* layer = CcLayer()) {
       layer->SetFilterQuality(filter_quality_);
       layer->SetDynamicRangeLimit(dynamic_range_limit_);
+    }
+  }
+
+  if ((!old_style || !old_style->IsInCanvasSubtree()) &&
+      new_style.IsInCanvasSubtree()) {
+    if (auto* wmp = GetWebMediaPlayer()) {
+      wmp->RequestVideoFrameCallback();
     }
   }
 }

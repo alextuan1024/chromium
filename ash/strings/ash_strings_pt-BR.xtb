@@ -126,6 +126,7 @@
 <translation id="1276975447697633661">Selecione o arquivo e pressione <ph name="KEY" /></translation>
 <translation id="1279938420744323401"><ph name="DISPLAY_NAME" /> (<ph name="ANNOTATION" />)</translation>
 <translation id="1281746473742296584">{NUM_OF_FILES,plural, =1{Não é possível abrir o arquivo}one{Não é possível abrir o arquivo}other{Não é possível abrir os arquivos}}</translation>
+<translation id="1282910319809323663">{NUM_LINKS,plural, =1{Mais 1}one{Mais #}other{Mais #}}</translation>
 <translation id="1283126956823499975">Algo deu errado ao configurar o dispositivo</translation>
 <translation id="1285992161347843613">Localizar smartphone</translation>
 <translation id="1287002645302686982">Já existe um espaço de trabalho salvo chamado <ph name="DESK_TEMPLATE_NAME" /></translation>
@@ -419,7 +420,6 @@
 <translation id="2001444736072756133">Pesquise <ph name="CATEGORY" />, arquivos, apps e muito mais.</translation>
 <translation id="2003130567827682533">Para ativar os dados de "<ph name="NAME" />", primeiro conecte-se a uma rede Wi-Fi</translation>
 <translation id="2011174342667534258">Versão do SDK:</translation>
-<translation id="2017334798163366053">Desativar coleta de dados de desempenho</translation>
 <translation id="2017770349934140286">O Google Play e os apps baixados por ele serão excluídos deste Chromebook.
     <ph name="LINE_BREAKS1" />
     Os conteúdos que você comprou no Google Play, como filmes, programas de TV, músicas, livros e compras de outros apps, também poderão ser excluídos.
@@ -447,6 +447,7 @@ Para gerenciar as configurações dessa conta, instale o app Family Link no seu 
 <translation id="2053312383184521053">Dados em estado de inatividade</translation>
 <translation id="2058456167109518507">Dispositivo detectado</translation>
 <translation id="2064048859448024834">Visualização da câmera ativada</translation>
+<translation id="2065569506469674977">{NUM_LINKS,plural, =1{1 link}one{# link}other{# links}}</translation>
 <translation id="2067220651560163985">Mostrar temperatura em Celsius</translation>
 <translation id="206960706005837784"><ph name="APP_NAME" /> terminou de imprimir em <ph name="PRINTER_NAME" /></translation>
 <translation id="2075520525463668108">Ativar ou desativar o recurso <ph name="CAPTURE_MEDIUM" />. O recurso <ph name="CAPTURE_MEDIUM" /> está <ph name="CAPTURE_STATE" /></translation>
@@ -1154,7 +1155,6 @@ Conecte o dispositivo a uma fonte de energia.</translation>
 <translation id="3796648294839530037">Redes favoritas:</translation>
 <translation id="3798670284305777884">Alto-falante (interno)</translation>
 <translation id="3799080171973636491">Você pressionou o atalho de teclado para a lupa de tela cheia. Gostaria de ativá-la?</translation>
-<translation id="380408572480438692">A ativação da coleta de dados de desempenho ajuda o Google a melhorar o sistema com o passar do tempo. Os dados só são enviados depois que você preencher um relatório de feedback (Alt-Shift-I) e incluir dados de desempenho. Você pode retornar a esta tela para desativar a coleta a qualquer momento.</translation>
 <translation id="3804737937830804242">Fechar câmera</translation>
 <translation id="3807249107536149332">A extensão <ph name="EXTENSION_NAME" /> (código "<ph name="EXTENSION_ID" />") não é permitida em uma tela de login.</translation>
 <translation id="3808558065322073119">{NUM_RESULTS,plural, =1{1 emoji. Nenhum outro resultado.}one{# emoji. Nenhum outro resultado.}other{# emojis. Nenhum outro resultado.}}</translation>
@@ -2190,6 +2190,7 @@ Nenhum dispositivo conectado.</translation>
 <translation id="6249795363855770621">Não foi possível marcar como concluída. Tente de novo quando estiver on-line.</translation>
 <translation id="625369703868467034">Integridade da rede</translation>
 <translation id="6254629735336163724">Bloqueado na horizontal</translation>
+<translation id="6259567134396197679">{NUM_LINKS,plural, =1{Mais 1 link}one{Mais # link}other{Mais # links}}</translation>
 <translation id="6259776178973198997">Atualizar informações dos proprietários do Wi-Fi Direct</translation>
 <translation id="6260038345397266744"><ph name="TITLE" />. <ph name="DESCRIPTION" /></translation>
 <translation id="6267036997247669271"><ph name="NAME" />: Ativando...</translation>
@@ -2302,7 +2303,6 @@ Nenhum dispositivo conectado.</translation>
 <translation id="6537924328260219877">intensidade do sinal em <ph name="SIGNAL_STRENGTH" />, bateria do smartphone em <ph name="BATTERY_STATUS" /></translation>
 <translation id="6538098297809675636">Erro ao detectar o código</translation>
 <translation id="6539852571005954999">Verificando o arquivo <ph name="FILENAME" /> para download</translation>
-<translation id="654039047105555694"><ph name="BEGIN_BOLD" />Observação:<ph name="END_BOLD" /> Ative somente se você souber o que está fazendo ou se isso tiver sido solicitado, porque a coleta de dados pode reduzir o desempenho.</translation>
 <translation id="6542521951477560771">Transmitindo para <ph name="RECEIVER_NAME" /></translation>
 <translation id="6542891623636520977">Emojis, GIFs e muito mais</translation>
 <translation id="6543942526104794893">Você quer mesmo desativar os gestos faciais?</translation>
@@ -2398,7 +2398,6 @@ Nova instalação</translation>
 <translation id="6745592621698551453">Atualizar agora</translation>
 <translation id="6747985245839783873">Bateria em <ph name="PERCENTAGE" /> por cento. A economia de bateria está ativada.</translation>
 <translation id="6751052314767925245">Aplicado pelo seu administrador</translation>
-<translation id="6751826523481687655">O acompanhamento de performance está ativado</translation>
 <translation id="6752912906630585008">Espaço de trabalho <ph name="REMOVED_DESK" /> removido e integrado ao <ph name="RECEIVE_DESK" /></translation>
 <translation id="6753390234084146956">guias</translation>
 <translation id="6754918760968695779">Inserção multimídia</translation>
@@ -2925,7 +2924,6 @@ Para desligar o dispositivo, toque no botão liga/desliga novamente e pressione.
 <translation id="7963689218131240420">O "Não perturbe" está desativado.</translation>
 <translation id="7963992254934562106">Do <ph name="PHONE_NAME" /></translation>
 <translation id="7968693143708939792">Selecionar pasta…</translation>
-<translation id="7968833647796919681">Ativar coleta de dados de desempenho</translation>
 <translation id="7973756967040444713">Fechar barra de ferramentas</translation>
 <translation id="797512352675305461">Ativar ou desativar a lupa de tela cheia</translation>
 <translation id="7977927628060636163">Pesquisando redes móveis…</translation>
@@ -3209,7 +3207,6 @@ Para desligar o dispositivo, toque no botão liga/desliga novamente e pressione.
 <translation id="8679054765393461130">Renderizar a lista de seleção de rede vai acionar a busca de Wi-Fi com frequência. Isso pode afetar o desempenho da rede Wi-Fi.</translation>
 <translation id="8679158879996532670">Mostrar configurações do Foco. O Foco está ativado, <ph name="REMAINING_TIME" /> restante.</translation>
 <translation id="8682730193597992579">A impressora <ph name="PRINTER_NAME" /> está conectada e pronta</translation>
-<translation id="8683506306463609433">Acompanhamento de desempenho ativo</translation>
 <translation id="8698432579173128320">Faça backup no Google Drive Restaure seus dados ou troque de dispositivo a qualquer momento com facilidade. Seu backup inclui dados do app. Seus backups são enviados para o Google e criptografados usando a senha da sua Conta do Google. <ph name="BEGIN_LINK1" />Saiba mais sobre o backup<ph name="BEGIN_LINK1_END" />Saiba mais<ph name="END_LINK1" /></translation>
 <translation id="8700087567921985940">Usar o local. Autorizar apps e serviços com permissão de localização a usar o local do seu dispositivo. O Google pode coletar periodicamente e usar dados de local de modo anônimo para melhorar a Precisão de Local e os serviços com base na localização. <ph name="BEGIN_LINK1" />Saiba mais sobre o local<ph name="BEGIN_LINK1_END" />Saiba mais<ph name="END_LINK1" /></translation>
 <translation id="8702825062053163569">Seu <ph name="DEVICE_TYPE" /> foi bloqueado.</translation>

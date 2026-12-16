@@ -35,7 +35,6 @@ namespace metrics {
 class MetricsServiceObserver;
 class MetricsServiceClient;
 class UkmBrowserTestBase;
-class UkmRecorderClientInterfaceRegistry;
 }  // namespace metrics
 
 namespace ukm {
@@ -145,6 +144,16 @@ class UkmService : public UkmRecorderImpl {
   void AddLogsObserver(metrics::MetricsLogsEventManager::Observer* observer);
   void RemoveLogsObserver(metrics::MetricsLogsEventManager::Observer* observer);
 
+  // Registers a callback invoked whenever UKM logs or in-memory recordings are
+  // purged. Safe regardless of destruction order between the caller and
+  // UkmService.
+  base::CallbackListSubscription RegisterLogsClearedCallback(
+      base::RepeatingClosure callback);
+
+  base::WeakPtr<UkmService> GetWeakPtr() {
+    return self_ptr_factory_.GetWeakPtr();
+  }
+
   metrics::MetricsServiceObserver* logs_event_observer() {
     return logs_event_observer_.get();
   }
@@ -177,12 +186,6 @@ class UkmService : public UkmRecorderImpl {
   // UkmRecorderImpl:
   bool ShouldUseMetricsConsentRestructure() const override;
 
-  // Updates the |recorder_client_registry_| about the changes in
-  // UkmRecorderParameters. Thread-safe.
-  void OnRecorderParametersChanged() override;
-
-  void OnRecorderParametersChangedImpl();
-
   // Starts metrics client initialization.
   void StartInitTask();
 
@@ -209,14 +212,11 @@ class UkmService : public UkmRecorderImpl {
   // components/metrics/demographics/demographic_metrics_provider.h.
   void AddSyncedUserNoiseBirthYearAndGenderToReport(Report* report);
 
-  void SetInitializationCompleteCallbackForTesting(base::OnceClosure callback);
+  // Increments `purge_count_` and notifies log observers that in-memory logs
+  // and debug caches should be cleared.
+  void NotifyLogsCleared();
 
-  // UkmRecorderClientInterfaceRegistry keeps track of attached MojoUkmRecorder
-  // clients. This registry can be used to update all the attached clients with
-  // the new UkmRecorderParameters, which then can be used by clients to decide
-  // whether UkmInterface::AddEntry IPC needs to be sent or not.
-  std::unique_ptr<metrics::UkmRecorderClientInterfaceRegistry>
-      recorder_client_registry_;
+  void SetInitializationCompleteCallbackForTesting(base::OnceClosure callback);
 
   // A weak pointer to the PrefService used to read and write preferences.
   raw_ptr<PrefService> pref_service_;
@@ -262,6 +262,13 @@ class UkmService : public UkmRecorderImpl {
   // Event manager to notify observers of log events.
   metrics::MetricsLogsEventManager logs_event_manager_;
 
+  // Monotonic counter incremented on every purge, exposed to chrome://ukm so
+  // cached sources are cleared even if a push notification is missed.
+  uint64_t purge_count_ = 0;
+
+  // Callbacks notified whenever UKM logs or in-memory recordings are purged.
+  base::RepeatingClosureList logs_cleared_callbacks_;
+
   // An observer that observes all events notified through |logs_event_manager_|
   // since the creation of this UkmService instance. This is only created if
   // this is a debug build, or the |kExportUkmLogsToFile| command line flag is
@@ -270,11 +277,6 @@ class UkmService : public UkmRecorderImpl {
   std::unique_ptr<metrics::MetricsServiceObserver> logs_event_observer_;
 
   SEQUENCE_CHECKER(sequence_checker_);
-
-  // SequencedTaskRunner is used to dispatch OnRecorderParametersChanged() on
-  // the correct sequence, set on construction using the instance assigned to
-  // the current thread.
-  scoped_refptr<base::SequencedTaskRunner> task_runner_;
 
   // Weak pointers factory used to post task on different threads. All weak
   // pointers managed by this factory have the same lifetime as UkmService.

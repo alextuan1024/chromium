@@ -6,11 +6,17 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <utility>
 
+#include "base/containers/flat_map.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
+#include "base/supports_user_data.h"
+#include "base/types/id_type.h"
 #include "build/build_config.h"
 #include "components/content_settings/core/browser/host_content_settings_map.h"
 #include "components/content_settings/core/browser/permission_settings_info.h"
@@ -33,9 +39,11 @@
 #include "content/public/browser/permission_result.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
+#include "content/public/browser/weak_document_ptr.h"
 #include "content/public/browser/web_contents.h"
 #include "third_party/blink/public/common/permissions/permission_utils.h"
 #include "third_party/blink/public/mojom/permissions/permission_status.mojom.h"
+#include "ui/gfx/geometry/rect.h"
 #include "url/origin.h"
 
 using blink::PermissionType;
@@ -51,6 +59,68 @@ GURL GetEmbeddingOrigin(content::RenderFrameHost* const render_frame_host,
       .value_or(PermissionUtil::GetLastCommittedOriginAsURL(
           render_frame_host->GetMainFrame()));
 }
+
+class ExclusionAreaProviderRegistry final
+    : public base::SupportsUserData::Data {
+ public:
+  using ProviderId = base::IdTypeU64<ExclusionAreaProviderRegistry>;
+
+  ExclusionAreaProviderRegistry() = default;
+  ExclusionAreaProviderRegistry(const ExclusionAreaProviderRegistry&) = delete;
+  ExclusionAreaProviderRegistry& operator=(
+      const ExclusionAreaProviderRegistry&) = delete;
+  ~ExclusionAreaProviderRegistry() override = default;
+
+  static ExclusionAreaProviderRegistry& GetOrCreate(
+      content::BrowserContext* browser_context) {
+    if (auto* existing = static_cast<ExclusionAreaProviderRegistry*>(
+            browser_context->GetUserData(&kUserDataKey))) {
+      return *existing;
+    }
+    auto created = std::make_unique<ExclusionAreaProviderRegistry>();
+    auto* ptr = created.get();
+    browser_context->SetUserData(&kUserDataKey, std::move(created));
+    return *ptr;
+  }
+
+  static const ExclusionAreaProviderRegistry* FromBrowserContext(
+      const content::BrowserContext* browser_context) {
+    return static_cast<const ExclusionAreaProviderRegistry*>(
+        browser_context->GetUserData(&kUserDataKey));
+  }
+
+  base::ScopedClosureRunner Register(
+      PermissionManager::ExclusionAreaCallback callback) {
+    const ProviderId id = next_id_.GenerateNextId();
+    providers_.emplace(id, std::move(callback));
+    return base::ScopedClosureRunner(
+        base::BindOnce(&ExclusionAreaProviderRegistry::Unregister,
+                       weak_factory_.GetWeakPtr(), id));
+  }
+
+  std::optional<gfx::Rect> GetCombinedBoundsInScreen(
+      content::WebContents* outermost_web_contents) const {
+    std::optional<gfx::Rect> combined;
+    for (const auto& [_, callback] : providers_) {
+      std::optional<gfx::Rect> bounds = callback.Run(outermost_web_contents);
+      if (!bounds || bounds->IsEmpty()) {
+        continue;
+      }
+      combined = combined ? gfx::UnionRects(*combined, *bounds) : bounds;
+    }
+    return combined;
+  }
+
+ private:
+  static constexpr int kUserDataKey = 0;
+
+  void Unregister(ProviderId id) { providers_.erase(id); }
+
+  ProviderId::Generator next_id_;
+  base::flat_map<ProviderId, PermissionManager::ExclusionAreaCallback>
+      providers_;
+  base::WeakPtrFactory<ExclusionAreaProviderRegistry> weak_factory_{this};
+};
 
 PermissionSetting GetPermissionSettingForSubscription(
     ContentSettingsType content_settings_type,
@@ -218,6 +288,8 @@ void PermissionManager::Shutdown() {
     }
   }
   subscription_type_counts_.clear();
+  weak_factory_.InvalidateWeakPtrs();
+  pending_requests_.Clear();
   permission_contexts_.clear();
 
   auto* autoblocker =
@@ -233,6 +305,20 @@ void PermissionManager::OnEmbargoStarted(const GURL& origin,
   auto primary_pattern = ContentSettingsPattern::FromURLNoWildcard(origin);
   OnPermissionChanged(primary_pattern, ContentSettingsPattern::Wildcard(),
                       ContentSettingsTypeSet(content_type));
+}
+
+void PermissionManager::NotifyPermissionChangedForOrigin(
+    const GURL& origin,
+    ContentSettingsType content_setting) {
+  ContentSettingsPattern primary_pattern =
+      ContentSettingsPattern::FromURLNoWildcard(origin);
+  if (!primary_pattern.IsValid()) {
+    // Invalid or empty URLs (such as from opaque origins) cannot be expressed
+    // as a pattern and never match a subscription's requesting origin.
+    return;
+  }
+  OnPermissionChanged(primary_pattern, ContentSettingsPattern::Wildcard(),
+                      ContentSettingsTypeSet(content_setting));
 }
 
 PermissionContextBase* PermissionManager::GetPermissionContextForTesting(
@@ -251,6 +337,10 @@ void PermissionManager::RequestPermissionsInternal(
     const content::PermissionRequestDescription& request_description,
     base::OnceCallback<void(const std::vector<content::PermissionResult>&)>
         permission_status_callback) {
+  if (is_shutting_down_) {
+    return;
+  }
+
   std::vector<blink::mojom::PermissionDescriptorPtr> permissions;
   permissions.reserve(request_description.permissions.size());
   for (const auto& permission : request_description.permissions) {
@@ -274,7 +364,30 @@ void PermissionManager::RequestPermissionsInternal(
       render_frame_host->GetLastCommittedOrigin().GetURL();
   const GURL embedding_origin =
       GetEmbeddingOrigin(render_frame_host, requesting_origin);
+  const content::WeakDocumentPtr weak_document =
+      render_frame_host->GetWeakDocumentPtr();
+  const base::WeakPtr<PermissionManager> weak_this = weak_factory_.GetWeakPtr();
   for (size_t i = 0; i < request_description.permissions.size(); ++i) {
+    // Prior iterations can trigger synchronous UI, observer, or re-entrant side
+    // effects that destroy, navigate, or deactivate the requesting frame. Check
+    // `weak_this` defensively in case they also shut down or destroy `this`
+    // (Shutdown() invalidates `weak_factory_` and clears `pending_requests_`),
+    // and re-validate the requesting document before using it.
+    if (!weak_this) {
+      return;
+    }
+
+    content::RenderFrameHost* validated_rfh =
+        weak_document.AsRenderFrameHostIfValid();
+    if (!validated_rfh || !validated_rfh->IsActive()) {
+      OnPermissionsRequestResponse(
+          request_local_id, i,
+          content::PermissionResult(
+              PermissionStatus::ASK,
+              content::PermissionStatusSource::UNSPECIFIED));
+      continue;
+    }
+
     const ContentSettingsType permission =
         PermissionUtil::PermissionTypeToContentSettingsType(
             blink::PermissionDescriptorToPermissionType(
@@ -283,10 +396,10 @@ void PermissionManager::RequestPermissionsInternal(
         permission, requesting_origin, embedding_origin);
 
     auto response_callback = std::make_unique<PermissionResponseCallback>(
-        weak_factory_.GetWeakPtr(), request_local_id, i);
+        weak_this, request_local_id, i);
 
     if (auto override_result = GetPermissionResultOverride(
-            render_frame_host, requesting_origin, permission)) {
+            validated_rfh, requesting_origin, permission)) {
       if (override_result->status != blink::mojom::PermissionStatus::GRANTED) {
         response_callback->OnPermissionsRequestResponse(*override_result);
         continue;
@@ -309,7 +422,7 @@ void PermissionManager::RequestPermissionsInternal(
     PermissionContextBase* context = GetPermissionContext(permission);
     if (!context ||
         PermissionUtil::IsPermissionBlockedInPartition(
-            permission, requesting_origin, render_frame_host->GetProcess())) {
+            permission, requesting_origin, validated_rfh->GetProcess())) {
       response_callback->OnPermissionsRequestResponse(content::PermissionResult(
           PermissionStatus::DENIED,
           content::PermissionStatusSource::FEATURE_POLICY));
@@ -580,10 +693,6 @@ void PermissionManager::OnPermissionStatusChangeSubscriptionAdded(
         subscription->embedding_origin,
         subscription->should_include_device_status);
   }
-  subscription->requesting_origin_delegation =
-      PermissionUtil::GetCanonicalOrigin(content_type,
-                                         subscription->requesting_origin,
-                                         subscription->embedding_origin);
 }
 
 void PermissionManager::UnsubscribeFromPermissionResultChange(
@@ -626,11 +735,42 @@ void PermissionManager::UnsubscribeFromPermissionResultChange(
   }
 }
 
+// static
+base::ScopedClosureRunner PermissionManager::RegisterExclusionAreaProvider(
+    content::BrowserContext* browser_context,
+    ExclusionAreaCallback callback) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!browser_context || !callback) {
+    return base::ScopedClosureRunner();
+  }
+  return ExclusionAreaProviderRegistry::GetOrCreate(browser_context)
+      .Register(std::move(callback));
+}
+
 std::optional<gfx::Rect> PermissionManager::GetExclusionAreaBoundsInScreen(
     content::WebContents* web_contents) const {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  auto* manager = PermissionRequestManager::FromWebContents(web_contents);
-  return manager ? manager->GetPromptBubbleViewBoundsInScreen() : std::nullopt;
+  if (!web_contents) {
+    return std::nullopt;
+  }
+  content::WebContents* outermost_web_contents =
+      web_contents->GetOutermostWebContents();
+  auto* manager =
+      PermissionRequestManager::FromWebContents(outermost_web_contents);
+  std::optional<gfx::Rect> bounds =
+      manager ? manager->GetPromptBubbleViewBoundsInScreen() : std::nullopt;
+  if (!is_shutting_down_ && browser_context_) {
+    if (const auto* registry =
+            ExclusionAreaProviderRegistry::FromBrowserContext(
+                browser_context_)) {
+      if (std::optional<gfx::Rect> provider_bounds =
+              registry->GetCombinedBoundsInScreen(outermost_web_contents)) {
+        bounds = bounds ? gfx::UnionRects(*bounds, *provider_bounds)
+                        : provider_bounds;
+      }
+    }
+  }
+  return bounds;
 }
 
 void PermissionManager::OnPermissionsRequestResponse(
@@ -648,8 +788,14 @@ void PermissionManager::OnPermissionsRequestResponse(
     return;
   }
 
-  pending_request->TakeCallback().Run(pending_request->results());
+  // Remove the pending request before invoking the callback because the
+  // callback can synchronously destroy `this`, which would fail the
+  // `pending_requests_.IsEmpty()` DCHECK in ~PermissionManager() and access
+  // freed memory if Remove() ran afterward.
+  auto callback = pending_request->TakeCallback();
+  std::vector<content::PermissionResult> results = pending_request->results();
   pending_requests_.Remove(request_local_id);
+  std::move(callback).Run(results);
 }
 
 void PermissionManager::OnPermissionChanged(
@@ -685,27 +831,25 @@ void PermissionManager::OnPermissionChanged(
       if (!subscription->permission_result) {
         continue;
       }
-      if (!content_type_set.Contains(
-              PermissionUtil::PermissionTypeToContentSettingsType(
-                  blink::PermissionDescriptorToPermissionType(
-                      subscription->permission_descriptor)))) {
+      const ContentSettingsType content_type =
+          PermissionUtil::PermissionTypeToContentSettingsType(
+              blink::PermissionDescriptorToPermissionType(
+                  subscription->permission_descriptor));
+      if (!content_type_set.Contains(content_type)) {
         continue;
       }
 
       // The RFH may be null if the request is for a worker.
       content::RenderFrameHost* rfh = content::RenderFrameHost::FromID(
           subscription->render_process_id, subscription->render_frame_id);
-      GURL embedding_origin;
-      GURL requesting_origin_delegation =
-          subscription->requesting_origin_delegation;
-      if (rfh) {
-        embedding_origin =
-            GetEmbeddingOrigin(rfh, requesting_origin_delegation);
-      } else {
-        embedding_origin = requesting_origin_delegation;
-      }
+      GURL embedding_origin =
+          rfh ? GetEmbeddingOrigin(rfh, subscription->requesting_origin)
+              : subscription->embedding_origin;
+      const GURL canonical_requesting_origin =
+          PermissionUtil::GetCanonicalOrigin(
+              content_type, subscription->requesting_origin, embedding_origin);
 
-      if (!primary_pattern.Matches(requesting_origin_delegation) ||
+      if (!primary_pattern.Matches(canonical_requesting_origin) ||
           !secondary_pattern.Matches(embedding_origin)) {
         continue;
       }
@@ -715,9 +859,12 @@ void PermissionManager::OnPermissionChanged(
               : content::RenderProcessHost::FromID(
                     subscription->render_process_id);
 
+      // Re-evaluate with the original requesting origin so
+      // GetPermissionStatusInternal() applies canonical origin overrides
+      // consistently with initial subscription setup.
       content::PermissionResult new_result = GetPermissionStatusInternal(
           subscription->permission_descriptor, rph, rfh,
-          subscription->requesting_origin_delegation, embedding_origin,
+          subscription->requesting_origin, embedding_origin,
           subscription->should_include_device_status);
 
       if (subscription->permission_result &&
@@ -748,7 +895,10 @@ void PermissionManager::OnPermissionChanged(
       continue;
     }
 
-    if (!primary_pattern.Matches(subscription->requesting_origin) ||
+    const GURL canonical_requesting_origin = PermissionUtil::GetCanonicalOrigin(
+        subscription->content_settings_type, subscription->requesting_origin,
+        subscription->embedding_origin);
+    if (!primary_pattern.Matches(canonical_requesting_origin) ||
         !secondary_pattern.Matches(subscription->embedding_origin)) {
       continue;
     }

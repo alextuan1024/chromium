@@ -6,6 +6,7 @@
 
 #import "base/apple/foundation_util.h"
 #import "base/memory/raw_ptr.h"
+#import "base/strings/string_number_conversions.h"
 #import "base/test/metrics/histogram_tester.h"
 #import "base/test/metrics/user_action_tester.h"
 #import "base/test/scoped_feature_list.h"
@@ -32,6 +33,7 @@
 #import "ios/chrome/browser/discover_feed/model/discover_feed_visibility_browser_agent.h"
 #import "ios/chrome/browser/discover_feed/model/discover_feed_visibility_observer.h"
 #import "ios/chrome/browser/favicon/model/ios_chrome_large_icon_service_factory.h"
+#import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent.h"
 #import "ios/chrome/browser/history/model/history_service_factory.h"
 #import "ios/chrome/browser/metrics/model/activity_reporter.h"
 #import "ios/chrome/browser/ntp/model/new_tab_page_tab_helper.h"
@@ -69,6 +71,7 @@
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_opener.h"
 #import "ios/chrome/browser/shared/public/commands/browser_coordinator_commands.h"
 #import "ios/chrome/browser/shared/public/commands/command_dispatcher.h"
+#import "ios/chrome/browser/shared/public/commands/contextual_default_browser_promo_commands.h"
 #import "ios/chrome/browser/shared/public/commands/help_commands.h"
 #import "ios/chrome/browser/shared/public/commands/lens_commands.h"
 #import "ios/chrome/browser/shared/public/commands/level_up_commands.h"
@@ -78,6 +81,7 @@
 #import "ios/chrome/browser/shared/public/commands/scene_commands.h"
 #import "ios/chrome/browser/shared/public/commands/snackbar_commands.h"
 #import "ios/chrome/browser/shared/public/commands/tab_picker_commands.h"
+#import "ios/chrome/browser/shared/public/commands/voice_search_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/signin/model/authentication_service.h"
 #import "ios/chrome/browser/signin/model/authentication_service_factory.h"
@@ -90,6 +94,7 @@
 #import "ios/chrome/browser/toolbar/legacy/ui_bundled/public/fakebox_focuser.h"
 #import "ios/chrome/browser/url_loading/model/fake_url_loading_browser_agent.h"
 #import "ios/chrome/browser/url_loading/model/url_loading_notifier_browser_agent.h"
+#import "ios/chrome/browser/voice/model/voice_search_metrics_constants.h"
 #import "ios/chrome/test/app/uikit_test_util.h"
 #import "ios/chrome/test/fakes/fake_discover_feed_eligibility_handler.h"
 #import "ios/chrome/test/ios_chrome_scoped_testing_local_state.h"
@@ -177,6 +182,7 @@ class NewTabPageCoordinatorTest : public PlatformTest {
     EXPECT_OCMOCK_VERIFY(lens_handler_mock_);
     EXPECT_OCMOCK_VERIFY(browser_coordinator_handler_mock_);
     EXPECT_OCMOCK_VERIFY(popup_menu_commands_handler_mock_);
+    EXPECT_OCMOCK_VERIFY(voice_search_handler_mock_);
   }
 
   std::unique_ptr<web::FakeWebState> CreateWebState(const char* url) {
@@ -233,6 +239,7 @@ class NewTabPageCoordinatorTest : public PlatformTest {
           StartSurfaceRecentTabBrowserAgent::FromBrowser(browser_.get());
       browser_agent->SaveMostRecentTab();
     }
+    FullscreenBrowserAgent::CreateForBrowser(browser_.get());
 
     coordinator_ = [[NewTabPageCoordinator alloc]
          initWithBrowser:browser_.get()
@@ -291,6 +298,18 @@ class NewTabPageCoordinatorTest : public PlatformTest {
     fake_web_state->OnPageLoaded(web::PageLoadCompletionStatus::SUCCESS);
   }
 
+  // Registers and returns a strict mock for
+  // `ContextualDefaultBrowserPromoCommands` on the test browser's dispatcher.
+  id RegisterStrictContextualPromoHandler() {
+    id promo_handler_mock =
+        OCMStrictProtocolMock(@protocol(ContextualDefaultBrowserPromoCommands));
+    [browser_->GetCommandDispatcher()
+        startDispatchingToTarget:promo_handler_mock
+                     forProtocol:@protocol(
+                                     ContextualDefaultBrowserPromoCommands)];
+    return promo_handler_mock;
+  }
+
   void SetupCommandHandlerMocks() {
     application_handler_mock_ = OCMProtocolMock(@protocol(SceneCommands));
     help_commands_handler_mock_ = OCMProtocolMock(@protocol(HelpCommands));
@@ -306,6 +325,8 @@ class NewTabPageCoordinatorTest : public PlatformTest {
 
     popup_menu_commands_handler_mock_ =
         OCMProtocolMock(@protocol(PopupMenuCommands));
+    voice_search_handler_mock_ =
+        OCMProtocolMock(@protocol(VoiceSearchCommands));
     [browser_.get()->GetCommandDispatcher()
         startDispatchingToTarget:application_handler_mock_
                      forProtocol:@protocol(SceneCommands)];
@@ -330,6 +351,9 @@ class NewTabPageCoordinatorTest : public PlatformTest {
     [browser_.get()->GetCommandDispatcher()
         startDispatchingToTarget:popup_menu_commands_handler_mock_
                      forProtocol:@protocol(PopupMenuCommands)];
+    [browser_.get()->GetCommandDispatcher()
+        startDispatchingToTarget:voice_search_handler_mock_
+                     forProtocol:@protocol(VoiceSearchCommands)];
     [browser_.get()->GetCommandDispatcher()
         startDispatchingToTarget:OCMProtocolMock(@protocol(LevelUpCommands))
                      forProtocol:@protocol(LevelUpCommands)];
@@ -405,6 +429,7 @@ class NewTabPageCoordinatorTest : public PlatformTest {
   id lens_handler_mock_;
   id browser_coordinator_handler_mock_;
   id popup_menu_commands_handler_mock_;
+  id voice_search_handler_mock_;
   std::unique_ptr<base::HistogramTester> histogram_tester_;
 };
 
@@ -642,8 +667,6 @@ TEST_F(NewTabPageCoordinatorTest, ProxiesNTPViewControllerMethods) {
 
   ExpectMethodToProxyToVC(@selector(willUpdateSnapshot),
                           @selector(willUpdateSnapshot));
-  ExpectMethodToProxyToVC(@selector(locationBarDidResignFirstResponder),
-                          @selector(omniboxDidEndEditing));
 
   [coordinator_ stop];
 }
@@ -692,8 +715,7 @@ TEST_F(NewTabPageCoordinatorTest, TestSaveNTPState) {
               1);
 
   // Set some scroll position.
-  [coordinator_.NTPViewController
-      setContentOffsetToTopOfFeedOrLess:scrollPosition + 100];
+  [coordinator_.NTPViewController restoreScrollPosition:scrollPosition + 100];
 
   scrollPosition = coordinator_.NTPViewController.scrollPosition;
 
@@ -798,7 +820,8 @@ TEST_F(NewTabPageCoordinatorTest, NTPShortcutsMetricLogging) {
 
   // Stub mock handlers to avoid unexpected call failures.
   OCMStub([lens_handler_mock_ openLensInputSelection:[OCMArg any]]);
-  OCMStub([browser_coordinator_handler_mock_ startVoiceSearch]);
+  OCMExpect([voice_search_handler_mock_
+      startVoiceSearchFromEntryPoint:VoiceSearchEntryPoint::kNewTabPage]);
   OCMStub([application_handler_mock_ openURLInNewTab:[OCMArg any]]);
 
   id<NewTabPageShortcutsHandler> shortcutsHandler =
@@ -813,6 +836,7 @@ TEST_F(NewTabPageCoordinatorTest, NTPShortcutsMetricLogging) {
 
   // Test Mic Tap
   [shortcutsHandler loadVoiceSearchFromView:[[UIView alloc] init]];
+  EXPECT_OCMOCK_VERIFY(voice_search_handler_mock_);
   histogram_tester_->ExpectBucketCount("IOS.NTP.Click",
                                        IOSHomeActionType::kVoiceSearch, 1);
   histogram_tester_->ExpectBucketCount("IOS.Home.Click",
@@ -854,6 +878,42 @@ TEST_F(NewTabPageCoordinatorTest, NTPShortcutsMetricLogging) {
   [coordinator_ stop];
 }
 
+// Tests that tapping the standalone AIM module logs only the standalone module
+// home action and a single AIM entrypoint user action, without double-logging
+// the quick action AIM click.
+TEST_F(NewTabPageCoordinatorTest, StandaloneAIMModuleMetricLogging) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      kAimButtonRefactor,
+      {{kAimButtonRefactorArmParam, base::NumberToString(static_cast<int>(
+                                        AimButtonRefactorArm::kAimAsModule))}});
+
+  CreateCoordinator(/*off_the_record=*/false);
+  SetupCommandHandlerMocks();
+  [coordinator_ start];
+  [coordinator_ didNavigateToNTPInWebState:active_web_state()];
+
+  OCMStub([application_handler_mock_ openURLInNewTab:[OCMArg any]]);
+
+  base::UserActionTester user_action_tester;
+  id<NewTabPageActionsDelegate> actions_delegate =
+      static_cast<id<NewTabPageActionsDelegate>>(coordinator_);
+  [actions_delegate standaloneAIMModuleOpened];
+
+  histogram_tester_->ExpectBucketCount(
+      "IOS.NTP.Click", IOSHomeActionType::kStandaloneAIMModule, 1);
+  histogram_tester_->ExpectBucketCount(
+      "IOS.Home.Click", IOSHomeActionType::kStandaloneAIMModule, 1);
+  histogram_tester_->ExpectBucketCount("IOS.NTP.Click",
+                                       IOSHomeActionType::kQuickActionAIM, 0);
+  histogram_tester_->ExpectBucketCount("IOS.Home.Click",
+                                       IOSHomeActionType::kQuickActionAIM, 0);
+  EXPECT_EQ(1,
+            user_action_tester.GetActionCount(kNTPMIAEntryPointTappedAction));
+
+  [coordinator_ stop];
+}
+
 TEST_F(NewTabPageCoordinatorTest, ActivityReporting) {
   CreateCoordinator(/*off_the_record=*/false);
   SetupCommandHandlerMocks();
@@ -867,12 +927,12 @@ TEST_F(NewTabPageCoordinatorTest, ActivityReporting) {
   // Navigate to NTP -> reports active.
   OCMExpect([mockInstance reportActiveWithIncognito:NO]);
   [coordinator_ didNavigateToNTPInWebState:active_web_state()];
-  [mockInstance verify];
+  EXPECT_OCMOCK_VERIFY(mockInstance);
 
   // Navigate away -> reports inactive.
   OCMExpect([mockInstance reportInactive]);
   [coordinator_ didNavigateAwayFromNTP];
-  [mockInstance verify];
+  EXPECT_OCMOCK_VERIFY(mockInstance);
 
   [coordinator_ stop];
   [coordinator_ setValue:nil forKey:@"activityReporter"];
@@ -979,17 +1039,16 @@ TEST_F(NewTabPageCoordinatorTest, TestIsNTPBypassed) {
   // (e.g. app icon long-press "Search" or "Voice Search" shortcut) should be
   // treated as an NTP bypass.
   AppStartupParameters* startup_params = [[AppStartupParameters alloc]
-       initWithExternalURL:GURL(kChromeUINewTabURL)
-               completeURL:GURL(kChromeUINewTabURL)
-           applicationMode:ApplicationModeForTabOpening::NORMAL
-      forceApplicationMode:NO];
+      initWithExternalURL:GURL(kChromeUINewTabURL)
+              completeURL:GURL(kChromeUINewTabURL)
+          applicationMode:ApplicationModeForTabOpening::NORMAL];
   startup_params.postOpeningAction = FOCUS_OMNIBOX;
   id scene_controller_mock = OCMClassMock([SceneController class]);
   OCMStub([scene_controller_mock startupParameters]).andReturn(startup_params);
   scene_state_.controller = scene_controller_mock;
   EXPECT_TRUE([coordinator_ isNTPBypassed]);
 
-  startup_params.postOpeningAction = START_VOICE_SEARCH;
+  startup_params.postOpeningAction = START_VOICE_SEARCH_FROM_EXTERNAL;
   EXPECT_TRUE([coordinator_ isNTPBypassed]);
 
   startup_params.postOpeningAction = NO_ACTION;
@@ -1043,6 +1102,43 @@ TEST_F(NewTabPageCoordinatorTest, TestIsNTPBypassed) {
   [coordinator_ stop];
 }
 
+// Tests that the browser view appearing on an active NTP offers the contextual
+// default browser promo again, since the NTP may have been activated while the
+// browser view was not in the view hierarchy (e.g. from the Tab Grid), and that
+// other transitions to visible do not.
+TEST_F(NewTabPageCoordinatorTest,
+       BrowserViewAppearingOffersContextualDefaultBrowserPromo) {
+  CreateCoordinator(/*off_the_record=*/false);
+  SetupCommandHandlerMocks();
+  [coordinator_ start];
+  [coordinator_ didNavigateToNTPInWebState:active_web_state()];
+
+  id promo_handler_mock =
+      OCMStrictProtocolMock(@protocol(ContextualDefaultBrowserPromoCommands));
+  [browser_->GetCommandDispatcher()
+      startDispatchingToTarget:promo_handler_mock
+                   forProtocol:@protocol(
+                                   ContextualDefaultBrowserPromoCommands)];
+  BrowserViewVisibilityStateChangedCallback visibility_callback =
+      BrowserViewVisibilityNotifierBrowserAgent::FromBrowser(browser_.get())
+          ->GetNotificationCallback();
+
+  // Dismissing the omnibox popup or a modal does not offer the promo; the
+  // strict mock fails on any call.
+  visibility_callback.Run(BrowserViewVisibilityState::kVisible,
+                          BrowserViewVisibilityState::kCoveredByOmniboxPopup);
+  visibility_callback.Run(BrowserViewVisibilityState::kVisible,
+                          BrowserViewVisibilityState::kCoveredByModal);
+
+  OCMExpect([promo_handler_mock maybeShowContextualDefaultBrowserPromo]);
+  visibility_callback.Run(BrowserViewVisibilityState::kVisible,
+                          BrowserViewVisibilityState::kAppearing);
+  EXPECT_OCMOCK_VERIFY(promo_handler_mock);
+
+  [browser_->GetCommandDispatcher() stopDispatchingToTarget:promo_handler_mock];
+  [coordinator_ stop];
+}
+
 // Tests that opening the main customization menu from a Tip logs
 // `HomeCustomizationEntrypoint::kPromo` to `IOS.HomeCustomization.Opened`.
 TEST_F(NewTabPageCoordinatorTest,
@@ -1066,7 +1162,7 @@ TEST_F(NewTabPageCoordinatorTest,
 TEST_F(NewTabPageCoordinatorTest, OpenIncognitoSearchIgnoredWhenDisabled) {
   base::test::ScopedFeatureList feature_list;
   feature_list.InitWithFeatures(
-      /*enabled_features=*/{kAIMNTPEntrypointTablet},
+      /*enabled_features=*/{},
       /*disabled_features=*/{kNewTabPageRedesign, kAimButtonRefactor});
 
   static_cast<TestProfileIOS*>(GetProfile())
@@ -1127,5 +1223,83 @@ TEST_F(NewTabPageCoordinatorTest, OpenIncognitoSearchIgnoredWhenDisabled) {
   EXPECT_EQ(1,
             user_action_tester.GetActionCount(kNTPIncognitoButtonTappedAction));
 
+  [coordinator_ stop];
+}
+
+// Tests that starting the NTP with the `kAimAsMvt` arm and incognito mode
+// disabled does not create the Quick Actions view controller or crash.
+TEST_F(NewTabPageCoordinatorTest,
+       AimAsMvtWithIncognitoDisabledDoesNotCreateQuickActions) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeaturesAndParameters(
+      {{kAimButtonRefactor,
+        {{kAimButtonRefactorArmParam, base::NumberToString(static_cast<int>(
+                                          AimButtonRefactorArm::kAimAsMvt))}}}},
+      /*disabled_features=*/{kNewTabPageRedesign});
+
+  static_cast<TestProfileIOS*>(GetProfile())
+      ->GetTestingPrefService()
+      ->SetSupervisedUserPref(
+          policy::policy_prefs::kIncognitoModeAvailability,
+          base::Value(static_cast<int>(IncognitoModePrefs::kDisabled)));
+  CreateCoordinator(/*off_the_record=*/false);
+  SetupCommandHandlerMocks();
+  [coordinator_ start];
+  [coordinator_ didNavigateToNTPInWebState:active_web_state()];
+
+  EXPECT_EQ(nil, chrome_test_util::FindViewById<UIButton>(
+                     coordinator_.NTPViewController.view,
+                     kNTPAIMQuickActionIdentifier));
+  EXPECT_EQ(nil, chrome_test_util::FindViewById<UIButton>(
+                     coordinator_.NTPViewController.view,
+                     kNTPIncognitoQuickActionIdentifier));
+
+  // Verify dynamic incognito availability changes do not crash either.
+  static_cast<TestProfileIOS*>(GetProfile())
+      ->GetTestingPrefService()
+      ->RemoveSupervisedUserPref(
+          policy::policy_prefs::kIncognitoModeAvailability);
+  static_cast<TestProfileIOS*>(GetProfile())
+      ->GetTestingPrefService()
+      ->SetSupervisedUserPref(
+          policy::policy_prefs::kIncognitoModeAvailability,
+          base::Value(static_cast<int>(IncognitoModePrefs::kDisabled)));
+
+  [coordinator_ stop];
+}
+
+// Tests that navigating to a regular NTP offers the contextual default browser
+// promo.
+TEST_F(NewTabPageCoordinatorTest,
+       DidNavigateToNTPInRegularOffersContextualDefaultBrowserPromo) {
+  CreateCoordinator(/*off_the_record=*/false);
+  SetupCommandHandlerMocks();
+  [coordinator_ start];
+
+  id promo_handler_mock = RegisterStrictContextualPromoHandler();
+  OCMExpect([promo_handler_mock maybeShowContextualDefaultBrowserPromo]);
+
+  [coordinator_ didNavigateToNTPInWebState:active_web_state()];
+
+  EXPECT_OCMOCK_VERIFY(promo_handler_mock);
+  [browser_->GetCommandDispatcher() stopDispatchingToTarget:promo_handler_mock];
+  [coordinator_ stop];
+}
+
+// Tests that navigating to an Incognito NTP does not offer the contextual
+// default browser promo.
+TEST_F(NewTabPageCoordinatorTest,
+       DidNavigateToNTPInIncognitoSkipsContextualDefaultBrowserPromo) {
+  CreateCoordinator(/*off_the_record=*/true);
+  [coordinator_ start];
+
+  id promo_handler_mock = RegisterStrictContextualPromoHandler();
+
+  // The strict mock fails if `maybeShowContextualDefaultBrowserPromo` is
+  // called.
+  [coordinator_ didNavigateToNTPInWebState:active_web_state()];
+
+  EXPECT_OCMOCK_VERIFY(promo_handler_mock);
+  [browser_->GetCommandDispatcher() stopDispatchingToTarget:promo_handler_mock];
   [coordinator_ stop];
 }

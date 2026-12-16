@@ -99,7 +99,6 @@ class ServiceWorkerHost :
       const blink::ServiceWorkerToken& service_worker_token) override;
   void RequestWorker(mojom::RequestParamsPtr params,
                      RequestWorkerCallback callback) override;
-  void WorkerResponseAck(const base::Uuid& request_uuid) override;
   void OpenChannelToExtension(
       extensions::mojom::ExternalConnectionInfoPtr info,
       extensions::mojom::ChannelType channel_type,
@@ -123,6 +122,11 @@ class ServiceWorkerHost :
       const std::optional<std::string>& document_id,
       extensions::mojom::ChannelType channel_type,
       const std::string& channel_name,
+      const PortId& port_id,
+      mojo::PendingAssociatedRemote<extensions::mojom::MessagePort> port,
+      mojo::PendingAssociatedReceiver<extensions::mojom::MessagePortHost>
+          port_host) override;
+  void OpenChannelToDriver(
       const PortId& port_id,
       mojo::PendingAssociatedRemote<extensions::mojom::MessagePort> port,
       mojo::PendingAssociatedReceiver<extensions::mojom::MessagePortHost>

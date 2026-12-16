@@ -53,7 +53,7 @@
 #include "chrome/browser/ash/policy/core/browser_policy_connector_ash.h"
 #include "chrome/browser/ash/profiles/profile_helper.h"
 #include "chrome/browser/ash/profiles/signin_profile_handler.h"
-#include "chrome/browser/ash/system/device_disabling_manager.h"
+#include "chrome/browser/ash/system/device_disabled_state_tracker.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/ui/ash/login/login_feedback.h"
 #include "chrome/browser/ui/ash/login/signin_ui.h"
@@ -209,9 +209,11 @@ class AccessibilityManagerWrapper
 };
 
 std::unique_ptr<quick_start::SecondDeviceAuthBroker>
-CreateSecondDeviceAuthBroker() {
-  std::unique_ptr<attestation::ServerProxy> server_proxy(
-      new attestation::AttestationCAClient());
+CreateSecondDeviceAuthBroker(
+    scoped_refptr<network::SharedURLLoaderFactory> shared_url_loader_factory) {
+  std::unique_ptr<attestation::ServerProxy> server_proxy =
+      std::make_unique<attestation::AttestationCAClient>(
+          std::move(shared_url_loader_factory));
   std::unique_ptr<attestation::AttestationFlow> attestation_flow =
       std::make_unique<attestation::AttestationFlowAdaptive>(
           std::move(server_proxy));
@@ -239,6 +241,7 @@ LoginDisplayHostCommon::LoginDisplayHostCommon(
     const user_manager::MultiUserSignInPolicyController*
         multi_user_sign_in_policy_controller,
     system::SystemClock* system_clock,
+    system::TimeZoneResolverManager* timezone_resolver_manager,
     bool update_geolocation_usage_allowed)
     : local_state_(CHECK_DEREF(local_state)),
       metrics_service_(CHECK_DEREF(metrics_service)),
@@ -251,6 +254,7 @@ LoginDisplayHostCommon::LoginDisplayHostCommon(
       multi_user_sign_in_policy_controller_(
           CHECK_DEREF(multi_user_sign_in_policy_controller)),
       system_clock_(CHECK_DEREF(system_clock)),
+      timezone_resolver_manager_(CHECK_DEREF(timezone_resolver_manager)),
       keep_alive_(KeepAliveOrigin::LOGIN_DISPLAY_HOST_WEBUI,
                   KeepAliveRestartOption::DISABLED),
       kiosk_app_menu_controller_(local_state),
@@ -366,9 +370,10 @@ void LoginDisplayHostCommon::StartKiosk(const KioskAppId& kiosk_app_id,
     return;
   }
 
-  if (system::DeviceDisablingManager::IsDeviceDisabledDuringNormalOperation()) {
+  if (system::DeviceDisabledStateTracker::
+          IsDeviceDisabledDuringNormalOperation()) {
     // If the device is disabled, bail out. A device disabled screen will be
-    // shown by the DeviceDisablingManager.
+    // shown by DeviceDisablingEnforcer.
     return;
   }
 
@@ -495,7 +500,7 @@ bool LoginDisplayHostCommon::HandleAccelerator(LoginAcceleratorAction action) {
 
   if (action == LoginAcceleratorAction::kLaunchDiagnostics) {
     // Don't handle this action if device is disabled.
-    if (system::DeviceDisablingManager::
+    if (system::DeviceDisabledStateTracker::
             IsDeviceDisabledDuringNormalOperation()) {
       return false;
     }
@@ -796,7 +801,8 @@ LoginDisplayHostCommon::GetQuickStartBootstrapController() {
 
     bootstrap_controller_ =
         std::make_unique<ash::quick_start::TargetDeviceBootstrapController>(
-            &local_state_.get(), CreateSecondDeviceAuthBroker(),
+            &local_state_.get(),
+            CreateSecondDeviceAuthBroker(shared_url_loader_factory_),
             std::make_unique<AccessibilityManagerWrapper>(), service);
   }
   return bootstrap_controller_->GetAsWeakPtrForClient();

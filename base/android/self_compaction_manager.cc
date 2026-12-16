@@ -4,9 +4,17 @@
 
 #include "base/android/self_compaction_manager.h"
 
+#include <errno.h>
 #include <sys/mman.h>
 
+#include <string_view>
+#include <utility>
+
+#include "base/android/pre_freeze_background_memory_trimmer.h"
+#include "base/check.h"
 #include "base/feature_list.h"
+#include "base/functional/bind.h"
+#include "base/location.h"
 #include "base/logging.h"
 #include "base/memory/page_size.h"
 #include "base/metrics/field_trial_params.h"
@@ -15,7 +23,6 @@
 #include "base/strings/strcat.h"
 #include "base/task/thread_pool.h"
 #include "base/task/thread_pool/thread_pool_instance.h"
-#include "base/trace_event/named_trigger.h"  // no-presubmit-check
 #include "base/trace_event/trace_event.h"
 
 namespace base::android {
@@ -63,6 +70,10 @@ constexpr base::ByteSize kMaxBytesPerCompactionTask = base::MiB(100);
 // Delay between running PreFreeze tasks and starting compaction.
 constexpr base::TimeDelta kDelayAfterPreFreezeTasks = base::Seconds(30);
 
+// Fraction of compactions for which /proc/self/smaps_rollup snapshots are
+// collected.
+constexpr double kSmapsMetricsSampleRate = 0.01;
+
 }  // namespace
 
 SelfCompactionManager::SelfCompactionManager() = default;
@@ -75,9 +86,9 @@ SelfCompactionManager& SelfCompactionManager::Instance() {
 
 // static
 void SelfCompactionManager::SetOnStartSelfCompactionCallback(
-    base::RepeatingClosure callback) {
+    base::RepeatingCallback<void(std::string_view)> callback) {
   base::AutoLock locker(lock());
-  Instance().on_self_compact_callback_ = callback;
+  Instance().on_self_compact_callback_ = std::move(callback);
 }
 
 // static
@@ -112,9 +123,10 @@ base::TimeDelta SelfCompactionManager::GetDelayBetweenCompaction() {
   return base::Milliseconds(base::RandIntInclusive(100, 300));
 }
 
-void SelfCompactionManager::MaybeRunOnSelfCompactCallback() {
+void SelfCompactionManager::MaybeRunOnSelfCompactCallback(
+    std::string_view metric_prefix) {
   if (on_self_compact_callback_) {
-    on_self_compact_callback_.Run();
+    on_self_compact_callback_.Run(metric_prefix);
   }
 }
 
@@ -143,7 +155,6 @@ void SelfCompactionManager::MaybeCancelCompactionInternal(
 // static
 void SelfCompactionManager::OnTriggerRunningCompact(
     std::unique_ptr<CompactionState> state) {
-  base::AutoLock locker(lock());
   Instance().OnTriggerCompact(std::move(state));
 }
 
@@ -153,8 +164,10 @@ void SelfCompactionManager::RequestRunningCompactWithDelay(
   TRACE_EVENT0("base", "RequestRunningCompactWithDelay");
 
   const auto triggered_at = base::TimeTicks::Now();
-  base::AutoLock locker(lock());
-  Instance().compaction_last_triggered_ = triggered_at;
+  {
+    base::AutoLock locker(lock());
+    Instance().compaction_last_triggered_ = triggered_at;
+  }
 
   auto task_runner = base::ThreadPool::CreateSequencedTaskRunner(
       {base::TaskPriority::BEST_EFFORT, MayBlock()});
@@ -191,7 +204,7 @@ void SelfCompactionManager::OnSelfFreeze() {
 
 void SelfCompactionManager::OnTriggerCompact(
     std::unique_ptr<CompactionState> state) {
-  PreFreezeBackgroundMemoryTrimmer::Instance().RunPreFreezeTasks();
+  PreFreezeBackgroundMemoryTrimmer::RunPendingPreFreezeTasks();
   const auto task_runner = state->task_runner_;
   task_runner->PostDelayedTask(
       FROM_HERE,
@@ -203,8 +216,10 @@ void SelfCompactionManager::OnTriggerCompact(
     scoped_refptr<SequencedTaskRunner> task_runner,
     std::string_view metric_prefix) {
   const auto triggered_at = base::TimeTicks::Now();
-  base::AutoLock locker(lock());
-  compaction_last_triggered_ = triggered_at;
+  {
+    base::AutoLock locker(lock());
+    compaction_last_triggered_ = triggered_at;
+  }
   auto state = std::make_unique<CompactionState>(std::move(task_runner),
                                                  triggered_at, metric_prefix,
                                                  kMaxBytesPerCompactionTask);
@@ -213,18 +228,18 @@ void SelfCompactionManager::OnTriggerCompact(
 
 void SelfCompactionManager::StartCompaction(
     std::unique_ptr<CompactionState> state) {
-  scoped_refptr<CompactionMetric> metric;
+  base::TimeTicks started_at;
   {
     base::AutoLock locker(lock());
-    compaction_last_started_ = base::TimeTicks::Now();
-    metric = state->MakeCompactionMetric(compaction_last_started_);
+    started_at = compaction_last_started_ = base::TimeTicks::Now();
     TRACE_EVENT0("base", "StartCompaction");
-    base::trace_event::EmitNamedTrigger("start-self-compaction");
     process_compacted_metadata_.emplace(
         "PreFreezeBackgroundMemoryTrimmer.ProcessCompacted",
         /*is_compacted=*/1, base::SampleMetadataScope::kProcess);
-    MaybeRunOnSelfCompactCallback();
+    MaybeRunOnSelfCompactCallback(state->metric_prefix_);
   }
+  scoped_refptr<CompactionMetric> metric =
+      state->MakeCompactionMetric(started_at);
   metric->RecordBeforeMetrics();
   MaybePostCompactionTask(std::move(state), std::move(metric));
 }
@@ -376,7 +391,9 @@ SelfCompactionManager::CompactionMetric::CompactionMetric(
     base::TimeTicks started_at)
     : name_(name),
       compaction_triggered_at_(triggered_at),
-      compaction_started_at_(started_at) {}
+      compaction_started_at_(started_at),
+      should_record_smaps_metrics_(
+          base::ShouldRecordSubsampledMetric(kSmapsMetricsSampleRate)) {}
 SelfCompactionManager::CompactionMetric::~CompactionMetric() = default;
 
 std::string SelfCompactionManager::CompactionMetric::GetMetricName(
@@ -391,10 +408,16 @@ std::string SelfCompactionManager::CompactionMetric::GetMetricName(
 }
 
 void SelfCompactionManager::CompactionMetric::RecordBeforeMetrics() {
+  if (!should_record_smaps_metrics_) {
+    return;
+  }
   RecordSmapsRollup(&smaps_before_);
 }
 
 void SelfCompactionManager::CompactionMetric::RecordDelayedMetrics() {
+  if (!should_record_smaps_metrics_) {
+    return;
+  }
   RecordSmapsRollup(&smaps_after_);
   RecordSmapsRollupWithDelay(&smaps_after_1s_, base::Seconds(1));
   RecordSmapsRollupWithDelay(&smaps_after_10s_, base::Seconds(10));

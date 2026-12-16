@@ -35,6 +35,9 @@
 #include "ui/views/controls/menu/menu_item_view.h"
 #include "ui/views/controls/menu/menu_scroll_view_container.h"
 #include "ui/views/controls/menu/menu_separator.h"
+#include "ui/views/rect_based_targeting_utils.h"
+#include "ui/views/view_hierarchy_changed_details.h"
+#include "ui/views/view_targeter.h"
 #include "ui/views/view_utils.h"
 #include "ui/views/widget/root_view.h"
 #include "ui/views/widget/widget.h"
@@ -46,14 +49,26 @@ namespace {
 // Height of the drop indicator. This should be an even number.
 constexpr int kDropIndicatorHeight = 2;
 
-template <typename MIV, typename V>
-std::vector<MIV*> GetMenuItemsFromChildren(const View::Views& children) {
+template <typename MIV>
+std::vector<MIV*> GetMenuItemsImpl(
+    const View::Views& children,
+    const MenuScrollViewContainer* scroll_view_container,
+    bool include_empty) {
   std::vector<MIV*> menu_items;
-  std::ranges::transform(children, std::back_inserter(menu_items),
-                         static_cast<MIV* (*)(V*)>(&AsViewClass<MenuItemView>));
-  std::erase_if(menu_items, [](MIV* item) {
-    return !item || IsViewClass<EmptyMenuMenuItem>(item);
-  });
+  if (scroll_view_container) {
+    const auto headers = scroll_view_container->pinned_header_region();
+    menu_items.insert(menu_items.end(), headers.begin(), headers.end());
+  }
+  for (View* child : children) {
+    if (auto* item = AsViewClass<MenuItemView>(child);
+        item && (include_empty || !IsViewClass<EmptyMenuMenuItem>(item))) {
+      menu_items.push_back(item);
+    }
+  }
+  if (scroll_view_container) {
+    const auto footers = scroll_view_container->pinned_footer_region();
+    menu_items.insert(menu_items.end(), footers.begin(), footers.end());
+  }
   return menu_items;
 }
 
@@ -61,6 +76,7 @@ std::vector<MIV*> GetMenuItemsFromChildren(const View::Views& children) {
 
 SubmenuView::SubmenuView(MenuItemView* parent) : parent_menu_item_(parent) {
   CHECK(parent_menu_item_);
+  SetEventTargeter(std::make_unique<ViewTargeter>(this));
 
   // Menus in Chrome are always traversed in a vertical direction.
   GetViewAccessibility().SetIsVertical(true);
@@ -79,34 +95,14 @@ SubmenuView::~SubmenuView() {
   }
 }
 
-std::vector<MenuItemView*> SubmenuView::GetMenuItems() {
-  std::vector<MenuItemView*> menu_items;
-  if (scroll_view_container_) {
-    const auto headers = scroll_view_container_->pinned_header_region();
-    menu_items.insert(menu_items.end(), headers.begin(), headers.end());
-  }
-  auto middle_items = GetMenuItemsFromChildren<MenuItemView, View>(children());
-  menu_items.insert(menu_items.end(), middle_items.begin(), middle_items.end());
-  if (scroll_view_container_) {
-    const auto footers = scroll_view_container_->pinned_footer_region();
-    menu_items.insert(menu_items.end(), footers.begin(), footers.end());
-  }
-  return menu_items;
+std::vector<MenuItemView*> SubmenuView::GetMenuItems(bool include_empty) {
+  return GetMenuItemsImpl<MenuItemView>(children(), scroll_view_container_,
+                                        include_empty);
 }
 
 std::vector<const MenuItemView*> SubmenuView::GetMenuItems() const {
-  std::vector<const MenuItemView*> menu_items;
-  if (scroll_view_container_) {
-    const auto headers = scroll_view_container_->pinned_header_region();
-    menu_items.insert(menu_items.end(), headers.begin(), headers.end());
-  }
-  auto middle_items = GetMenuItemsFromChildren<MenuItemView, View>(children());
-  menu_items.insert(menu_items.end(), middle_items.begin(), middle_items.end());
-  if (scroll_view_container_) {
-    const auto footers = scroll_view_container_->pinned_footer_region();
-    menu_items.insert(menu_items.end(), footers.begin(), footers.end());
-  }
-  return menu_items;
+  return GetMenuItemsImpl<const MenuItemView>(
+      children(), scroll_view_container_, /*include_empty=*/false);
 }
 
 MenuItemView* SubmenuView::GetMenuItemAt(size_t index) {
@@ -216,8 +212,21 @@ void SubmenuView::ChildPreferredSizeChanged(View* child) {
   }
 }
 
+void SubmenuView::ChildVisibilityChanged(View* child) {
+  visible_children_.clear();
+}
+
+void SubmenuView::OnChildLayerChanged(View* child) {
+  if (child->parent() == this) {
+    visible_children_.clear();
+  }
+}
+
 void SubmenuView::ViewHierarchyChanged(
     const ViewHierarchyChangedDetails& details) {
+  if (details.parent == this) {
+    visible_children_.clear();
+  }
   if (!details.is_add && details.child == drop_item_) {
     drop_item_ = nullptr;
     drop_position_ = MenuDelegate::DropPosition::kNone;
@@ -229,6 +238,7 @@ void SubmenuView::ViewHierarchyChanged(
 void SubmenuView::Layout(PassKey) {
   // We're in a ScrollView, and need to set our width/height ourselves.
   if (!parent()) {
+    visible_children_.clear();
     return;
   }
 
@@ -239,6 +249,8 @@ void SubmenuView::Layout(PassKey) {
                 ? std::max(parent()->height() - pref_height, y())
                 : 0,
             parent()->width(), pref_height);
+  // `SetBounds()` may re-enter `Layout()`, so clear any cache it built.
+  visible_children_.clear();
 
   const gfx::Insets insets = GetInsets();
   const int x = insets.left();
@@ -248,6 +260,8 @@ void SubmenuView::Layout(PassKey) {
       MenuConfig::instance().between_item_vertical_padding;
   bool previous_child_was_lower_separator = false;
   bool previous_child_was_menu_item_separator = false;
+  Views visible_children;
+  bool can_cache_visible_children = true;
   for (View* child : children()) {
     if (child->GetVisible()) {
       const auto* separator = AsViewClass<MenuSeparator>(child);
@@ -261,11 +275,19 @@ void SubmenuView::Layout(PassKey) {
       }
       child->SetBounds(x, y, menu_item_width,
                        child->GetHeightForWidth(menu_item_width));
+      if (child->layer() || child->targeter()) {
+        can_cache_visible_children = false;
+      } else if (can_cache_visible_children) {
+        visible_children.push_back(child);
+      }
       y = child->bounds().bottom();
       previous_child_was_lower_separator =
           separator && separator->GetType() == ui::LOWER_SEPARATOR;
       previous_child_was_menu_item_separator = is_menu_item_separator;
     }
+  }
+  if (can_cache_visible_children) {
+    visible_children_ = std::move(visible_children);
   }
 }
 
@@ -429,13 +451,11 @@ views::View::DropCallback SubmenuView::GetDropCallback(
 
 bool SubmenuView::OnMouseWheel(const ui::MouseWheelEvent& e) {
   gfx::Rect vis_bounds = GetVisibleBounds();
-  const auto menu_items = GetMenuItems();
+  const auto menu_items =
+      GetMenuItemsImpl<MenuItemView>(children(), nullptr, false);
   if (vis_bounds.height() == height() || menu_items.empty()) {
     // All menu items are visible, nothing to scroll.
     return true;
-  }
-  if (use_scroll_bar_) {
-    return OnScroll(0, e.y_offset());
   }
 
   auto i = std::ranges::lower_bound(menu_items, vis_bounds.y(), {},
@@ -863,6 +883,50 @@ void SubmenuView::SetBorderColorId(std::optional<ui::ColorId> color_id) {
   }
 
   border_color_id_ = color_id;
+}
+
+View* SubmenuView::GetTooltipHandlerForPoint(const gfx::Point& point) {
+  if (visible_children_.empty()) {
+    return View::GetTooltipHandlerForPoint(point);
+  }
+  if (!HitTestPoint(point) || !GetCanProcessEventsWithinSubtree()) {
+    return nullptr;
+  }
+
+  View* const child = GetVisibleChildAtY(point.y());
+  if (!child) {
+    return this;
+  }
+  View* const handler = child->GetTooltipHandlerForPoint(
+      ConvertPointToTarget(this, child, point));
+  return handler ? handler : this;
+}
+
+View* SubmenuView::TargetForRect(View* root, const gfx::Rect& rect) {
+  if (root != this || visible_children_.empty() ||
+      !views::UsePointBasedTargeting(rect)) {
+    return ViewTargeterDelegate::TargetForRect(root, rect);
+  }
+
+  View* const child = GetVisibleChildAtY(rect.y());
+  if (!child || !child->GetCanProcessEventsWithinSubtree()) {
+    return this;
+  }
+  const gfx::Point point_in_child_coords =
+      ConvertPointToTarget(this, child, rect.origin());
+  if (!child->HitTestPoint(point_in_child_coords)) {
+    return this;
+  }
+  return child->GetEventHandlerForPoint(point_in_child_coords);
+}
+
+View* SubmenuView::GetVisibleChildAtY(int y) {
+  const auto it = std::ranges::upper_bound(visible_children_, y, {}, &View::y);
+  if (it == visible_children_.begin()) {
+    return nullptr;
+  }
+  View* const child = *std::prev(it);
+  return y < child->bounds().bottom() ? child : nullptr;
 }
 
 BEGIN_METADATA(SubmenuView)

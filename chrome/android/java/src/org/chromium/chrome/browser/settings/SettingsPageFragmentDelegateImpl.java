@@ -20,6 +20,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewGroup.LayoutParams;
 import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import androidx.appcompat.widget.Toolbar;
 import androidx.fragment.app.Fragment;
@@ -31,6 +32,7 @@ import androidx.recyclerview.widget.RecyclerView;
 
 import com.google.android.material.appbar.AppBarLayout;
 
+import org.chromium.base.IntentUtils;
 import org.chromium.base.supplier.NonNullObservableSupplier;
 import org.chromium.base.supplier.ObservableSuppliers;
 import org.chromium.base.supplier.OneshotSupplierImpl;
@@ -54,6 +56,7 @@ import org.chromium.components.browser_ui.bottomsheet.BottomSheetController;
 import org.chromium.components.browser_ui.settings.PreferenceUpdateObserver;
 import org.chromium.components.browser_ui.settings.search.SettingsIndexData;
 import org.chromium.components.browser_ui.styles.SemanticColorUtils;
+import org.chromium.components.browser_ui.util.ToolbarUtils;
 import org.chromium.components.browser_ui.widget.gesture.BackPressHandler;
 import org.chromium.ui.UiUtils;
 import org.chromium.ui.base.ActivityResultTracker;
@@ -92,8 +95,12 @@ public class SettingsPageFragmentDelegateImpl
     private final SettableNonNullObservableSupplier<Boolean> mBackPressStateSupplier;
     private final String mFragmentTag;
     private final Tab mTab;
+    private final FragmentManager.OnBackStackChangedListener mBackStackChangedListener;
 
     private @Nullable SettingsHostFragment mSettingsHostFragment;
+    private @Nullable FragmentManager mHostChildFragmentManager;
+    private @Nullable FragmentManager mMultiColumnChildFragmentManager;
+
     private @Nullable SettingsInTabNavigationDelegate mSettingsNavigationDelegate;
     private FragmentManager.@Nullable FragmentLifecycleCallbacks mTitleUpdaterLifecycleCallbacks;
     private FragmentManager.@Nullable FragmentLifecycleCallbacks mSettingsMetricsReporter;
@@ -133,6 +140,7 @@ public class SettingsPageFragmentDelegateImpl
         // existing settings tabs (or closing tabs in the undo close tab snackbar queue). Use
         // tab.getId() because it is stable across Activity restarts (e.g. theme changes).
         mFragmentTag = SETTINGS_NATIVE_PAGE_TAG + "_" + tab.getId();
+        mBackStackChangedListener = this::updateBackPressState;
     }
 
     @Override
@@ -249,6 +257,7 @@ public class SettingsPageFragmentDelegateImpl
         // Set the "Settings" label. The icon is updated in OnHeaderLayoutUpdated(), after layout
         // has determined whether settings is one-column or two-column.
         mToolbar.setTitle(R.string.settings);
+        disableTitleHorizontalScrolling(mToolbar);
 
         // Set up Help Menu on Toolbar.
         updateOptionsMenu();
@@ -314,26 +323,29 @@ public class SettingsPageFragmentDelegateImpl
             if (!url.isEmpty()) updateForUrl(url);
         }
 
-        if (mSettingsHostFragment.isAdded()) {
-            mSettingsHostFragment
-                    .getChildFragmentManager()
-                    .addOnBackStackChangedListener(this::updateBackPressState);
-        }
+        mHostChildFragmentManager =
+                updateBackStackChangedListener(
+                        mHostChildFragmentManager, mSettingsHostFragment.getHostFragmentManager());
 
         assert mActivity instanceof ActivityLifecycleDispatcherProvider;
         ((ActivityLifecycleDispatcherProvider) mActivity).getLifecycleDispatcher().register(this);
 
-        // Compute initial breadcrumb path.
+        // Compute initial breadcrumb path. Only trust the host activity's intent if it is a
+        // trusted settings intent from Chrome, since the host activity (e.g. ChromeTabbedActivity)
+        // is exported. https://crbug.com/592298349
         Bundle savedInstanceState = getSavedInstanceState();
         if (savedInstanceState == null) {
             Intent intent = mActivity.getIntent();
-            mInitialBreadcrumbPath =
-                    SettingsBreadcrumbUtil.getInitialBreadcrumbPath(
-                            /* context= */ mActivity,
-                            assertNonNull(mProfile),
-                            intent.getStringExtra(SettingsIntentUtil.EXTRA_SHOW_FRAGMENT),
-                            intent.getBundleExtra(
-                                    SettingsIntentUtil.EXTRA_SHOW_FRAGMENT_ARGUMENTS));
+            if (SettingsIntentUtil.isTrustedSettingsIntent(intent)) {
+                mInitialBreadcrumbPath =
+                        SettingsBreadcrumbUtil.getInitialBreadcrumbPath(
+                                /* context= */ mActivity,
+                                assertNonNull(mProfile),
+                                IntentUtils.safeGetStringExtra(
+                                        intent, SettingsIntentUtil.EXTRA_SHOW_FRAGMENT),
+                                IntentUtils.safeGetBundleExtra(
+                                        intent, SettingsIntentUtil.EXTRA_SHOW_FRAGMENT_ARGUMENTS));
+            }
         } else {
             mInitialBreadcrumbPath =
                     SettingsBreadcrumbUtil.getInitialBreadcrumbPath(savedInstanceState);
@@ -353,11 +365,10 @@ public class SettingsPageFragmentDelegateImpl
                     multiColumnSettings, multiColumnSettings.requireView(), savedInstanceState);
             createSearchCoordinator(multiColumnSettings, savedInstanceState);
             multiColumnSettings.addObserver(this);
-            if (multiColumnSettings.isAdded()) {
-                multiColumnSettings
-                        .getChildFragmentManager()
-                        .addOnBackStackChangedListener(this::updateBackPressState);
-            }
+            mMultiColumnChildFragmentManager =
+                    updateBackStackChangedListener(
+                            mMultiColumnChildFragmentManager,
+                            multiColumnSettings.getChildFragmentManagerOrNull());
             onHeaderLayoutUpdated();
         } else {
             // Otherwise create the title updater and search coordinator when the fragment is
@@ -545,6 +556,10 @@ public class SettingsPageFragmentDelegateImpl
             mActivity.unregisterComponentCallbacks(mComponentCallbacks);
             mComponentCallbacks = null;
         }
+
+        mHostChildFragmentManager = updateBackStackChangedListener(mHostChildFragmentManager, null);
+        mMultiColumnChildFragmentManager =
+                updateBackStackChangedListener(mMultiColumnChildFragmentManager, null);
 
         if (mSettingsHostFragment != null) {
             boolean isUrlNavEnabled = ChromeFeatureList.sSettingsInTabUrlNav.isEnabled();
@@ -799,11 +814,25 @@ public class SettingsPageFragmentDelegateImpl
         updateBackPressState();
     }
 
+    /**
+     * Stops the toolbar title from positioning its text with a horizontal scroll offset.
+     *
+     * <p>A single-line {@link TextView} positions RTL text by scrolling a very wide layout, by an
+     * offset that depends on the view's width. That offset goes stale when the side UI (vertical
+     * tabs, side panel) resizes the view with an animation while the title changes, leaving the
+     * title shifted and clipped. See crbug.com/597249934. Without horizontal scrolling no offset is
+     * needed; the title is still limited to one line and ellipsized.
+     */
+    private static void disableTitleHorizontalScrolling(Toolbar toolbar) {
+        TextView titleView = assumeNonNull(ToolbarUtils.getTitleTextView(toolbar));
+        titleView.setHorizontallyScrolling(false);
+    }
+
     private void updateOptionsMenu() {
         if (mToolbar != null) {
             SettingsMenuHelper.updateOptionsMenu(mToolbar, mActivity, this);
             if (mSearchCoordinator != null) {
-                mSearchCoordinator.updateHelpMenuVisibility();
+                mSearchCoordinator.updateOptionsMenuVisibility();
             }
         }
     }
@@ -933,6 +962,22 @@ public class SettingsPageFragmentDelegateImpl
         mBackPressStateSupplier.set(canHandle);
     }
 
+    /**
+     * Moves {@link #mBackStackChangedListener} from {@code currentManager} to {@code newManager},
+     * returning {@code newManager}.
+     */
+    private @Nullable FragmentManager updateBackStackChangedListener(
+            @Nullable FragmentManager currentManager, @Nullable FragmentManager newManager) {
+        if (currentManager == newManager) return currentManager;
+        if (currentManager != null) {
+            currentManager.removeOnBackStackChangedListener(mBackStackChangedListener);
+        }
+        if (newManager != null) {
+            newManager.addOnBackStackChangedListener(mBackStackChangedListener);
+        }
+        return newManager;
+    }
+
     /** Utility class to handle creating the title updater and deferred URL navigation. */
     private class TitleUpdaterLifecycleCallbacks
             extends FragmentManager.FragmentLifecycleCallbacks {
@@ -949,12 +994,10 @@ public class SettingsPageFragmentDelegateImpl
                 createMultiColumnTitleUpdater(multiColumnSettings, v, savedInstanceState);
                 createSearchCoordinator(multiColumnSettings, savedInstanceState);
                 multiColumnSettings.addObserver(SettingsPageFragmentDelegateImpl.this);
-                if (multiColumnSettings.isAdded()) {
-                    multiColumnSettings
-                            .getChildFragmentManager()
-                            .addOnBackStackChangedListener(
-                                    SettingsPageFragmentDelegateImpl.this::updateBackPressState);
-                }
+                mMultiColumnChildFragmentManager =
+                        updateBackStackChangedListener(
+                                mMultiColumnChildFragmentManager,
+                                multiColumnSettings.getChildFragmentManagerOrNull());
                 updateBackPressState();
 
                 assert mTitleUpdaterLifecycleCallbacks == this;

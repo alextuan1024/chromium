@@ -210,17 +210,23 @@ BASE_FEATURE(kAutofillEnableOmniboxAutofill, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kAutofillEnablePayNowPayLaterTabs,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
+// When enabled, server CVC save is offered with higher priority than
+// downstream virtual card enrollment after a credit card form is submitted.
+// Virtual card enrollment is then only offered if card or CVC save was not
+// offered.
+BASE_FEATURE(kAutofillEnablePrioritizeCvcSaveOverVcn,
+             base::FEATURE_DISABLED_BY_DEFAULT);
 
 // When enabled, users that have previously turned off payments autofill will be
 // prompted to turn it back on in instances where they can benefit from it.
 BASE_FEATURE(kAutofillEnableResurrectingPaymentsUsers,
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
-    BUILDFLAG(IS_CHROMEOS)
+    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
              base::FEATURE_ENABLED_BY_DEFAULT);
 #else
              base::FEATURE_DISABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
-        // BUILDFLAG(IS_CHROMEOS)
+        // BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
 const base::FeatureParam<int> kAutofillEnableResurrectingPaymentsUsersTreatment{
     &kAutofillEnableResurrectingPaymentsUsers,
     "autofill_enable_resurrecting_payments_churned_users_treatment", 1};
@@ -266,12 +272,24 @@ BASE_FEATURE(kAutofillEnableWalletBrandingV2,
 // When enabled, direct offers synced via Google Wallet will be available for
 // autofill into merchant promo code fields during checkout.
 BASE_FEATURE(kAutofillEnableWalletDirectOffers,
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_CHROMEOS)
+             base::FEATURE_ENABLED_BY_DEFAULT);
+#else
              base::FEATURE_DISABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
+        // BUILDFLAG(IS_CHROMEOS)
 
 // When enabled, an offer notification bubble will be shown for wallet
 // direct offers if any are available for the current merchant page.
 BASE_FEATURE(kAutofillEnableWalletDirectOffersNotificationBubble,
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_CHROMEOS)
+             base::FEATURE_ENABLED_BY_DEFAULT);
+#else
              base::FEATURE_DISABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
+        // BUILDFLAG(IS_CHROMEOS)
 
 // When enabled, offers from the user's Gmail are synced via Google Wallet in
 // addition to direct offers.
@@ -284,6 +302,13 @@ BASE_FEATURE(kAutofillEnableWalletGmailOffers,
 BASE_FEATURE(kAutofillEnableWalletReminderNotice,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
+// When enabled, the virtual card enrollment strike database is checked when
+// deciding whether to offer downstream virtual card enrollment. This allows
+// other post-submission flows (e.g., cardholder name update or CVC save) to be
+// offered as a fallback when virtual card enrollment is blocked by strikes.
+BASE_FEATURE(kAutofillFixVcnStrikeDatabaseFallback,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
 #if BUILDFLAG(IS_IOS)
 // When enabled, skips empty CVCs in AutofillWalletCredentialSyncBridge instead
 // of failing a CHECK.
@@ -294,12 +319,6 @@ BASE_FEATURE(kAutofillIgnoreEmptyCvcsInSyncBridge,
 // When enabled, ignores the strike database checks for payments churned users.
 BASE_FEATURE(kAutofillIgnorePaymentsChurnedUsersStrikesForTesting,
              base::FEATURE_DISABLED_BY_DEFAULT);
-
-// When enabled, card upload legal message lines are parsed for the word
-// "personalization" for feature launch metrics. This flag is temporary, is
-// enabled by default, and functions as a kill switch in case of unexpected
-// problems from the parsing logic.
-BASE_FEATURE(kAutofillParseLegalMessageLines, base::FEATURE_ENABLED_BY_DEFAULT);
 
 // When enabled, Payments Autofill Buy Now Pay Later (BNPL) will use each
 // corresponding issuer's blocklist instead of allowlist to check for website
@@ -340,6 +359,13 @@ BASE_FEATURE(kAutofillSkipSaveCardForTabModalPopup,
 // When enabled, eWallet accounts are synced from the Google Payments servers
 // and displayed on the payment methods settings page.
 BASE_FEATURE(kAutofillSyncEwalletAccounts, base::FEATURE_ENABLED_BY_DEFAULT);
+
+// Kill switch for binding the Touch To Fill payment method target to the form
+// and field for which the sheet was shown. When disabled, selections fill the
+// most recently queried form and field instead.
+// TODO(crbug.com/584778198): Clean up after M163 branch.
+BASE_FEATURE(kAutofillTouchToFillPaymentsBindTargetFieldIds,
+             base::FEATURE_ENABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_ANDROID)
 
 // Controls offering credit card upload to Google Payments. Cannot ever be
@@ -357,5 +383,12 @@ BASE_FEATURE(kAutofillUpstreamEnforceStrikeDelay,
 const base::FeatureParam<int> kAutofillUpstreamEnforceStrikeDelayDays{
     &kAutofillUpstreamEnforceStrikeDelay,
     "autofill_upstream_enforce_strike_delay_days", 1};
+
+// Kill switch. When enabled, card unmask requests identify the merchant by the
+// committed origin of the primary main frame rather than by the origin derived
+// from its URL, and the unmask flow is aborted if that origin is opaque (e.g.,
+// for a sandboxed document).
+BASE_FEATURE(kAutofillUsePrimaryMainFrameOriginForUnmask,
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 }  // namespace autofill::features

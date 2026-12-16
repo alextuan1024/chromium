@@ -19,6 +19,7 @@ source_set("onboarding_bubble") {
   ]
 
   deps = [
+    "//cc/paint",
     "//chrome/app:branded_strings",
     "//chrome/app:generated_resources",
     "//components/strings:components_strings",
@@ -66,6 +67,7 @@ source_set("impl") {
     "//chrome/browser/ui:browser_actions",
     "//chrome/browser/ui:ui_features",
     "//chrome/browser/ui/browser_window",
+    "//chrome/browser/ui/lens",
     "//chrome/browser/ui/user_education",
     "//chrome/browser/ui/views/frame:browser_view_header",
     "//chrome/browser/ui/views/side_panel",
@@ -98,10 +100,13 @@ source_set("unit_tests") {
     "//components/prefs",
     "//components/strings:components_strings",
     "//content/test:test_support",
+    "//skia",
     "//testing/gmock",
     "//testing/gtest",
     "//ui/base",
     "//ui/base/interaction:test_support",
+    "//ui/gfx",
+    "//ui/gfx/geometry",
     "//ui/views",
     "//ui/views:test_support",
   ]
@@ -121,12 +126,16 @@ source_set("interactive_ui_tests") {
     "//chrome/browser/ui:browser_actions",
     "//chrome/browser/ui:browser_tabstrip",
     "//chrome/browser/ui:ui_features",
+    "//chrome/browser/ui/lens",
     "//chrome/browser/ui/views/frame:browser_view_header",
     "//chrome/browser/ui/views/profiles:avatar_toolbar_button",
     "//chrome/test:test_support",
     "//chrome/test/user_education:impl",
     "//components/contextual_tasks/public",
     "//components/feature_engagement/public",
+    "//components/lens",
+    "//components/lens:enterprise_policy",
+    "//components/lens:lens_url_utils",
     "//components/user_education/views",
     "//testing/gtest",
   ]

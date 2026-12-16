@@ -12,6 +12,7 @@
 #include "base/metrics/histogram_functions.h"
 #include "base/notreached.h"
 #include "base/strings/strcat.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
 #include "build/build_config.h"
@@ -30,6 +31,7 @@
 #include "third_party/metrics_proto/omnibox_event.pb.h"
 #include "third_party/metrics_proto/omnibox_input_type.pb.h"
 #include "third_party/metrics_proto/omnibox_scoring_signals.pb.h"
+#include "third_party/omnibox_proto/groups.pb.h"
 #include "ui/base/mojom/window_open_disposition.mojom.h"
 
 using metrics::OmniboxEventProto;
@@ -232,6 +234,7 @@ OmniboxMetricsProvider::GetClientSummarizedResultType(
     case Suggestion::CLIPBOARD_IMAGE:
     case Suggestion::TILE_SUGGESTION:
     case Suggestion::FEATURED_ENTERPRISE_SEARCH:
+    case Suggestion::FEATURED_AGENT_EXTENSION_SEARCH:
       return ClientSummarizedResultType::kSearch;
     case Suggestion::EXTENSION_APP:
     case Suggestion::APP:
@@ -359,9 +362,10 @@ void OmniboxMetricsProvider::RecordOmniboxEvent(const OmniboxLog& log) {
     omnibox_event->set_keyword_mode_entry_method(log.keyword_mode_entry_method);
   if (log.is_query_started_from_tile)
     omnibox_event->set_is_query_started_from_tile(true);
-  for (auto feature : log.features_triggered)
+  for (OmniboxEventProto::Feature feature : log.features_triggered) {
     omnibox_event->add_feature_triggered(feature);
-  for (auto feature : log.features_triggered_in_session) {
+  }
+  for (OmniboxEventProto::Feature feature : log.features_triggered_in_session) {
     omnibox_event->add_feature_triggered_in_session(feature);
   }
 }
@@ -402,8 +406,10 @@ void OmniboxMetricsProvider::RecordMetrics(const OmniboxLog& log) {
       }
     }
 
-    std::string tool_str = GetToolModeString(log.input_state.active_tool);
-    std::string model_str = GetModelModeString(log.input_state.active_model);
+    std::string tool_str =
+        omnibox::GetToolModeString(log.input_state.active_tool);
+    std::string model_str =
+        omnibox::GetModelModeString(log.input_state.active_model);
 
     bool tool_specified =
         log.input_state.active_tool != omnibox::TOOL_MODE_UNSPECIFIED;
@@ -610,10 +616,26 @@ void OmniboxMetricsProvider::RecordContextualSearchPrecisionRecallUsage(
   base::UmaHistogramBoolean("Omnibox.ContextualSearchSuggestion.Usage",
                             contextual_search_selected);
 
-  bool lens_action_selected = autocomplete_match.takeover_action &&
+  int contextual_position = 0;
+  for (size_t i = 0; i < log.result->size(); ++i) {
+    const auto& match = log.result->match_at(i);
+    if (match.IsContextualSearchSuggestion() &&
+        match.suggestion_group_id == omnibox::GROUP_CONTEXTUAL_SEARCH) {
+      ++contextual_position;
+      if (contextual_position <= 3) {
+        base::UmaHistogramBoolean(
+            base::StrCat({"Omnibox.ContextualSearchSuggestion.Ctr.ByPosition.",
+                          base::NumberToString(contextual_position)}),
+            i == log.selection.line);
+      }
+    }
+  }
+
+  bool lens_action_shown = log.session->lens_action_shown_in_session;
+  bool lens_action_selected = lens_action_shown &&
+                              autocomplete_match.takeover_action &&
                               autocomplete_match.takeover_action->ActionId() ==
                                   OmniboxActionId::CONTEXTUAL_SEARCH_OPEN_LENS;
-  bool lens_action_shown = log.session->lens_action_shown_in_session;
 
   if (lens_action_shown) {
     base::UmaHistogramBoolean("Omnibox.LensAction.Precision",

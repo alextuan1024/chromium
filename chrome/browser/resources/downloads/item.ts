@@ -2,43 +2,41 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import './icons.html.js';
+import 'chrome/browser/resources/downloads/icons.html.js';
 // <if expr="_google_chrome">
-import './internal/icons.html.js';
+import 'chrome/browser/resources/downloads/internal/icons.html.js';
 // </if>
-import 'chrome://resources/cr_elements/cr_action_menu/cr_action_menu.js';
-import 'chrome://resources/cr_elements/cr_button/cr_button.js';
-import 'chrome://resources/cr_elements/cr_icon/cr_icon.js';
-import 'chrome://resources/cr_elements/cr_icon_button/cr_icon_button.js';
+import 'ui/webui/resources/cr_elements/cr_action_menu/cr_action_menu.js';
+import 'ui/webui/resources/cr_elements/cr_button/cr_button.js';
+import 'ui/webui/resources/cr_elements/cr_icon/cr_icon.js';
+import 'ui/webui/resources/cr_elements/cr_icon_button/cr_icon_button.js';
 // <if expr="_google_chrome">
-import 'chrome://resources/cr_elements/cr_link_row/cr_link_row.js';
+import 'ui/webui/resources/cr_elements/cr_link_row/cr_link_row.js';
 // </if>
-import 'chrome://resources/cr_elements/cr_progress/cr_progress.js';
-import 'chrome://resources/cr_elements/icons.html.js';
-import 'chrome://resources/js/action_link.js';
+import 'ui/webui/resources/cr_elements/cr_progress/cr_progress.js';
+import 'ui/webui/resources/cr_elements/icons.html.js';
+import 'ui/webui/resources/js/action_link.js';
 import '/strings.m.js';
 
-import {getInstance as getAnnouncerInstance} from 'chrome://resources/cr_elements/cr_a11y_announcer/cr_a11y_announcer.js';
-import type {CrActionMenuElement} from 'chrome://resources/cr_elements/cr_action_menu/cr_action_menu.js';
-import type {CrIconButtonElement} from 'chrome://resources/cr_elements/cr_icon_button/cr_icon_button.js';
-import {getToastManager} from 'chrome://resources/cr_elements/cr_toast/cr_toast_manager.js';
-import {FocusRowMixinLit} from 'chrome://resources/cr_elements/focus_row_mixin_lit.js';
-import {I18nMixinLit} from 'chrome://resources/cr_elements/i18n_mixin_lit.js';
-import {assert, assertNotReached} from 'chrome://resources/js/assert.js';
-import type {SubstitutedStringPiece} from 'chrome://resources/js/load_time_data.js';
-import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
-import {sanitizeInnerHtml} from 'chrome://resources/js/parse_html_subset.js';
-import {htmlEscape} from 'chrome://resources/js/util.js';
-import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
-import type {PropertyValues} from 'chrome://resources/lit/v3_0/lit.rollup.js';
-
-import type {MojomData} from './data.js';
-import {browserProxyFactory} from './downloads.mojom-webui.js';
-import type {BrowserProxy} from './downloads.mojom-webui.js';
-import {DangerType, SafeBrowsingState, State, TailoredWarningType} from './downloads.mojom-webui.js';
-import {IconLoaderImpl} from './icon_loader.js';
-import {getCss} from './item.css.js';
-import {getHtml} from './item.html.js';
+import type {MojomData} from 'chrome/browser/resources/downloads/data.js';
+import {IconLoaderImpl} from 'chrome/browser/resources/downloads/icon_loader.js';
+import {getCss} from 'chrome/browser/resources/downloads/item.css.js';
+import {getHtml} from 'chrome/browser/resources/downloads/item.html.js';
+import {browserProxyFactory, DangerType, SafeBrowsingState, State, TailoredWarningType} from 'chrome/browser/ui/webui/downloads/downloads.mojom-webui.js';
+import type {BrowserProxy} from 'chrome/browser/ui/webui/downloads/downloads.mojom-webui.js';
+import {CrLitElement} from 'third_party/lit/v3_0/lit.rollup.js';
+import type {PropertyValues} from 'third_party/lit/v3_0/lit.rollup.js';
+import {getInstance as getAnnouncerInstance} from 'ui/webui/resources/cr_elements/cr_a11y_announcer/cr_a11y_announcer.js';
+import type {CrActionMenuElement} from 'ui/webui/resources/cr_elements/cr_action_menu/cr_action_menu.js';
+import type {CrIconButtonElement} from 'ui/webui/resources/cr_elements/cr_icon_button/cr_icon_button.js';
+import {getToastManager} from 'ui/webui/resources/cr_elements/cr_toast/cr_toast_manager.js';
+import {FocusRowMixinLit} from 'ui/webui/resources/cr_elements/focus_row_mixin_lit.js';
+import {I18nMixinLit} from 'ui/webui/resources/cr_elements/i18n_mixin_lit.js';
+import {assert, assertNotReachedCase} from 'ui/webui/resources/js/assert.js';
+import type {SubstitutedStringPiece} from 'ui/webui/resources/js/load_time_data.js';
+import {loadTimeData} from 'ui/webui/resources/js/load_time_data.js';
+import {sanitizeInnerHtml} from 'ui/webui/resources/js/parse_html_subset.js';
+import {htmlEscape} from 'ui/webui/resources/js/util.js';
 
 export interface DownloadsItemElement {
   $: {
@@ -78,7 +76,6 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
 
   static override get properties() {
     return {
-      webuiRoundedIconsEnabled_: {type: Boolean},
       data: {type: Object},
       completelyOnDisk_: {type: Boolean},
       shouldLinkFilename_: {type: Boolean},
@@ -119,7 +116,7 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
   private accessor displayType_: DisplayType = DisplayType.NORMAL;
   private accessor completelyOnDisk_: boolean = true;
   protected accessor shouldLinkFilename_: boolean = true;
-  protected accessor webuiRoundedIconsEnabled_: boolean =
+  protected readonly webuiRoundedIconsEnabled_: boolean =
       loadTimeData.getBoolean('webuiRoundedIconsEnabled');
   override overrideCustomEquivalent: boolean = true;
 
@@ -141,7 +138,8 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
     }
   }
 
-  override firstUpdated() {
+  override firstUpdated(changedProperties: PropertyValues<this>) {
+    super.firstUpdated(changedProperties);
     this.setAttribute('role', 'row');
   }
 
@@ -226,7 +224,7 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case State.kPromptForLocalPasswordScanning:
         return false;
       default:
-        assertNotReached('Unhandled State encountered');
+        assertNotReachedCase(this.data.state, 'Unhandled State encountered');
     }
   }
 
@@ -263,7 +261,8 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case DangerType.kForcedSaveToOnedrive:
         return true;
       default:
-        assertNotReached('Unhandled DangerType encountered');
+        assertNotReachedCase(
+            this.data.dangerType, 'Unhandled DangerType encountered');
     }
   }
 
@@ -300,7 +299,8 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case DangerType.kForcedSaveToOnedrive:
         return true;
       default:
-        assertNotReached('Unhandled DangerType encountered');
+        assertNotReachedCase(
+            this.data.dangerType, 'Unhandled DangerType encountered');
     }
   }
 
@@ -348,7 +348,7 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case State.kPromptForLocalPasswordScanning:
         return false;
       default:
-        assertNotReached('Unhandled State encountered');
+        assertNotReachedCase(this.data.state, 'Unhandled State encountered');
     }
   }
 
@@ -379,7 +379,7 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case DangerType.kForcedSaveToOnedrive:
         return false;
       default:
-        assertNotReached('Unhandled DangerType encountered');
+        assertNotReachedCase(dangerType, 'Unhandled DangerType encountered');
     }
   }
 
@@ -408,7 +408,7 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case State.kInterrupted:
         break;
       default:
-        assertNotReached('Unhandled State encountered');
+        assertNotReachedCase(this.data.state, 'Unhandled State encountered');
     }
 
     // Enterprise AP verdicts.
@@ -448,7 +448,8 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case DangerType.kForcedSaveToOnedrive:
         return DisplayType.ERROR;
       default:
-        assertNotReached('Unhandled DangerType encountered');
+        assertNotReachedCase(
+            this.data.dangerType, 'Unhandled DangerType encountered');
     }
   }
 
@@ -472,7 +473,7 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case State.kAsyncScanning:
         return '';
       default:
-        assertNotReached('Unhandled State encountered');
+        assertNotReachedCase(this.data.state, 'Unhandled State encountered');
     }
   }
 
@@ -490,7 +491,8 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case DisplayType.ERROR:
         return '';
       default:
-        assertNotReached('Unhandled DisplayType encountered');
+        assertNotReachedCase(
+            this.displayType_, 'Unhandled DisplayType encountered');
     }
   }
 
@@ -528,7 +530,8 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
           case DangerType.kForcedSaveToOnedrive:
             return '';
           default:
-            assertNotReached('Unhandled DangerType encountered');
+            assertNotReachedCase(
+                data.dangerType, 'Unhandled DangerType encountered');
         }
       case State.kInsecure:
         return loadTimeData.getString('insecureDownloadDesc');
@@ -553,7 +556,9 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
               case TailoredWarningType.kNoApplicableTailoredWarningType:
                 return loadTimeData.getString('dangerDownloadDesc');
               default:
-                assertNotReached('Unhandled TailoredWarningType encountered');
+                assertNotReachedCase(
+                    data.tailoredWarningType,
+                    'Unhandled TailoredWarningType encountered');
             }
           case DangerType.kUncommonContent:
             switch (data.tailoredWarningType) {
@@ -564,7 +569,9 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
               case TailoredWarningType.kNoApplicableTailoredWarningType:
                 return loadTimeData.getString('dangerUncommonDesc');
               default:
-                assertNotReached('Unhandled TailoredWarningType encountered');
+                assertNotReachedCase(
+                    data.tailoredWarningType,
+                    'Unhandled TailoredWarningType encountered');
             }
           case DangerType.kPotentiallyUnwanted:
             return loadTimeData.getString('dangerSettingsDesc');
@@ -584,7 +591,8 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
           case DangerType.kForcedSaveToOnedrive:
             return '';
           default:
-            assertNotReached('Unhandled DangerType encountered');
+            assertNotReachedCase(
+                data.dangerType, 'Unhandled DangerType encountered');
         }
       case State.kAsyncScanning:
         return loadTimeData.getString('asyncScanningDownloadDesc');
@@ -625,12 +633,13 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
           case DangerType.kBlockedScanFailed:
             return '';
           default:
-            assertNotReached('Unhandled DangerType encountered');
+            assertNotReachedCase(
+                data.dangerType, 'Unhandled DangerType encountered');
         }
       case State.kCancelled:
         return '';
       default:
-        assertNotReached('Unhandled State encountered');
+        assertNotReachedCase(data.state, 'Unhandled State encountered');
     }
   }
 
@@ -655,7 +664,8 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case DisplayType.ERROR:
         return '';
       default:
-        assertNotReached('Unhandled DisplayType encountered');
+        assertNotReachedCase(
+            this.displayType_, 'Unhandled DisplayType encountered');
     }
   }
 
@@ -671,7 +681,8 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case DisplayType.NORMAL:
         return '';
       default:
-        assertNotReached('Unhandled DisplayType encountered');
+        assertNotReachedCase(
+            this.displayType_, 'Unhandled DisplayType encountered');
     }
   }
 
@@ -691,7 +702,8 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
         case DisplayType.NORMAL:
           break;
         default:
-          assertNotReached('Unhandled DisplayType encountered');
+          assertNotReachedCase(
+              this.displayType_, 'Unhandled DisplayType encountered');
       }
 
       assert(this.displayType_ === DisplayType.NORMAL);
@@ -726,7 +738,7 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
         case DangerType.kBlockedScanFailed:
           break;
         default:
-          assertNotReached('Unhandled DangerType encountered');
+          assertNotReachedCase(dangerType, 'Unhandled DangerType encountered');
       }
 
       switch (this.data.state) {
@@ -743,7 +755,7 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
         case State.kInsecure:
           break;
         default:
-          assertNotReached('Unhandled State encountered');
+          assertNotReachedCase(this.data.state, 'Unhandled State encountered');
       }
     }
     if (this.isDangerous_) {
@@ -791,7 +803,7 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case State.kPromptForLocalPasswordScanning:
         return false;
       default:
-        assertNotReached('Unhandled State encountered');
+        assertNotReachedCase(this.data.state, 'Unhandled State encountered');
     }
   }
 
@@ -813,7 +825,7 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case State.kPromptForLocalPasswordScanning:
         return false;
       default:
-        assertNotReached('Unhandled State encountered');
+        assertNotReachedCase(this.data.state, 'Unhandled State encountered');
     }
   }
 
@@ -863,7 +875,7 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case State.kPromptForLocalPasswordScanning:
         return false;
       default:
-        assertNotReached('Unhandled State encountered');
+        assertNotReachedCase(this.data.state, 'Unhandled State encountered');
     }
   }
 
@@ -886,7 +898,7 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case State.kPromptForLocalPasswordScanning:
         return false;
       default:
-        assertNotReached('Unhandled State encountered');
+        assertNotReachedCase(this.data.state, 'Unhandled State encountered');
     }
   }
 
@@ -908,7 +920,7 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case State.kAsyncScanning:
         return false;
       default:
-        assertNotReached('Unhandled State encountered');
+        assertNotReachedCase(this.data.state, 'Unhandled State encountered');
     }
   }
 
@@ -940,7 +952,8 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case DangerType.kForcedSaveToOnedrive:
         return false;
       default:
-        assertNotReached('Unhandled DangerType encountered');
+        assertNotReachedCase(
+            this.data.dangerType, 'Unhandled DangerType encountered');
     }
   }
 
@@ -998,7 +1011,7 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case State.kPromptForLocalPasswordScanning:
         return '';
       default:
-        assertNotReached('Unhandled State encountered');
+        assertNotReachedCase(this.data.state, 'Unhandled State encountered');
     }
   }
 
@@ -1020,7 +1033,7 @@ export class DownloadsItemElement extends DownloadsItemElementBase {
       case State.kPromptForLocalPasswordScanning:
         return false;
       default:
-        assertNotReached('Unhandled State encountered');
+        assertNotReachedCase(this.data.state, 'Unhandled State encountered');
     }
   }
 

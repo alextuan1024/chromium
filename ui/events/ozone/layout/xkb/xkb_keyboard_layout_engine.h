@@ -60,6 +60,9 @@ class COMPONENT_EXPORT(EVENTS_OZONE_LAYOUT) XkbKeyboardLayoutEngine
                            KeyboardCode* key_code) const override;
   std::optional<uint32_t> LookupKeysym(DomCode dom_code,
                                        int flags) const override;
+  uint32_t GetKeyboardLayoutCount() const override;
+  DomKey LookupForLayout(DomCode dom_code,
+                         uint32_t layout_index) const override;
 
   void SetInitCallbackForTest(base::OnceClosure closure) override;
 
@@ -149,6 +152,13 @@ class COMPONENT_EXPORT(EVENTS_OZONE_LAYOUT) XkbKeyboardLayoutEngine
                         DomKey* dom_key,
                         KeyboardCode* key_code) const;
 
+  // Returns the VKEY of the first ASCII letter or digit that `xkb_keycode`
+  // produces without modifiers in a layout other than the active one, or
+  // VKEY_UNKNOWN. Keys that produce non-Latin characters in the active layout
+  // (e.g. "ru") then get the VKEY of a Latin layout configured alongside it
+  // (e.g. "us(dvorak)"), so shortcuts work the same in both layouts.
+  KeyboardCode KeyboardCodeFromOtherLayouts(xkb_keycode_t xkb_keycode) const;
+
   // Returns the XKB modifiers flags corresponding to the given EventFlags.
   xkb_mod_mask_t EventFlagsToXkbFlags(int ui_flags) const;
 
@@ -156,6 +166,13 @@ class COMPONENT_EXPORT(EVENTS_OZONE_LAYOUT) XkbKeyboardLayoutEngine
   // Returns true on success. This is virtual for testing.
   virtual bool XkbLookup(xkb_keycode_t xkb_keycode,
                          xkb_mod_mask_t xkb_flags,
+                         xkb_keysym_t* xkb_keysym,
+                         uint32_t* character) const;
+
+  // Like XkbLookup(), but in `layout` instead of the active layout.
+  bool XkbLookupInLayout(xkb_keycode_t xkb_keycode,
+                         xkb_mod_mask_t xkb_flags,
+                         xkb_layout_index_t layout,
                          xkb_keysym_t* xkb_keysym,
                          uint32_t* character) const;
 

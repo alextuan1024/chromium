@@ -30,6 +30,7 @@
 #include "build/build_config.h"
 #include "ui/accessibility/accessibility_features.h"
 #include "ui/accessibility/ax_action_data.h"
+#include "ui/accessibility/ax_enum_localization_util.h"
 #include "ui/accessibility/ax_enum_util.h"
 #include "ui/accessibility/ax_enums.mojom.h"
 #include "ui/accessibility/ax_node_data.h"
@@ -636,7 +637,12 @@ const gchar* GetLocalizedName(AtkAction* atk_action, gint index) {
   g_return_val_if_fail(
       index < static_cast<gint>(actions.size() + aria_actions.size()), nullptr);
 
-  // Localized name is only specified for aria-actions, not for Blink actions.
+  if (index == 0 && obj->GetDelegate()->HasDefaultActionVerb()) {
+    // If there is a default action, it will always be at index 0.
+    return obj->GetLocalizedDefaultActionName();
+  }
+
+  // Only the default action has a localized name.
   if (index < static_cast<gint>(actions.size())) {
     return nullptr;
   }
@@ -2241,15 +2247,17 @@ AtkRelationSet* RefRelationSet(AtkObject* atk_object) {
       AXPlatformNodeAuraLinux::FromAtkObject(atk_object);
   if (!obj)
     return atk_relation_set_new();
+  // Enables AX mode. Most AT does not call AtkRefRelationSet, but Orca does,
+  // which is why it's a good signal to enable accessibility for Orca users
+  // without too many false positives.
+  if (!obj->IsNativeAdaptedWebContents()) {
+    AXPlatform::GetInstance().OnExtendedPropertiesUsedInWebContent();
+  }
   return obj->GetAtkRelations();
 }
 
 AtkRelationSet* AtkRefRelationSet(AtkObject* atk_object) {
   RecordAccessibilityAtkApi(UmaAtkApi::kRefRelationSet);
-  // Enables AX mode. Most AT does not call AtkRefRelationSet, but Orca does,
-  // which is why it's a good signal to enable accessibility for Orca users
-  // without too many false positives.
-  AXPlatform::GetInstance().OnExtendedPropertiesUsedInWebContent();
   return RefRelationSet(atk_object);
 }
 
@@ -2261,15 +2269,17 @@ AtkAttributeSet* GetAttributes(AtkObject* atk_object) {
   if (!obj)
     return nullptr;
 
+  // Enables AX mode. Most AT does not call AtkGetAttributes, but Orca does,
+  // which is why it's a good signal to enable accessibility for Orca users
+  // without too many false positives.
+  if (!obj->IsNativeAdaptedWebContents()) {
+    AXPlatform::GetInstance().OnExtendedPropertiesUsedInWebContent();
+  }
   return obj->GetAtkAttributes();
 }
 
 AtkAttributeSet* AtkGetAttributes(AtkObject* atk_object) {
   RecordAccessibilityAtkApi(UmaAtkApi::kGetAttributes);
-  // Enables AX mode. Most AT does not call AtkGetAttributes, but Orca does,
-  // which is why it's a good signal to enable accessibility for Orca users
-  // without too many false positives.
-  AXPlatform::GetInstance().OnExtendedPropertiesUsedInWebContent();
   return GetAttributes(atk_object);
 }
 
@@ -3971,12 +3981,15 @@ void AXPlatformNodeAuraLinux::OnValueChanged() {
     UpdateHypertext();
   }
 
-  if (!GetData().IsRangeValueSupported())
+  float float_val = 0.0f;
+  if (GetData().IsRangeValueSupported()) {
+    if (!GetFloatAttribute(ax::mojom::FloatAttribute::kValueForRange,
+                           &float_val)) {
+      return;
+    }
+  } else if (GetAtkRole() != ATK_ROLE_COMBO_BOX || GetData().IsTextField()) {
     return;
-
-  float float_val;
-  if (!GetFloatAttribute(ax::mojom::FloatAttribute::kValueForRange, &float_val))
-    return;
+  }
 
   AtkObject* atk_object = GetOrCreateAtkObject();
   if (!atk_object)
@@ -4238,16 +4251,21 @@ void AXPlatformNodeAuraLinux::NotifyAccessibilityEvent(
 
 std::optional<std::pair<int, int>>
 AXPlatformNodeAuraLinux::GetEmbeddedObjectIndicesForId(int id) {
-  auto iterator = std::ranges::find(hypertext_.hyperlinks, id);
-  if (iterator == hypertext_.hyperlinks.end())
+  if (!hypertext_) {
     return std::nullopt;
-  int hyperlink_index = std::distance(hypertext_.hyperlinks.begin(), iterator);
+  }
+  auto iterator = std::ranges::find(hypertext_->hyperlinks, id);
+  if (iterator == hypertext_->hyperlinks.end()) {
+    return std::nullopt;
+  }
+  int hyperlink_index = std::distance(hypertext_->hyperlinks.begin(), iterator);
 
   auto offset =
-      std::ranges::find(hypertext_.hyperlink_offset_to_index, hyperlink_index,
+      std::ranges::find(hypertext_->hyperlink_offset_to_index, hyperlink_index,
                         &AXLegacyHypertext::OffsetToIndex::value_type::second);
-  if (offset == hypertext_.hyperlink_offset_to_index.end())
+  if (offset == hypertext_->hyperlink_offset_to_index.end()) {
     return std::nullopt;
+  }
 
   return std::make_pair(UTF16ToUnicodeOffsetInText(offset->first),
                         UTF16ToUnicodeOffsetInText(offset->first + 1));
@@ -4267,7 +4285,8 @@ void AXPlatformNodeAuraLinux::UpdateHypertext() {
   if (!atk_object)
     return;
 
-  AXLegacyHypertext old_hypertext = hypertext_;
+  AXLegacyHypertext old_hypertext =
+      hypertext_ ? *hypertext_ : AXLegacyHypertext();
   base::OffsetAdjuster::Adjustments old_adjustments = GetHypertextAdjustments();
 
   UpdateComputedHypertext();
@@ -4304,7 +4323,7 @@ void AXPlatformNodeAuraLinux::UpdateHypertext() {
 
   if (new_len > 0) {
     std::u16string inserted_substring =
-        hypertext_.hypertext.substr(shared_prefix, new_len);
+        hypertext_->hypertext.substr(shared_prefix, new_len);
     size_t shared_unicode_prefix = UTF16ToUnicodeOffsetInText(shared_prefix);
     size_t shared_unicode_suffix =
         UTF16ToUnicodeOffsetInText(shared_prefix + new_len);
@@ -4323,7 +4342,11 @@ void AXPlatformNodeAuraLinux::ResetComputedHypertext() {
 }
 
 const AXLegacyHypertext& AXPlatformNodeAuraLinux::GetAXHypertext() {
-  return hypertext_;
+  if (hypertext_) {
+    return *hypertext_;
+  }
+  static const base::NoDestructor<AXLegacyHypertext> kEmptyHypertext;
+  return *kEmptyHypertext;
 }
 
 const base::OffsetAdjuster::Adjustments&
@@ -4606,10 +4629,9 @@ bool AXPlatformNodeAuraLinux::
   NOTREACHED();
 }
 
-const gchar* AXPlatformNodeAuraLinux::GetDefaultActionName() {
-  int action;
-  if (!GetIntAttribute(ax::mojom::IntAttribute::kDefaultActionVerb, &action))
-    return nullptr;
+ax::mojom::DefaultActionVerb
+AXPlatformNodeAuraLinux::GetDefaultActionVerbForAtk() {
+  ax::mojom::DefaultActionVerb verb = GetData().GetDefaultActionVerb();
 
   // If this object cannot receive focus and has a button role, use click as
   // the default action. On the AuraLinux platform, the press action is a
@@ -4618,15 +4640,19 @@ const gchar* AXPlatformNodeAuraLinux::GetDefaultActionName() {
   // click. If this object cannot receive focus, it's impossible to trigger it
   // with a key press.
   if (GetRole() == ax::mojom::Role::kButton &&
-      action == static_cast<int>(ax::mojom::DefaultActionVerb::kPress) &&
-      !IsFocusable()) {
-    action = static_cast<int>(ax::mojom::DefaultActionVerb::kClick);
+      verb == ax::mojom::DefaultActionVerb::kPress && !IsFocusable()) {
+    return ax::mojom::DefaultActionVerb::kClick;
   }
 
-  std::string action_verb =
-      ui::ToString(static_cast<ax::mojom::DefaultActionVerb>(action));
+  return verb;
+}
 
-  ATK_AURALINUX_RETURN_STRING(action_verb);
+const gchar* AXPlatformNodeAuraLinux::GetDefaultActionName() {
+  ATK_AURALINUX_RETURN_STRING(ui::ToString(GetDefaultActionVerbForAtk()));
+}
+
+const gchar* AXPlatformNodeAuraLinux::GetLocalizedDefaultActionName() {
+  ATK_AURALINUX_RETURN_STRING(ToLocalizedString(GetDefaultActionVerbForAtk()));
 }
 
 AtkAttributeSet* AXPlatformNodeAuraLinux::GetAtkAttributes() {
@@ -5204,7 +5230,7 @@ bool AXPlatformNodeAuraLinux::ScrollSubstringToPoint(
 }
 
 void AXPlatformNodeAuraLinux::OnInlineTextBoxesUsed() const {
-  if (IsWebContent()) {
+  if (IsWebContent() && !IsNativeAdaptedWebContents()) {
     AXPlatform::GetInstance().OnInlineTextBoxesUsedInWebContent();
   }
 }

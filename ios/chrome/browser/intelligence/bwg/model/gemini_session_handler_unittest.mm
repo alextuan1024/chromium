@@ -376,6 +376,23 @@ TEST_F(GeminiSessionHandlerTest, TestDifferentInputTypes) {
       IOSGeminiFirstPromptSubmissionMethod::kUnknown, 1);
 }
 
+// Tests that a contextual cue prompt is recorded with its own submission
+// method.
+TEST_F(GeminiSessionHandlerTest, TestContextualCueInputTypeRecorded) {
+  [session_handler_ didSendQueryWithInputType:gemini::InputType::kContextualCue
+                     isNanoBananaToolSelected:NO
+                          imagesAttachedCount:0
+                               longPressImage:NO
+                          pageContextAttached:YES];
+
+  histogram_tester_.ExpectUniqueSample(
+      kFirstPromptSubmissionMethodHistogram,
+      IOSGeminiFirstPromptSubmissionMethod::kContextualCue, 1);
+  histogram_tester_.ExpectUniqueSample(
+      kPromptSubmissionMethodHistogram,
+      IOSGeminiFirstPromptSubmissionMethod::kContextualCue, 1);
+}
+
 // Tests that updateSessionWithClientID handles invalid client IDs gracefully.
 TEST_F(GeminiSessionHandlerTest, TestUpdateSessionWithInvalidClientID) {
   NSString* invalid_client_id = @"invalid_id_999";
@@ -519,7 +536,21 @@ TEST_F(GeminiSessionHandlerTest, TestNewChatButtonNotifiesViewStateDelegate) {
   [session_handler_ didTapNewChatButtonWithSessionID:@"session_123"
                                       conversationID:@"conv_123"];
 
-  [mock_delegate verify];
+  EXPECT_OCMOCK_VERIFY(mock_delegate);
+}
+
+// Tests that `didTapNewChatButtonWithSessionID:conversationID:` notifies the
+// chat message handler that a new chat started.
+TEST_F(GeminiSessionHandlerTest, TestNewChatButtonNotifiesChatMessageHandler) {
+  id mock_handler = OCMStrictProtocolMock(@protocol(GeminiChatMessageHandler));
+  session_handler_.chatMessageHandler = mock_handler;
+
+  OCMExpect([mock_handler didStartNewChat]);
+
+  [session_handler_ didTapNewChatButtonWithSessionID:@"session_123"
+                                      conversationID:@"conv_123"];
+
+  EXPECT_OCMOCK_VERIFY(mock_handler);
 }
 
 // Tests that responseCancelledWithReason notifies geminiViewStateDelegate.
@@ -535,7 +566,7 @@ TEST_F(GeminiSessionHandlerTest,
                                       sessionID:@"session_123"
                                  conversationID:@"conv_123"];
 
-  [mock_delegate verify];
+  EXPECT_OCMOCK_VERIFY(mock_delegate);
 }
 
 // Tests that didTapFeedbackButton records the correct metrics.
@@ -619,7 +650,7 @@ TEST_F(GeminiSessionHandlerTest,
   EXPECT_TRUE(callback_invoked);
   EXPECT_EQ(ios::provider::GetCurrentMode(),
             ios::provider::GeminiViewMode::kFloaty);
-  [mock_gemini_handler_ verify];
+  EXPECT_OCMOCK_VERIFY(mock_gemini_handler_);
 }
 
 // Tests that receiving a response logs the quota reached metric when quota is
@@ -1052,7 +1083,7 @@ TEST_F(GeminiSessionHandlerTest,
 
   [session_handler_ didFinishLoadingConversationWithID:@"conv_123" error:error];
 
-  [mock_delegate verify];
+  EXPECT_OCMOCK_VERIFY(mock_delegate);
 }
 
 // Tests that tab attachment and detachment events notify
@@ -1071,7 +1102,7 @@ TEST_F(GeminiSessionHandlerTest,
   OCMExpect([mock_delegate didDetachTabWithID:@"tab_3"]);
   [session_handler_ didDetachTabWithID:@"tab_3"];
 
-  [mock_delegate verify];
+  EXPECT_OCMOCK_VERIFY(mock_delegate);
 }
 
 // Tests that input plate attachment events notify `geminiViewStateDelegate`.
@@ -1086,7 +1117,7 @@ TEST_F(GeminiSessionHandlerTest,
   OCMExpect([mock_delegate inputPlateDidChangeNanoBananaAttachment:YES]);
   [session_handler_ inputPlateDidChangeNanoBananaAttachment:YES];
 
-  [mock_delegate verify];
+  EXPECT_OCMOCK_VERIFY(mock_delegate);
 }
 
 // Tests that `didSendQueryWithInputType:` queries `attachedTabsCount` and
@@ -1109,7 +1140,7 @@ TEST_F(GeminiSessionHandlerTest, TestQueryMetricsRecorded_WithMultiTabContext) {
                           pageContextAttached:YES];
 
   histogram_tester_.ExpectUniqueSample(kPromptTabsAttachedCountHistogram, 3, 1);
-  [mock_delegate verify];
+  EXPECT_OCMOCK_VERIFY(mock_delegate);
 }
 
 // Tests that `showSnackbar:` presents a `SnackbarMessage` via
@@ -1227,4 +1258,37 @@ TEST_F(GeminiSessionHandlerTest, TestDismissSnackbarDismissesLastShownMessage) {
                                                      animated:YES];
   [session_handler_ dismissSnackbar];
   EXPECT_OCMOCK_VERIFY(mock_snackbar_handler_);
+}
+
+// Tests that `recordSessionDismissed` is a no-op before
+// `UIDidAppearWithClientID:serverID:` and records end-of-session metrics at
+// most once per appeared session.
+TEST_F(GeminiSessionHandlerTest, TestRecordSessionDismissedRecordsMetricsOnce) {
+  // Calling `recordSessionDismissed` before a session appears is a no-op.
+  [session_handler_ recordSessionDismissed];
+  histogram_tester_.ExpectTotalCount(kGeminiSessionLengthAbandonedHistogram, 0);
+  histogram_tester_.ExpectTotalCount(kGeminiSessionTimeHistogram, 0);
+  histogram_tester_.ExpectTotalCount(kSessionPromptCountHistogram, 0);
+  histogram_tester_.ExpectTotalCount(kSessionFirstPromptHistogram, 0);
+
+  NSString* client_id = GetClientID();
+  [session_handler_ UIDidAppearWithClientID:client_id serverID:kTestServerID];
+  task_environment_.FastForwardBy(kTestSessionDuration);
+
+  [session_handler_ recordSessionDismissed];
+
+  histogram_tester_.ExpectUniqueTimeSample(
+      kGeminiSessionLengthAbandonedHistogram, kTestSessionDuration, 1);
+  histogram_tester_.ExpectUniqueTimeSample(kGeminiSessionTimeHistogram,
+                                           kTestSessionDuration, 1);
+  histogram_tester_.ExpectUniqueSample(kSessionPromptCountHistogram, 0, 1);
+  histogram_tester_.ExpectUniqueSample(kSessionFirstPromptHistogram, false, 1);
+
+  // A subsequent `recordSessionDismissed` call does not record duplicate
+  // metrics.
+  [session_handler_ recordSessionDismissed];
+  histogram_tester_.ExpectTotalCount(kGeminiSessionLengthAbandonedHistogram, 1);
+  histogram_tester_.ExpectTotalCount(kGeminiSessionTimeHistogram, 1);
+  histogram_tester_.ExpectTotalCount(kSessionPromptCountHistogram, 1);
+  histogram_tester_.ExpectTotalCount(kSessionFirstPromptHistogram, 1);
 }

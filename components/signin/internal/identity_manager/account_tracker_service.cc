@@ -275,11 +275,11 @@ bool AccountTrackerService::IsTrackingAccount(const CoreAccountId& account_id) {
 void AccountTrackerService::StopTrackingAccount(
     const CoreAccountId& account_id) {
   DVLOG(1) << "StopTracking " << account_id;
-  if (accounts_.contains(account_id)) {
-    AccountInfo account_info = std::move(accounts_[account_id]);
-    RemoveFromPrefs(account_id.ToString());
-    RemoveAccountImageFromDisk(account_id.ToString());
-    accounts_.erase(account_id);
+  if (auto it = accounts_.find(account_id); it != accounts_.end()) {
+    AccountInfo account_info = std::move(it->second);
+    accounts_.erase(it);
+    RemoveFromPrefs(account_info.GetAccountId().ToString());
+    RemoveAccountImageFromDisk(account_info.GetAccountId().ToString());
 
     if (!account_info.GetGaiaId().empty()) {
       MaybeNotifyAccountRemoved(account_info);
@@ -320,16 +320,17 @@ void AccountTrackerService::SetAccountInfoFromUserInfo(
   base::UmaHistogramBoolean("Signin.AccountInPref.MatchingFetchedAccount",
                             accounts_matching);
 
-  if (accounts_matching) {
-    account_info.UpdateWith(user_info_copy);
-  } else {
+  if (!accounts_matching) {
     DLOG(ERROR) << "Cannot set account info from user info as account ids "
                    "do not match: existing_account_info = {"
                 << account_info << "} new_account_info = {" << user_info_copy
                 << "}";
+    return;
   }
 
-  SaveToPrefsAndMaybeNotifyAccountUpdated(account_info);
+  if (account_info.UpdateWith(user_info_copy)) {
+    SaveToPrefsAndMaybeNotifyAccountUpdated(account_info);
+  }
 }
 
 void AccountTrackerService::SetAccountImage(
@@ -340,14 +341,8 @@ void AccountTrackerService::SetAccountImage(
   if (it == accounts_.end()) {
     return;
   }
-  // Update the avatar image value in `it->second` and save the updated
-  // account info to disk.
   AccountInfo& account_info = it->second;
-  account_info = AccountInfo::Builder(account_info)
-                     .SetAvatarImage(image)
-                     .SetLastDownloadedAvatarUrlWithSize(image_url_with_size)
-                     .Build();
-  SaveAccountImageToDisk(account_id, image, image_url_with_size);
+  UpdateAccountImage(account_info, image_url_with_size, image);
   MaybeNotifyAccountUpdated(account_info);
 }
 
@@ -599,7 +594,7 @@ void AccountTrackerService::LoadAccountImagesFromDisk() {
 void AccountTrackerService::SaveAccountImageToDisk(
     const CoreAccountId& account_id,
     const gfx::Image& image,
-    const std::string& image_url_with_size) {
+    std::string_view image_url_with_size) {
   if (!image_storage_task_runner_) {
     return;
   }
@@ -610,7 +605,7 @@ void AccountTrackerService::SaveAccountImageToDisk(
                      GetImagePathFor(account_id.ToString())),
       base::BindOnce(&AccountTrackerService::OnAccountImageUpdated,
                      weak_factory_.GetWeakPtr(), account_id,
-                     image_url_with_size));
+                     std::string(image_url_with_size)));
 }
 
 void AccountTrackerService::OnAccountImageUpdated(
@@ -898,19 +893,25 @@ CoreAccountId AccountTrackerService::SeedAccountInfo(AccountInfo info) {
   DCHECK(!already_exists || account_info.GetGaiaId().empty() ||
          account_info.GetGaiaId() == info.GetGaiaId());
 
-  // Update the missing fields in |account_info| with |info|.
-  if (account_info.UpdateWith(info)) {
-    SaveToPrefsAndMaybeNotifyAccountUpdated(account_info);
+  // Update the missing fields in `account_info` with `info`. Save to prefs
+  // before `UpdateAccountImage()` so `kLastDownloadedImageURLWithSizeKey` is
+  // not written to prefs before the image is saved to disk. Both steps must
+  // precede `MaybeNotifyAccountUpdated()`, which may synchronously remove the
+  // account.
+  bool modified = account_info.UpdateWith(info);
+  if (modified) {
+    SaveToPrefs(account_info);
   }
 
   if (!already_exists && info.GetAvatarImage().has_value()) {
-    // TODO(crbug.com/569918566): SetAccountImage(..) is calling
-    // MaybeNotifyAccountUpdated() again for the same account. These
-    // notification should be deduplicated.
-    SetAccountImage(
-        info.GetAccountId(),
-        std::string(info.GetLastDownloadedAvatarUrlWithSize().value_or("")),
-        *info.GetAvatarImage());
+    UpdateAccountImage(account_info,
+                       info.GetLastDownloadedAvatarUrlWithSize().value_or(""),
+                       *info.GetAvatarImage());
+    modified = true;
+  }
+
+  if (modified && !account_info.GetGaiaId().empty()) {
+    MaybeNotifyAccountUpdated(account_info);
   }
 
   return info.GetAccountId();
@@ -962,4 +963,16 @@ bool AccountTrackerService::UpdateAccountInfoChildStatus(
   account_info =
       AccountInfo::Builder(account_info).SetIsChildAccount(new_status).Build();
   return true;
+}
+
+void AccountTrackerService::UpdateAccountImage(
+    AccountInfo& account_info,
+    std::string_view image_url_with_size,
+    const gfx::Image& image) {
+  account_info = AccountInfo::Builder(account_info)
+                     .SetAvatarImage(image)
+                     .SetLastDownloadedAvatarUrlWithSize(image_url_with_size)
+                     .Build();
+  SaveAccountImageToDisk(account_info.GetAccountId(), image,
+                         image_url_with_size);
 }

@@ -25,6 +25,7 @@
 class ScopedProfileKeepAlive;
 
 class ForceSigninUIError;
+class ProfilePickerFlowDelegate;
 class SigninUIError;
 
 // These values are persisted to logs. Entries should not be renumbered and
@@ -33,7 +34,7 @@ class SigninUIError;
 // LINT.IfChange(ProfilePickerAction)
 enum class ProfilePickerAction {
   kLaunchExistingProfile = 0,
-  kLaunchExistingProfileCustomizeSettings = 1,
+  kLaunchExistingProfileToEdit = 1,
   kLaunchGuestProfile = 2,
   kLaunchNewProfile = 3,
   kDeleteProfile = 4,
@@ -59,7 +60,13 @@ class ProfilePickerHandler : public content::WebUIMessageHandler,
                              public content::WebContentsObserver,
                              public ProfileAttributesStorage::Observer {
  public:
-  explicit ProfilePickerHandler(bool is_glic_version);
+  enum class Version {
+    kRegular,
+    kGlic,
+    kOmniboxEverywhere,
+  };
+
+  explicit ProfilePickerHandler(Version version);
 
   ProfilePickerHandler(const ProfilePickerHandler&) = delete;
   ProfilePickerHandler& operator=(const ProfilePickerHandler&) = delete;
@@ -79,6 +86,15 @@ class ProfilePickerHandler : public content::WebUIMessageHandler,
   void DisplaySigninErrorDialog(
       const base::FilePath& profile_path,
       const std::variant<ForceSigninUIError, SigninUIError>& error);
+
+  // Launches the locked-profile flow for `profile_path` immediately if the
+  // main picker view is already initialized, or defers it until
+  // `HandleMainViewInitialize()` runs.
+  void TryLaunchLockedProfileWhenInitialized(
+      const base::FilePath& profile_path);
+
+  // Re-enables picker WebUI buttons when returning to the picker screen.
+  void ResetPickerButtons();
 
   // content::WebUIMessageHandler:
   void RegisterMessages() override;
@@ -100,8 +116,6 @@ class ProfilePickerHandler : public content::WebUIMessageHandler,
   FRIEND_TEST_ALL_PREFIXES(ProfilePickerCreationFlowBrowserTest, DeleteProfile);
   FRIEND_TEST_ALL_PREFIXES(ProfilePickerCreationFlowBrowserTest,
                            DeleteUnloadedProfile);
-  FRIEND_TEST_ALL_PREFIXES(ProfilePickerCreationFlowBrowserTest,
-                           DeleteProfileFromOwnTab);
   FRIEND_TEST_ALL_PREFIXES(ProfilePickerWithGlicParamBrowserTest,
                            GlicLearnMoreClicked);
   FRIEND_TEST_ALL_PREFIXES(
@@ -112,7 +126,7 @@ class ProfilePickerHandler : public content::WebUIMessageHandler,
       CreateSignedInProfileSigninAlreadyExists_CancelSwitch);
 
   void HandleMainViewInitialize(const base::ListValue& args);
-  void HandleLaunchSelectedProfile(bool open_settings,
+  void HandleLaunchSelectedProfile(bool open_edit_profile,
                                    const base::ListValue& args);
   void HandleLaunchGuestProfile(const base::ListValue& args);
   void HandleAskOnStartupChanged(const base::ListValue& args);
@@ -189,6 +203,7 @@ class ProfilePickerHandler : public content::WebUIMessageHandler,
   // Either shows an error dialog with the appropriate information, or attempts
   // to run the signin/reauth flows.
   void TryLaunchLockedProfile(ProfileAttributesEntry& entry);
+  void LaunchLockedProfileByPath(const base::FilePath& profile_path);
   // Callback with the loaded profile to start the reauth flow.
   void OnProfileLoadedForSwitchToReauth(Profile* profile);
 
@@ -202,7 +217,11 @@ class ProfilePickerHandler : public content::WebUIMessageHandler,
   // profiles and glic ineligible profiles if applicable.
   std::vector<ProfileAttributesEntry*> GetProfilesAttributesForDisplay();
 
-  const bool is_glic_version_;
+  // Returns the flow delegate bound to this handler's `WebContents`, or
+  // `nullptr` if none is bound.
+  ProfilePickerFlowDelegate* GetFlowDelegate();
+
+  const Version version_;
 
   // Observes changes to profile attributes, and notifies the WebUI.
   base::ScopedObservation<ProfileAttributesStorage,
@@ -224,6 +243,9 @@ class ProfilePickerHandler : public content::WebUIMessageHandler,
   // to freeze the order of profiles on the picker. Newly added profiles, will
   // be added to the end of the list.
   std::unordered_map<base::FilePath, size_t> profiles_order_;
+
+  bool main_view_initialized_ = false;
+  std::optional<base::FilePath> pending_locked_profile_switch_path_;
 
   // Used to cancel in-flight profile loading and statistics gathering when the
   // profile deletion confirmation dialog is closed or confirmed. Since the

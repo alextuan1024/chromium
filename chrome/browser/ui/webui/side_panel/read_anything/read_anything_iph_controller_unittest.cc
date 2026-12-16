@@ -29,7 +29,7 @@
 
 using read_anything::mojom::ReadAnythingDistillationState;
 using read_anything::mojom::ReadAnythingOpenTrigger;
-using read_anything::mojom::ReadAnythingPresentationState;
+using read_anything::mojom::ReadAnythingWebUiOwner;
 using user_education::test::MatchFeaturePromoParams;
 
 namespace {
@@ -76,11 +76,10 @@ class ReadAnythingIphControllerTest : public ChromeRenderViewHostTestHarness {
         mock_browser_window_interface_->GetUnownedUserDataHost());
     ON_CALL(*mock_side_panel_ui_,
             Show(SidePanelEntryId::kReadAnything, testing::_, testing::_))
-        .WillByDefault([this]() {
-          SetPresentationState(ReadAnythingPresentationState::kInSidePanel);
-        });
+        .WillByDefault(
+            [this]() { SetWebUiOwner(ReadAnythingWebUiOwner::kSidePanel); });
     ON_CALL(*mock_side_panel_ui_, Close).WillByDefault([this]() {
-      SetPresentationState(ReadAnythingPresentationState::kInactive);
+      SetWebUiOwner(ReadAnythingWebUiOwner::kController);
     });
 
     mock_tab_ = std::make_unique<tabs::MockTabInterface>();
@@ -101,11 +100,10 @@ class ReadAnythingIphControllerTest : public ChromeRenderViewHostTestHarness {
 
     ON_CALL(mock_immersive_observer_, OnShowImmersive)
         .WillByDefault([this](ReadAnythingOpenTrigger trigger) {
-          SetPresentationState(
-              ReadAnythingPresentationState::kInImmersiveOverlay);
+          SetWebUiOwner(ReadAnythingWebUiOwner::kImmersiveOverlay);
         });
     ON_CALL(mock_immersive_observer_, OnCloseImmersive).WillByDefault([this]() {
-      SetPresentationState(ReadAnythingPresentationState::kInactive);
+      SetWebUiOwner(ReadAnythingWebUiOwner::kController);
     });
 
     controller_->AddImmersiveActivationObserver(&mock_immersive_observer_);
@@ -116,7 +114,7 @@ class ReadAnythingIphControllerTest : public ChromeRenderViewHostTestHarness {
   void TearDown() override {
     iph_.reset();
     if (controller_) {
-      SetPresentationState(ReadAnythingPresentationState::kInactive);
+      SetWebUiOwner(ReadAnythingWebUiOwner::kController);
       controller_->RemoveImmersiveActivationObserver(&mock_immersive_observer_);
     }
     controller_.reset();
@@ -135,27 +133,41 @@ class ReadAnythingIphControllerTest : public ChromeRenderViewHostTestHarness {
 
   MockUserEducation& user_ed() { return *user_education_; }
 
-  void SetPresentationState(ReadAnythingPresentationState new_state) {
-    controller_->set_presentation_state(new_state);
+  void SetWebUiOwner(ReadAnythingWebUiOwner new_owner) {
+    controller_->set_web_ui_owner(new_owner);
   }
 
   void TogglePresentation(bool is_user_initiated) {
     controller_->TogglePresentation(is_user_initiated);
   }
 
-  void ShowInSidePanel() {
-    SetPresentationState(ReadAnythingPresentationState::kInSidePanel);
-  }
+  void ShowInSidePanel() { SetWebUiOwner(ReadAnythingWebUiOwner::kSidePanel); }
 
   void ShowInImmersive() {
     controller_->ShowImmersiveUI(ReadAnythingOpenTrigger::kOmniboxChip);
-    EXPECT_EQ(controller_->GetPresentationState(),
-              ReadAnythingPresentationState::kInImmersiveOverlay);
+    EXPECT_EQ(controller_->GetWebUiOwner(),
+              ReadAnythingWebUiOwner::kImmersiveOverlay);
   }
 
   void ExpectShow(const base::Feature& feature) {
     EXPECT_CALL(user_ed(),
                 MaybeShowFeaturePromo(MatchFeaturePromoParams(feature)));
+  }
+
+  void ExpectAbort(const base::Feature& feature) {
+    EXPECT_CALL(user_ed(), AbortFeaturePromo(testing::Ref(feature)));
+  }
+
+  // Expects every promo anchored in Reading Mode to be aborted, as when it's
+  // hidden.
+  void ExpectAbortAll() {
+    ExpectAbort(feature_engagement::kIPHReadingModeKeyboardShortcutFeature);
+    ExpectAbort(feature_engagement::kIPHReadingModePresentationModeFeature);
+    ExpectAbort(feature_engagement::kIPHReadingModeLineFocusFeature);
+    if (features::IsReadAnythingReadAloudExperimentalPlaybackUiEnabled()) {
+      ExpectAbort(feature_engagement::kIPHReadingModeAiPlaybackFeature);
+      ExpectAbort(feature_engagement::kIPHReadingModeAiPlaybackSettingsFeature);
+    }
   }
 
   void FastForwardBy(base::TimeDelta delta) {
@@ -229,24 +241,47 @@ TEST_F(ReadAnythingIphControllerTest, ShowsAndAbortsPromos_AiPlaybackFlagOff) {
   VerifyAndClearUserEducation();
 
   // An empty page aborts only the line focus promo.
-  EXPECT_CALL(user_ed(),
-              AbortFeaturePromo(testing::Ref(
-                  feature_engagement::kIPHReadingModeLineFocusFeature)));
+  ExpectAbort(feature_engagement::kIPHReadingModeLineFocusFeature);
   iph_->OnDistillationStateChanged(
       ReadAnythingDistillationState::kDistillationEmpty);
+}
+
+TEST_F(ReadAnythingIphControllerTest, LineFocusPromo_WaitsUntilShown) {
+  // The immersive overlay sets the WebUI owner before it's visible.
+  // Content arriving then waits for the overlay to show before showing promos.
+  ShowInImmersive();
+  iph_->OnDistillationStateChanged(
+      ReadAnythingDistillationState::kDistillationWithContent);
+  VerifyAndClearUserEducation();
+
+  // Once the overlay is shown, the promo shows for the existing content.
+  ExpectShow(feature_engagement::kIPHReadingModeKeyboardShortcutFeature);
+  ExpectShow(feature_engagement::kIPHReadingModePresentationModeFeature);
+  ExpectShow(feature_engagement::kIPHReadingModeLineFocusFeature);
+  controller_->OnEntryShown(ReadAnythingOpenTrigger::kOmniboxChip);
+  VerifyAndClearUserEducation();
+
+  // Hiding Reading Mode aborts its promos, which might still be queued.
+  // Reopening it on a page that's already distilled shows them again.
+  ExpectAbortAll();
+  controller_->OnEntryHidden();
+  VerifyAndClearUserEducation();
+  ExpectShow(feature_engagement::kIPHReadingModeKeyboardShortcutFeature);
+  ExpectShow(feature_engagement::kIPHReadingModePresentationModeFeature);
+  ExpectShow(feature_engagement::kIPHReadingModeLineFocusFeature);
+  controller_->OnEntryShown(ReadAnythingOpenTrigger::kOmniboxChip);
 }
 
 TEST_F(ReadAnythingIphControllerTest,
        OnPresentationTransitioned_ShowsPresentationPromo) {
   // The hosts report when Reading Mode is shown and hidden.
   ON_CALL(*mock_side_panel_ui_, Close).WillByDefault([this]() {
-    SetPresentationState(ReadAnythingPresentationState::kInactive);
+    SetWebUiOwner(ReadAnythingWebUiOwner::kController);
     controller_->OnEntryHidden();
   });
   ON_CALL(mock_immersive_observer_, OnShowImmersive)
       .WillByDefault([this](ReadAnythingOpenTrigger trigger) {
-        SetPresentationState(
-            ReadAnythingPresentationState::kInImmersiveOverlay);
+        SetWebUiOwner(ReadAnythingWebUiOwner::kImmersiveOverlay);
         controller_->OnEntryShown(trigger);
       });
   ShowInSidePanel();
@@ -262,23 +297,25 @@ TEST_F(ReadAnythingIphControllerTest,
     ExpectShow(feature_engagement::kIPHReadingModePresentationModeFeature);
   }
   TogglePresentation(/*is_user_initiated=*/true);
-  ASSERT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInImmersiveOverlay);
+  ASSERT_EQ(controller_->GetWebUiOwner(),
+            ReadAnythingWebUiOwner::kImmersiveOverlay);
 }
 
 TEST_F(ReadAnythingIphControllerAiPlaybackTest,
        ContentWhileInactive_TimerStartsOnlyOnceShown) {
-  // Content while Reading Mode is inactive (its WebUI exists but isn't shown)
-  // shows nothing and starts no timer.
-  SetPresentationState(ReadAnythingPresentationState::kInactive);
+  // Content while ReadAnythingController owns the WebUI (it exists but isn't
+  // shown) shows nothing and starts no timer.
+  SetWebUiOwner(ReadAnythingWebUiOwner::kController);
   iph_->OnDistillationStateChanged(
       ReadAnythingDistillationState::kDistillationWithContent);
   FastForwardBy(kAiPlaybackIphDelay);
   VerifyAndClearUserEducation();
 
-  // Showing Reading Mode with existing content starts the countdown.
+  // Showing Reading Mode with existing content shows the line focus promo and
+  // starts the countdown.
   ShowInSidePanel();
   ExpectShow(feature_engagement::kIPHReadingModeKeyboardShortcutFeature);
+  ExpectShow(feature_engagement::kIPHReadingModeLineFocusFeature);
   controller_->OnEntryShown(ReadAnythingOpenTrigger::kOmniboxChip);
   VerifyAndClearUserEducation();
 
@@ -289,13 +326,13 @@ TEST_F(ReadAnythingIphControllerAiPlaybackTest,
 TEST_F(ReadAnythingIphControllerAiPlaybackTest,
        AiPlaybackTimer_ShowsAfterDelayAndContinuesAcrossPresentationSwitch) {
   ON_CALL(mock_immersive_observer_, OnCloseImmersive).WillByDefault([this]() {
-    SetPresentationState(ReadAnythingPresentationState::kInactive);
+    SetWebUiOwner(ReadAnythingWebUiOwner::kController);
     controller_->OnEntryHidden();
   });
   ON_CALL(*mock_side_panel_ui_,
           Show(SidePanelEntryId::kReadAnything, testing::_, testing::_))
       .WillByDefault([this]() {
-        SetPresentationState(ReadAnythingPresentationState::kInSidePanel);
+        SetWebUiOwner(ReadAnythingWebUiOwner::kSidePanel);
         controller_->OnEntryShown(
             ReadAnythingOpenTrigger::kReadAnythingTogglePresentationButton);
       });
@@ -309,11 +346,12 @@ TEST_F(ReadAnythingIphControllerAiPlaybackTest,
   controller_->OnEntryShown(ReadAnythingOpenTrigger::kOmniboxChip);
   VerifyAndClearUserEducation();
 
+  // The line focus promo's anchor moves to the new host, so it's shown again.
   FastForwardBy(base::Seconds(10));
   ExpectShow(feature_engagement::kIPHReadingModeKeyboardShortcutFeature);
+  ExpectShow(feature_engagement::kIPHReadingModeLineFocusFeature);
   TogglePresentation(/*is_user_initiated=*/true);
-  ASSERT_EQ(controller_->GetPresentationState(),
-            ReadAnythingPresentationState::kInSidePanel);
+  ASSERT_EQ(controller_->GetWebUiOwner(), ReadAnythingWebUiOwner::kSidePanel);
   VerifyAndClearUserEducation();
 
   FastForwardBy(base::Seconds(19));
@@ -329,31 +367,28 @@ TEST_F(ReadAnythingIphControllerAiPlaybackTest,
 
 TEST_F(ReadAnythingIphControllerAiPlaybackTest,
        AiPlaybackTimer_StopsOnHideOrEmptyOrAiPlaybackEnabled) {
-  // Closing Reading Mode stops the timer.
+  // Closing Reading Mode aborts its promos and stops the timer.
   StartAiPlaybackTimer();
+  ExpectAbortAll();
   controller_->OnEntryHidden();
+  VerifyAndClearUserEducation();
   FastForwardBy(kAiPlaybackIphDelay);
   VerifyAndClearUserEducation();
 
   // Empty distillation aborts the line focus and AI playback promos and stops
   // the timer.
   StartAiPlaybackTimer();
-  EXPECT_CALL(user_ed(),
-              AbortFeaturePromo(testing::Ref(
-                  feature_engagement::kIPHReadingModeLineFocusFeature)));
-  EXPECT_CALL(user_ed(),
-              AbortFeaturePromo(testing::Ref(
-                  feature_engagement::kIPHReadingModeAiPlaybackFeature)));
-  EXPECT_CALL(
-      user_ed(),
-      AbortFeaturePromo(testing::Ref(
-          feature_engagement::kIPHReadingModeAiPlaybackSettingsFeature)));
+  ExpectAbort(feature_engagement::kIPHReadingModeLineFocusFeature);
+  ExpectAbort(feature_engagement::kIPHReadingModeAiPlaybackFeature);
+  ExpectAbort(feature_engagement::kIPHReadingModeAiPlaybackSettingsFeature);
   iph_->OnDistillationStateChanged(
       ReadAnythingDistillationState::kDistillationEmpty);
   VerifyAndClearUserEducation();
   FastForwardBy(kAiPlaybackIphDelay);
   VerifyAndClearUserEducation();
+  ExpectAbortAll();
   controller_->OnEntryHidden();
+  VerifyAndClearUserEducation();
 
   // Turning on AI playback tells user education it was used, then shows the
   // settings promo, and stops the timer.

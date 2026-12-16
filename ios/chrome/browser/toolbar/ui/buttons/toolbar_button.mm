@@ -20,13 +20,30 @@
 namespace {
 
 constexpr CGFloat kDisabledOpacity = 0.4;
+// Background opacity for the active highlight in light and dark modes.
+constexpr CGFloat kActiveHighlightLightAlpha = 0.07;
+constexpr CGFloat kActiveHighlightDarkAlpha = 0.25;
+// Duration of the fade animation when toggling `showsActiveHighlight`.
+constexpr NSTimeInterval kActiveHighlightAnimationDuration = 0.2;
 
 // Returns the tint color to be used in the normal mode.
 UIColor* NormalTintColor() {
-  if (IsNextOldDesignEnabled()) {
+  if (!IsGlassToolbarEnabled()) {
     return [UIColor colorNamed:kToolbarButtonColor];
   }
   return [UIColor colorNamed:kSolidBlackColor];
+}
+
+// Returns the background color for the active highlight view.
+UIColor* ActiveHighlightBackgroundColor() {
+  return [UIColor
+      colorWithDynamicProvider:^UIColor*(UITraitCollection* traitCollection) {
+        CGFloat alpha =
+            traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark
+                ? kActiveHighlightDarkAlpha
+                : kActiveHighlightLightAlpha;
+        return [UIColor.blackColor colorWithAlphaComponent:alpha];
+      }];
 }
 
 }  // namespace
@@ -41,6 +58,7 @@ UIColor* NormalTintColor() {
 @implementation ToolbarButton {
   ToolbarButtonImageLoader _imageLoader;
   UIView* _backgroundView;
+  UIView* _activeHighlightView;
   UIView* _blueDotView;
   UIView* _gradientView;
   BOOL _incognito;
@@ -60,7 +78,7 @@ UIColor* NormalTintColor() {
       [self.heightAnchor constraintEqualToConstant:kToolbarButtonSize],
     ]];
 
-    if (!IsNextOldDesignEnabled()) {
+    if (IsGlassToolbarEnabled()) {
       _backgroundView = [[UIView alloc] initWithFrame:CGRectZero];
       _backgroundView.translatesAutoresizingMaskIntoConstraints = NO;
       _backgroundView.backgroundColor =
@@ -88,8 +106,6 @@ UIColor* NormalTintColor() {
   }
   return self;
 }
-
-#pragma mark - ToolbarElementWithBackground
 
 - (void)setBackgroundAlpha:(CGFloat)backgroundAlpha {
   if (!IsGlassToolbarEnabled() || _shadowAndBackgroundRemoved) {
@@ -153,12 +169,7 @@ UIColor* NormalTintColor() {
     return;
   }
   [super setEnabled:enabled];
-  if (enabled) {
-    self.tintColor = NormalTintColor();
-  } else {
-    self.tintColor =
-        [NormalTintColor() colorWithAlphaComponent:kDisabledOpacity];
-  }
+  [self updateTintColor];
   [self updateAppearance];
 }
 
@@ -189,7 +200,16 @@ UIColor* NormalTintColor() {
 }
 
 - (void)setForceHidden:(BOOL)forceHidden {
+  if (_forceHidden == forceHidden) {
+    return;
+  }
   _forceHidden = forceHidden;
+  if (!forceHidden && self.visibilityMask == ToolbarButtonVisibility::kAlways) {
+    // Lifting the force doesn't show a `kAlways` button by itself: for that
+    // mask, `-updateVisibility` leaves `hidden` to the button's owner (it sets
+    // it for every other mask). So show it here, as the force hid it.
+    self.hidden = NO;
+  }
   [self updateAppearance];
 }
 
@@ -204,6 +224,14 @@ UIColor* NormalTintColor() {
   }
   _iphHighlighted = iphHighlighted;
   [self updateHighlight];
+}
+
+- (void)setShowsActiveHighlight:(BOOL)showsActiveHighlight {
+  if (_showsActiveHighlight == showsActiveHighlight) {
+    return;
+  }
+  _showsActiveHighlight = showsActiveHighlight;
+  [self animateActiveHighlight];
 }
 
 - (void)setHasBlueDot:(BOOL)hasBlueDot {
@@ -228,6 +256,36 @@ UIColor* NormalTintColor() {
 
 #pragma mark - Private
 
+// Animates the visibility of `_activeHighlightView`.
+- (void)animateActiveHighlight {
+  if (_showsActiveHighlight && !_activeHighlightView) {
+    _activeHighlightView = [[UIView alloc] init];
+    _activeHighlightView.translatesAutoresizingMaskIntoConstraints = NO;
+    _activeHighlightView.userInteractionEnabled = NO;
+    _activeHighlightView.backgroundColor = ActiveHighlightBackgroundColor();
+    _activeHighlightView.clipsToBounds = YES;
+    _activeHighlightView.alpha = 0.0;
+    _activeHighlightView.accessibilityIdentifier =
+        kToolbarButtonActiveHighlightIdentifier;
+    UIView* container = _backgroundView ?: self;
+    [container insertSubview:_activeHighlightView atIndex:0];
+    AddSameConstraints(container, _activeHighlightView);
+    if (!_backgroundView) {
+      _activeHighlightView.layer.cornerRadius = kToolbarButtonSize / 2.0;
+    }
+  }
+
+  CGFloat targetAlpha = _showsActiveHighlight ? 1.0 : 0.0;
+  if (_activeHighlightView.alpha == targetAlpha) {
+    return;
+  }
+  UIView* highlightView = _activeHighlightView;
+  [UIView animateWithDuration:kActiveHighlightAnimationDuration
+                   animations:^{
+                     highlightView.alpha = targetAlpha;
+                   }];
+}
+
 // Updates the highlight visibility.
 - (void)updateHighlight {
   if (_iphHighlighted && !_hasBlueDot) {
@@ -246,14 +304,22 @@ UIColor* NormalTintColor() {
   } else {
     _gradientView.hidden = YES;
     RemoveIPHImageStyleFromImageView(self.imageView);
-    self.tintColor = NormalTintColor();
+    [self updateTintColor];
   }
+}
+
+// Updates the tint color based on the enabled state.
+- (void)updateTintColor {
+  self.tintColor = self.enabled ? NormalTintColor()
+                                : [NormalTintColor()
+                                      colorWithAlphaComponent:kDisabledOpacity];
 }
 
 // Updates the mask on the background for the blue dot.
 - (void)updateMask {
-  if (_backgroundView) {
-    UpdateBlueDotMaskForView(_backgroundView, _hasBlueDot);
+  UIView* maskedView = _backgroundView ?: _activeHighlightView;
+  if (maskedView) {
+    UpdateBlueDotMaskForView(maskedView, _hasBlueDot);
   }
 }
 
@@ -290,19 +356,14 @@ UIColor* NormalTintColor() {
     case ToolbarButtonVisibility::kRegularRegular:
       self.hidden = !isCurrentRegularRegular;
       break;
-    case ToolbarButtonVisibility::kCompactWidth: {
-      CHECK(IsFiveButtonAppBarLayoutEnabled(), base::NotFatalUntil::M163);
+    case ToolbarButtonVisibility::kCompactWidth:
       self.hidden = isCurrentWideLayout;
       break;
-    }
     case ToolbarButtonVisibility::kWideLayout:
       self.hidden = !isCurrentWideLayout;
       break;
     case ToolbarButtonVisibility::kCompactHeight:
       self.hidden = !isCurrentCompactHeight;
-      break;
-    case ToolbarButtonVisibility::kWhenEnabled:
-      self.hidden = !self.enabled;
       break;
   }
   [self checkImageVisibility];

@@ -44,6 +44,7 @@ import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tasks.tab_management.TabListMediator.TabGridAccessibilityHelper;
 import org.chromium.chrome.browser.tasks.tab_management.TabListModel.CardProperties.ModelType;
 import org.chromium.chrome.tab_ui.R;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.components.tabs.TabAlert;
 import org.chromium.content_public.browser.NavigationHandle;
 import org.chromium.ui.modelutil.MVCListAdapter.ListItem;
@@ -81,6 +82,7 @@ public class FlatLayoutDelegateUnitTest {
 
         when(mMediator.getCurrentTabModelChecked()).thenReturn(mTabModel);
         when(mMediator.isTrackingTabs()).thenReturn(true);
+        when(mMediator.supportsReorder()).thenReturn(true);
         when(mMediator.supportsTabLoadingState()).thenReturn(true);
         when(mTab1.getId()).thenReturn(TAB1_ID);
         when(mTab1.isInitialized()).thenReturn(true);
@@ -91,7 +93,7 @@ public class FlatLayoutDelegateUnitTest {
     @Test
     public void testRecordTabSelection() {
         when(mMediator.getComponentId()).thenReturn(TabComponentId.TAB_GRID_DIALOG_FROM_STRIP);
-        when(mTabModel.getTabById(TAB1_ID)).thenReturn(mTab1);
+        when(mMediator.getTabById(TAB1_ID)).thenReturn(mTab1);
 
         var userActionTester = new UserActionTester();
         mDelegate.recordTabSelection(TAB1_ID);
@@ -111,8 +113,8 @@ public class FlatLayoutDelegateUnitTest {
     @Test
     public void testGetInsertionIndexOfTab() {
         addTabsToModelList(TAB1_ID);
-        when(mTab1.getTabGroupId()).thenReturn(TAB_GROUP_ID);
-        when(mTab2.getTabGroupId()).thenReturn(TAB_GROUP_ID);
+        when(mTab1.getTabGroupId()).thenReturn(TabGroupId.fromRawToken(TAB_GROUP_ID));
+        when(mTab2.getTabGroupId()).thenReturn(TabGroupId.fromRawToken(TAB_GROUP_ID));
         when(mTabModel.getTabById(TAB1_ID)).thenReturn(mTab1);
         when(mTabModel.getIndexOfTabInGroup(mTab2)).thenReturn(1);
 
@@ -124,8 +126,8 @@ public class FlatLayoutDelegateUnitTest {
     @Test
     public void testGetInsertionIndexOfTab_DifferentGroup() {
         addTabsToModelList(TAB1_ID);
-        when(mTab1.getTabGroupId()).thenReturn(TAB_GROUP_ID);
-        when(mTab2.getTabGroupId()).thenReturn(TAB_GROUP_ID_2);
+        when(mTab1.getTabGroupId()).thenReturn(TabGroupId.fromRawToken(TAB_GROUP_ID));
+        when(mTab2.getTabGroupId()).thenReturn(TabGroupId.fromRawToken(TAB_GROUP_ID_2));
         when(mTabModel.getTabById(TAB1_ID)).thenReturn(mTab1);
 
         int insertionIndex = mDelegate.getInsertionIndexOfTab(mTab2);
@@ -142,8 +144,8 @@ public class FlatLayoutDelegateUnitTest {
     @Test
     public void testOnTabAdded_NewTab() {
         addTabsToModelList(TAB1_ID);
-        when(mTab1.getTabGroupId()).thenReturn(TAB_GROUP_ID);
-        when(mTab2.getTabGroupId()).thenReturn(TAB_GROUP_ID);
+        when(mTab1.getTabGroupId()).thenReturn(TabGroupId.fromRawToken(TAB_GROUP_ID));
+        when(mTab2.getTabGroupId()).thenReturn(TabGroupId.fromRawToken(TAB_GROUP_ID));
         when(mTabModel.getTabById(TAB1_ID)).thenReturn(mTab1);
         when(mTabModel.getIndexOfTabInGroup(mTab2)).thenReturn(1);
 
@@ -166,8 +168,8 @@ public class FlatLayoutDelegateUnitTest {
     @Test
     public void testDidAddTab() {
         addTabsToModelList(TAB1_ID);
-        when(mTab1.getTabGroupId()).thenReturn(TAB_GROUP_ID);
-        when(mTab2.getTabGroupId()).thenReturn(TAB_GROUP_ID);
+        when(mTab1.getTabGroupId()).thenReturn(TabGroupId.fromRawToken(TAB_GROUP_ID));
+        when(mTab2.getTabGroupId()).thenReturn(TabGroupId.fromRawToken(TAB_GROUP_ID));
         when(mTabModel.getTabById(TAB1_ID)).thenReturn(mTab1);
         when(mTabModel.getIndexOfTabInGroup(mTab2)).thenReturn(1);
 
@@ -179,8 +181,8 @@ public class FlatLayoutDelegateUnitTest {
     @Test
     public void testTabClosureUndone() {
         addTabsToModelList(TAB1_ID);
-        when(mTab1.getTabGroupId()).thenReturn(TAB_GROUP_ID);
-        when(mTab2.getTabGroupId()).thenReturn(TAB_GROUP_ID);
+        when(mTab1.getTabGroupId()).thenReturn(TabGroupId.fromRawToken(TAB_GROUP_ID));
+        when(mTab2.getTabGroupId()).thenReturn(TabGroupId.fromRawToken(TAB_GROUP_ID));
         when(mTabModel.getTabById(TAB1_ID)).thenReturn(mTab1);
         when(mTabModel.getIndexOfTabInGroup(mTab2)).thenReturn(1);
 
@@ -454,7 +456,7 @@ public class FlatLayoutDelegateUnitTest {
 
     @Test
     public void testDidChangeTabGroupTitle_NoOp() {
-        mDelegate.didChangeTabGroupTitle(TAB_GROUP_ID, "New Title");
+        mDelegate.didChangeTabGroupTitle(TabGroupId.fromRawToken(TAB_GROUP_ID), "New Title");
 
         // Flat layout does not display tab group headers, so no updates should occur.
         verifyNoInteractions(mMediator);
@@ -462,7 +464,7 @@ public class FlatLayoutDelegateUnitTest {
 
     @Test
     public void testDidChangeTabGroupColor_NoOp() {
-        mDelegate.didChangeTabGroupColor(TAB_GROUP_ID, 1);
+        mDelegate.didChangeTabGroupColor(TabGroupId.fromRawToken(TAB_GROUP_ID), 1);
 
         // Flat layout does not display tab group headers, so no updates should occur.
         verifyNoInteractions(mMediator);
@@ -470,7 +472,7 @@ public class FlatLayoutDelegateUnitTest {
 
     @Test
     public void testDidChangeTabGroupCollapsed_NoOp() {
-        mDelegate.didChangeTabGroupCollapsed(TAB_GROUP_ID, true, false);
+        mDelegate.didChangeTabGroupCollapsed(TabGroupId.fromRawToken(TAB_GROUP_ID), true, false);
 
         // Flat layout does not display tab group headers, so no updates should occur.
         verifyNoInteractions(mMediator);
@@ -509,7 +511,7 @@ public class FlatLayoutDelegateUnitTest {
         addTabsToModelList(TAB1_ID, TAB2_ID);
 
         // Execute moving mTab1 out.
-        mDelegate.didMoveTabOutOfGroup(mTab1, TAB_GROUP_ID);
+        mDelegate.didMoveTabOutOfGroup(mTab1, TabGroupId.fromRawToken(TAB_GROUP_ID));
 
         verify(mMediator).removeObserversForTab(mTab1);
         assertModelListTabIds(TAB2_ID);
@@ -520,7 +522,7 @@ public class FlatLayoutDelegateUnitTest {
         addTabsToModelList(TAB1_ID);
 
         // Execute moving mTab1 (last tab) out.
-        mDelegate.didMoveTabOutOfGroup(mTab1, TAB_GROUP_ID);
+        mDelegate.didMoveTabOutOfGroup(mTab1, TabGroupId.fromRawToken(TAB_GROUP_ID));
 
         verify(mMediator).removeObserversForTab(mTab1);
         assertModelListTabIds();
@@ -530,7 +532,7 @@ public class FlatLayoutDelegateUnitTest {
     public void testDidMoveTabOutOfGroup_NotInModelList() {
         addTabsToModelList(TAB2_ID);
 
-        mDelegate.didMoveTabOutOfGroup(mTab1, TAB_GROUP_ID);
+        mDelegate.didMoveTabOutOfGroup(mTab1, TabGroupId.fromRawToken(TAB_GROUP_ID));
 
         verify(mMediator, never()).removeObserversForTab(any());
         // Verify no-op when tab is not in model list.
@@ -541,8 +543,8 @@ public class FlatLayoutDelegateUnitTest {
     public void testDidMergeTabToGroup() {
         // Setup mModelList with a tab that belongs to the same group as mTab2.
         addTabsToModelList(TAB1_ID);
-        when(mTab1.getTabGroupId()).thenReturn(TAB_GROUP_ID);
-        when(mTab2.getTabGroupId()).thenReturn(TAB_GROUP_ID);
+        when(mTab1.getTabGroupId()).thenReturn(TabGroupId.fromRawToken(TAB_GROUP_ID));
+        when(mTab2.getTabGroupId()).thenReturn(TabGroupId.fromRawToken(TAB_GROUP_ID));
         when(mTabModel.getTabById(TAB1_ID)).thenReturn(mTab1);
         when(mTabModel.getIndexOfTabInGroup(mTab2)).thenReturn(1);
 
@@ -557,8 +559,8 @@ public class FlatLayoutDelegateUnitTest {
     public void testDidMergeTabToGroup_DifferentGroup() {
         // Setup mModelList with a tab that belongs to a different group.
         addTabsToModelList(TAB1_ID);
-        when(mTab1.getTabGroupId()).thenReturn(TAB_GROUP_ID);
-        when(mTab2.getTabGroupId()).thenReturn(TAB_GROUP_ID_2);
+        when(mTab1.getTabGroupId()).thenReturn(TabGroupId.fromRawToken(TAB_GROUP_ID));
+        when(mTab2.getTabGroupId()).thenReturn(TabGroupId.fromRawToken(TAB_GROUP_ID_2));
         when(mTabModel.getTabById(TAB1_ID)).thenReturn(mTab1);
 
         // Execute merging mTab2.
@@ -580,7 +582,9 @@ public class FlatLayoutDelegateUnitTest {
     @Test
     public void testOnTabGroupMoved_NoOp() {
         mDelegate.onTabGroupMoved(
-                TAB_GROUP_ID, /* tabModelOldIndex= */ 0, /* tabModelNewIndex= */ 1);
+                TabGroupId.fromRawToken(TAB_GROUP_ID),
+                /* tabModelOldIndex= */ 0,
+                /* tabModelNewIndex= */ 1);
 
         // Flat layout does not display tab group headers, so no updates should occur.
         verifyNoInteractions(mMediator);
@@ -588,7 +592,9 @@ public class FlatLayoutDelegateUnitTest {
 
     @Test
     public void testDidRemoveTabGroup_NoOp() {
-        mDelegate.didRemoveTabGroup(TAB_GROUP_ID, TabGroupObserver.DidRemoveTabGroupReason.MERGE);
+        mDelegate.didRemoveTabGroup(
+                TabGroupId.fromRawToken(TAB_GROUP_ID),
+                TabGroupObserver.DidRemoveTabGroupReason.MERGE);
 
         // Flat layout does not display tab group headers, so no updates should occur.
         verify(mMediator).supportsTabGroups();
@@ -668,6 +674,31 @@ public class FlatLayoutDelegateUnitTest {
         mDelegate.populateAccessibilityNodeInfo(view, info, model);
 
         assertTrue(info.getActionList().contains(action));
+    }
+
+    @Test
+    public void testAccessibilityReorder_ListWithoutReorder() {
+        when(mMediator.supportsReorder()).thenReturn(false);
+        addTabsToModelList(TAB1_ID, TAB2_ID);
+        PropertyModel model = mModelList.get(0).model;
+
+        View view = new View(ApplicationProvider.getApplicationContext());
+        AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain();
+        AccessibilityAction action = new AccessibilityAction(R.id.move_tab_down, "Move Down");
+        when(mAccessibilityHelper.getPotentialActionsForView(view)).thenReturn(List.of(action));
+        when(mAccessibilityHelper.getPositionsOfReorderAction(view, R.id.move_tab_down))
+                .thenReturn(new Pair<>(0, 1));
+        when(mAccessibilityHelper.isReorderAction(R.id.move_tab_down)).thenReturn(true);
+        mDelegate.setAccessibilityHelper(mAccessibilityHelper);
+
+        mDelegate.populateAccessibilityNodeInfo(view, info, model);
+        assertFalse(info.getActionList().contains(action));
+
+        assertFalse(
+                mDelegate.performAccessibilityAction(
+                        view, R.id.move_tab_down, /* args= */ null, /* model= */ null));
+        assertEquals(TAB1_ID, mModelList.get(0).model.get(TabProperties.TAB_ID));
+        assertEquals(TAB2_ID, mModelList.get(1).model.get(TabProperties.TAB_ID));
     }
 
     @Test

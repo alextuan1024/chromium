@@ -19,6 +19,8 @@
 #include "base/test/protobuf_matchers.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
+#include "base/test/with_feature_override.h"
+#include "build/build_config.h"
 #include "components/autofill/core/browser/autofill_field.h"
 #include "components/autofill/core/browser/autofill_format_string.h"
 #include "components/autofill/core/browser/crowdsourcing/randomized_encoder.h"
@@ -177,7 +179,9 @@ Matcher<AutofillUploadContents> EqualsIgnoringMetadataValues(
         PROPERTY_EQ(vote_type), PROPERTY_EQ(initial_value_hash),
         PROPERTY_EQ(single_username_vote_type),
         PROPERTY_EQ(is_most_recent_single_username_candidate),
-        PROPERTY_EQ(initial_value_changed),
+        PROPERTY_EQ(initial_value_changed), PROPERTY_EQ(has_traits),
+        Property("traits", &AutofillUploadContents::Field::traits,
+                 EqualsProto(expected.traits())),
         Property("autofill_type", &AutofillUploadContents::Field::autofill_type,
                  ElementsAreArray(
                      base::ToVector(expected.autofill_type(), Eq<int32_t>))),
@@ -293,8 +297,7 @@ std::string CreateManualOverridePrediction(
 
 void ParseRationalizeAndSection(FormStructure& form) {
   const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form.ToFormData(), nullptr,
-      /*ignore_small_forms=*/true);
+      GeoIpCountryCode(""), LanguageCode(""), form.ToFormData(), nullptr);
   regex_predictions.ApplyTo(form.fields());
   form.RationalizeAndAssignSections(GeoIpCountryCode(""), LanguageCode(""),
                                     /*log_manager=*/nullptr);
@@ -306,7 +309,7 @@ class AutofillCrowdsourcingEncoding
  public:
   AutofillCrowdsourcingEncoding() {
     InitAutofillClient();
-    CreateAutofillDriver();
+    CreateAndActivateAutofillDriver();
   }
 
   FormStructure& SeeAndGetParsedForm(const FormData& form_data) {
@@ -515,11 +518,19 @@ TEST_F(AutofillCrowdsourcingEncoding,
         upload.add_field_data();
     upload_firstname_field->set_signature(
         *form_structure->field(0)->GetFieldSignature());
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+    upload_firstname_field->mutable_traits()->set_triggers_javascript_autofill(
+        false);
+#endif
   }
   {
     AutofillUploadContents::Field* upload_date_field = upload.add_field_data();
     upload_date_field->set_signature(
         *form_structure->field(1)->GetFieldSignature());
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+    upload_date_field->mutable_traits()->set_triggers_javascript_autofill(
+        false);
+#endif
   }
 
   // Without encoder.
@@ -575,12 +586,20 @@ TEST_F(AutofillCrowdsourcingEncoding, EncodeUploadRequestWithFormatStrings) {
         upload.add_field_data();
     upload_firstname_field->set_signature(
         *form_structure->field(0)->GetFieldSignature());
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+    upload_firstname_field->mutable_traits()->set_triggers_javascript_autofill(
+        false);
+#endif
   }
 
   {
     AutofillUploadContents::Field* upload_date_field = upload.add_field_data();
     upload_date_field->set_signature(
         *form_structure->field(1)->GetFieldSignature());
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+    upload_date_field->mutable_traits()->set_triggers_javascript_autofill(
+        false);
+#endif
     {
       auto* added_format_string = upload_date_field->add_format_string();
       added_format_string->set_type(FormatString_Type_DATE);
@@ -597,6 +616,10 @@ TEST_F(AutofillCrowdsourcingEncoding, EncodeUploadRequestWithFormatStrings) {
     AutofillUploadContents::Field* upload_date_field = upload.add_field_data();
     upload_date_field->set_signature(
         *form_structure->field(2)->GetFieldSignature());
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+    upload_date_field->mutable_traits()->set_triggers_javascript_autofill(
+        false);
+#endif
     {
       auto* added_format_string = upload_date_field->add_format_string();
       added_format_string->set_type(FormatString_Type_AFFIX);
@@ -1120,6 +1143,140 @@ TEST_F(AutofillCrowdsourcingEncoding, EncodeUploadRequest_WithSubForms) {
                            EqualsIgnoringMetadataValues(upload_number),
                            EqualsIgnoringMetadataValues(upload_cvc)));
 }
+
+class AutofillCrowdsourcingEncodingFieldMetadataSeedingTest
+    : public base::test::WithFeatureOverride,
+      public AutofillCrowdsourcingEncoding {
+ public:
+  AutofillCrowdsourcingEncodingFieldMetadataSeedingTest()
+      : base::test::WithFeatureOverride(
+            features::kAutofillBetterMetadataRandomizationAndThrottling) {}
+};
+
+// Tests that randomized field metadata in subform uploads is seeded with the
+// subform's own signature when
+// `kAutofillBetterMetadataRandomizationAndThrottling` is enabled, and with the
+// outer form signature when disabled. Combined uploads always use the outer
+// form signature.
+TEST_P(AutofillCrowdsourcingEncodingFieldMetadataSeedingTest,
+       EncodeUploadRequest_WithSubForms_SeedsFieldMetadataPerUpload) {
+  constexpr FormSignature kSubformSignature(456);
+  FormStructure form(
+      test::GetFormData({.fields = {{.label = u"Cardholder name"},
+                                    {.host_frame = test::MakeLocalFrameToken(),
+                                     .host_form_signature = kSubformSignature,
+                                     .label = u"Card number"}}}));
+  ASSERT_NE(form.form_signature(), kSubformSignature);
+
+  EncodeUploadRequestOptions options;
+  options.encoder = RandomizedEncoder(
+      "seed for testing", AutofillRandomizedValue_EncodingType_ALL_BITS,
+      /*anonymous_url_collection_is_enabled=*/true);
+
+  const std::vector<AutofillUploadContents> uploads =
+      EncodeUploadRequest(form, options);
+  ASSERT_EQ(uploads.size(), 2u);
+  const AutofillUploadContents& combined_upload = uploads[0];
+  const AutofillUploadContents& subform_upload = uploads[1];
+  ASSERT_EQ(combined_upload.form_signature(), form.form_signature().value());
+  ASSERT_EQ(combined_upload.field_data_size(), 2);
+  ASSERT_EQ(subform_upload.form_signature(), kSubformSignature.value());
+  ASSERT_EQ(subform_upload.field_data_size(), 1);
+
+  auto encode_label = [&](FormSignature form_signature,
+                          const AutofillField& field) {
+    return options.encoder->EncodeForTesting(
+        form_signature, field.GetFieldSignature(),
+        RandomizedEncoder::kFieldLabel, field.label());
+  };
+
+  EXPECT_EQ(combined_upload.field_data(0)
+                .randomized_field_metadata()
+                .label()
+                .encoded_bits(),
+            encode_label(form.form_signature(), *form.field(0)));
+  EXPECT_EQ(combined_upload.field_data(1)
+                .randomized_field_metadata()
+                .label()
+                .encoded_bits(),
+            encode_label(form.form_signature(), *form.field(1)));
+  const FormSignature expected_subform_seed =
+      IsParamFeatureEnabled() ? kSubformSignature : form.form_signature();
+  EXPECT_EQ(subform_upload.field_data(0)
+                .randomized_field_metadata()
+                .label()
+                .encoded_bits(),
+            encode_label(expected_subform_seed, *form.field(1)));
+}
+
+// Tests that the same subform embedded in two different outer forms produces
+// identical randomized field metadata in its subform uploads iff
+// `kAutofillBetterMetadataRandomizationAndThrottling` is enabled, while always
+// producing distinct metadata in the combined uploads.
+TEST_P(AutofillCrowdsourcingEncodingFieldMetadataSeedingTest,
+       EncodeUploadRequest_SameSubformInDifferentOuterForms) {
+  static constexpr FormSignature kSubformSignature(456);
+  auto make_form_for_action = [](std::string action) {
+    return FormStructure(test::GetFormData(
+        {.fields = {{.host_frame = test::MakeLocalFrameToken(),
+                     .host_form_signature = kSubformSignature,
+                     .label = u"Card number"}},
+         .action = std::move(action)}));
+  };
+  FormStructure first_form =
+      make_form_for_action("https://shop-a.example/checkout");
+  FormStructure second_form =
+      make_form_for_action("https://shop-b.example/checkout");
+  ASSERT_NE(first_form.form_signature(), second_form.form_signature());
+
+  EncodeUploadRequestOptions options;
+  options.encoder = RandomizedEncoder(
+      "seed for testing", AutofillRandomizedValue_EncodingType_ALL_BITS,
+      /*anonymous_url_collection_is_enabled=*/true);
+
+  const std::vector<AutofillUploadContents> first_uploads =
+      EncodeUploadRequest(first_form, options);
+  const std::vector<AutofillUploadContents> second_uploads =
+      EncodeUploadRequest(second_form, options);
+  ASSERT_EQ(first_uploads.size(), 2u);
+  ASSERT_EQ(second_uploads.size(), 2u);
+
+  const AutofillUploadContents& first_combined_upload = first_uploads[0];
+  const AutofillUploadContents& first_subform_upload = first_uploads[1];
+  const AutofillUploadContents& second_combined_upload = second_uploads[0];
+  const AutofillUploadContents& second_subform_upload = second_uploads[1];
+
+  if (IsParamFeatureEnabled()) {
+    EXPECT_EQ(first_subform_upload.field_data(0)
+                  .randomized_field_metadata()
+                  .label()
+                  .encoded_bits(),
+              second_subform_upload.field_data(0)
+                  .randomized_field_metadata()
+                  .label()
+                  .encoded_bits());
+  } else {
+    EXPECT_NE(first_subform_upload.field_data(0)
+                  .randomized_field_metadata()
+                  .label()
+                  .encoded_bits(),
+              second_subform_upload.field_data(0)
+                  .randomized_field_metadata()
+                  .label()
+                  .encoded_bits());
+  }
+  EXPECT_NE(first_combined_upload.field_data(0)
+                .randomized_field_metadata()
+                .label()
+                .encoded_bits(),
+            second_combined_upload.field_data(0)
+                .randomized_field_metadata()
+                .label()
+                .encoded_bits());
+}
+
+INSTANTIATE_FEATURE_OVERRIDE_TEST_SUITE(
+    AutofillCrowdsourcingEncodingFieldMetadataSeedingTest);
 
 class AutofillCrowdsourcingEncodingIsSubformTest
     : public AutofillCrowdsourcingEncoding,
@@ -2128,9 +2285,9 @@ TEST_F(AutofillCrowdsourcingEncoding, EncodeUploadRequest_MilestoneSet) {
   std::string major_version;
   ASSERT_TRUE(re2::RE2::FullMatch(uploads[0].client_version(),
                                   kChromeVersionRegex, &major_version));
-  int major_version_as_interger;
-  ASSERT_TRUE(base::StringToInt(major_version, &major_version_as_interger));
-  EXPECT_NE(major_version_as_interger, 0);
+  int major_version_as_integer;
+  ASSERT_TRUE(base::StringToInt(major_version, &major_version_as_integer));
+  EXPECT_NE(major_version_as_integer, 0);
 }
 
 TEST_F(AutofillCrowdsourcingEncoding,
@@ -2179,6 +2336,40 @@ TEST_F(AutofillCrowdsourcingEncoding,
   EXPECT_TRUE(upload.field_data(2).initial_value_changed());
   // Field 4.
   EXPECT_FALSE(upload.field_data(3).has_initial_value_changed());
+}
+
+TEST_F(AutofillCrowdsourcingEncoding,
+       EncodeUploadRequest_SetsTriggersJavaScriptAutofillTrait) {
+  FormData form = test::GetFormData({.fields = {{.role = ADDRESS_HOME_LINE1},
+                                                {.role = ADDRESS_HOME_CITY},
+                                                {.role = ADDRESS_HOME_ZIP}}});
+  FormStructure form_structure(form);
+  form_structure.field(0)->set_did_trigger_javascript_autofill(true);
+
+  EncodeUploadRequestOptions options;
+  options.observed_submission = true;
+
+  const std::vector<AutofillUploadContents> uploads =
+      EncodeUploadRequest(form_structure, options);
+  ASSERT_EQ(uploads.size(), 1u);
+  const AutofillUploadContents& upload = uploads[0];
+
+  ASSERT_EQ(upload.field_data_size(), 3);
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+  EXPECT_TRUE(upload.field_data(0).has_traits());
+  EXPECT_TRUE(upload.field_data(0).traits().has_triggers_javascript_autofill());
+  EXPECT_TRUE(upload.field_data(0).traits().triggers_javascript_autofill());
+  EXPECT_TRUE(upload.field_data(1).has_traits());
+  EXPECT_TRUE(upload.field_data(1).traits().has_triggers_javascript_autofill());
+  EXPECT_FALSE(upload.field_data(1).traits().triggers_javascript_autofill());
+  EXPECT_TRUE(upload.field_data(2).has_traits());
+  EXPECT_TRUE(upload.field_data(2).traits().has_triggers_javascript_autofill());
+  EXPECT_FALSE(upload.field_data(2).traits().triggers_javascript_autofill());
+#else
+  EXPECT_FALSE(upload.field_data(0).has_traits());
+  EXPECT_FALSE(upload.field_data(1).has_traits());
+  EXPECT_FALSE(upload.field_data(2).has_traits());
+#endif
 }
 
 // Tests that Autofill does send votes for a field that was filled with
@@ -3912,47 +4103,6 @@ TEST_F(AutofillCrowdsourcingEncoding, ParseQueryResponse_WhenPayloadNotBase64) {
   EXPECT_EQ(forms[0]->field(0)->server_type(), NAME_FULL);
 }
 
-// Tests that predictions from small address fields are not removed when
-// ignoring small forms is disabled.
-TEST_F(AutofillCrowdsourcingEncoding, ParseQueryResponse_DontIgnoreSmallForms) {
-  base::test::ScopedFeatureList features{
-      features::kAutofillMoveSmallFormLogicToClient};
-  autofill_client().set_is_tab_in_actor_mode(/*is_in_actor_mode=*/true);
-
-  FormData form;
-  form.set_url(GURL("http://foo.com"));
-  form.set_fields(
-      {CreateTestFormField("Address line 1", "address-line-1", "",
-                           FormControlType::kInputText, "address-line1"),
-       CreateTestFormField("Address line 2", "address-line-2", "",
-                           FormControlType::kInputPassword, "address-line2")});
-  FormStructure& form_structure = SeeAndGetParsedForm(form);
-
-  std::vector<raw_ref<FormStructure>> forms = {raw_ref(form_structure)};
-
-  AutofillQueryResponse response;
-  auto* form_suggestion = response.add_form_suggestions();
-  AddFieldPredictionToForm(form.fields()[0], ADDRESS_HOME_LINE1,
-                           form_suggestion);
-  AddFieldPredictionToForm(form.fields()[1], ADDRESS_HOME_LINE2,
-                           form_suggestion);
-
-  // The small forms are not ignored - the Autofill on tab is in actor mode.
-  test_api(autofill_manager())
-      .OnLoadedServerPredictions(SerializeAndEncode(response),
-                                 test::GetEncodedSignatures(forms), {form});
-
-  // Verify that the form fields remain intact.
-  ASSERT_GE(forms[0]->field_count(), 2U);
-  // Server type is parsed from the response and is the end result type.
-  EXPECT_EQ(forms[0]->field(0)->server_type(), ADDRESS_HOME_LINE1);
-  EXPECT_THAT(forms[0]->field(0)->Type().GetTypes(),
-              ElementsAre(ADDRESS_HOME_LINE1));
-  EXPECT_EQ(forms[0]->field(1)->server_type(), ADDRESS_HOME_LINE2);
-  EXPECT_THAT(forms[0]->field(1)->Type().GetTypes(),
-              ElementsAre(ADDRESS_HOME_LINE2));
-}
-
 TEST_F(AutofillCrowdsourcingEncoding, ParseQueryResponse_AuthorDefinedTypes) {
   FormData form;
   form.set_url(GURL("http://foo.com"));
@@ -4330,7 +4480,8 @@ TEST_F(AutofillCrowdsourcingEncoding, ParseQueryResponse_UpdatesVersion) {
   form_data.set_version(FormVersion(2));
 
   FormStructure& form_structure = SeeAndGetParsedForm(form_data);
-  form_structure.set_last_successfully_queried_version(FormVersion(1));
+  form_structure.set_last_predicted_version(FieldTypeSource::kAutofillServer,
+                                            FormVersion(1));
 
   AutofillQueryResponse response;
   test_api(autofill_manager())
@@ -4338,7 +4489,9 @@ TEST_F(AutofillCrowdsourcingEncoding, ParseQueryResponse_UpdatesVersion) {
                                  test::GetEncodedSignatures({form_structure}),
                                  {form_data});
 
-  EXPECT_EQ(form_structure.last_successfully_queried_version(), FormVersion(2));
+  EXPECT_EQ(
+      form_structure.last_predicted_version(FieldTypeSource::kAutofillServer),
+      FormVersion(2));
 }
 
 TEST_F(AutofillCrowdsourcingEncoding, ParseQueryResponse_SkipsOldVersion) {
@@ -4346,7 +4499,8 @@ TEST_F(AutofillCrowdsourcingEncoding, ParseQueryResponse_SkipsOldVersion) {
   form_data.set_version(FormVersion(1));
 
   FormStructure& form_structure = SeeAndGetParsedForm(form_data);
-  form_structure.set_last_successfully_queried_version(FormVersion(2));
+  form_structure.set_last_predicted_version(FieldTypeSource::kAutofillServer,
+                                            FormVersion(2));
 
   AutofillQueryResponse response;
   test_api(autofill_manager())
@@ -4354,7 +4508,9 @@ TEST_F(AutofillCrowdsourcingEncoding, ParseQueryResponse_SkipsOldVersion) {
                                  test::GetEncodedSignatures({form_structure}),
                                  {form_data});
 
-  EXPECT_EQ(form_structure.last_successfully_queried_version(), FormVersion(2));
+  EXPECT_EQ(
+      form_structure.last_predicted_version(FieldTypeSource::kAutofillServer),
+      FormVersion(2));
 }
 
 struct ClearSmallAddressFormPredictions_TestCase {

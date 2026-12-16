@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <set>
@@ -26,6 +27,7 @@
 #include "base/feature_list.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/lazy_instance.h"
 #include "base/location.h"
@@ -38,7 +40,9 @@
 #include "base/metrics/histogram_macros.h"
 #include "base/metrics/user_metrics.h"
 #include "base/no_destructor.h"
+#include "base/notimplemented.h"
 #include "base/numerics/clamped_math.h"
+#include "base/numerics/safe_conversions.h"
 #include "base/observer_list.h"
 #include "base/process/process.h"
 #include "base/strings/strcat.h"
@@ -76,6 +80,7 @@
 #include "content/browser/compositor/surface_utils.h"
 #include "content/browser/declarative_performance_observer/declarative_performance_observer_coordinator.h"
 #include "content/browser/device_posture/device_posture_provider_impl.h"
+#include "content/browser/devtools/devtools_instrumentation.h"
 #include "content/browser/devtools/protocol/page_handler.h"
 #include "content/browser/devtools/render_frame_devtools_agent_host.h"
 #include "content/browser/display_cutout/display_cutout_host_impl.h"
@@ -121,7 +126,6 @@
 #include "content/browser/renderer_host/render_widget_host_impl.h"
 #include "content/browser/renderer_host/render_widget_host_view_base.h"
 #include "content/browser/renderer_host/render_widget_host_view_child_frame.h"
-#include "content/browser/renderer_host/spare_render_process_host_manager_impl.h"
 #include "content/browser/renderer_host/text_input_manager.h"
 #include "content/browser/renderer_host/visible_time_request_trigger.h"
 #include "content/browser/screen_details/screen_change_monitor.h"
@@ -130,6 +134,7 @@
 #include "content/browser/site_instance_impl.h"
 #include "content/browser/surface_embed/surface_embed_connector_impl.h"
 #include "content/browser/wake_lock/wake_lock_context_host.h"
+#include "content/browser/web_contents/background_execution_booster.h"
 #include "content/browser/web_contents/file_chooser_impl.h"
 #include "content/browser/web_contents/java_script_dialog_commit_deferring_condition.h"
 #include "content/browser/web_contents/slow_web_preference_cache.h"
@@ -173,12 +178,12 @@
 #include "content/public/browser/ssl_status.h"
 #include "content/public/browser/storage_partition.h"
 #include "content/public/browser/user_browser_context.h"
+#include "content/public/browser/weak_document_ptr.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "content/public/browser/web_contents_view_delegate.h"
 #include "content/public/browser/web_ui_controller.h"
 #include "content/public/browser/webid/federated_embedder_login_request.h"
 #include "content/public/browser/webid/identity_credential_source.h"
-#include "content/public/browser/webui_config.h"
 #include "content/public/browser/webui_config_map.h"
 #include "content/public/common/content_client.h"
 #include "content/public/common/content_features.h"
@@ -211,6 +216,7 @@
 #include "third_party/blink/public/common/switches.h"
 #include "third_party/blink/public/common/web_preferences/web_preferences.h"
 #include "third_party/blink/public/common/widget/constants.h"
+#include "third_party/blink/public/mojom/context_menu/context_menu.mojom.h"
 #include "third_party/blink/public/mojom/frame/deferred_fetch_policy.mojom-shared.h"
 #include "third_party/blink/public/mojom/frame/frame.mojom.h"
 #include "third_party/blink/public/mojom/frame/fullscreen.mojom.h"
@@ -229,6 +235,7 @@
 #include "ui/base/mojom/window_show_state.mojom.h"
 #include "ui/base/pointer/pointer_device.h"
 #include "ui/base/ui_base_features.h"
+#include "ui/base/ui_base_switches.h"
 #include "ui/base/ui_base_types.h"
 #include "ui/color/color_provider_key.h"
 #include "ui/color/color_provider_manager.h"
@@ -262,6 +269,7 @@
 #include "content/public/browser/android/selection_popup_delegate.h"
 #include "services/device/public/mojom/nfc.mojom.h"
 #include "services/service_manager/public/cpp/interface_provider.h"
+#include "ui/accessibility/android/accessibility_state.h"
 #include "ui/android/event_forwarder.h"
 #include "ui/android/view_android.h"
 #include "ui/base/device_form_factor.h"
@@ -287,6 +295,11 @@
 namespace content {
 
 namespace {
+
+// Killswitch for forbidding synchronous WebContents destruction while canceling
+// dialogs.
+BASE_FEATURE(kPreventWebContentsDestructionDuringDialogCancel,
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 // These values are persisted to logs. Entries should not be renumbered and
 // numeric values should never be reused.
@@ -486,14 +499,12 @@ class FullscreenUserData : public base::SupportsUserData::Data {
   FullscreenUserData(const FullscreenUserData&) = delete;
   FullscreenUserData& operator=(const FullscreenUserData&) = delete;
 
-  base::flat_set<raw_ptr<WebContentsImpl, DanglingUntriaged>>* set() {
-    return &set_;
-  }
+  base::flat_set<raw_ptr<WebContentsImpl>>* set() { return &set_; }
 
   std::map<url::Origin, base::TimeTicks>* last_exits() { return &last_exits_; }
 
  private:
-  base::flat_set<raw_ptr<WebContentsImpl, DanglingUntriaged>> set_;
+  base::flat_set<raw_ptr<WebContentsImpl>> set_;
   // Track latest exits by origin to briefly block re-entry without a gesture.
   std::map<url::Origin, base::TimeTicks> last_exits_;
 };
@@ -511,22 +522,9 @@ FullscreenUserData* GetFullscreenUserData(BrowserContext* browser_context) {
   return set_holder;
 }
 
-base::flat_set<raw_ptr<WebContentsImpl, DanglingUntriaged>>*
-FullscreenContentsSet(BrowserContext* browser_context) {
+base::flat_set<raw_ptr<WebContentsImpl>>* FullscreenContentsSet(
+    BrowserContext* browser_context) {
   return GetFullscreenUserData(browser_context)->set();
-}
-
-// Returns true if `host` has the Window Management permission granted.
-bool IsWindowManagementGranted(RenderFrameHost* host) {
-  content::PermissionController* permission_controller =
-      host->GetBrowserContext()->GetPermissionController();
-  CHECK(permission_controller);
-
-  return permission_controller->GetPermissionStatusForCurrentDocument(
-             content::PermissionDescriptorUtil::
-                 CreatePermissionDescriptorForPermissionType(
-                     blink::PermissionType::WINDOW_MANAGEMENT),
-             host) == blink::mojom::PermissionStatus::GRANTED;
 }
 
 // Returns true if `host` has the Automatic Fullscreen permission granted.
@@ -552,14 +550,15 @@ bool IsAutomaticFullscreenGranted(RenderFrameHost* host) {
 // indicate uninitialized placement information in the renderer. Constraints
 // enforced later should resolve most inaccuracies, but this early enforcement
 // is needed to ensure bounds indicate the appropriate display.
-int64_t AdjustWindowRectForDisplay(gfx::Rect* rect, RenderFrameHost* host) {
+int64_t AdjustWindowRectForDisplay(gfx::Rect* rect, RenderFrameHostImpl* host) {
   auto* screen = display::Screen::Get();
   auto display = screen->GetDisplayMatching(*rect);
 
   // Check, but do not prompt, for permission to place windows on other screens.
   // Sites generally need permission to get such bounds in the first place.
   // Also clamp offscreen bounds to the window's current screen.
-  if (!rect->Intersects(display.bounds()) || !IsWindowManagementGranted(host)) {
+  if (!rect->Intersects(display.bounds()) ||
+      !host->IsWindowManagementGranted()) {
     // Use the main frame's NativeView; cross-origin iframes yield null.
     gfx::NativeView view = host->GetOutermostMainFrame()->GetNativeView();
     display = screen->GetDisplayNearestView(view);
@@ -1223,6 +1222,22 @@ void WebContentsImpl::WebContentsObserverList::
   }
 }
 
+void WebContentsImpl::WebContentsObserverList::NotifyDidUpdateWebManifestURL(
+    PageImpl& page,
+    GURL manifest_url) {
+  TRACE_EVENT0(TRACE_DISABLED_BY_DEFAULT("content.verbose"),
+               "WebContentsObserverList::NotifyDidUpdateWebManifestURL");
+  base::AutoReset<bool> scope(&is_notifying_observers_, true);
+  base::WeakPtr<PageImpl> weak_page = page.GetWeakPtrImpl();
+  for (WebContentsObserver& observer : observers_) {
+    if (!weak_page || !weak_page->IsPrimary()) {
+      return;
+    }
+    observer.DidUpdateWebManifestURL(&weak_page->GetMainDocument(),
+                                     manifest_url);
+  }
+}
+
 // WebContentsImpl -------------------------------------------------------------
 
 namespace {
@@ -1344,7 +1359,7 @@ Visibility FrameVisibilityToVisibility(
 enum class PopupExclusionAreaIntersection {
   // Neither popup bounds, anchor bounds, nor effective placements intersect.
   kIntersectsNone,
-  // The popup's initial rect, anchor rect, or unflipped effective placement
+  // The popup's rect, anchor rect, or unflipped effective placement
   // intersects the permission exclusion area.
   kIntersectsDirect,
   // Only the vertically flipped effective placement intersects the permission
@@ -1355,7 +1370,7 @@ enum class PopupExclusionAreaIntersection {
 PopupExclusionAreaIntersection CheckPopupPermissionExclusionAreaIntersection(
     const gfx::Rect& exclusion_area_bounds,
     const gfx::Rect& popup_rect,
-    const gfx::Rect& anchor_rect) {
+    [[maybe_unused]] std::optional<gfx::Rect> anchor_rect) {
   gfx::Rect normalized_rect = popup_rect;
   if (normalized_rect.IsEmpty()) {
     normalized_rect.set_size({std::max(1, normalized_rect.width()),
@@ -1371,40 +1386,75 @@ PopupExclusionAreaIntersection CheckPopupPermissionExclusionAreaIntersection(
   // `RenderWidgetHostViewAura::InitAsPopup`. Non-Aura platforms (e.g. macOS)
   // ignore `anchor_rect` and position popups solely using `popup_rect`.
 #if defined(USE_AURA)
-  gfx::Rect normalized_anchor = anchor_rect;
-  if (normalized_anchor.IsEmpty()) {
-    normalized_anchor.set_size({std::max(1, normalized_anchor.width()),
-                                std::max(1, normalized_anchor.height())});
-  }
+  if (anchor_rect.has_value()) {
+    gfx::Rect normalized_anchor = *anchor_rect;
+    if (normalized_anchor.IsEmpty()) {
+      // Match how Ozone/Wayland sends an empty anchor rect to the compositor.
+      normalized_anchor.set_size({1, 1});
+    }
 
-  int popup_width = std::max(1, popup_rect.width());
-  int popup_height = std::max(1, popup_rect.height());
+    int popup_width = std::max(1, popup_rect.width());
+    int popup_height = std::max(1, popup_rect.height());
 
-  // Popups positioned using an anchor rect (such as on Wayland via
-  // xdg_positioner) use anchor_position=kBottomLeft, gravity=kBottomRight,
-  // and vertical flip constraint adjustment. Validate both unflipped and
-  // flipped placement bounds as well as anchor bounds against the exclusion
-  // area.
-  gfx::Rect anchor_effective_rect(
-      normalized_anchor.x(),
-      base::ClampAdd(normalized_anchor.y(), normalized_anchor.height()),
-      popup_width, popup_height);
-  gfx::Rect anchor_flipped_effective_rect(
-      normalized_anchor.x(),
-      base::ClampSub(normalized_anchor.y(), popup_height), popup_width,
-      popup_height);
+    // Popups positioned using an anchor rect (such as on Wayland via
+    // xdg_positioner) use anchor_position=kBottomLeft, gravity=kBottomRight,
+    // and vertical flip constraint adjustment. Validate both unflipped and
+    // flipped placement bounds as well as anchor bounds against the exclusion
+    // area.
+    gfx::Rect anchor_effective_rect(
+        normalized_anchor.x(),
+        base::ClampAdd(normalized_anchor.y(), normalized_anchor.height()),
+        popup_width, popup_height);
+    gfx::Rect anchor_flipped_effective_rect(
+        normalized_anchor.x(),
+        base::ClampSub(normalized_anchor.y(), popup_height), popup_width,
+        popup_height);
 
-  if (exclusion_area_bounds.Intersects(normalized_anchor) ||
-      exclusion_area_bounds.Intersects(anchor_effective_rect)) {
-    return PopupExclusionAreaIntersection::kIntersectsDirect;
-  }
+    if (exclusion_area_bounds.Intersects(normalized_anchor) ||
+        exclusion_area_bounds.Intersects(anchor_effective_rect)) {
+      return PopupExclusionAreaIntersection::kIntersectsDirect;
+    }
 
-  if (exclusion_area_bounds.Intersects(anchor_flipped_effective_rect)) {
-    return PopupExclusionAreaIntersection::kIntersectsFlippedAnchor;
+    if (exclusion_area_bounds.Intersects(anchor_flipped_effective_rect)) {
+      return PopupExclusionAreaIntersection::kIntersectsFlippedAnchor;
+    }
   }
 #endif  // defined(USE_AURA)
 
   return PopupExclusionAreaIntersection::kIntersectsNone;
+}
+
+BASE_FEATURE(kClosePopupOnExclusionAreaUpdate,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
+// Returns `anchor_rect` with an empty size replaced by 1x1, as Ozone/Wayland
+// sends it to the compositor, and with its top moved down to `line_of_death`.
+// On Wayland the compositor places popups below `anchor_rect` (see
+// `RenderWidgetHostViewAura::InitAsPopup()`), so that placement then stays at
+// or below the line of death.
+gfx::Rect ConstrainPopupAnchorRect(const gfx::Rect& anchor_rect,
+                                   std::optional<int> line_of_death) {
+  gfx::Rect constrained_anchor = anchor_rect;
+  if (constrained_anchor.IsEmpty()) {
+    constrained_anchor.set_size({1, 1});
+  }
+  if (line_of_death && constrained_anchor.y() < *line_of_death) {
+    constrained_anchor.SetByBounds(
+        constrained_anchor.x(), *line_of_death, constrained_anchor.right(),
+        std::max<int>(constrained_anchor.bottom(),
+                      base::ClampAdd(*line_of_death, 1)));
+  }
+  return constrained_anchor;
+}
+
+// Returns the focused frame in `rfh`'s frame tree. If no frame in the tree is
+// focused yet, returns the tree's main frame, matching the rule that
+// TextInputManager::IsViewFocused() uses for popup widgets.
+RenderFrameHostImpl* GetFocusedFrameInFrameTree(RenderFrameHostImpl* rfh) {
+  FrameTreeNode* focused_node =
+      rfh->frame_tree_node()->frame_tree().GetFocusedFrame();
+  return focused_node ? focused_node->current_frame_host()
+                      : rfh->GetMainFrame();
 }
 
 }  // namespace
@@ -2133,6 +2183,13 @@ WebContentsImpl::GetOutermostMainFramesForViewChange() {
                                   ->speculative_frame_host()) {
     result.push_back(speculative_rfh);
   }
+  if (auto* prewarmed_speculative_rfh =
+          GetPrimaryFrameTree()
+              .root()
+              ->render_manager()
+              ->prewarmed_speculative_frame_host()) {
+    result.push_back(prewarmed_speculative_rfh);
+  }
 
   for (FrameTree* prerender_frame_tree :
        GetPrerenderHostRegistry()->GetPrerenderFrameTrees()) {
@@ -2179,6 +2236,13 @@ RenderViewHostImpl* WebContentsImpl::GetRenderViewHost() {
 void WebContentsImpl::CancelActiveAndPendingDialogs() {
   OPTIONAL_TRACE_EVENT0("content",
                         "WebContentsImpl::CancelActiveAndPendingDialogs");
+  // Callers keep using `this` after canceling dialogs (including guest
+  // dialogs), so `this` must not be destroyed synchronously here.
+  std::optional<base::AutoReset<bool>> scope;
+  if (base::FeatureList::IsEnabled(
+          kPreventWebContentsDestructionDuringDialogCancel)) {
+    scope.emplace(&prevent_destruction_, true);
+  }
   CancelDialogManagerDialogs(/*reset_state=*/false);
   if (browser_plugin_embedder_) {
     browser_plugin_embedder_->CancelGuestDialogs();
@@ -2565,8 +2629,7 @@ void WebContentsImpl::OnManifestUrlChanged(PageImpl& page) {
   OPTIONAL_TRACE_EVENT2("content", "WebContentsImpl::NotifyManifestUrlChanged",
                         "render_frame_host", &page.GetMainDocument(),
                         "manifest_url", manifest_url);
-  observers_.NotifyObservers(&WebContentsObserver::DidUpdateWebManifestURL,
-                             &page.GetMainDocument(), *manifest_url);
+  observers_.NotifyDidUpdateWebManifestURL(page, std::move(*manifest_url));
 }
 
 WebUI* WebContentsImpl::GetWebUI() {
@@ -2896,6 +2959,17 @@ bool WebContentsImpl::IsBeingCaptured() {
 
 bool WebContentsImpl::IsBeingVisiblyCaptured() {
   return visible_capturer_count_ > 0;
+}
+
+base::ScopedClosureRunner WebContentsImpl::KeepPageVisible() {
+  OPTIONAL_TRACE_EVENT0("content", "WebContentsImpl::KeepPageVisible");
+  DCHECK(!IsBeingDestroyed());
+  ++keep_page_visible_count_;
+  if (visibility_ != Visibility::VISIBLE) {
+    UpdateVisibilityAndNotifyPageAndView(visibility_, /*is_activity=*/false);
+  }
+  return base::ScopedClosureRunner(base::BindOnce(
+      &WebContentsImpl::ReleaseKeepPageVisible, weak_factory_.GetWeakPtr()));
 }
 
 void WebContentsImpl::OnCapturerCountChanged() {
@@ -3495,6 +3569,7 @@ void WebContentsImpl::AttachInnerWebContentsImpl(
 
   RenderFrameHostManager* inner_render_manager =
       inner_web_contents_impl->GetRenderManager();
+  inner_render_manager->DiscardPrewarmedSpeculativeRFH();
   RenderFrameHostImpl* inner_main_frame =
       inner_render_manager->current_frame_host();
   auto* outer_render_manager =
@@ -3688,6 +3763,7 @@ void WebContentsImpl::SetSurfaceEmbedConnector(
   CHECK(connector);
   // Can't attach an inner WebContents into SurfaceEmbed.
   CHECK(!node_.outer_web_contents());
+  GetRenderManager()->DiscardPrewarmedSpeculativeRFH();
 
   // Replace view with a WebContentsViewChildFrame view for the WebContents
   // being embedded. The WebContentsViewChildFrame will connect visual to the
@@ -4096,6 +4172,14 @@ const blink::web_pref::WebPreferences WebContentsImpl::ComputeWebPreferences(
 
   prefs.prefers_reduced_motion = gfx::Animation::PrefersReducedMotion();
 
+#if BUILDFLAG(IS_ANDROID)
+  if (base::FeatureList::IsEnabled(blink::features::kPrefersBoldText) ||
+      command_line.HasSwitch(
+          switches::kEnableExperimentalWebPlatformFeatures)) {
+    prefs.prefers_bold_text = ui::AccessibilityState::PrefersBoldText();
+  }
+#endif  // BUILDFLAG(IS_ANDROID)
+
   const auto* const theme = ui::NativeTheme::GetInstanceForWeb();
   prefers_reduced_transparency_ = theme->prefers_reduced_transparency();
   inverted_colors_ = theme->inverted_colors();
@@ -4307,6 +4391,13 @@ void WebContentsImpl::OnWebPreferencesChanged() {
         }
       }
     }
+    if (auto* prewarmed_rfh = primary_frame_tree_.root()
+                                  ->render_manager()
+                                  ->prewarmed_speculative_frame_host()) {
+      if (auto* rwh = prewarmed_rfh->GetRenderWidgetHost()) {
+        rwh->SetForceEnableZoom(force_enable_zoom_);
+      }
+    }
   }
 
   const bool enable_touchpad_overscroll_history_navigation_changed =
@@ -4319,6 +4410,14 @@ void WebContentsImpl::OnWebPreferencesChanged() {
       static_cast<RenderWidgetHostViewBase*>(rwhv)
           ->SetTouchpadOverscrollHistoryNavigation(
               enable_touchpad_overscroll_history_navigation_);
+    }
+    if (auto* prewarmed_rfh = primary_frame_tree_.root()
+                                  ->render_manager()
+                                  ->prewarmed_speculative_frame_host()) {
+      if (auto* rwhv = prewarmed_rfh->GetView()) {
+        rwhv->SetTouchpadOverscrollHistoryNavigation(
+            enable_touchpad_overscroll_history_navigation_);
+      }
     }
   }
 #endif
@@ -4520,6 +4619,8 @@ void WebContentsImpl::Init(const WebContents::CreateParams& params,
 
   privileged_params_ = params.privileged_params;
 
+  is_for_initial_webui_ = params.is_for_initial_webui;
+
   creator_location_ = params.creator_location;
 #if BUILDFLAG(IS_ANDROID)
   java_creator_location_ = params.java_creator_location;
@@ -4555,6 +4656,15 @@ void WebContentsImpl::Init(const WebContents::CreateParams& params,
 
   scoped_refptr<SiteInstanceImpl> site_instance =
       static_cast<SiteInstanceImpl*>(params.site_instance.get());
+  if (is_for_initial_webui_) {
+    // An initial WebUI `WebContents` must be created for one specific initial
+    // WebUI (which `GetInitialWebUIConfig()` also CHECKs supports in-process
+    // resource loading V2).
+    CHECK(site_instance);
+    CHECK(site_instance->HasSite());
+    CHECK(WebUIConfigMap::GetInstance().GetInitialWebUIConfig(
+        params.browser_context, site_instance->GetSiteInfo().site_url()));
+  }
   if (!site_instance) {
     site_instance = SiteInstanceImpl::Create(params.browser_context);
   }
@@ -4581,6 +4691,34 @@ void WebContentsImpl::Init(const WebContents::CreateParams& params,
       site_instance.get(), params.renderer_initiated_creation,
       params.main_frame_name, GetOpener(), primary_main_frame_policy,
       base::UnguessableToken::Create());
+
+  // If this WebContents joined an existing BrowsingInstance (e.g., via
+  // window.open() or Clone()), immediately discard any idle prewarmed
+  // speculative RFH on related tabs before opener/named-frame proxies are
+  // created for the new window. Collect WeakPtrs first so `GetAllWebContents()`
+  // is destroyed before `RenderFrameDeleted()` observers run.
+  if (base::FeatureList::IsEnabled(
+          features::kPrewarmNonPrerenderSpeculativeRFH) &&
+      site_instance->GetRelatedActiveContentsCount() > 1u) {
+    std::vector<base::WeakPtr<WebContentsImpl>> related_with_prewarm;
+    for (WebContentsImpl* web_contents : GetAllWebContents()) {
+      if (web_contents != this && web_contents->GetPrimaryMainFrame() &&
+          web_contents->GetRenderManager()
+              ->prewarmed_speculative_frame_host() &&
+          web_contents->GetPrimaryMainFrame()
+              ->GetSiteInstance()
+              ->IsRelatedSiteInstance(site_instance.get())) {
+        related_with_prewarm.push_back(
+            web_contents->weak_factory_.GetWeakPtr());
+      }
+    }
+    for (const base::WeakPtr<WebContentsImpl>& web_contents :
+         related_with_prewarm) {
+      if (web_contents) {
+        web_contents->GetRenderManager()->DiscardPrewarmedSpeculativeRFH();
+      }
+    }
+  }
 
   std::unique_ptr<WebContentsViewDelegate> delegate =
       GetContentClient()->browser()->GetWebContentsViewDelegate(this);
@@ -4722,10 +4860,9 @@ void WebContentsImpl::AddRenderWidgetHostDestructionObserver(
   DCHECK(
       !render_widget_host_destruction_observers_.contains(render_widget_host));
 
-  render_widget_host_destruction_observers_.insert(
-      {render_widget_host,
-       std::make_unique<RenderWidgetHostDestructionObserver>(
-           this, render_widget_host)});
+  render_widget_host_destruction_observers_.emplace(
+      render_widget_host, std::make_unique<RenderWidgetHostDestructionObserver>(
+                              this, render_widget_host));
 }
 
 void WebContentsImpl::RemoveRenderWidgetHostDestructionObserver(
@@ -4757,9 +4894,15 @@ WebContentsImpl::GetRenderWidgetHostViewsInWebContentsTree() {
   // attached/detached.
   auto* speculative_main_frame =
       GetPrimaryFrameTree().root()->render_manager()->speculative_frame_host();
+  auto* prewarmed_speculative_main_frame =
+      GetPrimaryFrameTree()
+          .root()
+          ->render_manager()
+          ->prewarmed_speculative_frame_host();
   for (auto* main_frame : GetOutermostMainFramesForViewChange()) {
-    if (main_frame == speculative_main_frame) {
-      // Skip speculative main frame host as it will be handled by
+    if (main_frame == speculative_main_frame ||
+        main_frame == prewarmed_speculative_main_frame) {
+      // Skip speculative main frame hosts as they will be handled by
       // main_frame->ForEachRenderFrameHostImplIncludingSpeculative.
       continue;
     }
@@ -5086,12 +5229,23 @@ void WebContentsImpl::EnterFullscreenMode(
       ContainsOrIsFocusedWebContents() ||
       GetContentClient()->browser()->IsFullscreenAllowedForUnfocusedWebContents(
           this));
+
+  // Activating the window and entering fullscreen mode below run embedder code
+  // that can destroy this object. For example, activating the window
+  // synchronously notifies window activation observers, which can end up
+  // closing this WebContents (see crbug.com/591405838). See also
+  // crbug.com/1506535 and crbug.com/498752242.
+  base::WeakPtr<WebContents> weak_ptr = GetWeakPtr();
+
   // Ensure the window is made active to take input focus. The window may be
   // inactive when sites request fullscreen via capability delegation, consume
   // transient activation from a gesture made before another window was focused,
   // or if the site has been granted the Automatic Fullscreen content setting.
   // Note: requests by inactive tabs of multi-tab windows are rejected earlier.
   Activate();
+  if (!weak_ptr) {
+    return;
+  }
 
   // When WebView is the `delegate_` we can end up with VisualProperties changes
   // synchronously. Notify the view ahead so it can handle the transition.
@@ -5100,9 +5254,6 @@ void WebContentsImpl::EnterFullscreenMode(
   }
 
   if (delegate_) {
-    // This may spin the message loop and destroy this object.
-    // See crbug.com/1506535, crbug.com/498752242.
-    base::WeakPtr<WebContents> weak_ptr = GetWeakPtr();
     delegate_->EnterFullscreenModeForTab(requesting_frame, options);
     if (!weak_ptr) {
       return;
@@ -5134,8 +5285,8 @@ void WebContentsImpl::ExitFullscreenMode(bool will_cause_resize) {
                          base::TimeTicks::Now());
 
   if (delegate_) {
-    // This may spin the message loop and destroy this object.
-    // See crbug.com/1506535, crbug.com/498752242.
+    // ExitFullscreenModeForTab() runs embedder code that can destroy this
+    // object. See crbug.com/1506535.
     base::WeakPtr<WebContents> weak_ptr = GetWeakPtr();
     delegate_->ExitFullscreenModeForTab(this);
     if (!weak_ptr) {
@@ -5323,7 +5474,7 @@ PageVisibilityState WebContentsImpl::CalculatePageVisibilityState(
   // and possibly other elements on the page like canvas, to keep the picture in
   // picture window up to date.
   if (visibility == Visibility::VISIBLE || visible_capturer_count_ > 0 ||
-      web_contents_visible_in_vr) {
+      keep_page_visible_count_ > 0 || web_contents_visible_in_vr) {
     return PageVisibilityState::kVisible;
   } else if ((!did_first_set_visible_ && initially_hidden_but_painting_) ||
              hidden_capturer_count_ > 0 || has_picture_in_picture_video_ ||
@@ -5769,10 +5920,11 @@ FrameTree* WebContentsImpl::CreateNewWindow(
     return nullptr;
   }
 
-  if (active_file_chooser_) {
-    // Do not allow opening a new window or tab while a file select is active
-    // file chooser to avoid user confusion over which tab triggered the file
-    // chooser.
+  if (active_file_chooser_ &&
+      !active_file_chooser_->is_intercepted_by_devtools()) {
+    // Do not allow opening a new window or tab while a native file chooser
+    // dialog is active to avoid user confusion over which tab triggered the
+    // file chooser.
     opener->AddMessageToConsole(
         blink::mojom::ConsoleMessageLevel::kWarning,
         "window.open blocked due to active file chooser.");
@@ -6133,7 +6285,7 @@ int64_t WebContentsImpl::AdjustWindowRect(gfx::Rect* bounds,
     // `blink::kMinimumWindowSize`.
     int minimum_size =
         GetDisplayMode() == blink::mojom::DisplayMode::kUnframed &&
-                IsWindowManagementGranted(opener)
+                opener->IsWindowManagementGranted()
             ? blink::kMinimumUnframedWindowSize
             : blink::kMinimumWindowSize;
     AdjustWindowRectForMinimum(bounds, minimum_size);
@@ -6179,10 +6331,11 @@ WebContents* WebContentsImpl::ShowCreatedWindow(
     return nullptr;
   }
 
-  if (active_file_chooser_) {
-    // Do not allow opening a new window or tab while a file select is active
-    // file chooser to avoid user confusion over which tab triggered the file
-    // chooser.
+  if (active_file_chooser_ &&
+      !active_file_chooser_->is_intercepted_by_devtools()) {
+    // Do not allow opening a new window or tab while a native file chooser
+    // dialog is active to avoid user confusion over which tab triggered the
+    // file chooser.
     opener->AddMessageToConsole(
         blink::mojom::ConsoleMessageLevel::kWarning,
         "window.open blocked due to active file chooser.");
@@ -6230,33 +6383,109 @@ WebContents* WebContentsImpl::ShowCreatedWindow(
 }
 
 gfx::Rect WebContentsImpl::ConstrainPopupBounds(const gfx::Rect& bounds) {
-  if (!base::FeatureList::IsEnabled(
-          blink::features::kLimitPopupWidgetHostPosition)) {
-    return bounds;
+  return ConstrainPopupBoundsInternal(bounds, std::nullopt);
+}
+
+void WebContentsImpl::SetPopupWidgetBounds(
+    RenderWidgetHostImpl* render_widget_host,
+    const gfx::Rect& bounds) {
+  RenderWidgetHostViewBase* widget_host_view = render_widget_host->GetView();
+  if (!widget_host_view) {
+    return;
   }
+
+  gfx::Rect constrained_bounds = ConstrainPopupBoundsInternal(
+      bounds, render_widget_host->popup_anchor_rect());
+
+  if (std::optional<gfx::Rect> permission_exclusion_area_bounds =
+          PermissionControllerImpl::FromBrowserContext(GetBrowserContext())
+              ->GetExclusionAreaBoundsInScreen(GetOutermostWebContents())) {
+    if (CheckPopupPermissionExclusionAreaIntersection(
+            *permission_exclusion_area_bounds, constrained_bounds,
+            render_widget_host->popup_anchor_rect()) !=
+        PopupExclusionAreaIntersection::kIntersectsNone) {
+      if (render_widget_host->is_self_owned()) {
+        render_widget_host->ShutdownAndDestroyWidget(true);
+      }
+      return;
+    }
+  }
+
+  widget_host_view->SetBounds(constrained_bounds);
+}
+
+gfx::Rect WebContentsImpl::ConstrainPopupBoundsInternal(
+    const gfx::Rect& bounds,
+    std::optional<gfx::Rect> anchor_rect) {
   // Constrain popup bounds so that the top of the popup is at or below the line
   // of death (the top of the top-level main frame). See crbug.com/424995036.
-  RenderWidgetHostView* view = GetTopLevelRenderWidgetHostView();
-  if (!view) {
+  std::optional<int> line_of_death = GetPopupLineOfDeath();
+  if (!line_of_death) {
     return bounds;
   }
   gfx::Rect constrained_bounds = bounds;
-  int line_of_death = view->GetViewBounds().y();
-  if (constrained_bounds.y() < line_of_death) {
-    constrained_bounds.set_y(line_of_death);
+  std::optional<display::Display> display;
+  gfx::Rect work_area;
+  constexpr bool kAlwaysQueryDisplay = BUILDFLAG(IS_WIN);
+  if (kAlwaysQueryDisplay || constrained_bounds.y() < *line_of_death) {
     if (display::Screen* screen = display::Screen::Get();
         screen && !screen->IsHeadless()) {
-      const display::Display display =
-          screen->GetDisplayNearestView(view->GetNativeView());
-      const gfx::Rect work_area = display.work_area();
-      if (!work_area.IsEmpty() &&
-          constrained_bounds.bottom() > work_area.bottom()) {
-        constrained_bounds.set_height(
-            std::max(0, work_area.bottom() - constrained_bounds.y()));
-      }
+      display = screen->GetDisplayNearestView(
+          GetTopLevelRenderWidgetHostView()->GetNativeView());
+      work_area = display->work_area();
     }
   }
+  if (constrained_bounds.y() < *line_of_death) {
+    // When a popup is placed above its anchor rect (e.g. a <select> near the
+    // bottom of the screen), clip its top to the line of death instead of
+    // shifting it down over the anchor, as long as there is at least as much
+    // space above the anchor as below it. Keeping the bottom at or above
+    // `anchor_rect->y()` also allows anchor-placed platforms (Wayland) to keep
+    // flipping the popup above the anchor.
+    if (anchor_rect && constrained_bounds.bottom() > *line_of_death &&
+        constrained_bounds.bottom() <= anchor_rect->y() &&
+        (work_area.IsEmpty() ||
+         base::ClampSub(anchor_rect->y(), *line_of_death) >=
+             base::ClampSub(work_area.bottom(), anchor_rect->bottom()))) {
+      const int new_height =
+          base::ClampSub(constrained_bounds.bottom(), *line_of_death);
+      constrained_bounds.set_y(*line_of_death);
+      constrained_bounds.set_height(new_height);
+    } else {
+      constrained_bounds.set_y(*line_of_death);
+    }
+    if (!work_area.IsEmpty() &&
+        constrained_bounds.bottom() > work_area.bottom()) {
+      constrained_bounds.set_height(
+          std::max(0, work_area.bottom() - constrained_bounds.y()));
+    }
+  }
+#if BUILDFLAG(IS_WIN)
+  // Fit the popup within the hosting display's work area (and at or below
+  // `line_of_death`) so DIP-to-pixel conversion selects the same display and
+  // scale factor as the top-level view.
+  if (display) {
+    gfx::Rect fit_area = !work_area.IsEmpty() ? work_area : display->bounds();
+    if (!fit_area.IsEmpty()) {
+      const int allowed_top = std::max(fit_area.y(), *line_of_death);
+      fit_area.SetVerticalBounds(allowed_top, fit_area.bottom());
+      constrained_bounds.AdjustToFit(fit_area);
+    }
+  }
+#endif
   return constrained_bounds;
+}
+
+std::optional<int> WebContentsImpl::GetPopupLineOfDeath() {
+  if (!base::FeatureList::IsEnabled(
+          blink::features::kLimitPopupWidgetHostPosition)) {
+    return std::nullopt;
+  }
+  RenderWidgetHostView* view = GetTopLevelRenderWidgetHostView();
+  if (!view) {
+    return std::nullopt;
+  }
+  return view->GetViewBounds().y();
 }
 
 void WebContentsImpl::ShowCreatedWidget(ChildProcessId process_id,
@@ -6284,6 +6513,21 @@ void WebContentsImpl::ShowCreatedWidget(ChildProcessId process_id,
           : nullptr;
   if (!creator_rfh || !creator_rfh->IsActive() ||
       WebContents::FromRenderFrameHost(creator_rfh) != this) {
+    render_widget_host_impl->ShutdownAndDestroyWidget(true);
+    return;
+  }
+
+  // Do not show a popup widget unless its creator is the focused frame. On
+  // Aura, a popup widget receives the tab's keyboard input while it's open, so
+  // a popup opened by a frame that doesn't have focus could take keystrokes
+  // meant for the focused (possibly cross-site) frame. A frame tree keeps its
+  // focused frame when focus moves to another frame tree (e.g. from a
+  // <webview> guest to its embedder), so also check that the creator's frame
+  // tree is the focused one. See https://crbug.com/573982579.
+  if (base::FeatureList::IsEnabled(
+          features::kPopupWidgetRequiresFocusedCreator) &&
+      (GetFocusedFrameTree() != creator_rfh->frame_tree() ||
+       creator_rfh != GetFocusedFrameInFrameTree(creator_rfh))) {
     render_widget_host_impl->ShutdownAndDestroyWidget(true);
     return;
   }
@@ -6338,7 +6582,10 @@ void WebContentsImpl::ShowCreatedWidget(ChildProcessId process_id,
                   bottom_right.y() - origin.y());
   }
 
-  transformed_rect = ConstrainPopupBounds(transformed_rect);
+  transformed_anchor_rect =
+      ConstrainPopupAnchorRect(transformed_anchor_rect, GetPopupLineOfDeath());
+  transformed_rect =
+      ConstrainPopupBoundsInternal(transformed_rect, transformed_anchor_rect);
 
   // A background tab cannot show a popup over the active tab.
   if (GetVisibility() != Visibility::VISIBLE) {
@@ -6363,6 +6610,8 @@ void WebContentsImpl::ShowCreatedWidget(ChildProcessId process_id,
     }
   }
 
+  render_widget_host_impl->set_popup_anchor_rect(transformed_anchor_rect);
+
   // InitAsPopup() may synchronously close the popup via native window or focus
   // notifications (e.g. because its parent loses focus), which deletes
   // `render_widget_host_impl`.
@@ -6377,6 +6626,37 @@ void WebContentsImpl::ShowCreatedWidget(ChildProcessId process_id,
   // Renderer-owned popup widgets wait for the renderer to request for them
   // to be shown. We signal that this condition is satisfied by calling Init().
   render_widget_host_impl->Init();
+}
+
+void WebContentsImpl::ClosePopupWidgetsIntersectingExclusionArea(
+    const gfx::Rect& exclusion_area_bounds) {
+  if (exclusion_area_bounds.IsEmpty()) {
+    return;
+  }
+  std::vector<base::WeakPtr<RenderWidgetHostImpl>> widgets_to_destroy;
+  for (WebContentsImpl* contents :
+       GetOutermostWebContents()->GetWebContentsAndAllInner()) {
+    for (const auto& [_, host] : contents->created_widgets_) {
+      RenderWidgetHostViewBase* view = host->GetView();
+      if (host->GetPopupCreatorFrameId().has_value() && view &&
+          view->GetWidgetType() == WidgetType::kPopup && view->IsShowing() &&
+          CheckPopupPermissionExclusionAreaIntersection(
+              exclusion_area_bounds, view->GetViewBounds(),
+              host->popup_anchor_rect()) !=
+              PopupExclusionAreaIntersection::kIntersectsNone) {
+        widgets_to_destroy.push_back(host->GetWeakPtr());
+      }
+    }
+  }
+  if (widgets_to_destroy.empty() ||
+      !base::FeatureList::IsEnabled(kClosePopupOnExclusionAreaUpdate)) {
+    return;
+  }
+  for (base::WeakPtr<RenderWidgetHostImpl>& widget : widgets_to_destroy) {
+    if (widget) {
+      widget->ShutdownAndDestroyWidget(true);
+    }
+  }
 }
 
 std::optional<CreatedWindow> WebContentsImpl::GetCreatedWindow(
@@ -6455,6 +6735,24 @@ void WebContentsImpl::ClosePopupWidgetsForFrame(
   }
 }
 
+void WebContentsImpl::ClosePopupWidgetsNotCreatedByFrame(
+    const RenderFrameHostImpl& focused_frame) {
+  GlobalRenderFrameHostId focused_frame_id = focused_frame.GetGlobalId();
+  std::vector<base::WeakPtr<RenderWidgetHostImpl>> widgets_to_destroy;
+  for (const auto& [_, host] : created_widgets_) {
+    std::optional<GlobalRenderFrameHostId> creator_frame_id =
+        host->GetPopupCreatorFrameId();
+    if (creator_frame_id && *creator_frame_id != focused_frame_id) {
+      widgets_to_destroy.push_back(host->GetWeakPtr());
+    }
+  }
+  for (base::WeakPtr<RenderWidgetHostImpl>& widget : widgets_to_destroy) {
+    if (widget) {
+      widget->ShutdownAndDestroyWidget(true);
+    }
+  }
+}
+
 void WebContentsImpl::CreateMediaPlayerHostForRenderFrameHost(
     RenderFrameHostImpl* frame_host,
     mojo::PendingAssociatedReceiver<media::mojom::MediaPlayerHost> receiver) {
@@ -6471,10 +6769,16 @@ void WebContentsImpl::RequestMediaAccessPermission(
                         "render_process_id", request.render_process_id,
                         "render_frame_id", request.render_frame_id);
 
+  if (!render_frame_host || !render_frame_host->IsActive()) {
+    std::move(callback).Run(blink::mojom::StreamDevicesSet(),
+                            blink::mojom::MediaStreamRequestResult::
+                                FAILED_DUE_TO_SHUTDOWN_NO_RFH_IN_HANDLER,
+                            std::unique_ptr<MediaStreamUI>());
+    return;
+  }
+
   if (GuestPageHolderImpl* guest =
-          render_frame_host
-              ? GuestPageHolderImpl::FromRenderFrameHost(*render_frame_host)
-              : nullptr) {
+          GuestPageHolderImpl::FromRenderFrameHost(*render_frame_host)) {
     if (auto* delegate = guest->delegate()) {
       delegate->GuestRequestMediaAccessPermission(request, std::move(callback));
       return;
@@ -6502,12 +6806,21 @@ void WebContentsImpl::ProcessSelectAudioOutput(
     SelectAudioOutputCallback callback) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
 
-  if (delegate_) {
-    delegate_->ProcessSelectAudioOutput(request, std::move(callback));
-  } else {
+  if (!delegate_) {
     std::move(callback).Run(
         base::unexpected(content::SelectAudioOutputError::kNotSupported));
+    return;
   }
+
+  RenderFrameHostImpl* render_frame_host =
+      RenderFrameHostImpl::FromID(request.render_frame_host_id());
+  if (!render_frame_host || !render_frame_host->IsActive()) {
+    std::move(callback).Run(
+        base::unexpected(content::SelectAudioOutputError::kOtherError));
+    return;
+  }
+
+  delegate_->ProcessSelectAudioOutput(request, std::move(callback));
 }
 
 bool WebContentsImpl::CheckMediaAccessPermission(
@@ -6884,8 +7197,19 @@ void WebContentsImpl::SelectAroundCaret(
     blink::mojom::SelectionGranularity granularity,
     bool should_show_handle,
     bool should_show_context_menu) {
+  SelectAroundCaretForWidget(
+      GetFocusedRenderWidgetHost(GetPrimaryMainFrame()->GetRenderWidgetHost()),
+      granularity, should_show_handle, should_show_context_menu);
+}
+
+void WebContentsImpl::SelectAroundCaretForWidget(
+    RenderWidgetHostImpl* widget_host,
+    blink::mojom::SelectionGranularity granularity,
+    bool should_show_handle,
+    bool should_show_context_menu) {
   OPTIONAL_TRACE_EVENT0("content", "WebContentsImpl::SelectAroundCaret");
-  auto* input_handler = GetFocusedFrameWidgetInputHandler();
+  auto* input_handler =
+      widget_host ? widget_host->GetFrameWidgetInputHandler() : nullptr;
   if (!input_handler) {
     return;
   }
@@ -6946,8 +7270,9 @@ const std::optional<gfx::Rect> WebContentsImpl::GetTextSelectionBounds(
         // unclamped, because consumers such as ClipboardHistory rely on it to
         // describe the full extent of the selection even when that extent is
         // larger than the viewport. Callers of this method instead use the
-        // result to position UI, so clamp it to the outermost view here.
-        bounds.AdjustToFit(gfx::Rect(root_view->GetVisibleViewportSize()));
+        // result to position UI, so intersect it with the outermost view here
+        // (returning nullopt when the selection is scrolled offscreen).
+        bounds.Intersect(gfx::Rect(root_view->GetVisibleViewportSize()));
         if (!bounds.IsEmpty()) {
           gfx::Point origin = bounds.origin();
           origin += root_view->GetViewBounds().OffsetFromOrigin();
@@ -7202,8 +7527,14 @@ void WebContentsImpl::Redo() {
 }
 
 void WebContentsImpl::Cut() {
+  CutForWidget(
+      GetFocusedRenderWidgetHost(GetPrimaryMainFrame()->GetRenderWidgetHost()));
+}
+
+void WebContentsImpl::CutForWidget(RenderWidgetHostImpl* widget_host) {
   OPTIONAL_TRACE_EVENT0("content", "WebContentsImpl::Cut");
-  auto* input_handler = GetFocusedFrameWidgetInputHandler();
+  auto* input_handler =
+      widget_host ? widget_host->GetFrameWidgetInputHandler() : nullptr;
   if (!input_handler) {
     return;
   }
@@ -7214,8 +7545,14 @@ void WebContentsImpl::Cut() {
 }
 
 void WebContentsImpl::Copy() {
+  CopyForWidget(
+      GetFocusedRenderWidgetHost(GetPrimaryMainFrame()->GetRenderWidgetHost()));
+}
+
+void WebContentsImpl::CopyForWidget(RenderWidgetHostImpl* widget_host) {
   OPTIONAL_TRACE_EVENT0("content", "WebContentsImpl::Copy");
-  auto* input_handler = GetFocusedFrameWidgetInputHandler();
+  auto* input_handler =
+      widget_host ? widget_host->GetFrameWidgetInputHandler() : nullptr;
   if (!input_handler) {
     return;
   }
@@ -7254,8 +7591,14 @@ void WebContentsImpl::CenterSelection() {
 }
 
 void WebContentsImpl::Paste() {
+  PasteForWidget(
+      GetFocusedRenderWidgetHost(GetPrimaryMainFrame()->GetRenderWidgetHost()));
+}
+
+void WebContentsImpl::PasteForWidget(RenderWidgetHostImpl* widget_host) {
   OPTIONAL_TRACE_EVENT0("content", "WebContentsImpl::Paste");
-  auto* input_handler = GetFocusedFrameWidgetInputHandler();
+  auto* input_handler =
+      widget_host ? widget_host->GetFrameWidgetInputHandler() : nullptr;
   if (!input_handler) {
     return;
   }
@@ -7292,8 +7635,14 @@ void WebContentsImpl::Delete() {
 }
 
 void WebContentsImpl::SelectAll() {
+  SelectAllForWidget(
+      GetFocusedRenderWidgetHost(GetPrimaryMainFrame()->GetRenderWidgetHost()));
+}
+
+void WebContentsImpl::SelectAllForWidget(RenderWidgetHostImpl* widget_host) {
   OPTIONAL_TRACE_EVENT0("content", "WebContentsImpl::SelectAll");
-  auto* input_handler = GetFocusedFrameWidgetInputHandler();
+  auto* input_handler =
+      widget_host ? widget_host->GetFrameWidgetInputHandler() : nullptr;
   if (!input_handler) {
     return;
   }
@@ -7344,34 +7693,65 @@ void WebContentsImpl::ReplaceMisspelling(const std::u16string& word) {
   input_handler->ReplaceMisspelling(word);
 }
 
-void WebContentsImpl::NotifyContextMenuClosed(const GURL& link_followed) {
+namespace {
+
+RenderFrameHostImpl* ResolveContextMenuSourceFrame(
+    WebContentsImpl& web_contents,
+    const WeakDocumentPtr& source_document) {
+  RenderFrameHost* source_rfh = source_document.AsRenderFrameHostIfValid();
+  if (!source_rfh) {
+    return nullptr;
+  }
+  auto* source_web_contents = static_cast<WebContentsImpl*>(
+      WebContents::FromRenderFrameHost(source_rfh));
+  // Compare root WebContents because WebContentsViewChildFrame::ShowContextMenu
+  // forwards inner-WebContents context menus to the outer WebContents.
+  if (!source_web_contents ||
+      SurfaceEmbedConnectorImpl::GetRootWebContents(source_web_contents) !=
+          SurfaceEmbedConnectorImpl::GetRootWebContents(&web_contents)) {
+    return nullptr;
+  }
+  return static_cast<RenderFrameHostImpl*>(source_rfh);
+}
+
+}  // namespace
+
+void WebContentsImpl::NotifyContextMenuClosed(const ContextMenuParams& params) {
   OPTIONAL_TRACE_EVENT0("content", "WebContentsImpl::NotifyContextMenuClosed");
-  RenderFrameHost* focused_frame = GetFocusedFrame();
-  if (!focused_frame) {
+  if (params.context_menu_request_id_ == 0) {
     return;
   }
-
-  if (context_menu_client_) {
-    context_menu_client_->ContextMenuClosed(link_followed);
+  RenderFrameHostImpl* source_rfh =
+      ResolveContextMenuSourceFrame(*this, params.context_menu_document_);
+  if (!source_rfh) {
+    return;
   }
-
-  context_menu_client_.reset();
+  auto& document_data = source_rfh->document_associated_data();
+  if (!source_rfh->IsActive() || !source_rfh->IsRenderFrameLive()) {
+    document_data.ResetContextMenuClient();
+    return;
+  }
+  document_data.NotifyContextMenuClosed(params.context_menu_request_id_,
+                                        params.link_followed);
 }
 
 void WebContentsImpl::ExecuteCustomContextMenuCommand(
     int action,
-    const GURL& link_followed) {
+    const ContextMenuParams& params) {
   OPTIONAL_TRACE_EVENT1("content",
                         "WebContentsImpl::ExecuteCustomContextMenuCommand",
                         "action", action);
-  RenderFrameHost* focused_frame = GetFocusedFrame();
-  if (!focused_frame) {
+  if (action < 0 || params.context_menu_request_id_ == 0) {
     return;
   }
-
-  if (context_menu_client_) {
-    context_menu_client_->CustomContextMenuAction(action);
+  RenderFrameHostImpl* source_rfh =
+      ResolveContextMenuSourceFrame(*this, params.context_menu_document_);
+  if (!source_rfh || !source_rfh->IsActive() ||
+      !source_rfh->IsRenderFrameLive()) {
+    return;
   }
+  source_rfh->document_associated_data().ExecuteCustomContextMenuCommand(
+      params.context_menu_request_id_, base::checked_cast<uint32_t>(action));
 }
 
 gfx::NativeView WebContentsImpl::GetNativeView() {
@@ -8608,7 +8988,7 @@ void WebContentsImpl::CancelAutoscroll(input::RenderWidgetHostViewInput* view) {
   auto* view_base = static_cast<RenderWidgetHostViewBase*>(view);
   auto* rwhi = RenderWidgetHostImpl::From(view_base->GetRenderWidgetHost());
   if (rwhi) {
-    rwhi->AutoscrollEnd();
+    rwhi->CancelAutoscroll();
   }
 }
 
@@ -8720,6 +9100,14 @@ void WebContentsImpl::DidNavigateMainFramePostCommit(
       // clear the bubble when a user navigates to a named anchor in the same
       // page.
       ClearTargetURL();
+
+      // Reset cached mouse targets so stale mouse-down, capture, or autoscroll
+      // mouse-up state cannot persist across a primary main-frame navigation
+      // (including same-site or BFCache navigations where the view may
+      // survive).
+      if (rwh_input_event_router_) {
+        rwh_input_event_router_->ResetMouseTargets();
+      }
 
       // Run the post-commit tasks on the new View.
       if (rwhvb) {
@@ -9152,6 +9540,12 @@ void WebContentsImpl::ScriptToolsReadyStateChanged(
                              render_frame_host);
 }
 
+void WebContentsImpl::OnDocumentUsedWebOtp(
+    RenderFrameHostImpl* render_frame_host) {
+  observers_.NotifyObservers(&WebContentsObserver::OnDocumentUsedWebOtp,
+                             render_frame_host);
+}
+
 void WebContentsImpl::OnDidFinishLoad(RenderFrameHostImpl* render_frame_host,
                                       const GURL& url) {
   OPTIONAL_TRACE_EVENT2("content", "WebContentsImpl::OnDidFinishLoad",
@@ -9437,14 +9831,6 @@ void WebContentsImpl::OnFirstVisuallyNonEmptyPaint(PageImpl& page) {
     observers_.NotifyObservers(&WebContentsObserver::OnBackgroundColorChanged);
     last_sent_background_color_ = page.background_color();
   }
-#if BUILDFLAG(IS_ANDROID)
-  if (base::FeatureList::IsEnabled(
-          features::kAndroidWarmUpSpareRendererWithTimeout) &&
-      features::kAndroidSpareRendererCreationTiming.Get() ==
-          features::kAndroidSpareRendererCreationAfterFirstPaint) {
-    WarmUpAndroidSpareRenderer();
-  }
-#endif
 }
 
 bool WebContentsImpl::IsGuest() {
@@ -9706,6 +10092,7 @@ void WebContentsImpl::RenderFrameDeleted(
   TRACE_EVENT1("content", "WebContentsImpl::RenderFrameDeleted",
                "render_frame_host", render_frame_host);
   ClosePopupWidgetsForFrame(render_frame_host);
+  render_frame_host->document_associated_data().ResetContextMenuClient();
   {
     SCOPED_UMA_HISTOGRAM_TIMER("WebContentsObserver.RenderFrameDeleted");
     observers_.NotifyObservers(&WebContentsObserver::RenderFrameDeleted,
@@ -9721,25 +10108,107 @@ void WebContentsImpl::RenderFrameDeleted(
                          blink::mojom::FullscreenOptionsPtr());
 }
 
-void WebContentsImpl::ShowContextMenu(
+bool WebContentsImpl::ShowContextMenu(
     RenderFrameHostImpl& render_frame_host,
     mojo::PendingAssociatedRemote<blink::mojom::ContextMenuClient>
         context_menu_client,
-    const ContextMenuParams& params) {
+    const ContextMenuParams& params,
+    bool coords_transformed_to_root) {
   OPTIONAL_TRACE_EVENT1("content", "WebContentsImpl::ShowContextMenu",
                         "render_frame_host", render_frame_host);
   // If a renderer fires off a second command to show a context menu before the
   // first context menu is closed, just ignore it. https://crbug.com/707534
-  if (showing_context_menu_) {
-    return;
+  if (IsShowingContextMenuOnPage()) {
+    return false;
   }
 
-  if (context_menu_client) {
-    context_menu_client_.reset();
-    context_menu_client_.Bind(std::move(context_menu_client));
+  auto notify_menu_closed = [&context_menu_client]() {
+    if (context_menu_client) {
+      mojo::AssociatedRemote<blink::mojom::ContextMenuClient>(
+          std::move(context_menu_client))
+          ->ContextMenuClosed(GURL());
+    }
+  };
+
+  WebContentsImpl* outermost_web_contents = GetOutermostWebContents();
+  WebContentsImpl* root_web_contents =
+      SurfaceEmbedConnectorImpl::GetRootWebContents(this);
+  // A background tab or hidden inner WebContents cannot show a context menu.
+  if (GetVisibility() != Visibility::VISIBLE ||
+      outermost_web_contents->GetVisibility() != Visibility::VISIBLE ||
+      root_web_contents->GetVisibility() != Visibility::VISIBLE) {
+    notify_menu_closed();
+    return false;
   }
 
   ContextMenuParams context_menu_params(params);
+
+  // `params.x` and `params.y` are interpreted relative to the root view's
+  // coordinate space (`root_bounds`), while allowed placement and permission
+  // prompts belong to the outermost tab WebContents (`allowed_bounds`).
+  const gfx::Rect root_bounds = root_web_contents->GetContainerBounds();
+  const gfx::Rect allowed_bounds = outermost_web_contents->GetContainerBounds();
+  const gfx::Point screen_point(
+      base::ClampAdd(context_menu_params.x, root_bounds.x()),
+      base::ClampAdd(context_menu_params.y, root_bounds.y()));
+  bool had_out_of_bounds_coords = false;
+  gfx::Point clamped_screen_point = screen_point;
+  if (!allowed_bounds.IsEmpty()) {
+    had_out_of_bounds_coords = !allowed_bounds.Contains(screen_point);
+    clamped_screen_point.set_x(std::clamp(screen_point.x(), allowed_bounds.x(),
+                                          allowed_bounds.right()));
+    clamped_screen_point.set_y(std::clamp(screen_point.y(), allowed_bounds.y(),
+                                          allowed_bounds.bottom()));
+    context_menu_params.x =
+        base::ClampSub(clamped_screen_point.x(), root_bounds.x());
+    context_menu_params.y =
+        base::ClampSub(clamped_screen_point.y(), root_bounds.y());
+  } else {
+    had_out_of_bounds_coords =
+        context_menu_params.x < 0 || context_menu_params.y < 0;
+    context_menu_params.x = std::max(0, context_menu_params.x);
+    context_menu_params.y = std::max(0, context_menu_params.y);
+    clamped_screen_point =
+        gfx::Point(base::ClampAdd(context_menu_params.x, root_bounds.x()),
+                   base::ClampAdd(context_menu_params.y, root_bounds.y()));
+  }
+
+  auto is_blocked_by_permission_prompt = [&](WebContentsImpl* target) {
+    auto* permission_controller = PermissionControllerImpl::FromBrowserContext(
+        target->GetBrowserContext());
+    if (!permission_controller) {
+      return false;
+    }
+    std::optional<gfx::Rect> exclusion_area_bounds =
+        permission_controller->GetExclusionAreaBoundsInScreen(target);
+    if (!exclusion_area_bounds) {
+      return false;
+    }
+    return !coords_transformed_to_root || root_bounds.IsEmpty() ||
+           allowed_bounds.IsEmpty() || had_out_of_bounds_coords ||
+           exclusion_area_bounds->Intersects(
+               gfx::Rect(clamped_screen_point, gfx::Size(1, 1)));
+  };
+  if (is_blocked_by_permission_prompt(outermost_web_contents) ||
+      (root_web_contents != outermost_web_contents &&
+       is_blocked_by_permission_prompt(root_web_contents))) {
+    notify_menu_closed();
+    return false;
+  }
+
+  render_frame_host.UpdateContextMenuRootPoint(
+      gfx::Point(context_menu_params.x, context_menu_params.y));
+
+  context_menu_params.context_menu_document_ = WeakDocumentPtr();
+  context_menu_params.context_menu_request_id_ = 0;
+  if (context_menu_client && render_frame_host.IsActive() &&
+      render_frame_host.IsRenderFrameLive()) {
+    context_menu_params.context_menu_request_id_ =
+        render_frame_host.document_associated_data().BindContextMenuClient(
+            std::move(context_menu_client));
+    context_menu_params.context_menu_document_ =
+        render_frame_host.GetWeakDocumentPtr();
+  }
 
   // Give guest a first crack at the context menu.
   if (GuestPageHolderImpl* guest_holder =
@@ -9747,7 +10216,7 @@ void WebContentsImpl::ShowContextMenu(
     if (auto* guest_delegate = guest_holder->delegate()) {
       if (guest_delegate->GuestHandleContextMenu(render_frame_host,
                                                  context_menu_params)) {
-        return;
+        return true;
       }
     }
   }
@@ -9755,11 +10224,12 @@ void WebContentsImpl::ShowContextMenu(
   // Allow WebContentsDelegates to handle the context menu operation first.
   if (delegate_ &&
       delegate_->HandleContextMenu(render_frame_host, context_menu_params)) {
-    return;
+    return true;
   }
 
   render_view_host_delegate_view_->ShowContextMenu(render_frame_host,
                                                    context_menu_params);
+  return true;
 }
 
 namespace {
@@ -10035,16 +10505,37 @@ void WebContentsImpl::RunFileChooser(
   absl::Cleanup cancel_chooser = [&listener] {
     listener->FileSelectionCanceled();
   };
+  if (active_file_chooser_) {
+    // Only allow one active file chooser at one time.
+    return;
+  }
+
+  if (file_chooser && render_frame_host && render_frame_host->IsActive()) {
+    // Allow DevTools to intercept before visibility, active-tab, and fullscreen
+    // checks so automation works in background tabs without showing native UI,
+    // matching legacy Blink-side interception.
+    active_file_chooser_ = file_chooser;
+    if (std::optional<base::OnceClosure> cancel_devtools =
+            devtools_instrumentation::MaybeInterceptFileChooser(
+                *render_frame_host, params, listener)) {
+      if (file_chooser) {
+        file_chooser->SetCancelDevToolsInterception(
+            std::move(*cancel_devtools));
+      } else if (*cancel_devtools) {
+        std::move(*cancel_devtools).Run();
+      }
+      std::move(cancel_chooser).Cancel();
+      return;
+    }
+    active_file_chooser_.reset();
+  }
+
   if (visibility_ != Visibility::VISIBLE) {
     // Do not allow background or occluded tab to open file chooser.
     return;
   }
   if (delegate_ && !delegate_->IsContentsActive(this)) {
     // Do not allow inactive tabs to open file chooser.
-    return;
-  }
-  if (active_file_chooser_) {
-    // Only allow one active file chooser at one time.
     return;
   }
 
@@ -10063,6 +10554,12 @@ void WebContentsImpl::RunFileChooser(
     active_file_chooser_ = std::move(file_chooser);
     delegate_->RunFileChooser(weak_rfh.get(), std::move(listener), params);
     std::move(cancel_chooser).Cancel();
+  }
+}
+
+void WebContentsImpl::ClearActiveFileChooser(FileChooserImpl* file_chooser) {
+  if (active_file_chooser_.get() == file_chooser) {
+    active_file_chooser_.reset();
   }
 }
 
@@ -10522,6 +11019,18 @@ void WebContentsImpl::Close() {
 
 void WebContentsImpl::SetWindowRect(const gfx::Rect& new_bounds) {
   OPTIONAL_TRACE_EVENT0("content", "WebContentsImpl::SetWindowRect");
+  if (GetPictureInPictureOptions().has_value() || GetIsAlwaysOnTopPopup()) {
+    // Document Picture-in-Picture and always-on-top popup windows cannot be
+    // moved programmatically and require transient user activation to resize.
+    // When kMoveResizeWindowToIPCs is enabled (default), resizes arrive via
+    // ResizeWindowTo() and legacy SetWindowRect() requests are dropped.
+    if (!base::FeatureList::IsEnabled(
+            blink::features::kMoveResizeWindowToIPCs) &&
+        !new_bounds.size().IsEmpty()) {
+      ResizeWindowTo(new_bounds.size());
+    }
+    return;
+  }
   if (!delegate_) {
     return;
   }
@@ -10551,6 +11060,11 @@ void WebContentsImpl::SetWindowRect(const gfx::Rect& new_bounds) {
 
 void WebContentsImpl::MoveWindowTo(const gfx::Point& origin) {
   OPTIONAL_TRACE_EVENT0("content", "WebContentsImpl::MoveWindowTo");
+  // Document Picture-in-Picture and always-on-top popup windows cannot be
+  // moved programmatically.
+  if (GetPictureInPictureOptions().has_value() || GetIsAlwaysOnTopPopup()) {
+    return;
+  }
   if (!delegate_) {
     return;
   }
@@ -10568,6 +11082,14 @@ void WebContentsImpl::MoveWindowTo(const gfx::Point& origin) {
 
 void WebContentsImpl::ResizeWindowTo(const gfx::Size& size) {
   OPTIONAL_TRACE_EVENT0("content", "WebContentsImpl::ResizeWindowTo");
+  // Resizing a Document Picture-in-Picture or always-on-top popup window
+  // requires and consumes transient user activation. Enforced here in the
+  // browser process so a compromised renderer cannot bypass the renderer-side
+  // check.
+  if ((GetPictureInPictureOptions().has_value() || GetIsAlwaysOnTopPopup()) &&
+      !GetPrimaryMainFrame()->ConsumeTransientUserActivation()) {
+    return;
+  }
   if (!delegate_) {
     return;
   }
@@ -10691,15 +11213,6 @@ void WebContentsImpl::DidStopLoading() {
           manager->DidStopLoading();
         }
       });
-
-#if BUILDFLAG(IS_ANDROID)
-  if (base::FeatureList::IsEnabled(
-          features::kAndroidWarmUpSpareRendererWithTimeout) &&
-      features::kAndroidSpareRendererCreationTiming.Get() ==
-          features::kAndroidSpareRendererCreationAfterLoading) {
-    WarmUpAndroidSpareRenderer();
-  }
-#endif
 }
 
 void WebContentsImpl::DidChangeLoadProgressForMainFrame(
@@ -10873,6 +11386,10 @@ void WebContentsImpl::SetSupportsForwardTransitionAnimation(bool supports) {
   supports_forward_transition_animation_ = supports;
 }
 #endif  // !BUILDFLAG(IS_ANDROID)
+
+bool WebContentsImpl::IsForInitialWebUI() const {
+  return is_for_initial_webui_;
+}
 
 void WebContentsImpl::DidChangeName(RenderFrameHostImpl* render_frame_host,
                                     const std::string& name) {
@@ -11198,6 +11715,15 @@ void WebContentsImpl::SetFocusedFrame(FrameTreeNode* node,
     SetFocusedFrameTree(&node->frame_tree());
   }
 
+  // Close any popup widgets that weren't created by the newly focused frame.
+  // The renderer doesn't always close its popup when its frame loses focus
+  // (and a compromised renderer may never do so), and a popup that stays open
+  // keeps receiving keyboard input on Aura. See https://crbug.com/573982579.
+  if (base::FeatureList::IsEnabled(
+          features::kPopupWidgetRequiresFocusedCreator)) {
+    ClosePopupWidgetsNotCreatedByFrame(*node->current_frame_host());
+  }
+
   CloseListenerManager::DidChangeFocusedFrame(this);
 }
 
@@ -11219,8 +11745,8 @@ void WebContentsImpl::UpdateFocusedViewForTextInputManager() {
   }
   // Avoid lazily creating TextInputManager in GetTextInputManager() if none
   // exists yet.
-  if (!text_input_manager_ || IsBeingDestroyed() ||
-      focused_view_update_scheduled_) {
+  if ((!text_input_manager_ && !GetRenderWidgetHostView()) ||
+      IsBeingDestroyed() || focused_view_update_scheduled_) {
     return;
   }
   focused_view_update_scheduled_ = true;
@@ -11237,26 +11763,35 @@ void WebContentsImpl::HandleFocusedViewUpdateForTextInputManager() {
     UpdateFocusedViewForTextInputManager();
     return;
   }
-  if (!text_input_manager_ || IsBeingDestroyed()) {
+  if (IsBeingDestroyed()) {
     return;
   }
-  TextInputManager* manager = GetTextInputManager();
-  if (!manager) {
-    return;
-  }
-  FrameTree* focused_frame_tree = GetFocusedFrameTree();
-  RenderWidgetHostViewBase* focused_view = nullptr;
-  if (focused_frame_tree) {
-    FrameTreeNode* focused_node = focused_frame_tree->GetFocusedFrame();
-    RenderFrameHostImpl* focused_rfh =
-        focused_node ? focused_node->current_frame_host()
-                     : focused_frame_tree->root()->current_frame_host();
-    if (focused_rfh) {
-      focused_view =
-          static_cast<RenderWidgetHostViewBase*>(focused_rfh->GetView());
+  base::WeakPtr<WebContentsImpl> weak_this = weak_factory_.GetWeakPtr();
+  if (text_input_manager_) {
+    TextInputManager* manager = GetTextInputManager();
+    if (manager) {
+      FrameTree* focused_frame_tree = GetFocusedFrameTree();
+      RenderWidgetHostViewBase* focused_view = nullptr;
+      if (focused_frame_tree) {
+        FrameTreeNode* focused_node = focused_frame_tree->GetFocusedFrame();
+        RenderFrameHostImpl* focused_rfh =
+            focused_node ? focused_node->current_frame_host()
+                         : focused_frame_tree->root()->current_frame_host();
+        if (focused_rfh) {
+          focused_view =
+              static_cast<RenderWidgetHostViewBase*>(focused_rfh->GetView());
+        }
+      }
+      manager->SyncActiveViewWithFocus(focused_view);
     }
   }
-  manager->SyncActiveViewWithFocus(focused_view);
+  if (!weak_this || IsBeingDestroyed()) {
+    return;
+  }
+  if (auto* root_view =
+          static_cast<RenderWidgetHostViewBase*>(GetRenderWidgetHostView())) {
+    root_view->OnFocusedWidgetChanged();
+  }
 }
 
 FrameTree* WebContentsImpl::GetOwnedDocumentPictureInPictureFrameTree() {
@@ -11292,6 +11827,10 @@ std::optional<int64_t> WebContentsImpl::GetPrivilegedContentsFeatureId() {
 
 bool WebContentsImpl::IsPrivileged() {
   return privileged_params_.has_value();
+}
+
+void WebContentsImpl::BoostBackgroundExecution() {
+  BackgroundExecutionBooster::CreateForWebContents(this);
 }
 
 bool WebContentsImpl::DoesWebContentsDisallowServiceWorkerControl() {
@@ -11531,8 +12070,14 @@ void WebContentsImpl::RendererUnresponsive(
     }
   }
 
+  base::WeakPtr<WebContentsImpl> weak_this = weak_factory_.GetWeakPtr();
+  base::WeakPtr<RenderWidgetHostImpl> weak_rwh =
+      render_widget_host->GetWeakPtr();
   observers_.NotifyObservers(&WebContentsObserver::OnRendererUnresponsive,
                              render_widget_host->GetProcess());
+  if (!weak_this || !weak_rwh) {
+    return;
+  }
   if (delegate_) {
     delegate_->RendererUnresponsive(this, render_widget_host,
                                     std::move(hang_monitor_restarter));
@@ -11543,8 +12088,14 @@ void WebContentsImpl::RendererResponsive(
     RenderWidgetHostImpl* render_widget_host) {
   OPTIONAL_TRACE_EVENT1("content", "WebContentsImpl::RenderResponsive",
                         "render_widget_host", render_widget_host);
+  base::WeakPtr<WebContentsImpl> weak_this = weak_factory_.GetWeakPtr();
+  base::WeakPtr<RenderWidgetHostImpl> weak_rwh =
+      render_widget_host->GetWeakPtr();
   observers_.NotifyObservers(&WebContentsObserver::OnRendererResponsive,
                              render_widget_host->GetProcess());
+  if (!weak_this || !weak_rwh) {
+    return;
+  }
 
   if (delegate_) {
     delegate_->RendererResponsive(this, render_widget_host);
@@ -11574,6 +12125,15 @@ void WebContentsImpl::CancelDialogManagerDialogs(bool reset_state) {
   }
   if (!delegate_) {
     return;
+  }
+  // Callers (e.g. RenderFrameHostManager::CommitPending(),
+  // DidNavigateAnyFramePostCommit(), RenderViewTerminated()) keep using `this`
+  // and its FrameTree after canceling dialogs, so `this` must not be destroyed
+  // synchronously while calling out to the dialog manager.
+  std::optional<base::AutoReset<bool>> scope;
+  if (base::FeatureList::IsEnabled(
+          kPreventWebContentsDestructionDuringDialogCancel)) {
+    scope.emplace(&prevent_destruction_, true);
   }
   JavaScriptDialogManager* dialog_manager =
       delegate_->GetJavaScriptDialogManager(this);
@@ -12796,18 +13356,6 @@ void WebContentsImpl::UpdateWebContentsVisibility(Visibility visibility) {
                         "WebContentsImpl::UpdateWebContentsVisibility",
                         "visibility", visibility);
 
-  // For opt-in WebUIs, the WebContents's visibility will be kept VISIBLE until
-  // the first visually non-empty paint has occurred.
-  // This is an optimization to prevent the occlusion calculation from blocking
-  // the first visually non-empty paint.
-  WebUI* web_ui = GetWebUI();
-  WebUIConfig* webui_config = web_ui ? web_ui->GetWebUIConfig() : nullptr;
-  if (webui_config &&
-      webui_config->ShouldKeepVisibleUntilFirstVisuallyNonEmptyPaint() &&
-      !CompletedFirstVisuallyNonEmptyPaint()) {
-    visibility = Visibility::VISIBLE;
-  }
-
   // Occlusion is disabled when
   // |switches::kDisableBackgroundingOccludedWindowsForTesting| is specified on
   // the command line (to avoid flakiness in browser tests).
@@ -12881,6 +13429,15 @@ void WebContentsImpl::ShowInsecureLocalhostWarningIfNeeded(PageImpl& page) {
 }
 
 bool WebContentsImpl::IsShowingContextMenuOnPage() const {
+#if BUILDFLAG(IS_ANDROID)
+  // WebContentsViewChildFrame forwards Android context menus to its embedder.
+  const WebContentsImpl* parent =
+      surface_embed_connector_ ? surface_embed_connector_->parent_web_contents()
+                               : node_.outer_web_contents();
+  if (parent) {
+    return showing_context_menu_ || parent->IsShowingContextMenuOnPage();
+  }
+#endif
   return showing_context_menu_;
 }
 
@@ -12960,14 +13517,20 @@ void WebContentsImpl::HandleColorRelatedStateChanges() {
     return;
   }
 
-  if (const auto* const theme = ui::NativeTheme::GetInstanceForWeb();
-      prefers_reduced_transparency_ != theme->prefers_reduced_transparency() ||
-      inverted_colors_ != theme->inverted_colors() ||
-      GetContentClient()
-          ->browser()
-          ->WebPreferencesNeedUpdateForColorRelatedStateChanges(
-              *this, *GetPrimaryMainFrame()->GetSiteInstance())) {
-    NotifyPreferencesChanged();
+  // If `web_preferences_` has not been computed yet, no cached preferences can
+  // be stale; the first GetOrCreateWebPreferences() call will compute them
+  // lazily with the current color state.
+  if (web_preferences_) {
+    if (const auto* const theme = ui::NativeTheme::GetInstanceForWeb();
+        prefers_reduced_transparency_ !=
+            theme->prefers_reduced_transparency() ||
+        inverted_colors_ != theme->inverted_colors() ||
+        GetContentClient()
+            ->browser()
+            ->WebPreferencesNeedUpdateForColorRelatedStateChanges(
+                *this, *GetPrimaryMainFrame()->GetSiteInstance())) {
+      NotifyPreferencesChanged();
+    }
   }
 
   // Update color providers after applying any pending WebPreferences changes.
@@ -13189,6 +13752,9 @@ void WebContentsImpl::RenderFrameHostStateChanged(
 #endif  // BUILDFLAG(IS_ANDROID)
 
     ClosePopupWidgetsForFrame(render_frame_host);
+    static_cast<RenderFrameHostImpl*>(render_frame_host)
+        ->document_associated_data()
+        .ResetContextMenuClient();
   }
 
   observers_.NotifyObservers(&WebContentsObserver::RenderFrameHostStateChanged,
@@ -13232,6 +13798,17 @@ void WebContentsImpl::DecrementCapturerCount(bool stay_hidden,
   UpdateVisibilityAndNotifyPageAndView(GetVisibility(), is_activity);
 }
 
+void WebContentsImpl::ReleaseKeepPageVisible() {
+  OPTIONAL_TRACE_EVENT0("content", "WebContentsImpl::ReleaseKeepPageVisible");
+  CHECK_GT(keep_page_visible_count_, 0);
+  --keep_page_visible_count_;
+  if (IsBeingDestroyed() || keep_page_visible_count_ > 0 ||
+      visibility_ == Visibility::VISIBLE) {
+    return;
+  }
+  UpdateVisibilityAndNotifyPageAndView(visibility_, /*is_activity=*/false);
+}
+
 void WebContentsImpl::NotifyPrimaryMainFrameProcessIsAlive() {
   // The WebContents tracks the process state for the primary main frame's
   // renderer.
@@ -13258,6 +13835,11 @@ void WebContentsImpl::UpdateBrowserControlsState(
   // they are controlled from the renderer by the main RenderFrame(Host).
   GetPrimaryPage().UpdateBrowserControlsState(constraints, current, animate,
                                               offset_tag_modifications);
+}
+
+void WebContentsImpl::StartBrowserControlsAnimation(
+    const cc::BrowserControlsAnimationParams& params) {
+  GetPrimaryPage().StartBrowserControlsAnimation(params);
 }
 
 void WebContentsImpl::SetSupportsDraggableRegions(
@@ -13547,25 +14129,6 @@ void WebContentsImpl::GetMediaCaptureRawDeviceIdsOpened(
   media_stream_manager->GetRawDeviceIdsOpenedForFrame(
       GetPrimaryMainFrame(), type,
       base::BindPostTaskToCurrentDefault(std::move(callback)));
-}
-
-void WebContentsImpl::WarmUpAndroidSpareRenderer() {
-  if (GetBrowserContext()->ShutdownStarted()) {
-    return;
-  }
-  if (!GetLastCommittedURL().SchemeIsHTTPOrHTTPS() &&
-      features::kAndroidSpareRendererOnlyWarmupAfterWebPageLoaded.Get()) {
-    return;
-  }
-  int renderer_timeout_seconds =
-      features::kAndroidSpareRendererTimeoutSeconds.Get();
-  if (renderer_timeout_seconds < 0) {
-    SpareRenderProcessHostManagerImpl::Get().WarmupSpare(GetBrowserContext());
-  } else {
-    base::TimeDelta timeout = base::Seconds(renderer_timeout_seconds);
-    SpareRenderProcessHostManagerImpl::Get().WarmupSpare(GetBrowserContext(),
-                                                         timeout);
-  }
 }
 
 void WebContentsImpl::EmitTracingSlice(const std::string& title) {

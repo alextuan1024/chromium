@@ -91,7 +91,6 @@ import org.chromium.chrome.browser.password_manager.PasswordStoreBridge;
 import org.chromium.chrome.browser.password_manager.PasswordStoreCredential;
 import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.profiles.Profile;
-import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.browser.safe_browsing.SafeBrowsingBridge;
 import org.chromium.chrome.browser.safe_browsing.SafeBrowsingState;
 import org.chromium.chrome.browser.safety_hub.SafetyHubMetricUtils.DashboardInteractions;
@@ -355,13 +354,10 @@ public final class SafetyHubTest {
     @Test
     @LargeTest
     @Feature({"SafetyHubPermissions"})
-    // TODO(crbug.com/574950033): Remove once finishing a subpage returns to Safety Hub when
-    // settings is shown in a tab.
-    @Features.DisableFeatures({
-        ChromeFeatureList.SETTINGS_IN_TAB,
-        ChromeFeatureList.SETTINGS_IN_TAB_DESKTOP
-    })
     public void testClearPermissionsReviewList() {
+        // TODO(crbug.com/574950033): Remove once finishing a subpage returns to Safety Hub when
+        // settings is shown in a tab.
+        SettingsInTab.setShouldOpenSettingsInTabForTesting(false);
         mUnusedPermissionsBridge.setPermissionsDataForReview(
                 new PermissionsData[] {PERMISSIONS_DATA_1, PERMISSIONS_DATA_2});
         mSafetyHubFragmentTestRule.startSettingsActivity();
@@ -460,6 +456,36 @@ public final class SafetyHubTest {
                 HistogramWatcher.newSingleRecordWatcher(
                         PERMISSIONS_INTERACTIONS_HISTOGRAM_NAME,
                         PermissionsModuleInteractions.GO_TO_SETTINGS);
+
+        openActionBarOverflowOrOptionsMenu(mPermissionsFragmentTestRule.getActivity());
+        waitForView(withText(R.string.safety_hub_go_to_site_settings_button)).click();
+        waitForView(
+                withText(R.string.prefs_site_settings),
+                anyOf(
+                        withParent(withId(R.id.action_bar)),
+                        withParent(withId(R.id.settings_title_in_detailed_pane))));
+
+        histogramWatcher.assertExpected();
+    }
+
+    @Test
+    @LargeTest
+    @Feature({"SafetyHubPermissions"})
+    public void testAbusiveNotificationPermissionsToSiteSettings() {
+        mUnusedPermissionsBridge.setPermissionsDataForReview(
+                new PermissionsData[] {PERMISSIONS_DATA_3});
+        mPermissionsFragmentTestRule.startSettingsActivity();
+        var histogramWatcher =
+                HistogramWatcher.newBuilder()
+                        .expectIntRecord(
+                                ABUSIVE_NOTIFICATION_REVOCATION_INTERACTIONS_HISTOGRAM_NAME,
+                                PermissionsModuleInteractions.GO_TO_SETTINGS)
+                        .expectIntRecord(
+                                PERMISSIONS_INTERACTIONS_HISTOGRAM_NAME,
+                                PermissionsModuleInteractions.GO_TO_SETTINGS)
+                        .build();
+
+        onView(withText(PERMISSIONS_DATA_3.getOrigin())).check(matches(isDisplayed()));
 
         openActionBarOverflowOrOptionsMenu(mPermissionsFragmentTestRule.getActivity());
         waitForView(withText(R.string.safety_hub_go_to_site_settings_button)).click();
@@ -1987,13 +2013,10 @@ public final class SafetyHubTest {
     @Test
     @LargeTest
     @Feature({"SafetyHubPermissions"})
-    // TODO(crbug.com/574950033): Remove once finishing a subpage returns to Safety Hub when
-    // settings is shown in a tab.
-    @Features.DisableFeatures({
-        ChromeFeatureList.SETTINGS_IN_TAB,
-        ChromeFeatureList.SETTINGS_IN_TAB_DESKTOP
-    })
     public void testClearAbusiveNotificationPermissionsReviewList() {
+        // TODO(crbug.com/574950033): Remove once finishing a subpage returns to Safety Hub when
+        // settings is shown in a tab.
+        SettingsInTab.setShouldOpenSettingsInTabForTesting(false);
         mUnusedPermissionsBridge.setPermissionsDataForReview(
                 new PermissionsData[] {PERMISSIONS_DATA_3});
         mSafetyHubFragmentTestRule.startSettingsActivity();
@@ -2353,8 +2376,7 @@ public final class SafetyHubTest {
     private void setSafeBrowsingState(@SafeBrowsingState int state) {
         ThreadUtils.runOnUiThreadBlocking(
                 () -> {
-                    new SafeBrowsingBridge(ProfileManager.getLastUsedRegularProfile())
-                            .setSafeBrowsingState(state);
+                    new SafeBrowsingBridge(mProfile).setSafeBrowsingState(state);
                 });
     }
 }

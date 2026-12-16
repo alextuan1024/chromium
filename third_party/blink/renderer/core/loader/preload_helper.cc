@@ -865,7 +865,7 @@ void PreloadHelper::PrefetchIfNeeded(const LinkLoadParameters& params,
 }
 
 void PreloadHelper::LoadLinksFromHeader(
-    const String& header_value,
+    const StringView& header_value,
     const KURL& base_url,
     LocalFrame& frame,
     Document* document,
@@ -910,7 +910,8 @@ void PreloadHelper::LoadLinksFromHeader(
 
     // Record UKM by the rate of `kUkmSamplingRate` to avoid UKM infra's
     // automatic downsampling.
-    if (is_subresource_load && base::RandDouble() < kUkmSamplingRate) {
+    if (is_subresource_load &&
+        base::ShouldRecordSubsampledMetric(kUkmSamplingRate)) {
       CHECK(document);
       bool to_same_origin =
           document->GetExecutionContext()

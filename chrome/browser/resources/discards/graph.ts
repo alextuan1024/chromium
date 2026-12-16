@@ -2,11 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import 'chrome://resources/d3/d3.min.js';
+import 'third_party/d3/d3.min.js';
 
-import {assert} from 'chrome://resources/js/assert.js';
-
-import type {FavIconInfo, FrameInfo, GraphChangeStreamInterface, PageInfo, ProcessInfo, WorkerInfo} from './discards.mojom-webui.js';
+import type {FavIconInfo, FrameInfo, GraphChangeStreamInterface, PageInfo, ProcessInfo, WorkerInfo} from 'chrome/browser/ui/webui/discards/discards.mojom-webui.js';
+import {assert} from 'ui/webui/resources/js/assert.js';
 
 // Radius of a node circle.
 const kNodeRadius: number = 6;
@@ -801,12 +800,11 @@ export class Graph implements GraphChangeStreamInterface {
     // from the source and target nodes to the link strength. This lets
     // different node types balance link forces with other forces that act on
     // them.
-    simulation.force(
-        'link',
-        linkForce.strength(
-            (l, i, n) => defaultStrength(l, i, n) *
-                (l.source as GraphNode).linkStrengthScalingFactor *
-                (l.target as GraphNode).linkStrengthScalingFactor));
+    simulation.force('link', linkForce.strength((l, i, n) => {
+      return defaultStrength(l, i, n) *
+          (l.source as GraphNode).linkStrengthScalingFactor *
+          (l.target as GraphNode).linkStrengthScalingFactor;
+    }));
 
     // Sets the repulsion force between nodes (positive number is attraction,
     // negative number is repulsion).

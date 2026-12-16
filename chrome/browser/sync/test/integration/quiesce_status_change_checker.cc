@@ -4,10 +4,9 @@
 
 #include "chrome/browser/sync/test/integration/quiesce_status_change_checker.h"
 
-#include <stddef.h>
-
 #include <optional>
 #include <ostream>
+#include <ranges>
 #include <string>
 
 #include "base/check.h"
@@ -19,8 +18,6 @@
 #include "base/memory/raw_ref.h"
 #include "base/memory/weak_ptr.h"
 #include "chrome/browser/sync/test/integration/single_client_status_change_checker.h"
-#include "chrome/browser/sync/test/integration/sync_datatype_helper.h"
-#include "chrome/browser/sync/test/integration/sync_test.h"
 #include "components/sync/engine/cycle/sync_cycle_snapshot.h"
 #include "components/sync/protocol/data_type_progress_marker.pb.h"
 #include "components/sync/service/sync_service_impl.h"
@@ -117,8 +114,6 @@ class QuiesceStatusChangeChecker::NestedUpdatedProgressMarkerChecker
       : SingleClientStatusChangeChecker(service),
         fake_server_(CHECK_DEREF(fake_server)),
         check_exit_condition_cb_(check_exit_condition_cb) {
-    CHECK(sync_datatype_helper::test()->TestUsesSelfNotifications());
-
     // `HasUnsyncedItemsForTest()` requires the engine to be initialized.
     if (service->IsEngineInitialized()) {
       service->HasUnsyncedItemsForTest(base::BindOnce(
@@ -248,9 +243,9 @@ bool QuiesceStatusChangeChecker::IsExitConditionSatisfied(std::ostream* os) {
     }
   }
 
-  for (size_t i = 1; i < active_services.size(); ++i) {
+  for (auto [prev, curr] : std::views::pairwise(active_services)) {
     // Return false if there is a progress marker mismatch.
-    if (!ProgressMarkersMatch(active_services[i - 1], active_services[i], os)) {
+    if (!ProgressMarkersMatch(prev, curr, os)) {
       *os << "Not quiesced: Progress marker mismatch.";
       return false;
     }

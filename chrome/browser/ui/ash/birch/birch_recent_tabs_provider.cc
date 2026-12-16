@@ -12,7 +12,6 @@
 #include "base/check_deref.h"
 #include "base/functional/bind.h"
 #include "base/strings/utf_string_conversions.h"
-#include "chrome/browser/profiles/profile.h"
 #include "components/prefs/pref_service.h"
 #include "components/sync/service/sync_service.h"
 #include "components/sync/service/sync_user_settings.h"
@@ -45,10 +44,10 @@ BirchTabItem::DeviceFormFactor GetTabItemFormFactor(
 }  // namespace
 
 BirchRecentTabsProvider::BirchRecentTabsProvider(
-    Profile* profile,
+    PrefService* prefs,
     syncer::SyncService* sync_service,
     sync_sessions::SessionSyncService* session_sync_service)
-    : profile_(profile),
+    : prefs_(CHECK_DEREF(prefs)),
       sync_service_(sync_service),
       session_sync_service_(CHECK_DEREF(session_sync_service)) {}
 
@@ -67,9 +66,7 @@ void BirchRecentTabsProvider::RequestBirchDataFetch() {
     return;
   }
 
-  const auto* const pref_service = profile_->GetPrefs();
-  if (!pref_service ||
-      !pref_service->GetList(prefs::kContextualGoogleIntegrationsConfiguration)
+  if (!prefs_->GetList(prefs::kContextualGoogleIntegrationsConfiguration)
            .contains(prefs::kChromeSyncIntegrationName)) {
     // ChromeSync integration is disabled by policy.
     Shell::Get()->birch_model()->SetRecentTabItems({});
@@ -90,31 +87,26 @@ void BirchRecentTabsProvider::RequestBirchDataFetch() {
     return;
   }
 
-  std::vector<raw_ptr<const sync_sessions::SyncedSession, DanglingUntriaged>>
-      remote_sessions;
-  if (!open_tabs->GetAllForeignSessions(
-          &remote_sessions, sync_sessions::OpenTabsUIDelegate::
-                                ForeignSessionFilter::kPresentable)) {
+  std::vector<const sync_sessions::SyncedSession*> remote_sessions =
+      open_tabs->GetAllForeignSessions(sync_sessions::OpenTabsUIDelegate::
+                                           ForeignSessionFilter::kPresentable);
+  if (remote_sessions.empty()) {
     Shell::Get()->birch_model()->SetRecentTabItems({});
     return;
   }
 
   std::vector<BirchTabItem> items;
 
-  for (auto& session : remote_sessions) {
+  for (const sync_sessions::SyncedSession* session : remote_sessions) {
     const std::string& session_tag = session->GetSessionTag();
-    std::vector<const sessions::SessionTab*> tabs_in_session;
-    if (open_tabs->GetForeignSessionTabs(session_tag, &tabs_in_session) &&
-        !tabs_in_session.empty()) {
-      for (auto* tab : tabs_in_session) {
-        const sessions::SerializedNavigationEntry& current_navigation =
-            tab->navigations.at(tab->normalized_navigation_index());
-        items.emplace_back(
-            current_navigation.title(), current_navigation.virtual_url(),
-            current_navigation.timestamp(), current_navigation.favicon_url(),
-            session->GetSessionName(),
-            GetTabItemFormFactor(session->GetDeviceFormFactor()));
-      }
+    for (const auto* tab : open_tabs->GetForeignSessionTabs(session_tag)) {
+      const sessions::SerializedNavigationEntry& current_navigation =
+          tab->navigations.at(tab->normalized_navigation_index());
+      items.emplace_back(
+          current_navigation.title(), current_navigation.virtual_url(),
+          current_navigation.timestamp(), current_navigation.favicon_url(),
+          session->GetSessionName(),
+          GetTabItemFormFactor(session->GetDeviceFormFactor()));
     }
   }
 

@@ -6,7 +6,8 @@ import {assertNotReached} from 'chrome://resources/js/assert.js';
 import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 import type {PropertyValues} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 
-import {LevelNamesToValues, PolicyLevel, PolicyScope, PolicySource, Presets, ScopeNamesToValues, SourceNamesToValues} from './policy_test_browser_proxy.js';
+import {PolicyLevel, PolicyScope, PolicyValueType} from './../policy.mojom-webui.js';
+import {LevelNamesToValues, PolicySource, Presets, ScopeNamesToValues, SourceNamesToValues} from './policy_test_browser_proxy.js';
 import type {PolicyInfo, PolicySchema} from './policy_test_browser_proxy.js';
 import {getCss} from './policy_test_row.css.js';
 import {getHtml} from './policy_test_row.html.js';
@@ -30,7 +31,7 @@ export class PolicyTestRowElement extends CrLitElement {
       policyNamespace: {type: String},
       policyNames: {type: Array},
       policyName: {type: String},
-      valueType: {type: String},
+      valueType: {type: Number},
       policyValue: {type: String},
       policyPreset: {type: Number},
       policySource: {type: Number},
@@ -42,6 +43,7 @@ export class PolicyTestRowElement extends CrLitElement {
       namespaceError: {type: Boolean},
       schema: {type: Object},
       initialValues: {type: Object},
+      nameDropdownOpen: {type: Boolean, state: true},
     };
   }
 
@@ -49,23 +51,51 @@ export class PolicyTestRowElement extends CrLitElement {
   accessor policyNamespace: string = 'chrome';
   accessor policyNames: string[] = [];
   accessor policyName: string = '';
-  accessor valueType: string = 'string';
+  accessor valueType: PolicyValueType = PolicyValueType.kString;
   accessor policyValue: string = '';
   accessor policyPreset: number = Presets.PRESET_CUSTOM;
   accessor policySource: number = PolicySource.SOURCE_ENTERPRISE_DEFAULT_VAL;
-  accessor policyScope: number = PolicyScope.SCOPE_USER_VAL;
-  accessor policyLevel: number = PolicyLevel.LEVEL_MANDATORY_VAL;
+  accessor policyScope: number = PolicyScope.kUser;
+  accessor policyLevel: number = PolicyLevel.kMandatory;
   accessor presetDisabled: boolean = false;
   accessor nameError: boolean = false;
   accessor valueError: boolean = false;
   accessor namespaceError: boolean = false;
   accessor schema: PolicySchema|null = null;
   accessor initialValues: PolicyInfo|null = null;
+  // The native <datalist> picker is reached through autofill, which does
+  // not service WebUI frames on Android, so the row provides its own
+  // listbox and tracks its open state here.
+  accessor nameDropdownOpen: boolean = false;
+
+  private onDocumentClick_?: (e: Event) => void;
 
   private schema_?: PolicySchema;
 
   constructor() {
     super();
+  }
+
+  override connectedCallback() {
+    super.connectedCallback();
+    this.onDocumentClick_ = (e: Event) => {
+      if (!this.nameDropdownOpen) {
+        return;
+      }
+      const path = e.composedPath();
+      if (!path.includes(this)) {
+        this.nameDropdownOpen = false;
+      }
+    };
+    document.addEventListener('pointerdown', this.onDocumentClick_, true);
+  }
+
+  override disconnectedCallback() {
+    super.disconnectedCallback();
+    if (this.onDocumentClick_) {
+      document.removeEventListener('pointerdown', this.onDocumentClick_, true);
+      this.onDocumentClick_ = undefined;
+    }
   }
 
   override willUpdate(changedProperties: PropertyValues<this>) {
@@ -82,7 +112,8 @@ export class PolicyTestRowElement extends CrLitElement {
     }
   }
 
-  override firstUpdated() {
+  override firstUpdated(changedProperties: PropertyValues<this>) {
+    super.firstUpdated(changedProperties);
     // Lit property bindings (e.g. .value) on <select> elements can be applied
     // before <option> children are rendered, causing the browser to reject
     // the value. Force-set them here once options are guaranteed to be in DOM.
@@ -159,7 +190,7 @@ export class PolicyTestRowElement extends CrLitElement {
     if (this.isValidPolicyName(ns, this.policyName)) {
       this.valueType = this.schema_[ns]![this.policyName]!;
     } else {
-      this.valueType = 'string';
+      this.valueType = PolicyValueType.kString;
     }
   }
 
@@ -178,14 +209,46 @@ export class PolicyTestRowElement extends CrLitElement {
   }
 
   onNameChange(e: Event) {
+    this.setPolicyName_((e.target as HTMLInputElement).value);
+  }
+
+  onNameInput(e: Event) {
     this.policyName = (e.target as HTMLInputElement).value;
-    if (this.valueType === 'boolean') {
+  }
+
+  private setPolicyName_(name: string) {
+    this.policyName = name;
+    if (this.valueType === PolicyValueType.kBoolean) {
       this.policyValue = 'true';
     } else {
       this.policyValue = '';
     }
     this.updateValueType();
     this.nameError = false;
+  }
+
+  getFilteredPolicyNames(): string[] {
+    const filter = this.policyName.toLowerCase();
+    if (!filter) {
+      return this.policyNames;
+    }
+    return this.policyNames.filter(n => n.toLowerCase().includes(filter));
+  }
+
+  protected onNameDropdownClick(e: Event) {
+    e.stopPropagation();
+    this.nameDropdownOpen = !this.nameDropdownOpen;
+  }
+
+  protected onNameOptionClick(e: Event) {
+    const target = e.currentTarget as HTMLElement;
+    const name = target.dataset['name'] ?? '';
+    this.setPolicyName_(name);
+    this.nameDropdownOpen = false;
+    const input = this.shadowRoot.querySelector<HTMLInputElement>('input.name');
+    if (input) {
+      input.value = name;
+    }
   }
 
   onValueChange(e: Event) {
@@ -207,20 +270,20 @@ export class PolicyTestRowElement extends CrLitElement {
       case Presets.PRESET_CBCM:
         this.presetDisabled = true;
         this.policySource = PolicySource.SOURCE_CLOUD_VAL;
-        this.policyScope = PolicyScope.SCOPE_DEVICE_VAL;
-        this.policyLevel = PolicyLevel.LEVEL_MANDATORY_VAL;
+        this.policyScope = PolicyScope.kMachine;
+        this.policyLevel = PolicyLevel.kMandatory;
         break;
       case Presets.PRESET_LOCAL_MACHINE:
         this.presetDisabled = true;
         this.policySource = PolicySource.SOURCE_PLATFORM_VAL;
-        this.policyScope = PolicyScope.SCOPE_DEVICE_VAL;
-        this.policyLevel = PolicyLevel.LEVEL_MANDATORY_VAL;
+        this.policyScope = PolicyScope.kMachine;
+        this.policyLevel = PolicyLevel.kMandatory;
         break;
       case Presets.PRESET_CLOUD_ACCOUNT:
         this.presetDisabled = true;
         this.policySource = PolicySource.SOURCE_CLOUD_VAL;
-        this.policyScope = PolicyScope.SCOPE_USER_VAL;
-        this.policyLevel = PolicyLevel.LEVEL_MANDATORY_VAL;
+        this.policyScope = PolicyScope.kUser;
+        this.policyLevel = PolicyLevel.kMandatory;
         break;
       default:
         break;
@@ -267,7 +330,7 @@ export class PolicyTestRowElement extends CrLitElement {
     this.policyName = initialValues.name;
     this.updateValueType();
 
-    if (this.valueType === 'string') {
+    if (initialValues.rawValue || this.valueType === PolicyValueType.kString) {
       this.policyValue = initialValues.value as string;
     } else {
       this.policyValue = JSON.stringify(initialValues.value);
@@ -275,7 +338,7 @@ export class PolicyTestRowElement extends CrLitElement {
   }
 
   getPolicyValue(): string|number|boolean|unknown[]|object {
-    if (this.valueType === 'string') {
+    if (this.valueType === PolicyValueType.kString) {
       return this.policyValue;
     }
     try {
@@ -283,17 +346,17 @@ export class PolicyTestRowElement extends CrLitElement {
       let expectedType: StringConstructor|BooleanConstructor|NumberConstructor|
           ArrayConstructor|ObjectConstructor = String;
       switch (this.valueType) {
-        case 'boolean':
+        case PolicyValueType.kBoolean:
           expectedType = Boolean;
           break;
-        case 'integer':
-        case 'number':
+        case PolicyValueType.kInteger:
+        case PolicyValueType.kNumber:
           expectedType = Number;
           break;
-        case 'list':
+        case PolicyValueType.kList:
           expectedType = Array;
           break;
-        case 'dictionary':
+        case PolicyValueType.kDictionary:
           expectedType = Object;
           break;
         default:

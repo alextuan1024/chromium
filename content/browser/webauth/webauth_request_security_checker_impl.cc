@@ -8,8 +8,10 @@
 #include <string>
 #include <string_view>
 
+#include "base/containers/enum_set.h"
 #include "base/json/json_reader.h"
 #include "base/logging.h"
+#include "base/metrics/histogram_functions.h"
 #include "base/strings/string_number_conversions.h"
 #include "components/webauthn/core/browser/remote_validation.h"
 #include "components/webauthn/core/browser/webauthn_security_utils.h"
@@ -29,6 +31,9 @@
 #include "mojo/public/cpp/bindings/clone_traits.h"
 #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "net/base/url_util.h"
+#include "services/metrics/public/cpp/ukm_builders.h"
+#include "services/metrics/public/cpp/ukm_recorder.h"
+#include "services/metrics/public/cpp/ukm_source_id.h"
 #include "services/network/public/cpp/is_potentially_trustworthy.h"
 #include "services/network/public/cpp/resource_request.h"
 #include "services/network/public/cpp/shared_url_loader_factory.h"
@@ -79,6 +84,29 @@ blink::mojom::AuthenticatorStatus ToAuthenticatorStatus(
           BAD_RELYING_PARTY_ID_WRONG_CONTENT_TYPE;
   }
 }
+
+void RecordNonCanonicalRpIdOutcomeAndRun(
+    ukm::SourceId ukm_source_id,
+    webauthn::RpIdCanonicalForm rp_id_form,
+    base::OnceCallback<void(blink::mojom::AuthenticatorStatus)> callback,
+    blink::mojom::AuthenticatorStatus status) {
+  const auto outcome =
+      status == blink::mojom::AuthenticatorStatus::SUCCESS
+          ? WebAuthRequestSecurityCheckerImpl::NonCanonicalRpIdOutcome::kAllowed
+          : WebAuthRequestSecurityCheckerImpl::NonCanonicalRpIdOutcome::
+                kRejected;
+  base::UmaHistogramEnumeration(
+      rp_id_form == webauthn::RpIdCanonicalForm::kCanonicalAfterLowercasing
+          ? "WebAuthentication.NonCanonicalRpIdOutcome.CaseOnly"
+          : "WebAuthentication.NonCanonicalRpIdOutcome.Other",
+      outcome);
+  ukm::builders::WebAuthn_NonCanonicalRpId(ukm_source_id)
+      .SetCanonicalForm(static_cast<int64_t>(rp_id_form))
+      .SetOutcome(static_cast<int64_t>(outcome))
+      .Record(ukm::UkmRecorder::Get());
+  std::move(callback).Run(status);
+}
+
 }  // namespace
 
 WebAuthRequestSecurityCheckerImpl::WebAuthRequestSecurityCheckerImpl(
@@ -101,6 +129,13 @@ bool WebAuthRequestSecurityCheckerImpl::IsSameOriginWithAncestors(
 }
 
 blink::mojom::AuthenticatorStatus
+WebAuthRequestSecurityCheckerImpl::ValidateOrigin(
+    const url::Origin& caller_origin) {
+  return ToAuthenticatorStatus(
+      webauthn::OriginAllowedToMakeWebAuthnRequests(caller_origin));
+}
+
+blink::mojom::AuthenticatorStatus
 WebAuthRequestSecurityCheckerImpl::ValidateAncestorOrigins(
     const url::Origin& origin,
     RequestType type,
@@ -114,6 +149,13 @@ WebAuthRequestSecurityCheckerImpl::ValidateAncestorOrigins(
   }
 
   *is_cross_origin = !IsSameOriginWithAncestors(origin);
+
+  if (!GetContentClient()
+           ->browser()
+           ->GetWebAuthenticationDelegate()
+           ->IsWebAuthnAllowedForDocument(*render_frame_host_)) {
+    return blink::mojom::AuthenticatorStatus::NOT_ALLOWED_IN_FRAME_CONTEXT;
+  }
 
   if (uses_remote_client_data_json &&
       !render_frame_host_->IsFeatureEnabled(
@@ -168,6 +210,15 @@ WebAuthRequestSecurityCheckerImpl::ValidateDomainAndRelyingPartyID(
     RequestType request_type,
     const std::optional<RemoteDesktopParams>& remote_desktop_client_override,
     base::OnceCallback<void(blink::mojom::AuthenticatorStatus)> callback) {
+  if (!GetContentClient()
+           ->browser()
+           ->GetWebAuthenticationDelegate()
+           ->IsWebAuthnAllowedForDocument(*render_frame_host_)) {
+    std::move(callback).Run(
+        blink::mojom::AuthenticatorStatus::NOT_ALLOWED_IN_FRAME_CONTEXT);
+    return nullptr;
+  }
+
   if (remote_desktop_client_override.has_value()) {
     // SECURITY: the override origin comes from the renderer process and should
     // not be trusted by default. We only allow its use when the `caller_origin`
@@ -197,10 +248,10 @@ WebAuthRequestSecurityCheckerImpl::ValidateDomainAndRelyingPartyID(
   }
 #endif  // !BUILDFLAG(IS_ANDROID)
 
-  webauthn::ValidationStatus domain_validation =
-      webauthn::OriginAllowedToMakeWebAuthnRequests(caller_origin);
-  if (domain_validation != webauthn::ValidationStatus::kSuccess) {
-    std::move(callback).Run(ToAuthenticatorStatus(domain_validation));
+  blink::mojom::AuthenticatorStatus domain_validation =
+      ValidateOrigin(caller_origin);
+  if (domain_validation != blink::mojom::AuthenticatorStatus::SUCCESS) {
+    std::move(callback).Run(domain_validation);
     return nullptr;
   }
 
@@ -229,6 +280,16 @@ WebAuthRequestSecurityCheckerImpl::ValidateDomainAndRelyingPartyID(
       remote_desktop_client_override->skip_rp_id_validation) {
     std::move(callback).Run(blink::mojom::AuthenticatorStatus::SUCCESS);
     return nullptr;
+  }
+
+  const webauthn::RpIdCanonicalForm rp_id_form =
+      webauthn::GetRpIdCanonicalForm(relying_party_id);
+  base::UmaHistogramEnumeration("WebAuthentication.RpIdCanonicalForm",
+                                rp_id_form);
+  if (rp_id_form != webauthn::RpIdCanonicalForm::kCanonical) {
+    callback = base::BindOnce(&RecordNonCanonicalRpIdOutcomeAndRun,
+                              render_frame_host_->GetPageUkmSourceId(),
+                              rp_id_form, std::move(callback));
   }
 
   if (webauthn::OriginIsAllowedToClaimRelyingPartyId(relying_party_id,
@@ -427,17 +488,16 @@ bool WebAuthRequestSecurityCheckerImpl::
       // Combine transport hints of descriptors with identical IDs. Empty
       // transport list means _any_ transport, so the union should still be
       // empty.
-      base::flat_set<device::FidoTransportProtocol> merged_transports;
+      device::FidoTransportProtocolSet merged_transports;
       if (!it->transports.empty() &&
           !credential_descriptor.transports.empty()) {
-        std::ranges::set_union(
-            it->transports, credential_descriptor.transports,
-            std::inserter(merged_transports, merged_transports.begin()));
+        merged_transports =
+            base::Union(it->transports, credential_descriptor.transports);
       }
       unique_credential_descriptors.erase(it);
       unique_credential_descriptors.insert(
           {credential_descriptor.credential_type, credential_descriptor.id,
-           std::move(merged_transports)});
+           merged_transports});
     }
   }
   *list = {unique_credential_descriptors.begin(),

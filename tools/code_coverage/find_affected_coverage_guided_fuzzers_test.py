@@ -80,6 +80,20 @@ def make_findit_response(covered=True, revision=REPORT_REVISION):
   }
 
 
+def make_report(revision, executable_lines):
+  """Returns a FinditCoverage at revision with no covered lines."""
+  return find_affected_coverage_guided_fuzzers.FinditCoverage(
+    revision=revision,
+    executable_lines=executable_lines,
+    covered_lines={},
+  )
+
+
+def file_lines(*line_numbers):
+  """Returns lines of a file as (gn_path, report line) pairs."""
+  return {('//base/test.cc', line) for line in line_numbers}
+
+
 class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
   def setUp(self):
     patcher = mock.patch('find_affected_coverage_guided_fuzzers.subprocess.run')
@@ -133,15 +147,19 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
     pathlib.Path(out_dir, 'args.gn').touch()
     return out_dir
 
-  def _mock_findit(self, coverage_by_fuzzer):
+  def _mock_findit(self, coverage_by_fuzzer, line_counts=None):
     """Patches get_findit_coverage() using coverage_by_fuzzer, a map from
-    test_suite_type ('any' or a fuzzer name) to its raw API response or None.
+    test_suite_type ('any' or a fuzzer name) to its raw API response or None,
+    and get_findit_covered_line_count() using line_counts, a map from
+    test_suite_type to the number of lines it covers. Like the real functions,
+    the fakes take a fuzzer's GN label, or None for 'any'.
     Returns the list of (file_path, fuzzer_name, revision) queried.
     """
     module = find_affected_coverage_guided_fuzzers
     queries = []
 
-    def fake_get_findit_coverage(file_path, fuzzer_name='any', revision=None):
+    def fake_get_findit_coverage(file_path, fuzzer=None, revision=None):
+      fuzzer_name = module.findit_fuzzer_name(fuzzer)
       queries.append((file_path, fuzzer_name, revision))
       response = coverage_by_fuzzer.get(fuzzer_name)
       if not response:
@@ -154,6 +172,15 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
 
     patcher = mock.patch.object(
       module, 'get_findit_coverage', side_effect=fake_get_findit_coverage
+    )
+    self.addCleanup(patcher.stop)
+    patcher.start()
+    patcher = mock.patch.object(
+      module,
+      'get_findit_covered_line_count',
+      side_effect=lambda fuzzer=None: (line_counts or {}).get(
+        module.findit_fuzzer_name(fuzzer)
+      ),
     )
     self.addCleanup(patcher.stop)
     patcher.start()
@@ -175,6 +202,8 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
       make_findit_response(), '//base/test.cc'
     )
     self.assertEqual(coverage.revision, REPORT_REVISION)
+    # All lines but the comment are executable.
+    self.assertEqual(coverage.executable_lines, {2, 3, 4, 5})
     self.assertEqual(coverage.covered_lines, FINDIT_COVERED_LINES)
 
   def test_parse_findit_response_without_covered_lines(self):
@@ -240,13 +269,18 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
       modified_files, 'out/test', all_fuzzers, 'abc'
     )
 
-    # '//file3.cc' does not affect any fuzzer, so it maps to an empty set.
+    # Each fuzzer maps to the (file, report_line) pairs it covers; '//file3.cc'
+    # does not affect any fuzzer.
     self.assertEqual(
       affected,
       {
-        '//file1.cc': {'//fuzzer1:fuzzer1', '//fuzzer2:fuzzer2'},
-        '//file2.cc': {'//fuzzer2:fuzzer2'},
-        '//file3.cc': set(),
+        '//fuzzer1:fuzzer1': {('//file1.cc', 2), ('//file1.cc', 3)},
+        '//fuzzer2:fuzzer2': {
+          ('//file1.cc', 2),
+          ('//file1.cc', 3),
+          ('//file2.cc', 2),
+          ('//file2.cc', 3),
+        },
       },
     )
 
@@ -298,7 +332,7 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
     # The reverse deps of '//file2.cc' can't be computed, so no fuzzer is
     # reported for it.
     self.assertEqual(
-      affected, {'//file1.cc': {'//fuzzer1:fuzzer1'}, '//file2.cc': set()}
+      affected, {'//fuzzer1:fuzzer1': {('//file1.cc', 2), ('//file1.cc', 3)}}
     )
 
   def test_find_affected_fuzzers_for_file_unknown_to_findit(self):
@@ -311,7 +345,7 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
       find_affected_coverage_guided_fuzzers.find_affected_fuzzers_for_file(
         'file1.cc', 'out/test', {'//fuzzer1:fuzzer1'}, 'abc'
       ),
-      ('//file1.cc', set()),
+      ('//file1.cc', {}),
     )
 
   def test_find_affected_fuzzers_for_file_no_fuzzer_covers_changes(self):
@@ -326,7 +360,7 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
       find_affected_coverage_guided_fuzzers.find_affected_fuzzers_for_file(
         'file1.cc', 'out/test', {'//fuzzer1:fuzzer1'}, 'abc'
       ),
-      ('//file1.cc', set()),
+      ('//file1.cc', {}),
     )
     # Only the aggregated coverage is fetched, not per-fuzzer coverage.
     self.assertEqual(findit_queries, [('//file1.cc', 'any', None)])
@@ -344,7 +378,11 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
       {
         'any': make_findit_response(),
         'base_unittests_Suite_Test_fuzzer': make_findit_response(),
-        'fuzzer1': make_findit_response(),
+        # fuzzer1 only executes line 3 of the changed lines 1-3.
+        'fuzzer1': dict(
+          make_findit_response(),
+          data={'line_to_data': [[3, {'line': '  if (G())', 'count': 7}]]},
+        ),
         # fuzzer2 only executes line 5, which the CL doesn't change.
         'fuzzer2': dict(
           make_findit_response(),
@@ -359,7 +397,7 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
         {fuzz_test, '//fuzzer1:fuzzer1', '//fuzzer2:fuzzer2'},
         'abc',
       ),
-      ('//file1.cc', {fuzz_test, '//fuzzer1:fuzzer1'}),
+      ('//file1.cc', {fuzz_test: {2, 3}, '//fuzzer1:fuzzer1': {3}}),
     )
 
   def test_find_affected_fuzzers_for_file_ignores_stale_fuzzer_report(self):
@@ -377,7 +415,7 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
       find_affected_coverage_guided_fuzzers.find_affected_fuzzers_for_file(
         'file1.cc', 'out/test', {'//fuzzer1:fuzzer1'}, 'abc'
       ),
-      ('//file1.cc', set()),
+      ('//file1.cc', {}),
     )
 
   def test_find_affected_fuzzers_for_file_changes_not_in_report(self):
@@ -399,7 +437,7 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
       find_affected_coverage_guided_fuzzers.find_affected_fuzzers_for_file(
         'file1.cc', 'out/test', {'//fuzzer1:fuzzer1'}, 'abc'
       ),
-      ('//file1.cc', set()),
+      ('//file1.cc', {}),
     )
 
   def test_find_affected_fuzzers_for_file_report_is_older_than_parent(self):
@@ -421,7 +459,96 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
       find_affected_coverage_guided_fuzzers.find_affected_fuzzers_for_file(
         'file1.cc', 'out/test', {'//fuzzer1:fuzzer1'}, 'abc'
       ),
-      ('//file1.cc', {'//fuzzer1:fuzzer1'}),
+      ('//file1.cc', {'//fuzzer1:fuzzer1': {4}}),
+    )
+
+  def test_find_affected_fuzzers_for_file_insertion_next_to_comment(self):
+    # Insert a line above '// Comment.' at the top of the file. Since the
+    # comment isn't executable, lookup skips it and lands on 'void F() {',
+    # which fuzzer1 executes.
+    self._set_subprocess_run_side_effect(
+      gn_refs_mapping={'//file1.cc': '//fuzzer1:fuzzer1\n'},
+      diff_tree_stdout=dict(DIFF_TREE_STDOUT, abc=b'@@ -0,0 +1 @@\n'),
+    )
+    self._mock_findit(
+      {'any': make_findit_response(), 'fuzzer1': make_findit_response()}
+    )
+    self.assertEqual(
+      find_affected_coverage_guided_fuzzers.find_affected_fuzzers_for_file(
+        'file1.cc', 'out/test', {'//fuzzer1:fuzzer1'}, 'abc'
+      ),
+      ('//file1.cc', {'//fuzzer1:fuzzer1': {2}}),
+    )
+
+  def test_find_affected_fuzzers_for_file_insertion_between_preprocessor_blocks(
+    self,
+  ):
+    # Insert a line between two blocks that aren't compiled in the coverage
+    # build. The search crosses '#endif' above to reach A(), which only fuzzer1
+    # executes, and '#if' below to reach C(), which only fuzzer2 executes.
+    def make_response(a_count, c_count):
+      return dict(
+        make_findit_response(),
+        data={
+          'line_to_data': [
+            [1, {'line': 'void F() {', 'count': 7}],
+            [2, {'line': '  A();', 'count': a_count}],
+            [3, {'line': '#if defined(FOO)', 'count': -1}],
+            [4, {'line': '  Foo();', 'count': -1}],
+            [5, {'line': '#endif', 'count': -1}],
+            [6, {'line': '#if defined(BAR)', 'count': -1}],
+            [7, {'line': '  Bar();', 'count': -1}],
+            [8, {'line': '#endif', 'count': -1}],
+            [9, {'line': '  C();', 'count': c_count}],
+            [10, {'line': '}', 'count': 7}],
+          ]
+        },
+      )
+
+    self._set_subprocess_run_side_effect(
+      gn_refs_mapping={'//file1.cc': '//fuzzer1:fuzzer1\n//fuzzer2:fuzzer2\n'},
+      diff_tree_stdout=dict(DIFF_TREE_STDOUT, abc=b'@@ -5,0 +6 @@\n'),
+    )
+    self._mock_findit(
+      {
+        'any': make_response(7, 7),
+        'fuzzer1': make_response(7, 0),
+        'fuzzer2': make_response(0, 7),
+      }
+    )
+    self.assertEqual(
+      find_affected_coverage_guided_fuzzers.find_affected_fuzzers_for_file(
+        'file1.cc',
+        'out/test',
+        {'//fuzzer1:fuzzer1', '//fuzzer2:fuzzer2'},
+        'abc',
+      ),
+      ('//file1.cc', {'//fuzzer1:fuzzer1': {2}, '//fuzzer2:fuzzer2': {9}}),
+    )
+
+  def test_find_affected_fuzzers_for_file_fuzzer_lacks_code_near_insertion(
+    self,
+  ):
+    # Insert a line between G() and H(). Simulate a fuzzer whose binary doesn't
+    # include that code (e.g. an uninstantiated template) and only covers the
+    # closing brace on line 5. Reusing the aggregated report's lines (G() and
+    # H()) ensures fuzzer1 isn't falsely treated as covering the insertion.
+    fuzzer1_response = make_findit_response()
+    for number, data in fuzzer1_response['data']['line_to_data']:
+      if number != 5:
+        data['count'] = -1
+    self._set_subprocess_run_side_effect(
+      gn_refs_mapping={'//file1.cc': '//fuzzer1:fuzzer1\n'},
+      diff_tree_stdout=dict(DIFF_TREE_STDOUT, abc=b'@@ -3,0 +4 @@\n'),
+    )
+    self._mock_findit(
+      {'any': make_findit_response(), 'fuzzer1': fuzzer1_response}
+    )
+    self.assertEqual(
+      find_affected_coverage_guided_fuzzers.find_affected_fuzzers_for_file(
+        'file1.cc', 'out/test', {'//fuzzer1:fuzzer1'}, 'abc'
+      ),
+      ('//file1.cc', {}),
     )
 
   def test_get_affected_fuzzers_report_commit_not_fetched(self):
@@ -486,6 +613,112 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
         'gn refs out/test //testing/libfuzzer:fuzzing_engine '
         '--all --type=executable --as=label -q'
       ],
+    )
+
+  def test_pick_fuzzers_prefers_narrow_fuzzer(self):
+    # narrow covers 1% of all fuzzed lines and broad covers 50%, so narrow wins
+    # with 3 changed lines over broad's 4.
+    self.assertEqual(
+      find_affected_coverage_guided_fuzzers.pick_fuzzers(
+        {
+          '//a:broad': file_lines(1, 2, 3, 4),
+          '//a:narrow': file_lines(1, 2, 3),
+        },
+        {'//a:broad': 500, '//a:narrow': 10},
+        total_fuzzed_lines=1000,
+        max_fuzzers=1,
+      ),
+      ['//a:narrow'],
+    )
+
+  def test_pick_fuzzers_counts_only_uncovered_lines(self):
+    # a goes first, as its 2 lines * ln(100) beat b's 3 lines * ln(10). That
+    # leaves b 1 uncovered line and c 2, so c goes next.
+    self.assertEqual(
+      find_affected_coverage_guided_fuzzers.pick_fuzzers(
+        {
+          '//a:a': file_lines(1, 2),
+          '//b:b': file_lines(1, 2, 3),
+          '//c:c': file_lines(4, 5),
+        },
+        {'//a:a': 10, '//b:b': 100, '//c:c': 100},
+        total_fuzzed_lines=1000,
+        max_fuzzers=2,
+      ),
+      ['//a:a', '//c:c'],
+    )
+
+  def test_pick_fuzzers_skips_fuzzer_with_no_new_lines(self):
+    # a_copy covers the same lines as a, so once a is picked it adds nothing
+    # new. unknown has no count, so it weighs 0 and ties with a_copy's score,
+    # but it goes second because it still covers a new line.
+    self.assertEqual(
+      find_affected_coverage_guided_fuzzers.pick_fuzzers(
+        {
+          '//a:a': file_lines(1, 2),
+          '//a:a_copy': file_lines(1, 2),
+          '//z:unknown': file_lines(3),
+        },
+        {'//a:a': 10, '//a:a_copy': 10, '//z:unknown': None},
+        total_fuzzed_lines=1000,
+        max_fuzzers=2,
+      ),
+      ['//a:a', '//z:unknown'],
+    )
+
+  def test_pick_fuzzers_missing_zero_or_oversized_count_weighs_zero(self):
+    # unknown has no count, zero's count is 0, and oversized covers more lines
+    # than all fuzzers combined. They all weigh 0, so they go after narrow, in
+    # alphabetical order.
+    self.assertEqual(
+      find_affected_coverage_guided_fuzzers.pick_fuzzers(
+        {
+          '//a:narrow': file_lines(1),
+          '//a:oversized': file_lines(2, 3),
+          '//a:unknown': file_lines(4, 5),
+          '//a:zero': file_lines(6, 7),
+        },
+        {
+          '//a:narrow': 10,
+          '//a:oversized': 2000,
+          '//a:unknown': None,
+          '//a:zero': 0,
+        },
+        total_fuzzed_lines=1000,
+        max_fuzzers=4,
+      ),
+      ['//a:narrow', '//a:oversized', '//a:unknown', '//a:zero'],
+    )
+
+  def test_pick_fuzzers_starts_new_round_once_all_lines_covered(self):
+    # After a, every changed line is covered, so a new round starts with the
+    # lines the remaining fuzzers cover: just line 1 (line 2 would keep the
+    # round from ever ending). b is the narrowest, so it goes next and ends
+    # that round too. Then d goes, as it's narrower than c.
+    self.assertEqual(
+      find_affected_coverage_guided_fuzzers.pick_fuzzers(
+        {
+          '//a:a': file_lines(1, 2),
+          '//b:b': file_lines(1),
+          '//c:c': file_lines(1),
+          '//d:d': file_lines(1),
+        },
+        {'//a:a': 1, '//b:b': 10, '//c:c': 500, '//d:d': 20},
+        total_fuzzed_lines=1000,
+        max_fuzzers=3,
+      ),
+      ['//a:a', '//b:b', '//d:d'],
+    )
+
+  def test_pick_fuzzers_without_total_picks_most_new_lines(self):
+    self.assertEqual(
+      find_affected_coverage_guided_fuzzers.pick_fuzzers(
+        {'//a:narrow': file_lines(1), '//a:broad': file_lines(1, 2)},
+        {'//a:narrow': 10, '//a:broad': 500},
+        total_fuzzed_lines=None,
+        max_fuzzers=1,
+      ),
+      ['//a:broad'],
     )
 
   def test_find_reverse_deps(self):
@@ -581,14 +814,49 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
       ],
     )
 
-  def test_main_returns_at_most_max_fuzzers(self):
+  def test_main_sorts_fuzzers_if_all_fit(self):
     self._set_subprocess_run_side_effect(
       git_diff_stdout='file1.cc\0',
       gn_refs_mapping={
         '//testing/libfuzzer:fuzzing_engine': (
           '//fuzzer1:fuzzer1\n//fuzzer2:fuzzer2\n'
         ),
-        '//file1.cc': '//fuzzer1:fuzzer1\n//fuzzer2:fuzzer2\n',
+      },
+    )
+    out_dir = self.make_out_dir()
+    module = find_affected_coverage_guided_fuzzers
+    # Exactly --max-fuzzers fuzzers cover the changed lines. They're out of
+    # order, as when fuzzer2's file finishes first.
+    affected = {
+      '//fuzzer2:fuzzer2': file_lines(2),
+      '//fuzzer1:fuzzer1': file_lines(3),
+    }
+    self.enterContext(
+      mock.patch.object(module, 'get_affected_fuzzers', return_value=affected)
+    )
+    mock_get_line_count = self.enterContext(
+      mock.patch.object(module, 'get_findit_covered_line_count')
+    )
+
+    with mock.patch('sys.argv', main_argv(out_dir, max_fuzzers=2)):
+      self.assertEqual(module.main(), 0)
+    self.assertEqual(
+      read_output_json(out_dir),
+      {'fuzzers': ['//fuzzer1:fuzzer1', '//fuzzer2:fuzzer2']},
+    )
+    # No need to fetch line counts when all affected fuzzers fit.
+    mock_get_line_count.assert_not_called()
+
+  def test_main_returns_at_most_max_fuzzers(self):
+    # fuzzer2 is a FUZZ_TEST, which Findit knows without '__generate'.
+    fuzz_test = '//fuzzer2:fuzzer2__generate'
+    self._set_subprocess_run_side_effect(
+      git_diff_stdout='file1.cc\0',
+      gn_refs_mapping={
+        '//testing/libfuzzer:fuzzing_engine': (
+          f'//fuzzer1:fuzzer1\n{fuzz_test}\n'
+        ),
+        '//file1.cc': f'//fuzzer1:fuzzer1\n{fuzz_test}\n',
       },
     )
     out_dir = self.make_out_dir()
@@ -597,15 +865,77 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
         'any': make_findit_response(),
         'fuzzer1': make_findit_response(),
         'fuzzer2': make_findit_response(),
-      }
+      },
+      line_counts={'any': 300000, 'fuzzer1': 200000, 'fuzzer2': 10},
     )
 
     with mock.patch('sys.argv', main_argv(out_dir, max_fuzzers=1)):
       self.assertEqual(find_affected_coverage_guided_fuzzers.main(), 0)
-    # Both fuzzers cover the changed lines meaning --max-fuzzers drops one.
+    # Both fuzzers cover the changed lines, so --max-fuzzers=1 drops the broad
+    # fuzzer1, which covers 2/3 of all fuzzed lines.
+    self.assertEqual(read_output_json(out_dir), {'fuzzers': [fuzz_test]})
+
+  @mock.patch('find_affected_coverage_guided_fuzzers.urllib.request.urlopen')
+  def test_get_findit_covered_line_count(self, mock_urlopen):
+    response = mock_urlopen.return_value.__enter__.return_value
+    response.read.return_value = json.dumps(
+      {
+        'data': {
+          'metadata': {
+            'summaries': [
+              {'name': 'function', 'covered': 3, 'total': 4},
+              {'name': 'line', 'covered': 7550, 'total': 9000},
+            ]
+          }
+        }
+      }
+    ).encode('utf-8')
+
     self.assertEqual(
-      read_output_json(out_dir), {'fuzzers': ['//fuzzer1:fuzzer1']}
+      find_affected_coverage_guided_fuzzers.get_findit_covered_line_count(
+        '//base:base_unittests_Suite_Test_fuzzer__generate'
+      ),
+      7550,
     )
+    url = urlparse(mock_urlopen.call_args[0][0].full_url)
+    self.assertEqual(url.path, '/coverage/p/chromium/dir')
+    self.assertEqual(
+      parse_qs(url.query),
+      {
+        'path': ['//'],
+        'platform': ['fuzz'],
+        # Findit knows a FUZZ_TEST without '__generate'.
+        'test_suite_type': ['base_unittests_Suite_Test_fuzzer'],
+        'raw': ['true'],
+      },
+    )
+
+  @mock.patch('find_affected_coverage_guided_fuzzers.time.sleep')
+  @mock.patch('find_affected_coverage_guided_fuzzers.urllib.request.urlopen')
+  def test_get_findit_covered_line_count_with_malformed_response(
+    self, mock_urlopen, mock_sleep
+  ):
+    response = mock_urlopen.return_value.__enter__.return_value
+    # The summaries lack the 'line' entry.
+    response.read.return_value = json.dumps(
+      {
+        'data': {
+          'metadata': {
+            'summaries': [{'name': 'function', 'covered': 3, 'total': 4}]
+          }
+        }
+      }
+    ).encode('utf-8')
+
+    with self.assertLogs(level='WARNING'):
+      self.assertIsNone(
+        find_affected_coverage_guided_fuzzers.get_findit_covered_line_count(
+          '//cc/paint:transfer_cache_fuzzer'
+        )
+      )
+    # Retrying won't fix a malformed response.
+    self.assertEqual(mock_urlopen.call_count, 1)
+    mock_sleep.assert_not_called()
 
   @mock.patch('find_affected_coverage_guided_fuzzers.urllib.request.urlopen')
   def test_get_findit_coverage_success(self, mock_urlopen):
@@ -616,7 +946,7 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
     mock_urlopen.return_value.__enter__.return_value = fake_response
 
     result = find_affected_coverage_guided_fuzzers.get_findit_coverage(
-      'base/test.cc', 'base_json_reader_fuzzer', REPORT_REVISION
+      'base/test.cc', '//base:base_json_reader_fuzzer', REPORT_REVISION
     )
     self.assertEqual(result.covered_lines, FINDIT_COVERED_LINES)
     self.assertEqual(result.revision, REPORT_REVISION)
@@ -643,7 +973,10 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
     )
     mock_urlopen.return_value.__enter__.return_value = fake_response
 
-    find_affected_coverage_guided_fuzzers.get_findit_coverage('//base/test.cc')
+    result = find_affected_coverage_guided_fuzzers.get_findit_coverage(
+      '//base/test.cc'
+    )
+    self.assertEqual(result.executable_lines, {2, 3, 4, 5})
 
     req = mock_urlopen.call_args[0][0]
     self.assertEqual(
@@ -677,6 +1010,21 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
     self.assertEqual(mock_urlopen.call_count, 1)
     mock_sleep.assert_not_called()
 
+  @mock.patch('find_affected_coverage_guided_fuzzers.urllib.request.urlopen')
+  def test_get_findit_coverage_with_malformed_line_data(self, mock_urlopen):
+    # Each line should be a [line_number, data] pair.
+    response = dict(make_findit_response(), data={'line_to_data': [[1]]})
+    mock_urlopen.return_value.__enter__.return_value.read.return_value = (
+      json.dumps(response).encode('utf-8')
+    )
+
+    with self.assertLogs(level='WARNING'):
+      self.assertIsNone(
+        find_affected_coverage_guided_fuzzers.get_findit_coverage(
+          '//base/test.cc'
+        )
+      )
+
   def test_get_findit_coverage_with_empty_path(self):
     with self.assertRaises(AssertionError):
       find_affected_coverage_guided_fuzzers.get_findit_coverage('')
@@ -698,7 +1046,7 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
     ]
 
     result = find_affected_coverage_guided_fuzzers.get_findit_coverage(
-      '//base/test.cc', 'base_json_reader_fuzzer'
+      '//base/test.cc', '//base:base_json_reader_fuzzer'
     )
 
     self.assertEqual(result.covered_lines, FINDIT_COVERED_LINES)
@@ -738,7 +1086,7 @@ class FindAffectedCoverageGuidedFuzzersTest(unittest.TestCase):
     )
 
     result = find_affected_coverage_guided_fuzzers.get_findit_coverage(
-      '//base/test.cc', 'unknown_fuzzer'
+      '//base/test.cc', '//unknown:unknown_fuzzer'
     )
 
     self.assertIsNone(result)
@@ -919,7 +1267,7 @@ class GitHelpersTest(unittest.TestCase):
           modified={2, 5}, insertions={0, 3}
         ),
         cl,
-        report,
+        make_report(report, executable_lines=set(range(1, 8))),
         'base/f.cc',
       ),
       # Line 5 is line 6 in the report, and line 2 changed since, so it's
@@ -927,6 +1275,41 @@ class GitHelpersTest(unittest.TestCase):
       # the report) and the one after line 3 by lines 3 and 4 (lines 4 and 5).
       {2, 4, 5, 6},
     )
+
+  def test_map_changed_lines_to_report_lines_walks_to_executable_lines(self):
+    report = self.commit(
+      'base/f.cc', 'x\nvoid F() {\n  A();\n\n  // B.\n  C();\n}\n'
+    )
+    # After the report's commit, another CL removed 'x' from the top and
+    # changed A() to A2(), shifting parent lines by +1 in the report.
+    self.commit('base/f.cc', 'void F() {\n  A2();\n\n  // B.\n  C();\n}\n')
+    cl = self.commit('base/g.cc', 'cl\n')
+    coverage_report = make_report(report, executable_lines={2, 3, 6, 7})
+
+    def report_lines(modified=(), insertions=()):
+      return (
+        find_affected_coverage_guided_fuzzers.map_changed_lines_to_report_lines(
+          find_affected_coverage_guided_fuzzers.ChangedLines(
+            set(modified), set(insertions)
+          ),
+          cl,
+          coverage_report,
+          'base/f.cc',
+        )
+      )
+
+    # Modified lines map directly, even if they aren't executable.
+    self.assertEqual(report_lines(modified={3, 4}), {4, 5})
+    # Insertion after the blank line (parent line 3): searching up skips A2()
+    # (changed since the report) and lands on 'void F() {' (report line 2);
+    # searching down skips '// B.' and lands on 'C();' (report line 6).
+    self.assertEqual(report_lines(insertions={3}), {2, 6})
+    # Insertion after 'void F() {' (parent line 1): searching down skips A2()
+    # (changed since the report) and lands on 'C();' (report line 6).
+    self.assertEqual(report_lines(insertions={1}), {2, 6})
+    # Insertions at the start or end of the file only have one side to search.
+    self.assertEqual(report_lines(insertions={0}), {2})
+    self.assertEqual(report_lines(insertions={6}), {7})
 
   def test_get_diff_hunks_binary_looking_file(self):
     # Without --text, git prints no hunks for a file with a NUL byte, so the

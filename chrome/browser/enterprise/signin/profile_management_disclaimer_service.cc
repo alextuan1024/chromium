@@ -10,9 +10,12 @@
 #include "base/check_is_test.h"
 #include "base/command_line.h"
 #include "base/feature_list.h"
+#include "base/memory/raw_ref.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/metrics/user_metrics.h"
 #include "base/metrics/user_metrics_action.h"
+#include "base/time/default_tick_clock.h"
+#include "base/time/tick_clock.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/enterprise/signin/managed_profile_creation_controller.h"
 #include "chrome/browser/enterprise/signin/signals_disclaimer_metrics.h"
@@ -59,7 +62,6 @@
 #include "components/prefs/pref_service.h"
 #include "components/signin/public/base/signin_pref_names.h"
 #include "components/signin/public/base/signin_prefs.h"
-#include "components/signin/public/base/signin_switches.h"
 #include "components/signin/public/identity_manager/account_info.h"
 #include "components/signin/public/identity_manager/primary_account_change_event.h"
 #include "components/signin/public/identity_manager/tribool.h"
@@ -77,7 +79,7 @@ bool CanTryPolicyRegistration(std::optional<base::Time> last_failure_time) {
   }
 
   return base::Time::Now() - last_failure_time.value() >
-         switches::kPolicyDisclaimerRegistrationRetryDelay.Get();
+         ProfileManagementDisclaimerService::kPolicyRegistrationRetryDelay;
 }
 
 bool IsSigninRegistration(signin_metrics::AccessPoint access_point) {
@@ -87,25 +89,16 @@ bool IsSigninRegistration(signin_metrics::AccessPoint access_point) {
                              kEnterpriseManagementDisclaimerAfterBrowserFocus;
 }
 
-bool AllowDisclaimer(signin_metrics::AccessPoint access_point) {
-  if (base::FeatureList::IsEnabled(switches::kEnforceManagementDisclaimer)) {
-    return true;
-  }
-  return access_point != signin_metrics::AccessPoint::
-                             kEnterpriseManagementDisclaimerAtStartup &&
-         access_point != signin_metrics::AccessPoint::
-                             kEnterpriseManagementDisclaimerAfterBrowserFocus &&
-         access_point != signin_metrics::AccessPoint::
-                             kEnterpriseManagementDisclaimerAfterSignin;
-}
-
 }  // namespace
 
 ProfileManagementDisclaimerService::ProfileManagementDisclaimerService(
-    Profile* profile)
+    Profile* profile,
+    const base::TickClock* tick_clock)
     : profile_(*profile),
       state_(std::make_unique<ResetableState>()),
-      signin_prefs_(*profile->GetPrefs()) {
+      signin_prefs_(*profile->GetPrefs()),
+      tick_clock_(raw_ref<const base::TickClock>::from_ptr(
+          tick_clock ? tick_clock : base::DefaultTickClock::GetInstance())) {
   if (base::FeatureList::IsEnabled(
           policy::features::kDeviceSignalsBackfillDisclaimer) &&
       policy::features::kClearDeviceSignalsPermissionOnStartup.Get()) {
@@ -228,10 +221,6 @@ void ProfileManagementDisclaimerService::
     return;
   }
 
-  if (!AllowDisclaimer(access_point)) {
-    return;
-  }
-
   if (!state_->account_id.empty() && state_->account_id != account_id) {
     // If the account is different from the one we are already handling, reset
     // the state. This can happen if the account is removed and another one is
@@ -320,6 +309,13 @@ void ProfileManagementDisclaimerService::
   }
 
   if (policy::features::IsMigrateSecureConnectApiToDmServerEnabled()) {
+    // After a failed fetch, an automatic attempt (`cancelable`) waits before
+    // asking the server again, so that a server outage is not retried on every
+    // trigger, such as each browser activation.
+    if (state_->cancelable && ShouldDelayManagementStatusFetch(account_id)) {
+      Reset();
+      return;
+    }
     state_->is_fetching_management_status = true;
     if (profile_separation_policies_for_testing_.has_value() ||
         user_choice_for_testing_.has_value() || auto_accept_management_) {
@@ -568,6 +564,14 @@ bool ProfileManagementDisclaimerService::MaybeAutoAcceptManagement() {
   return true;
 }
 
+bool ProfileManagementDisclaimerService::ShouldDelayManagementStatusFetch(
+    const CoreAccountId& account_id) const {
+  auto it = last_failed_management_status_fetch_.find(account_id);
+  return it != last_failed_management_status_fetch_.end() &&
+         tick_clock_->NowTicks() - it->second <
+             kManagementStatusFetchRetryDelay;
+}
+
 void ProfileManagementDisclaimerService::OnManagementStatusFetched(
     base::WeakPtr<ResetableState> state_weak_ptr,
     const CoreAccountId& account_id,
@@ -582,12 +586,21 @@ void ProfileManagementDisclaimerService::OnManagementStatusFetched(
   }
   state_->is_fetching_management_status = false;
 
+  if (status.has_value()) {
+    last_failed_management_status_fetch_.erase(account_id);
+  } else {
+    last_failed_management_status_fetch_[account_id] = tick_clock_->NowTicks();
+  }
+
   const bool is_managed_account =
       status.has_value() && status->CanBeSubjectedToEnterprisePolicies();
   GaiaId gaia_id = GetExtendedAccountInfo(state_->account_id).GetGaiaId();
+  // Only an answer from the server starts the retry delay. A fetch that failed
+  // or timed out says nothing about the account, so the next attempt must ask
+  // the server again.
   UpdatePolicyRegistrationFailureTime(
       gaia_id, is_managed_account,
-      /*update_failure_time_on_unmanaged=*/true);
+      /*update_failure_time_on_unmanaged=*/status.has_value());
 
   if (!IsEligibleForManagementDisclaimer(is_managed_account)) {
     if (gaia_id.empty()) {
@@ -836,6 +849,11 @@ void ProfileManagementDisclaimerService::OpenPrivacyPolicyArticlePopUp(
     } else {
       privacy_article_browser_.reset();
     }
+  }
+
+  if (GetBrowserWindowCreationStatusForProfile(*profile_) !=
+      BrowserWindowInterface::CreationStatus::kOk) {
+    return;
   }
 
   // This will open a new browser window in the same profile. We need to make

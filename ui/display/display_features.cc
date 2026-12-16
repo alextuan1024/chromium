@@ -40,6 +40,14 @@ BASE_FEATURE(kCtmColorManagement, base::FEATURE_ENABLED_BY_DEFAULT);
 // will cause the color primaries to be interpreted as Rec709 (as opposed to
 // the color primaries from the EDID).
 BASE_FEATURE(kDrmColorSpaceDefaultIsRec709, base::FEATURE_DISABLED_BY_DEFAULT);
+
+// Uses EDID-based display IDs as display IDs when available, so that a display
+// keeps its ID regardless of the connector (e.g. MST port) it's attached to.
+BASE_FEATURE(kUseEdidBasedDisplayIds, base::FEATURE_DISABLED_BY_DEFAULT);
+
+bool IsUseEdidBasedDisplayIdsEnabled() {
+  return base::FeatureList::IsEnabled(kUseEdidBasedDisplayIds);
+}
 #endif
 
 #if BUILDFLAG(IS_MAC)
@@ -65,15 +73,6 @@ BASE_FEATURE(kOledScaleFactorEnabled, base::FEATURE_DISABLED_BY_DEFAULT);
 
 bool IsOledScaleFactorEnabled() {
   return base::FeatureList::IsEnabled(kOledScaleFactorEnabled);
-}
-
-// A temporary flag to control hardware mirroring until it is decided whether to
-// permanently remove hardware mirroring support. See crbug.com/1161556 for
-// details.
-BASE_FEATURE(kEnableHardwareMirrorMode, base::FEATURE_DISABLED_BY_DEFAULT);
-
-bool IsHardwareMirrorModeEnabled() {
-  return base::FeatureList::IsEnabled(kEnableHardwareMirrorMode);
 }
 
 // A temporary flag to require Content Protection to use provisioned key as the

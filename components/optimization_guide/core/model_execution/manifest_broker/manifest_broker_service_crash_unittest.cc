@@ -24,6 +24,7 @@
 #include "components/optimization_guide/core/model_execution/test/feature_config_builder.h"
 #include "components/optimization_guide/core/model_execution/test/request_builder.h"
 #include "components/optimization_guide/core/model_execution/test/response_holder.h"
+#include "components/optimization_guide/core/optimization_guide_features.h"
 #include "components/optimization_guide/proto/features/example_for_testing.pb.h"
 #include "components/optimization_guide/proto/manifest.pb.h"
 #include "services/on_device_model/public/cpp/test_support/fake_service.h"
@@ -38,6 +39,12 @@ namespace {
 class ManifestBrokerServiceCrashTest : public testing::Test {
  public:
   ManifestBrokerServiceCrashTest() {}
+
+  void SetUp() override {
+    if (!features::IsOnDeviceExecutionEnabled()) {
+      GTEST_SKIP() << "On-device execution is not enabled on this platform.";
+    }
+  }
 
  protected:
   ScopedModelBrokerFeatureList scoped_feature_list_;
@@ -66,6 +73,42 @@ TEST_F(ManifestBrokerServiceCrashTest, RespectsGpuBlockedError) {
 
   fake_.launcher().clear_did_launch_service();
   // Using the original session should not trigger launching the service again.
+  session->AddContext(UserInputRequest("baz"));
+  task_environment_.FastForwardBy(base::Seconds(1));
+  EXPECT_FALSE(fake_.launcher().did_launch_service());
+}
+
+TEST_F(ManifestBrokerServiceCrashTest, RespectsGpuBlockedCpuAdapterError) {
+  ScenarioBuilder::MinimalTestScenario(fake_.component_state());
+  ASSERT_TRUE(fake_.WarmupPrefsAndAssets());
+  fake_.settings().service_disconnect_reason =
+      on_device_model::ServiceDisconnectReason::kGpuBlockedCpuAdapter;
+  auto session = fake_.CreateSession();
+  ASSERT_TRUE(session);
+
+  task_environment_.FastForwardBy(base::Seconds(1));
+  ASSERT_EQ(fake_.client().GetSubscriber("test").unavailable_reason(),
+            mojom::ModelUnavailableReason::kNotSupported);
+
+  fake_.launcher().clear_did_launch_service();
+  session->AddContext(UserInputRequest("baz"));
+  task_environment_.FastForwardBy(base::Seconds(1));
+  EXPECT_FALSE(fake_.launcher().did_launch_service());
+}
+
+TEST_F(ManifestBrokerServiceCrashTest, RespectsGpuConfigError) {
+  ScenarioBuilder::MinimalTestScenario(fake_.component_state());
+  ASSERT_TRUE(fake_.WarmupPrefsAndAssets());
+  fake_.settings().service_disconnect_reason =
+      on_device_model::ServiceDisconnectReason::kGpuConfigError;
+  auto session = fake_.CreateSession();
+  ASSERT_TRUE(session);
+
+  task_environment_.FastForwardBy(base::Seconds(1));
+  ASSERT_EQ(fake_.client().GetSubscriber("test").unavailable_reason(),
+            mojom::ModelUnavailableReason::kNotSupported);
+
+  fake_.launcher().clear_did_launch_service();
   session->AddContext(UserInputRequest("baz"));
   task_environment_.FastForwardBy(base::Seconds(1));
   EXPECT_FALSE(fake_.launcher().did_launch_service());

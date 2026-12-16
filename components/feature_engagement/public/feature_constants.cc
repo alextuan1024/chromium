@@ -68,6 +68,9 @@ BASE_FEATURE(kIPHCriticalActionAppMenuFeature,
 BASE_FEATURE(kIPHCriticalActionFilterChipFeature,
              "IPH_CriticalActionFilterChip",
              base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kIPHDelightDinoBookmarkFeature,
+             "IPH_DelightDinoBookmark",
+             base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kIPHDesktopSharedHighlightingFeature,
              "IPH_DesktopSharedHighlighting",
              base::FEATURE_DISABLED_BY_DEFAULT);
@@ -141,6 +144,9 @@ BASE_FEATURE(kIPHGlassFrameOptInFeature,
              base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kIPHGlassFrameOptOutFeature,
              "IPH_GlassFrameOptOut",
+             base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kIPHGlicAskGeminiWayfindingFeature,
+             "IPH_GlicAskGeminiWayfinding",
              base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kIPHGlicPromoFeature,
              "IPH_GlicPromo",
@@ -293,6 +299,8 @@ BASE_FEATURE(kIPHSplitViewHorizontalIndirectAccessFeature,
 BASE_FEATURE(kIPHVerticalTabsExpandOnHoverFeature,
              "IPH_VerticalTabsExpandOnHoverFeature",
              base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kIPH_VerticalTabsPostUndoFeature,
+             base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kIPH_VerticalTabsTabGroupsInOrganizerFeature,
              base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kIPHVerticalTabstripTutorialFeature,
@@ -301,6 +309,18 @@ BASE_FEATURE(kIPHVerticalTabstripTutorialFeature,
 constinit const base::FeatureParam<int>
     kIPHVerticalTabstripTutorialMinTabsParam{
         &kIPHVerticalTabstripTutorialFeature, "x_min_tabs_for_promo", 20};
+constexpr base::FeatureParam<IPHVerticalTabstripTutorialVariant>::Option
+    kIPHVerticalTabstripTutorialVariantOptions[] = {
+        {IPHVerticalTabstripTutorialVariant::kControl, "control"},
+        {IPHVerticalTabstripTutorialVariant::kTryMoving, "try_moving"},
+        {IPHVerticalTabstripTutorialVariant::kSeeMoreTitles, "see_more_titles"},
+        {IPHVerticalTabstripTutorialVariant::kCrowdedTabs, "crowded_tabs"},
+};
+constinit const base::FeatureParam<IPHVerticalTabstripTutorialVariant>
+    kIPHVerticalTabstripTutorialVariantParam{
+        &kIPHVerticalTabstripTutorialFeature, "x_iph_variant",
+        IPHVerticalTabstripTutorialVariant::kControl,
+        &kIPHVerticalTabstripTutorialVariantOptions};
 BASE_FEATURE(kIPHTabGroupsFocusingFeature,
              "IPH_TabGroupsFocusingFeature",
              base::FEATURE_DISABLED_BY_DEFAULT);
@@ -371,6 +391,9 @@ BASE_FEATURE(kIPHBookmarkBarSimplifiedFeature,
         // BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA)
 
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+BASE_FEATURE(kIPHExtensionsManageSiteAccessTutorial,
+             "IPH_ExtensionsManageSiteAccessTutorial",
+             base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kIPHExtensionsPinnedByDefaultFeature,
              "IPH_ExtensionsPinnedByDefault",
              base::FEATURE_DISABLED_BY_DEFAULT);
@@ -378,6 +401,9 @@ BASE_FEATURE(kIPHExtensionsPinnedByDefaultFeature,
 
 #if BUILDFLAG(IS_ANDROID)
 // BASE_FEATURE_ANDROID_START
+BASE_FEATURE(kIPHAccountSettingsAvatarCustomization,
+             "IPH_AccountSettingsAvatarCustomization",
+             base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kIPHAccountSettingsHistorySync,
              "IPH_AccountSettingsHistorySync",
              base::FEATURE_DISABLED_BY_DEFAULT);
@@ -389,6 +415,9 @@ BASE_FEATURE(kIPHAndroidBottomBarEducation,
              base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kIPHAndroidBottomBarEducationTooltips,
              "IPH_AndroidBottomBarEducationTooltips",
+             base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kIPHAndroidBottomBarGlicStandalone,
+             "IPH_AndroidBottomBarGlicStandalone",
              base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kIPHAndroidTabDeclutter,
              "IPH_AndroidTabDeclutter",
@@ -590,9 +619,6 @@ BASE_FEATURE(kIPHGestureUserEducation,
 BASE_FEATURE(kIPHGlicPromoAndroidFeature,
              "IPH_GlicPromoAndroid",
              base::FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE(kIPHIdentityDiscFeature,
-             "IPH_IdentityDisc",
-             base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kIPHIncognitoIndicatorCloseAllWindows,
              "IPH_IncognitoIndicatorCloseAllWindows",
              base::FEATURE_ENABLED_BY_DEFAULT);
@@ -679,6 +705,9 @@ BASE_FEATURE(kIPHTabGroupsSurfaceFeature,
              base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kIPHTabGroupsSurfaceOnHideFeature,
              "IPH_TabGroupsSurfaceOnHide",
+             base::FEATURE_ENABLED_BY_DEFAULT);
+BASE_FEATURE(kIPHTabGroupSyncAppMenuFeature,
+             "IPH_TabGroupSyncAppMenu",
              base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kIPHTabGroupSyncOnStripFeature,
              "IPH_TabGroupSyncOnStrip",
@@ -948,6 +977,9 @@ constexpr base::FeatureParam<int> kIPHiOSDefaultBrowserOffCyclePromoCooldown{
     &kIPHiOSDefaultBrowserOffCyclePromoFeature,
     /*name=*/"cooldown-days",
     /*default_value=*/10 * 365};
+BASE_FEATURE(kIPHiOSDeferredFirstRunFeature,
+             "IPH_iOSDeferredFirstRunFeature",
+             base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kIPHiOSReminderNotificationsOverflowMenuBubbleFeature,
              "IPH_iOSReminderNotificationsOverflowMenuBubbleFeature",
              base::FEATURE_ENABLED_BY_DEFAULT);
@@ -971,7 +1003,6 @@ BASE_FEATURE(kIPHiOSFeedSwipeStaticFeature,
 BASE_FEATURE(kIPHiOSFeedSwipeAnimatedFeature,
              "IPH_iOSFeedSwipeAnimatedFeature",
              base::FEATURE_ENABLED_BY_DEFAULT);
-
 
 BASE_FEATURE(kIPHIOSPageActionMenu,
              "IPH_iOSPageActionMenu",
@@ -1023,13 +1054,9 @@ BASE_FEATURE(kIPHiOSGeminiImageRemixFeature,
              "IPH_iOSGeminiImageRemixFeature",
              base::FEATURE_ENABLED_BY_DEFAULT);
 
-BASE_FEATURE(kIPHiOSNewIAPromoFeature,
-             "IPH_iOSNewIAPromoFeature",
-             base::FEATURE_ENABLED_BY_DEFAULT);
-
 BASE_FEATURE(kIPHiOSBottomOmniboxFeature,
              "IPH_iOSBottomOmniboxFeature",
-             base::FEATURE_ENABLED_BY_DEFAULT);
+             base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kIPHiOSGeminiExternalAppStoreEvent,
              "IPH_iOSGeminiExternalAppStoreEvent",
@@ -1047,9 +1074,6 @@ BASE_FEATURE(kIPHiOSActiveDaysTrackingFeature,
 
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_LINUX) || \
     BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA)
-BASE_FEATURE(kIPHAutofillAtMemoryFeature,
-             "IPH_AutofillAtMemory",
-             base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kIPHAutofillBnplAffirmOrZipSuggestionFeature,
              "IPH_AutofillBnplAffirmOrZipSuggestion",
              base::FEATURE_ENABLED_BY_DEFAULT);
@@ -1094,9 +1118,14 @@ BASE_FEATURE(kIPHAutofillEnableLoyaltyCardsFeature,
 BASE_FEATURE(kIPHAutofillOmniboxPaymentChipFeature,
              "IPH_AutofillOmniboxPaymentChip",
              base::FEATURE_ENABLED_BY_DEFAULT);
+// TODO(crbug.com/584827355): Revisit whether to show this IPH. When the promo
+// code field is outside the viewport, the bubble is anchored at the top left of
+// the page, because `AutofillFieldPromoViewImpl` shows it even if the field
+// bounds do not intersect the web contents bounds. Likely fix: don't show the
+// IPH if that intersection is empty.
 BASE_FEATURE(kIPHAutofillWalletDirectOffersFeature,
              "IPH_AutofillWalletDirectOffers",
-             base::FEATURE_ENABLED_BY_DEFAULT);
+             base::FEATURE_DISABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE) ||
         // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) ||
         // BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA)

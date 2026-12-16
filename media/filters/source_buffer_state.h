@@ -91,6 +91,10 @@ class MEDIA_EXPORT SourceBufferState {
                         base::TimeDelta append_window_end,
                         base::TimeDelta* timestamp_offset);
 
+  // Forces a kConfigChanged boundary before any subsequently appended buffers
+  // on all streams managed by this object.
+  void ForceConfigChange();
+
   // Calls Remove(|start|, |end|, |duration|) on all
   // ChunkDemuxerStreams managed by this object.
   void Remove(base::TimeDelta start,
@@ -115,6 +119,10 @@ class MEDIA_EXPORT SourceBufferState {
 
   // Returns true if currently parsing a media segment, or false otherwise.
   bool parsing_media_segment() const { return parsing_media_segment_; }
+
+  // Returns true if the underlying StreamParser still holds incomplete box,
+  // packet, or frame bytes awaiting more data.
+  bool HasUnparsedData() const;
 
   // Returns the 'Generate Timestamps Flag' for this SourceBuffer's byte stream
   // format parser as described in the MSE Byte Stream Format Registry.
@@ -155,7 +163,7 @@ class MEDIA_EXPORT SourceBufferState {
   void Seek(base::TimeDelta seek_time);
   void CompletePendingReadIfPossible();
   void OnSetDuration(base::TimeDelta duration);
-  void MarkEndOfStream();
+  [[nodiscard]] bool MarkEndOfStream();
   void UnmarkEndOfStream();
   void Shutdown();
   // Sets the memory limit on each stream of a specific type.
@@ -264,7 +272,8 @@ class MEDIA_EXPORT SourceBufferState {
 
   // Note that ChunkDemuxerStreams are created and owned by the parent
   // ChunkDemuxer. They are not owned by |this|.
-  using DemuxerStreamMap = std::map<StreamParser::TrackId, ChunkDemuxerStream*>;
+  using DemuxerStreamMap =
+      std::map<StreamParser::TrackId, raw_ptr<ChunkDemuxerStream>>;
   DemuxerStreamMap audio_streams_;
   DemuxerStreamMap video_streams_;
 

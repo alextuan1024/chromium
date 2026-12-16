@@ -8,8 +8,10 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <utility>
 
 #include "base/base64.h"
+#include "base/check.h"
 #include "base/containers/flat_map.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
@@ -17,6 +19,7 @@
 #include "base/json/json_writer.h"
 #include "base/memory/ptr_util.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/strings/stringprintf.h"
 #include "base/unguessable_token.h"
 #include "base/values.h"
@@ -35,8 +38,12 @@
 #include "content/public/browser/cors_origin_pattern_setter.h"
 #include "content/public/browser/devtools_agent_host_client.h"
 #include "content/public/browser/devtools_manager_delegate.h"
+#include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/navigation_throttle.h"
-#include "content/public/common/content_client.h"
+#include "content/public/browser/page.h"
+#include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/render_process_host.h"
+#include "content/public/browser/web_contents_observer.h"
 #include "content/public/common/url_constants.h"
 #include "url/url_constants.h"
 
@@ -191,7 +198,7 @@ struct BrowserConnectorHostClientPermissions {
   bool allow_unsafe_operations = false;
 };
 
-class BrowserToPageConnector {
+class BrowserToPageConnector : public WebContentsObserver {
  public:
   class BrowserConnectorHostClient : public DevToolsAgentHostClient {
    public:
@@ -235,10 +242,22 @@ class BrowserToPageConnector {
       BrowserConnectorHostClientPermissions permissions,
       DevToolsAgentHostClient::PeerMetadata peer_metadata,
       std::unique_ptr<Target::Backend::ExposeDevToolsProtocolCallback> callback)
-      : binding_name_(binding_name),
+      : WebContentsObserver(page_host->GetWebContents()),
+        binding_name_(binding_name),
         page_host_(page_host),
         peer_metadata_(std::move(peer_metadata)),
         pending_callback_(std::move(callback)) {
+    // A siteless about:blank target granted a `window.cdp` bridge to a trusted
+    // browser-level DevTools session never reaches SiteInstanceImpl's
+    // SetIsUsed(), so its renderer process would otherwise stay IsUnused() and
+    // be eligible for reuse by unrelated sites at the process limit. Mark the
+    // target's process used now and re-apply across main-frame process swaps
+    // while this connector is alive.
+    // TODO(crbug.com/593054551): Track active BrowserToPageConnector hosts so
+    // RenderProcessHostImpl::MayReuseHost() also prevents cross-tab reuse when
+    // strict site isolation is not active.
+    MarkTargetProcessUsed();
+
     browser_host_ = BrowserDevToolsAgentHost::CreateForDiscovery();
     browser_host_client_ = std::make_unique<BrowserConnectorHostClient>(
         this, browser_host_.get(), permissions);
@@ -270,8 +289,33 @@ class BrowserToPageConnector {
     GetInstanceMap()[page_host_.get()].reset(this);
   }
 
+  ~BrowserToPageConnector() override = default;
+
   BrowserToPageConnector(const BrowserToPageConnector&) = delete;
   BrowserToPageConnector& operator=(const BrowserToPageConnector&) = delete;
+
+  // WebContentsObserver:
+  void ReadyToCommitNavigation(NavigationHandle* navigation_handle) override {
+    if (navigation_handle->IsInPrimaryMainFrame()) {
+      if (RenderFrameHost* rfh = navigation_handle->GetRenderFrameHost()) {
+        MarkProcessUsed(rfh->GetProcess());
+      }
+    }
+    MarkProcessUsed(page_host_->GetProcessHost());
+  }
+
+  void RenderFrameHostChanged(RenderFrameHost* old_host,
+                              RenderFrameHost* new_host) override {
+    if (new_host && new_host->IsInPrimaryMainFrame()) {
+      MarkProcessUsed(new_host->GetProcess());
+    }
+    MarkProcessUsed(page_host_->GetProcessHost());
+  }
+
+  void PrimaryPageChanged(Page& page) override {
+    MarkProcessUsed(page.GetMainDocument().GetProcess());
+    MarkProcessUsed(page_host_->GetProcessHost());
+  }
 
   using BrowserToPageConnectorMap =
       base::flat_map<DevToolsAgentHost*,
@@ -282,6 +326,21 @@ class BrowserToPageConnector {
   }
 
  private:
+  static void MarkProcessUsed(RenderProcessHost* process) {
+    if (process) {
+      process->SetIsUsed();
+    }
+  }
+
+  void MarkTargetProcessUsed() {
+    MarkProcessUsed(page_host_->GetProcessHost());
+    if (WebContents* contents = web_contents()) {
+      if (RenderFrameHost* main_frame = contents->GetPrimaryMainFrame()) {
+        MarkProcessUsed(main_frame->GetProcess());
+      }
+    }
+  }
+
   int SendProtocolMessageToPage(const char* method, base::Value params) {
     base::DictValue message_dict;
     int id = page_message_id_++;
@@ -408,6 +467,7 @@ class TargetHandler::Throttle : public NavigationThrottle {
  private:
   void CleanupPointers();
   raw_ptr<TargetAutoAttacher> auto_attacher_;
+  base::WeakPtr<Session> session_;
 };
 
 class TargetHandler::ResponseThrottle : public TargetHandler::Throttle {
@@ -449,9 +509,10 @@ class TargetHandler::ResponseThrottle : public TargetHandler::Throttle {
 class TargetHandler::RequestThrottle : public TargetHandler::Throttle {
  public:
   RequestThrottle(base::WeakPtr<protocol::TargetHandler> target_handler,
+                  TargetAutoAttacher* auto_attacher,
                   NavigationThrottleRegistry& registry,
                   DevToolsAgentHost* throttled_agent_host)
-      : Throttle(target_handler, target_handler->auto_attacher_, registry) {
+      : Throttle(target_handler, auto_attacher, registry) {
     SetThrottledAgentHost(throttled_agent_host);
   }
   ~RequestThrottle() override = default;
@@ -538,7 +599,6 @@ class TargetHandler::Session : public DevToolsAgentHostClient {
   }
 
   void Detach(bool host_closed) {
-    ResumeIfThrottled();
     handler_->frontend_->DetachedFromTarget(id_, agent_host_->GetId());
     if (flatten_protocol_) {
       handler_->root_session_->DetachChildSession(id_);
@@ -546,11 +606,26 @@ class TargetHandler::Session : public DevToolsAgentHostClient {
     if (!host_closed) {
       agent_host_->DetachClient(this);
     }
-    handler_->auto_attached_sessions_.erase(agent_host_.get());
-    handler_->UpdateAgentHostObserver();
+    if (auto it = handler_->auto_attached_sessions_.find(agent_host_.get());
+        it != handler_->auto_attached_sessions_.end() && it->second == this) {
+      handler_->auto_attached_sessions_.erase(it);
+      handler_->UpdateAgentHostObserver();
+    }
     devtools_session_ = nullptr;
     agent_host_ = nullptr;
+    // Resume throttles only after removing `this` from `attached_sessions_`,
+    // because resuming a navigation can re-entrantly detach sessions.
+    // `throttle` is owned by the navigation and stays valid until Clear();
+    // because `this` is already destroyed before `Clear()`, the throttle's
+    // `WeakPtr<Session>` is invalidated and `Throttle::CleanupPointers()` will
+    // not touch this destroyed session.
+    Throttle* throttle = std::exchange(throttle_, nullptr);
+    scoped_refptr<DevToolsThrottleHandle> worker_throttle =
+        std::move(worker_throttle_);
     handler_->attached_sessions_.erase(id_);
+    if (throttle) {
+      throttle->Clear();
+    }
   }
 
   bool IsWaitingForDebuggerOnStart() const {
@@ -564,17 +639,30 @@ class TargetHandler::Session : public DevToolsAgentHostClient {
     }
   }
 
-  void SetThrottle(Throttle* throttle) { throttle_ = throttle; }
+  bool HasThrottle() const { return throttle_ != nullptr; }
+  void SetThrottle(Throttle* throttle) {
+    CHECK(throttle);
+    CHECK(!throttle_);
+    throttle_ = throttle;
+  }
+  void ClearThrottle(Throttle* throttle) {
+    CHECK(!throttle_ || throttle_ == throttle);
+    throttle_ = nullptr;
+  }
+  base::WeakPtr<Session> GetWeakPtr() { return weak_factory_.GetWeakPtr(); }
   void SetWorkerThrottle(
       scoped_refptr<DevToolsThrottleHandle> worker_throttle) {
     worker_throttle_ = std::move(worker_throttle);
   }
 
+  // Resuming a navigation may finish it synchronously and destroy `this`
+  // (through AgentHostClosed()), so `this` must not be used after `Clear()`.
   void ResumeIfThrottled() {
-    if (throttle_) {
-      throttle_->Clear();
+    scoped_refptr<DevToolsThrottleHandle> worker_throttle =
+        std::move(worker_throttle_);
+    if (Throttle* throttle = std::exchange(throttle_, nullptr)) {
+      throttle->Clear();
     }
-    worker_throttle_.reset();
   }
 
   void SendMessageToAgentHost(base::span<const uint8_t> message) {
@@ -592,7 +680,11 @@ class TargetHandler::Session : public DevToolsAgentHostClient {
       const std::string* method;
       if (value && (method = value->FindString(kMethod)) &&
           *method == kResumeMethod) {
+        base::WeakPtr<Session> weak_this = weak_factory_.GetWeakPtr();
         ResumeIfThrottled();
+        if (!weak_this) {
+          return;
+        }
       }
     }
 
@@ -652,6 +744,10 @@ class TargetHandler::Session : public DevToolsAgentHostClient {
     return GetRootClient()->MayAttachToRenderFrameHost(rfh);
   }
 
+  bool MayAttachToWorker(DevToolsAgentHost* agent_host) override {
+    return GetRootClient()->MayAttachToWorker(agent_host);
+  }
+
   bool MayAttachToURL(const GURL& url, bool is_webui) override {
     return GetRootClient()->MayAttachToURL(url, is_webui);
   }
@@ -687,14 +783,13 @@ class TargetHandler::Session : public DevToolsAgentHostClient {
   // different TargetAttachers. We don't want a pointer here,
   // because a session may survive the source AutoAttacher.
   uintptr_t auto_attacher_id_ = 0;
+  base::WeakPtrFactory<Session> weak_factory_{this};
 };
 
 void TargetHandler::Throttle::CleanupPointers() {
-  if (target_handler_ && agent_host_) {
-    auto it = target_handler_->auto_attached_sessions_.find(agent_host_.get());
-    if (it != target_handler_->auto_attached_sessions_.end()) {
-      it->second->SetThrottle(nullptr);
-    }
+  if (session_) {
+    session_->ClearThrottle(this);
+    session_.reset();
   }
   if (target_handler_) {
     target_handler_->throttles_.erase(this);
@@ -704,10 +799,17 @@ void TargetHandler::Throttle::CleanupPointers() {
 
 void TargetHandler::Throttle::SetThrottledAgentHost(
     DevToolsAgentHost* agent_host) {
+  if (session_) {
+    session_->ClearThrottle(this);
+    session_.reset();
+  }
   agent_host_ = agent_host;
   if (agent_host_) {
-    target_handler_->auto_attached_sessions_[agent_host_.get()]->SetThrottle(
-        this);
+    auto it = target_handler_->auto_attached_sessions_.find(agent_host_.get());
+    CHECK(it != target_handler_->auto_attached_sessions_.end());
+    Session* session = it->second;
+    session_ = session->GetWeakPtr();
+    session->SetThrottle(this);
   }
 }
 
@@ -849,19 +951,26 @@ void TargetHandler::MaybeCreateAndAddNavigationThrottle(
   // If we got here for main frame, it must be either browser or tab target.
   // TODO(crbug.com/573156711): CHECK-exclusion: Convert to a CHECK once we are
   // confident it won't be triggered.
-  DCHECK(auto_attacher == auto_attacher_);
+  DCHECK(auto_attacher == auto_attacher_ ||
+         auto_attach_related_targets_.contains(auto_attacher));
   DevToolsAgentHost* host =
       RenderFrameDevToolsAgentHost::GetFor(frame_tree_node);
   TargetHandler::Session* waiting_session = FindWaitingSession(host);
   if (waiting_session) {
     // RFDTAHs created during auto-attach had no renderer allocated originally,
-    // and hence have messages paused, but with navigation we're supposed to
-    // have a live host, so we can send messages to renderer now.
-    CHECK(frame_tree_node->current_frame_host()->IsRenderFrameLive(),
-          base::NotFatalUntil::M159);
-    // Only resume sending messages to frame agents (i.e. skip for WebContents
-    // ones).
-    waiting_session->ResumeSendingMessagesToAgent();
+    // and hence have messages paused. When a live frame exists, resume sending
+    // messages to the renderer now. Unloaded tabs (such as restored or
+    // discarded tabs) may have no live renderer yet, so renderer-handled
+    // commands stay queued until a renderer attaches when the navigation
+    // commits; browser-handled commands (such as Network/Fetch overrides) still
+    // run immediately, and Runtime.runIfWaitingForDebugger immediately resumes
+    // the navigation throttle in the browser before being forwarded to the
+    // renderer for its response.
+    if (frame_tree_node->current_frame_host()->IsRenderFrameLive()) {
+      // Only resume sending messages to frame agents (i.e. skip for WebContents
+      // ones).
+      waiting_session->ResumeSendingMessagesToAgent();
+    }
   } else {
     // Currently, either RFDTAH or WCDTAH may be waiting for debugger (when
     // `waitForDebuggerOnStart` is honored for the Tab target, it is ignored
@@ -874,18 +983,30 @@ void TargetHandler::MaybeCreateAndAddNavigationThrottle(
       return;
     }
   }
-  // window.open() navigations are throttled on the renderer side and the main
-  // request will not be sent until runIfWaitingForDebugger is received from
-  // the client, so there is no need to throttle the navigation in the
-  // browser.
+  // Each waiting session tracks only one RequestThrottle. Both the browser and
+  // tab auto-attachers can call into the same TargetHandler for one navigation
+  // (e.g. via Target.autoAttachRelated), and a tab session can also see
+  // concurrent main-frame navigations (e.g. a prerender). Skip adding a second
+  // throttle so the first one is not overwritten and left permanently paused.
+  if (waiting_session->HasThrottle()) {
+    return;
+  }
+  // Initial window.open() navigations are throttled on the renderer side and
+  // the main request will not be sent until runIfWaitingForDebugger is received
+  // from the client, so there is no need to throttle the navigation in the
+  // browser. Browser-initiated navigations or subsequent navigations (such as
+  // reloading a discarded popup tab) have no renderer-side request pause and
+  // must be throttled here.
   //
   // New window navigations (such as ctrl+click) should be throttled before
   // the main request is sent to apply user agent and other overrides.
-  if (frame_tree_node->opener()) {
+  if (frame_tree_node->opener() &&
+      frame_tree_node->is_on_initial_empty_document() &&
+      navigation_handle->IsRendererInitiated()) {
     return;
   }
   registry.AddThrottle(std::make_unique<RequestThrottle>(
-      weak_factory_.GetWeakPtr(), registry, host));
+      weak_factory_.GetWeakPtr(), auto_attacher, registry, host));
 }
 
 TargetHandler::Session* TargetHandler::FindWaitingSession(
@@ -904,7 +1025,7 @@ TargetHandler::Session* TargetHandler::FindWaitingSession(
 }
 
 void TargetHandler::ClearThrottles() {
-  base::flat_set<raw_ptr<Throttle, CtnExperimental>> copy(throttles_);
+  base::flat_set<raw_ptr<Throttle>> copy(throttles_);
   for (Throttle* throttle : copy) {
     throttle->Clear();
   }
@@ -1013,11 +1134,10 @@ void TargetHandler::SetAttachedTargetsOfType(
   // collect strong references to the hosts that need to be detached while all
   // entries are still alive and valid.
   std::vector<scoped_refptr<DevToolsAgentHost>> hosts_to_detach;
-  for (const auto& entry : auto_attached_sessions_) {
-    scoped_refptr<DevToolsAgentHost> host(entry.first);
+  for (const auto& [agent_host, session] : auto_attached_sessions_) {
+    scoped_refptr<DevToolsAgentHost> host(agent_host.get());
     if (host->GetType() == type &&
-        entry.second->auto_attacher_id_ ==
-            reinterpret_cast<uintptr_t>(source) &&
+        session->auto_attacher_id_ == reinterpret_cast<uintptr_t>(source) &&
         !new_hosts.contains(host)) {
       hosts_to_detach.push_back(std::move(host));
     }
@@ -1211,8 +1331,8 @@ void TargetHandler::AutoAttachRelated(
   flatten_auto_attach_ = true;
   auto_attach_target_filter_ = TargetFilter::Create(std::move(filter));
   AutoAttach(auto_attacher_, host.get(), false);
-  auto inserted = auto_attach_related_targets_.insert(
-      std::make_pair(auto_attacher, wait_for_debugger_on_start));
+  auto inserted = auto_attach_related_targets_.emplace(
+      auto_attacher, wait_for_debugger_on_start);
   if (!inserted.second) {
     auto_attacher->UpdateWaitForDebuggerOnStart(
         this, wait_for_debugger_on_start,
@@ -1332,6 +1452,21 @@ Response TargetHandler::ActivateTarget(const std::string& target_id) {
   return Response::Success();
 }
 
+Response TargetHandler::LoadTarget(const std::string& target_id) {
+  if (access_mode_ == AccessMode::kAutoAttachOnly) {
+    return Response::ServerError(kNotAllowedError);
+  }
+  scoped_refptr<DevToolsAgentHostImpl> agent_host =
+      DevToolsAgentHostImpl::GetForId(target_id);
+  if (!agent_host) {
+    return Response::InvalidParams(kTargetNotFound);
+  }
+  if (!agent_host->Load()) {
+    return Response::InvalidParams("Specified target doesn't support loading");
+  }
+  return Response::Success();
+}
+
 Response TargetHandler::CloseTarget(const std::string& target_id,
                                     bool* out_success) {
   scoped_refptr<DevToolsAgentHost> agent_host =
@@ -1430,6 +1565,11 @@ Response TargetHandler::CreateTarget(
         "Navigating to a URL with a privileged scheme is not allowed");
   }
 
+  if (access_mode_ != AccessMode::kBrowser && browser_context_id.has_value()) {
+    return Response::InvalidParams(
+        "browserContextId is only allowed for Browser target");
+  }
+
   if (hidden.value_or(false)) {
     // Hidden target can be created only when remote debugging is enabled.
     DevToolsManagerDelegate* delegate =
@@ -1455,10 +1595,22 @@ Response TargetHandler::CreateTarget(
     }
 
     BrowserContext* browser_context = nullptr;
-    Response response = BrowserHandler::FindBrowserContext(browser_context_id,
-                                                           &browser_context);
-    if (!response.IsSuccess()) {
-      return response;
+    if (access_mode_ != AccessMode::kBrowser) {
+      // Non-browser targets must only create hidden targets in their own
+      // browser context; never fall back to the default browser context.
+      DevToolsAgentHost* const agent_host =
+          session() ? session()->GetAgentHost() : nullptr;
+      browser_context = agent_host ? agent_host->GetBrowserContext() : nullptr;
+      if (!browser_context) {
+        return Response::ServerError(
+            "Failed to find browser context for target");
+      }
+    } else {
+      Response response = BrowserHandler::FindBrowserContext(browser_context_id,
+                                                             &browser_context);
+      if (!response.IsSuccess()) {
+        return response;
+      }
     }
 
     *out_target_id =
@@ -1501,10 +1653,13 @@ Response TargetHandler::GetTargets(
   *target_infos = std::make_unique<protocol::Array<Target::TargetInfo>>();
   for (const auto& host : DevToolsAgentHost::GetOrCreateAll()) {
     if (effective_filter->Match(*host)) {
-      // Do not return initial WebUI as the DevTools targets.
+      // Do not return the initial WebUI's own WebContents as a DevTools target,
+      // while keeping regular tabs navigated to the same URL visible.
       // TODO(crbug.com/444358999): consider adding this into the `filter` when
       // we really need to get the initial WebUI target.
-      if (GetContentClient()->browser()->IsInitialWebUIURL(host->GetURL())) {
+      if (auto* web_contents =
+              static_cast<WebContentsImpl*>(host->GetWebContents());
+          web_contents && web_contents->IsForInitialWebUI()) {
         continue;
       }
       (*target_infos)->emplace_back(BuildTargetInfo(host.get()));

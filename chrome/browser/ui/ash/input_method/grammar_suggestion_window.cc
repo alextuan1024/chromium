@@ -4,17 +4,16 @@
 
 #include "chrome/browser/ui/ash/input_method/grammar_suggestion_window.h"
 
-#include "chrome/browser/ui/ash/input_method/border_factory.h"
 #include "chrome/browser/ui/ash/input_method/colors.h"
 #include "chrome/browser/ui/ash/input_method/suggestion_details.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
+#include "ui/base/models/image_model.h"
 #include "ui/base/mojom/dialog_button.mojom.h"
 #include "ui/base/ui_base_features.h"
-#include "ui/chromeos/styles/cros_styles.h"
+#include "ui/chromeos/styles/cros_tokens_color_mappings.h"
 #include "ui/gfx/color_palette.h"
-#include "ui/gfx/paint_vector_icon.h"
+#include "ui/views/border.h"
 #include "ui/views/bubble/bubble_border.h"
-#include "ui/views/bubble/bubble_frame_view.h"
 #include "ui/views/layout/box_layout.h"
 #include "ui/views/layout/layout_provider.h"
 #include "ui/views/vector_icons.h"
@@ -47,6 +46,12 @@ GrammarSuggestionWindow::GrammarSuggestionWindow(gfx::NativeView parent,
   set_parent_window(parent);
   set_margins(gfx::Insets::TLBR(kGrammarPaddingSize, kGrammarPaddingSize,
                                 kGrammarPaddingSize, kGrammarPaddingSize));
+  auto* const layout_provider = views::LayoutProvider::Get();
+  set_shadow_config({.shadow_type = views::BubbleBorder::STANDARD_SHADOW,
+                     .elevation = layout_provider->GetShadowElevationMetric(
+                         views::Emphasis::kMedium)});
+  set_corner_radius(
+      layout_provider->GetCornerRadiusMetric(views::Emphasis::kMedium));
 
   SetArrow(views::BubbleBorder::Arrow::BOTTOM_LEFT);
   SetLayoutManager(std::make_unique<views::BoxLayout>(
@@ -74,6 +79,15 @@ GrammarSuggestionWindow::GrammarSuggestionWindow(gfx::NativeView parent,
   ignore_button_->SetImageVerticalAlignment(views::ImageButton::ALIGN_MIDDLE);
   ignore_button_->SetFocusBehavior(views::View::FocusBehavior::NEVER);
   ignore_button_->SetVisible(true);
+  ignore_button_->SetBorder(
+      views::CreateEmptyBorder(views::LayoutProvider::Get()->GetInsetsMetric(
+          views::INSETS_VECTOR_IMAGE_BUTTON)));
+  ignore_button_->SetImageModel(
+      views::Button::ButtonState::STATE_NORMAL,
+      ui::ImageModel::FromVectorIcon(features::IsRoundedIconsEnabled()
+                                         ? views::kCancelIcon
+                                         : views::kCloseOldIcon,
+                                     cros_tokens::kTextColorPrimary));
 
   // Highlights buttons when they are hovered or pressed.
   const auto update_button_highlight = [](views::Button* button) {
@@ -94,30 +108,11 @@ GrammarSuggestionWindow::GrammarSuggestionWindow(gfx::NativeView parent,
 
 GrammarSuggestionWindow::~GrammarSuggestionWindow() = default;
 
-void GrammarSuggestionWindow::OnThemeChanged() {
-  ignore_button_->SetBorder(
-      views::CreateEmptyBorder(views::LayoutProvider::Get()->GetInsetsMetric(
-          views::INSETS_VECTOR_IMAGE_BUTTON)));
-
-  ignore_button_->SetImageModel(
-      views::Button::ButtonState::STATE_NORMAL,
-      ui::ImageModel::FromVectorIcon(
-          features::IsRoundedIconsEnabled() ? views::kCancelIcon
-                                            : views::kCloseOldIcon,
-          ResolveSemanticColor(cros_styles::ColorName::kTextColorPrimary)));
-
-  BubbleDialogDelegateView::OnThemeChanged();
-}
-
 views::Widget* GrammarSuggestionWindow::InitWidget() {
   views::Widget* widget = BubbleDialogDelegateView::CreateBubble(this);
 
   wm::SetWindowVisibilityAnimationTransition(widget->GetNativeView(),
                                              wm::ANIMATE_NONE);
-
-  GetBubbleFrameView()->SetBubbleBorder(
-      GetBorderForWindow(WindowBorderType::Suggestion));
-  GetBubbleFrameView()->OnThemeChanged();
   return widget;
 }
 

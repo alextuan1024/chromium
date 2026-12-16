@@ -33,6 +33,7 @@ import org.chromium.base.task.PostTask;
 import org.chromium.base.task.TaskTraits;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.components.embedder_support.util.WebResourceResponseInfo;
+import org.chromium.device.mojom.ScreenOrientationLockType;
 import org.chromium.net.NetError;
 
 import java.security.Principal;
@@ -213,7 +214,7 @@ public class AwContentsClientBridge {
     protected void selectClientCertificate(
             final int id,
             final @JniType("std::vector<std::string>") String[] keyTypes,
-            byte[][] encodedPrincipals,
+            @JniType("std::vector<std::string>") byte[][] encodedPrincipals,
             final @JniType("std::string") String host,
             final int port) {
         assert mNativeContentsClientBridge != null;
@@ -566,6 +567,22 @@ public class AwContentsClientBridge {
         AwContentsClientBridgeJni.get().cancelPendingJsDialogs(mNativeContentsClientBridge);
     }
 
+    @CalledByNative
+    private boolean isScreenOrientationLockSupported() {
+        return mClient.isScreenOrientationLockSupported();
+    }
+
+    @CalledByNative
+    private boolean lockScreenOrientation(
+            @ScreenOrientationLockType.EnumType int requestedOrientation) {
+        return mClient.onRequestScreenOrientationLock(requestedOrientation);
+    }
+
+    @CalledByNative
+    private void unlockScreenOrientation() {
+        mClient.onRequestScreenOrientationUnlock();
+    }
+
     @NativeMethods
     interface Natives {
         void takeSafeBrowsingAction(
@@ -579,7 +596,7 @@ public class AwContentsClientBridge {
         void provideClientCertificateResponse(
                 JniPtr<NativeAwContentsClientBridge> self,
                 int id,
-                byte[][] certChain,
+                @JniType("std::optional<std::vector<std::string>>") byte @Nullable [][] certChain,
                 PrivateKey androidKey);
 
         void confirmJsResult(

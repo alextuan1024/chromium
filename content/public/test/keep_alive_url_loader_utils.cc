@@ -4,6 +4,7 @@
 #include "content/public/test/keep_alive_url_loader_utils.h"
 
 #include <memory>
+#include <ranges>
 #include <string_view>
 #include <vector>
 
@@ -168,6 +169,14 @@ class TestObserverImpl : public KeepAliveURLLoader::TestObserver {
     EXPECT_THAT(on_complete_processed_status_,
                 testing::Pointwise(ErrorCodeEq(), error_codes));
   }
+  // Waits for `CancelWithStatus()` to be called `error_codes.size()` times,
+  // and the error codes from `on_cancel_with_status_` should match
+  // `error_codes`.
+  void WaitForTotalOnCancelWithStatus(const std::vector<int>& error_codes) {
+    on_cancel_with_status_count_.WaitUntil(error_codes.size());
+    EXPECT_THAT(on_cancel_with_status_,
+                testing::Pointwise(ErrorCodeEq(), error_codes));
+  }
 
  private:
   ~TestObserverImpl() override = default;
@@ -206,6 +215,12 @@ class TestObserverImpl : public KeepAliveURLLoader::TestObserver {
     on_complete_processed_status_.push_back(completion_status);
     on_complete_processed_count_.Increment();
   }
+  void OnCancelWithStatus(
+      KeepAliveURLLoader* loader,
+      const network::URLLoaderCompletionStatus& completion_status) override {
+    on_cancel_with_status_.push_back(completion_status);
+    on_cancel_with_status_count_.Increment();
+  }
 
   // OnReceiveRedirect*:
   AtomicCounter on_receive_redirect_forwarded_count_;
@@ -218,10 +233,13 @@ class TestObserverImpl : public KeepAliveURLLoader::TestObserver {
   AtomicCounter on_complete_count_;
   AtomicCounter on_complete_forwarded_count_;
   AtomicCounter on_complete_processed_count_;
+  // OnCancelWithStatus:
+  AtomicCounter on_cancel_with_status_count_;
 
   std::vector<network::URLLoaderCompletionStatus> on_complete_status_;
   std::vector<network::URLLoaderCompletionStatus> on_complete_forwarded_status_;
   std::vector<network::URLLoaderCompletionStatus> on_complete_processed_status_;
+  std::vector<network::URLLoaderCompletionStatus> on_cancel_with_status_;
 };
 
 class KeepAliveURLLoadersTestObserverImpl {
@@ -288,6 +306,11 @@ void KeepAliveURLLoadersTestObserver::WaitForTotalOnCompleteForwarded(
 void KeepAliveURLLoadersTestObserver::WaitForTotalOnCompleteProcessed(
     const std::vector<int>& error_codes) {
   impl_->get()->WaitForTotalOnCompleteProcessed(error_codes);
+}
+
+void KeepAliveURLLoadersTestObserver::WaitForTotalOnCancelWithStatus(
+    const std::vector<int>& error_codes) {
+  impl_->get()->WaitForTotalOnCancelWithStatus(error_codes);
 }
 
 KeepAliveRequestUkmMatcher::CommonUkm::CommonUkm(
@@ -506,13 +529,12 @@ void KeepAliveRequestUkmMatcher::ExpectTimeSortedTimeDeltaUkm(
   }
   int64_t previous_metric =
       *ukm_recorder().GetEntryMetric(entry, time_sorted_metric_names[0]);
-  for (size_t i = 1; i < time_sorted_metric_names.size(); i++) {
-    auto current_metric =
-        *ukm_recorder().GetEntryMetric(entry, time_sorted_metric_names[i]);
+  for (auto [prev, curr] : std::views::pairwise(time_sorted_metric_names)) {
+    auto current_metric = *ukm_recorder().GetEntryMetric(entry, curr);
     EXPECT_GE(current_metric, previous_metric)
-        << "TimeDelta UKM metric [" << time_sorted_metric_names[i]
-        << "] is unexpectedly smaller than the TimeDelta UKM metric ["
-        << time_sorted_metric_names[i - 1] << "] from its previous stage.";
+        << "TimeDelta UKM metric [" << curr
+        << "] is unexpectedly smaller than the TimeDelta UKM metric [" << prev
+        << "] from its previous stage.";
     previous_metric = current_metric;
   }
 }

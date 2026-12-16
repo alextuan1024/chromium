@@ -8,6 +8,7 @@
 #include <stddef.h>
 
 #include "base/base_export.h"
+#include "base/byte_size.h"
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
 #include "base/dcheck_is_on.h"
@@ -61,11 +62,11 @@ class BASE_EXPORT DiscardableSharedMemory {
 
   // Creates and maps a locked DiscardableSharedMemory object with |size|.
   // Returns true on success and false on failure.
-  bool CreateAndMap(size_t size);
+  bool CreateAndMap(ByteSize size);
 
   // Maps the locked discardable memory into the caller's address space.
   // Returns true on success, false otherwise.
-  bool Map(size_t size);
+  bool Map(ByteSize size);
 
   // Unmaps the discardable shared memory from the caller's address space.
   // Unmapping won't unlock previously locked range.
@@ -75,11 +76,11 @@ class BASE_EXPORT DiscardableSharedMemory {
 
   // The actual size of the mapped memory (may be larger than requested). It is
   // 0 when the memory has not been mapped via `Map()`.
-  size_t mapped_size() const {
+  ByteSize mapped_size() const {
     if (shared_memory_mapping_.IsValid()) {
-      return mapped_memory().size();
+      return ByteSize(mapped_memory().size());
     } else {
-      return 0u;
+      return ByteSize();
     }
   }
 

@@ -148,9 +148,9 @@ std::unique_ptr<IOSPromoBubbleView> IOSPromoBubbleView::Create(
     PromoType promo_type,
     const scoped_refptr<user_education::UserEducationContext>& context,
     user_education::FeaturePromoSpecification::BuildHelpBubbleParams params) {
-  BrowserView& browser_view =
-      context->AsA<BrowserUserEducationContext>()->GetBrowserView();
-  Profile* profile = browser_view.GetProfile();
+  BrowserWindowInterface* const browser =
+      context->AsA<BrowserUserEducationContext>()->GetBrowser();
+  Profile* profile = browser->GetProfile();
   IOSPromoTriggerService* service =
       IOSPromoTriggerServiceFactory::GetForProfile(profile);
   // If the user has a synced iOS device, show the reminder bubble. Otherwise,
@@ -161,19 +161,19 @@ std::unique_ptr<IOSPromoBubbleView> IOSPromoBubbleView::Create(
 
   auto* const anchor_element = params.anchor_element.get();
   return std::make_unique<IOSPromoBubbleView>(
-      &browser_view, profile, promo_type, promo_bubble_type,
+      browser, profile, promo_type, promo_bubble_type,
       views::BubbleAnchor(anchor_element),
       user_education::HelpBubbleViews::TranslateArrow(params.arrow));
 }
 
-IOSPromoBubbleView::IOSPromoBubbleView(BrowserView* browser_view,
+IOSPromoBubbleView::IOSPromoBubbleView(BrowserWindowInterface* browser,
                                        Profile* profile,
                                        PromoType promo_type,
                                        BubbleType promo_bubble_type,
                                        views::BubbleAnchor anchor,
                                        views::BubbleBorder::Arrow arrow)
     : views::BubbleDialogDelegateView(anchor, arrow),
-      browser_view_(browser_view),
+      browser_(browser),
       profile_(profile),
       promo_type_(promo_type),
       promo_bubble_type_(promo_bubble_type),
@@ -226,12 +226,12 @@ IOSPromoBubbleView::~IOSPromoBubbleView() = default;
 void IOSPromoBubbleView::AddedToWidget() {
   BubbleDialogDelegateView::AddedToWidget();
   if (config_.with_header) {
-    GetBubbleFrameView()->SetHeaderView(
-        std::make_unique<IOSPromoBubbleHeaderView>(
-            l10n_util::GetStringUTF16(config_.bubble_title_id),
-            l10n_util::GetStringUTF16(config_.bubble_subtitle_id),
-            browser_view_,
-            GetBubbleFrameView()->GetRoundedCorners().upper_left()));
+    BrowserView* const browser_view =
+        browser_ ? BrowserView::GetBrowserViewForBrowser(browser_) : nullptr;
+    SetHeaderView(std::make_unique<IOSPromoBubbleHeaderView>(
+        l10n_util::GetStringUTF16(config_.bubble_title_id),
+        l10n_util::GetStringUTF16(config_.bubble_subtitle_id), browser_view,
+        GetBubbleFrameView()->GetRoundedCorners().upper_left()));
   }
 }
 
@@ -294,9 +294,8 @@ bool IOSPromoBubbleView::Accept() {
         return true;
       }
 
-      if (browser_view_) {
-        browser_view_->browser()->OpenURL(params,
-                                          /*navigation_handle_callback=*/{});
+      if (browser_) {
+        browser_->OpenURL(params, /*navigation_handle_callback=*/{});
       }
       return true;
     }
@@ -373,6 +372,10 @@ std::u16string IOSPromoBubbleView::GetConfirmationDescriptionText(
       return l10n_util::GetStringFUTF16(
           config_.promo_description_id,
           l10n_util::GetStringUTF16(config_.feature_name_id));
+    case PromoType::kSafety:
+      // TODO(crbug.com/589704930): Add strings for Wave 2 reminder confirmation
+      // flows depending on UX clarification.
+      return std::u16string();
     case PromoType::kAddress:
     case PromoType::kPayment:
       // These types do not have a reminder flow.
@@ -406,6 +409,7 @@ bool IOSPromoBubbleView::ShouldHighlightAnchorButton() const {
     case PromoType::kPayment:
     case PromoType::kTabGroups:
     case PromoType::kPriceTracking:
+    case PromoType::kSafety:
       return false;
   }
 }

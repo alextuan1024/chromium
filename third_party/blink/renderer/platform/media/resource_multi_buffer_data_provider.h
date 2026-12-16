@@ -54,6 +54,10 @@ class PLATFORM_EXPORT ResourceMultiBufferDataProvider
     // True if any redirect hop in the current request crossed origins.
     bool has_cross_origin_redirect = false;
 
+    // True if any redirect hop in the current request was served by a Service
+    // Worker when `media::kDisallowMixedOpaqueMediaResponses` is enabled.
+    bool had_service_worker_redirect = false;
+
     // Service worker bypass mode for retargeted follow-up range requests.
     // Matching `blink::ResourceLoader::WillFollowRedirect`, any redirect hop
     // not synthesized by a Service Worker latches `kSkip` when
@@ -127,18 +131,20 @@ class PLATFORM_EXPORT ResourceMultiBufferDataProvider
                              uint64_t* bytes_to_discard) const;
 
   // Validates a 200 OK response's `content_length` against any existing length
-  // on `url_data_` and `destination_url_data`, rejecting mid-resource opaque
+  // (or encoded wire `Content-Length` when `has_content_encoding` is true) on
+  // `url_data_` and `destination_url_data`, rejecting mid-resource opaque
   // service worker 200 OK responses.
   bool VerifyOkResponse(const UrlData& destination_url_data,
+                        const UrlData::DataOriginInfo& origin_info,
                         int64_t content_length,
-                        bool is_cors_cross_origin,
-                        bool was_fetched_via_service_worker) const;
+                        bool has_content_encoding) const;
 
   // Validates a 416 Range Not Satisfiable response, rejecting opaque or
   // mid-resource (`byte_pos() < length`) 416 responses and verifying length
   // compatibility between `url_data_` and `destination_url_data`.
-  bool VerifyRangeNotSatisfiableResponse(const UrlData& destination_url_data,
-                                         bool is_cors_cross_origin) const;
+  bool VerifyRangeNotSatisfiableResponse(
+      const UrlData& destination_url_data,
+      const UrlData::DataOriginInfo& origin_info) const;
 
   // Returns true if `length` is compatible with any existing length on both
   // `url_data_` and `destination_url_data`.

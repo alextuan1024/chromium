@@ -31,6 +31,7 @@
 
 /// BEGIN_GENERATED - DO NOT MODIFY BELOW
 import * as generated from './glic_api_generated.js';
+export import ActionFirstSuggestions = generated.ActionFirstSuggestions;
 export import ActivateTabOptions = generated.ActivateTabOptions;
 export import AdditionalContext = generated.AdditionalContext;
 export import AnnotatedPageData = generated.AnnotatedPageData;
@@ -43,6 +44,8 @@ export import CloseAuthTabOptions = generated.CloseAuthTabOptions;
 export import CloseAuthTabResponse = generated.CloseAuthTabResponse;
 export import CloseSignInTabOptions = generated.CloseSignInTabOptions;
 export import ConversationInfo = generated.ConversationInfo;
+export import ConversationNeedsAttention = generated.ConversationNeedsAttention;
+export import ConversationStatus = generated.ConversationStatus;
 export import CounterAbuseVerdict = generated.CounterAbuseVerdict;
 export import CreateActorTabOptions = generated.CreateActorTabOptions;
 export import CreateSkillRequest = generated.CreateSkillRequest;
@@ -61,6 +64,8 @@ export import ExperimentalTriggeringUpdate =
 export import FormFillingRequest = generated.FormFillingRequest;
 export import FormFillingResponse = generated.FormFillingResponse;
 export import FrameMetadata = generated.FrameMetadata;
+export import GeicRolloutStage = generated.GeicRolloutStage;
+export import GeicRolloutStagesInfo = generated.GeicRolloutStagesInfo;
 export import GeminiEnterpriseSettings = generated.GeminiEnterpriseSettings;
 export import GetPinCandidatesOptions = generated.GetPinCandidatesOptions;
 export import GmailOtpConfirmationRequest =
@@ -71,6 +76,7 @@ export import GmailOtpOptInRequest = generated.GmailOtpOptInRequest;
 export import GmailOtpOptInResponse = generated.GmailOtpOptInResponse;
 export import ImageBytesResult = generated.ImageBytesResult;
 export import ImageInfo = generated.ImageInfo;
+export import InvocationPayload = generated.InvocationPayload;
 export import InvokeOptions = generated.InvokeOptions;
 export import MetaTag = generated.MetaTag;
 export import OnResponseStoppedDetails = generated.OnResponseStoppedDetails;
@@ -92,6 +98,9 @@ export import SafeBrowsingVerdict = generated.SafeBrowsingVerdict;
 export import Screenshot = generated.Screenshot;
 export import ScreenshotCollectionOptions =
     generated.ScreenshotCollectionOptions;
+export import ScriptToolRejection = generated.ScriptToolRejection;
+export import ScriptToolRejectionDocument =
+    generated.ScriptToolRejectionDocument;
 export import ScrollToNodeSelector = generated.ScrollToNodeSelector;
 export import ScrollToParams = generated.ScrollToParams;
 export import ScrollToSelector = generated.ScrollToSelector;
@@ -104,7 +113,10 @@ export import SelectCredentialDialogRequest =
     generated.SelectCredentialDialogRequest;
 export import SelectCredentialDialogResponse =
     generated.SelectCredentialDialogResponse;
+export import SelectRolloutStageOptions = generated.SelectRolloutStageOptions;
+export import SelectRolloutStageResponse = generated.SelectRolloutStageResponse;
 export import SendTabToSelfDevice = generated.SendTabToSelfDevice;
+export import SendTabToSelfRequest = generated.SendTabToSelfRequest;
 export import Skill = generated.Skill;
 export import SkillPreview = generated.SkillPreview;
 export import SkillsPayload = generated.SkillsPayload;
@@ -139,6 +151,8 @@ export import ClientCapabilities = generated.ClientCapabilities;
 export import ClientErrorDialogType = generated.ClientErrorDialogType;
 export import CloseAuthTabResult = generated.CloseAuthTabResult;
 export import CloseSignInTabResult = generated.CloseSignInTabResult;
+export import ConversationAttentionReason =
+    generated.ConversationAttentionReason;
 export import CreateTaskErrorReason = generated.CreateTaskErrorReason;
 export import CredentialType = generated.CredentialType;
 export import DataTransferAction = generated.DataTransferAction;
@@ -171,7 +185,10 @@ export import ScreenshotCompressionQuality =
     generated.ScreenshotCompressionQuality;
 export import ScreenshotEncryptionScheme = generated.ScreenshotEncryptionScheme;
 export import ScreenshotImageFormat = generated.ScreenshotImageFormat;
+export import ScriptToolRejectionReason = generated.ScriptToolRejectionReason;
 export import ScrollToErrorReason = generated.ScrollToErrorReason;
+export import SelectRolloutStageResult = generated.SelectRolloutStageResult;
+export import SendTabToSelfErrorReason = generated.SendTabToSelfErrorReason;
 export import SettingsPageField = generated.SettingsPageField;
 export import SkillSource = generated.SkillSource;
 export import SkillsWebClientEvent = generated.SkillsWebClientEvent;
@@ -232,14 +249,6 @@ export declare interface AdditionalContextPart {
   region?: CapturedRegion;
   pendingRegion?: PendingCapturedRegion;
   parentConversationMetadata?: ParentConversationMetadata;
-}
-
-/** Union representing source-specific payloads. */
-export declare interface InvocationPayload {
-  universalCart?: UniversalCartPayload;
-  skillsPayload?: SkillsPayload;
-  experimentalTriggering?: ExperimentalTriggeringPayload;
-  captureRegion?: CaptureRegionPayload;
 }
 
 /**
@@ -473,6 +482,15 @@ export declare interface GlicBrowserHost {
    * Resolves to an empty list if sync is disabled or the model is not ready.
    */
   getSendTabToSelfDevices?(): Promise<SendTabToSelfDevice[]>;
+
+  /**
+   * Sends a tab or custom URL to a specific target device.
+   * Resolves once the entry is queued in the local Send Tab to Self sync model
+   * (delivery to the target device depends on sync connectivity).
+   *
+   * @throws {SendTabToSelfError} on failure.
+   */
+  sendTabToSelf?(request: SendTabToSelfRequest): Promise<void>;
 
   /**
    * Set the state of the panel's user drag-to-resize capability, or if the
@@ -860,6 +878,18 @@ export declare interface GlicBrowserHost {
   getPanelState?(): ObservableValue<PanelState>;
 
   /**
+   * Returns the observable actuation locality state for this Glic panel
+   * instance's registered conversation.
+   *
+   * Emits the current locality state immediately on subscribe (`NOT_LOCAL` when
+   * no conversation is registered or no matching local actuation tab is
+   * active), and updates whenever a matching actuation task starts, switches or
+   * closes its tab, stops, or when this Glic instance changes panel/tab
+   * adjacency.
+   */
+  getActuationLocalityState?(): ObservableValue<ActuationLocalityState>;
+
+  /**
    * Whether the glic panel is in the active state. In the inactive state,
    * microphone recording should stop, but any playing audio output can
    * continue.
@@ -1145,8 +1175,13 @@ export declare interface GlicBrowserHost {
    * list of candidates changes. The results are sorted by string match and then
    * last active time.
    *
-   * If a query is provided, it currently returns all top sorted results, even
-   * if entries don't match the query.
+   * By default, if a query is provided, all top sorted results are returned
+   * even if entries don't match the query. When `options.excludeNonMatches` is
+   * true and `options.query` is non-empty (after trimming whitespace),
+   * non-matching candidates are omitted; when the query is unset, empty, or
+   * whitespace-only, all candidates are still returned ordered by recency.
+   * Check `HostCapability.PIN_CANDIDATE_SEARCH_FILTERING` to detect whether the
+   * host honors `options.excludeNonMatches`.
    *
    * Calling this function will invalidate any previously returned
    * `ObservableValue` instances. So if a previous one existed, it will stop
@@ -1370,6 +1405,12 @@ export declare interface GlicBrowserHost {
   registerConversation?(info: ConversationInfo): Promise<void>;
 
   /**
+   * Updates the live status of the active conversation in this instance (e.g.
+   * idle, responding, needing user attention, response ready, or error).
+   */
+  updateConversationStatus?(status: ConversationStatus): void;
+
+  /**
    * Returns an observable that emits when additional context is available.
    */
   getAdditionalContext?(): Observable<AdditionalContext>;
@@ -1451,6 +1492,13 @@ export declare interface GlicBrowserHost {
       (tabId: string, verdict: CounterAbuseVerdict): void;
 
   /**
+   * Notifies the host that one or more WebMCP script tool sets declared by page
+   * documents were withheld for a query, along with the coarse rejection
+   * reason. Documents without a tabId are currently ignored.
+   */
+  reportScriptToolRejections?(rejections: ScriptToolRejection[]): void;
+
+  /**
    * Returns an object providing synchronous persistent key-value storage for
    * the web client, backed by Chrome preferences.
    */
@@ -1485,6 +1533,18 @@ export declare interface GlicBrowserHost {
    */
   switchAssistant?
       (options: SwitchAssistantOptions): Promise<SwitchAssistantResponse>;
+
+  /**
+   * Returns an observable of pre-consent Action First FRE suggestions for the
+   * tab the panel targets. Chrome only evaluates tabs while this has
+   * subscribers. An undefined value means there are no suggestions for the
+   * current tab, because it is not evaluated yet or not eligible. Empty
+   * `chipIds` means the client should show generic chips.
+   *
+   * This method is undefined if the browser does not support it.
+   */
+  getActionFirstSuggestions?
+      (): ObservableValue<ActionFirstSuggestions|undefined>;
 }
 
 /**
@@ -1820,6 +1880,23 @@ export declare interface Point {
   y: number;
 }
 
+/**
+ * A serialized web origin formatted as `scheme://host[:port]` (including the
+ * port whenever non-zero, e.g. `:443` for `https`), or `''` if the scheme is
+ * empty. Opaque origins serialize as `'null'`.
+ */
+export type SerializedOrigin = string;
+
+/**
+ * A serialized web origin formatted as `scheme://host[:port]` (including the
+ * port whenever non-zero), except opaque origins serialize as `''` (when the
+ * scheme is empty) or as their precursor `scheme://host[:port]` instead of
+ * `'null'`.
+ *
+ * @deprecated Prefer `SerializedOrigin` for new fields.
+ */
+export type LegacyOrigin = string;
+
 /** An encoded journal. */
 export declare interface Journal {
   /** Encoded journal data. */
@@ -1957,6 +2034,42 @@ export declare interface FocusedTabDataHasNoFocus {
 }
 
 /**
+ * Locality of an active browser actuation task relative to the current Glic
+ * panel instance.
+ */
+export enum ActuationLocality {
+  /**
+   * No active non-completed actuation task with a live tab exists for this
+   * instance's registered conversation in this profile.
+   */
+  NOT_LOCAL = 0,
+  /**
+   * The active actuation tab is adjacent to this Glic side panel instance, or
+   * is the active tab in the currently focused browser window while this Glic
+   * instance is showing in floating mode.
+   */
+  ADJACENT_TAB = 1,
+  /**
+   * An active actuation tab exists in this profile, but this Glic instance is
+   * showing on another tab, in another window, in floating mode while the
+   * controlled tab is not active in the focused browser window, or is closed,
+   * hidden, or showing an inactive placeholder.
+   */
+  OTHER_LOCAL_TAB = 2,
+}
+
+/**
+ * Current locality state for this instance's registered conversation's
+ * actuation task.
+ */
+export declare interface ActuationLocalityState {
+  /** Locality relative to this Glic instance. */
+  locality: ActuationLocality;
+  /** Unset when `locality` is NOT_LOCAL. */
+  actuationTabId?: string;
+}
+
+/**
  * Annotates an image, providing security relevant information about the origins
  * from which image is composed.
  *
@@ -1975,6 +2088,7 @@ export declare interface ErrorReasonTypes {
   performActions: PerformActionsErrorReason;
   switchConversation: SwitchConversationErrorReason;
   registerConversation: RegisterConversationErrorReason;
+  sendTabToSelf: SendTabToSelfErrorReason;
 }
 
 /** Reason why the web client could not initialize. */
@@ -2045,6 +2159,9 @@ export type PerformActionsError = ErrorWithReason<'performActions'>;
 
 /** Error type used for scrollTo(). */
 export type ScrollToError = ErrorWithReason<'scrollTo'>;
+
+/** Error type used for sendTabToSelf(). */
+export type SendTabToSelfError = ErrorWithReason<'sendTabToSelf'>;
 
 /**
  * A generic interface for observing a stream of values.
@@ -2145,7 +2262,7 @@ export declare interface GlicApiBootMessage {
 export declare interface UserConfirmationDialogRequest {
   // If present, the actor is requesting the user confirm that it can
   // navigate or act on the provided origin.
-  navigationOrigin?: string;
+  navigationOrigin?: LegacyOrigin;
   // If present, true when the navigationOrigin in a request is on the
   // Optimization Guide blocklist.
   forBlocklistedOrigin?: boolean;
@@ -2171,7 +2288,7 @@ export declare interface NavigationConfirmationRequest {
   // ID of the actor's task.
   taskId: number;
   // Origin to request the actor navigate to.
-  navigationOrigin: string;
+  navigationOrigin: LegacyOrigin;
 
   // The WebClient must call this function to respond back to the browser when
   // the confirmation request has a decision.
@@ -2197,114 +2314,6 @@ export declare interface SelectAutofillSuggestionsDialogResponse {
    * `SelectAutofillSuggestionsDialogRequest`.
    */
   selectedSuggestions: FormFillingResponse[];
-}
-
-import './glic_api_generated.js';
-
-// Manual additions to generated types are defined here.
-declare module './glic_api_generated.js' {
-  export interface PanelOpeningData {
-    /** @deprecated Use `conversationInfo` instead. */
-    conversationId?: string;
-  }
-
-  /**
-   * A request for the web client to show suggestion selectors for a number of
-   * forms.
-   */
-  export interface SelectAutofillSuggestionsDialogRequest {
-    /**
-     * The WebClient must call this function to respond back to the browser when
-     * the dialog is closed.
-     */
-    onDialogClosed(result: {response: SelectAutofillSuggestionsDialogResponse}):
-        void;
-
-    /** Called when a form's suggestions are presented in the UI. */
-    onFormPresented?(params: {formFillingRequestIndex: number}): void;
-
-    /**
-     * Called when a preview is requested (e.g. by hovering over a suggestion).
-     * `response` is undefined when no preview is to be shown (e.g. moving the
-     * mouse away from the suggestion).
-     */
-    onFormPreviewChanged?(params: {
-      formFillingRequestIndex: number,
-      response?: FormFillingResponse,
-    }): void;
-
-    /** Called when the user has confirmed a selection. */
-    onFormConfirmed?(params: {
-      formFillingRequestIndex: number,
-      response: FormFillingResponse,
-    }): void;
-  }
-
-  /** Credential selection dialog. */
-  export interface SelectCredentialDialogRequest {
-    // The WebClient must call this function to respond back to the browser when
-    // the dialog is closed.
-    onDialogClosed(result: {response: SelectCredentialDialogResponse}): void;
-  }
-
-  export interface GmailOtpOptInRequest {
-    // The WebClient must call this function to respond back to the browser when
-    // the dialog is closed.
-    onDialogClosed(response: GmailOtpOptInResponse): void;
-  }
-
-  export interface GmailOtpConfirmationRequest {
-    // The WebClient must call this function to respond back to the browser when
-    // the dialog is closed.
-    onDialogClosed(response: GmailOtpConfirmationResponse): void;
-  }
-
-  export interface TabData {
-    /**
-     * Returns the favicon for the tab, encoded as a PNG image. An image is
-     * returned only if the page is loaded enough for it to be available and the
-     * page specifies a favicon.
-     *
-     * @deprecated Use `getTabFaviconById` instead. This does not work on
-     *     Android.
-     * Favicons may be omitted if the client capability
-     * `IGNORES_TAB_DATA_FAVICONS` is present on this instance.
-     */
-    favicon?(): Promise<Blob|undefined>;
-  }
-
-  /** Information from a signed-in Chrome user profile. */
-  export interface UserProfileInfo {
-    /**
-     * Returns the avatar icon for the profile, if available. Encoded as a PNG
-     * image.
-     */
-    avatarIcon(): Promise<Blob|undefined>;
-  }
-
-  /** Represents a single skill preview. */
-  export interface SkillPreview {
-    /** Whether the skill is contextually relevant to the current tab. */
-    isContextual?: boolean;
-  }
-
-  /** A credential used for the auto-login. */
-  export interface Credential {
-    // The optional icon for the credential, encoded as a PNG image.
-    // For federated credentials, this is the brand icon of the identity
-    // provider.
-    getIcon?(): Promise<Blob>;
-    // For federated credentials, an optional picture for the account, provided
-    // by the identity provider, encoded as a PNG image. Not provided for
-    // password based credentials.
-    getAccountPicture?(): Promise<Blob>;
-  }
-
-  /** A single autofill suggestion for a form. */
-  export interface AutofillSuggestion {
-    /** The optional icon for the suggestion, encoded as a PNG image. */
-    getIcon?(): Promise<Blob>;
-  }
 }
 
 //

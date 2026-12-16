@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "base/containers/flat_map.h"
+#include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/raw_ref.h"
 #include "base/memory/weak_ptr.h"
@@ -36,6 +37,8 @@
 
 #if !BUILDFLAG(IS_ANDROID)
 #include "chrome/browser/ui/views/new_tab_footer/footer_controller_observer.h"
+#else
+#include "content/public/browser/web_contents_observer.h"
 #endif
 
 namespace content {
@@ -76,6 +79,9 @@ class CustomizeChromePageHandler
 #if !BUILDFLAG(IS_ANDROID)
     ,
       public new_tab_footer::NewTabFooterControllerObserver
+#else
+    ,
+      public content::WebContentsObserver
 #endif
 {
  public:
@@ -84,6 +90,13 @@ class CustomizeChromePageHandler
   static bool IsSupported(
       NtpCustomBackgroundService* ntp_custom_background_service,
       Profile* profile);
+
+  // Sets `callback` to be run when the page in `web_contents` calls
+  // `CloseSidePanel()`. Used by side panel embedders that don't set a
+  // `TopChromeWebUIController::Embedder` (Android). `web_contents` must be
+  // non-null, and the callback can be set at most once per `web_contents`.
+  static void SetCloseSidePanelCallback(content::WebContents* web_contents,
+                                        base::RepeatingClosure callback);
 
   CustomizeChromePageHandler(
       mojo::PendingReceiver<side_panel::mojom::CustomizeChromePageHandler>
@@ -145,8 +158,6 @@ class CustomizeChromePageHandler
                               bool visible,
                               bool personal_shortcuts_visible) override;
   void UpdateMostVisitedSettings() override;
-  void SetToolChipsVisible(bool visible) override;
-  void UpdateToolChipsSettings() override;
   void SetFooterVisible(bool visible) override;
   void UpdateFooterSettings() override;
   void SetModulesVisible(bool visible) override;
@@ -155,9 +166,11 @@ class CustomizeChromePageHandler
   void UpdateScrollToSection() override;
   void UpdateAttachedTabState() override;
   void UpdateNtpManagedByName() override;
+  void CloseSidePanel() override;
 
  private:
   void MaybeDisableExtensionOverridingNtp();
+  void NotifyCustomizationApplied();
   void LogEvent(NTPLoggingEventType event);
   void UpdatePrefAndLogEvent(const char* pref_name,
                              bool new_value,
@@ -171,6 +184,13 @@ class CustomizeChromePageHandler
 
   // Returns the type of New Tab Page the SidePanel is attached to.
   side_panel::mojom::NewTabPageType GetNewTabPageType(const GURL& url);
+
+  void SendTheme();
+
+#if BUILDFLAG(IS_ANDROID)
+  // content::WebContentsObserver:
+  void OnColorProviderChanged() override;
+#endif  // BUILDFLAG(IS_ANDROID)
 
   // ui::NativeThemeObserver:
   void OnNativeThemeUpdated(ui::NativeTheme* observed_theme) override;
@@ -246,6 +266,13 @@ class CustomizeChromePageHandler
 
   // Notifies this when the browser window context changes.
   base::CallbackListSubscription browser_window_changed_subscription_;
+#if BUILDFLAG(IS_ANDROID)
+  // Caches the last Theme sent to `page_` to suppress duplicate `SetTheme()`
+  // IPCs when a theme or OS change triggers both `OnColorProviderChanged()` and
+  // `OnThemeChanged()` / `OnNativeThemeUpdated()`. Cleared by explicit Mojo
+  // `UpdateTheme()` calls so page-initiated refreshes always send.
+  side_panel::mojom::ThemePtr last_theme_;
+#endif  // BUILDFLAG(IS_ANDROID)
 
   mojo::Remote<side_panel::mojom::CustomizeChromePage> page_;
   mojo::Receiver<side_panel::mojom::CustomizeChromePageHandler> receiver_;

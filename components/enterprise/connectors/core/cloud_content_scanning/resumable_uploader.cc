@@ -5,12 +5,14 @@
 #include "components/enterprise/connectors/core/cloud_content_scanning/resumable_uploader.h"
 
 #include <memory>
+#include <utility>
 
 #include "base/base64.h"
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/scoped_refptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
@@ -20,6 +22,7 @@
 #include "base/time/time.h"
 #include "components/enterprise/connectors/core/features.h"
 #include "components/file_access/scoped_file_access_delegate.h"
+#include "components/safe_browsing/buildflags.h"
 #include "components/safe_browsing/core/common/utils.h"
 #include "net/http/http_status_code.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
@@ -28,7 +31,7 @@
 #include "services/network/public/cpp/simple_url_loader.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
 
-#if !BUILDFLAG(IS_IOS)
+#if BUILDFLAG(SAFE_BROWSING_DOWNLOAD_PROTECTION)
 #include "components/safe_browsing/content/browser/web_ui/web_ui_content_info_singleton.h"
 #endif
 
@@ -333,12 +336,15 @@ void ResumableUploadRequest::OnSendContentCompleted(
       base::TimeTicks::Now() - start_time, base::Milliseconds(1),
       base::Minutes(6), 50);
 
+  int net_error = url_loader_->NetError();
   int response_code = 0;
   if (url_loader_->ResponseInfo() && url_loader_->ResponseInfo()->headers) {
     response_code = url_loader_->ResponseInfo()->headers->response_code();
   }
-  MaybeSendHashAndFinish(data_size_, url_loader_->NetError(), response_code,
-                         std::move(response_body));
+  ReleaseDataPipeFile(
+      base::BindOnce(&ResumableUploadRequest::MaybeSendHashAndFinish,
+                     weak_factory_.GetWeakPtr(), data_size_, net_error,
+                     response_code, std::move(response_body)));
 }
 
 void ResumableUploadRequest::SetMetadataRequestHeaders(
@@ -425,7 +431,7 @@ void ResumableUploadRequest::SendMetadataRequest() {
   resource_request->url = base_url_;
   resource_request->method = "POST";
   SetMetadataRequestHeaders(resource_request.get());
-#if !BUILDFLAG(IS_IOS)
+#if BUILDFLAG(SAFE_BROWSING_DOWNLOAD_PROTECTION)
   safe_browsing::WebUIContentInfoSingleton::GetInstance()
       ->AddHeadersToDeepScanRequests(request_token_, resource_request->headers);
 #endif
@@ -670,7 +676,7 @@ void ResumableUploadRequest::OnMetadataUploadCompleted(
   // not be used.
   if (get_data_result_ == ScanRequestUploadResult::kFileTooLarge ||
       (get_data_result_ == ScanRequestUploadResult::kFileEncrypted &&
-       !ShouldUploadEncryptedFile())) {
+       !base::FeatureList::IsEnabled(kEnableEncryptedFileUpload))) {
     MaybeSendHashAndFinish(/*upload_offset=*/0, net::ERR_FAILED,
                            net::HTTP_BAD_REQUEST, std::move(response_body));
     return;
@@ -707,11 +713,6 @@ bool ResumableUploadRequest::CanUploadContent(
     upload_url_ = headers->GetNormalizedHeader(kUploadUrlHeader).value();
   }
   return is_active;
-}
-
-bool ResumableUploadRequest::ShouldUploadEncryptedFile() {
-  return base::FeatureList::IsEnabled(kEnableEncryptedFileUpload) &&
-         scan_type_ == ASYNC;
 }
 
 }  // namespace enterprise_connectors

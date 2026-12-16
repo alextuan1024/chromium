@@ -27,7 +27,7 @@ import org.mockito.junit.MockitoRule;
 
 import org.chromium.base.Token;
 import org.chromium.base.test.BaseRobolectricTestRunner;
-import org.chromium.chrome.browser.actor.background_tabs.OffscreenRenderingManager;
+import org.chromium.chrome.browser.offscreen_rendering.OffscreenRenderingManager;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabCreationState;
 import org.chromium.chrome.browser.tab.TabDelegateFactory;
@@ -127,16 +127,16 @@ public class LiveBackgroundTabTest {
                         PLACEHOLDER_TAB_ID,
                         /* originalTabIndex= */ TabModel.INVALID_TAB_INDEX);
 
-        Token placeholderGroupToken = new Token(3L, 4L);
+        TabGroupId placeholderGroupId = TabGroupId.fromRawToken(new Token(3L, 4L));
         TabState placeholderState = new TabState();
         placeholderState.contentsState = mPlaceholderContentsState;
-        placeholderState.tabGroupId = placeholderGroupToken;
+        placeholderState.tabGroupId = placeholderGroupId;
         placeholderState.isPinned = true;
 
         Tab attached = mLiveBackgroundTab.attachTab(mTabModel, 2, placeholderState);
 
         assertSame(mTab, attached);
-        verify(mTab).setTabGroupId(placeholderGroupToken);
+        verify(mTab).setTabGroupId(placeholderGroupId);
         assertNull(placeholderState.contentsState);
         verify(mTabModel).pinTab(TAB_ID, /* showUngroupDialog= */ false);
         verify(mTabModel).moveTab(TAB_ID, 2);
@@ -290,7 +290,7 @@ public class LiveBackgroundTabTest {
         mLiveBackgroundTab =
                 new LiveBackgroundTab(mPool, mTab, PLACEHOLDER_TAB_ID, /* originalTabIndex= */ 1);
 
-        Token groupId = Token.createRandom();
+        TabGroupId groupId = TabGroupId.generateNew();
         when(mTabModel.indexOf(mTab)).thenReturn(TabModel.INVALID_TAB_INDEX);
         when(mTabModel.getTabById(PLACEHOLDER_TAB_ID)).thenReturn(mPlaceholderTab);
         when(mTabModel.indexOf(mPlaceholderTab)).thenReturn(1);
@@ -302,7 +302,7 @@ public class LiveBackgroundTabTest {
         verify(mTabModel)
                 .mergeListOfTabsToExistingGroup(
                         eq(Collections.singletonList(mTab)),
-                        eq(TabGroupId.fromRawToken(groupId)),
+                        eq(groupId),
                         eq(1),
                         eq(TabGroupMergeNotificationType.DONT_NOTIFY));
     }

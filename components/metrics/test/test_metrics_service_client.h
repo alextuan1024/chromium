@@ -49,6 +49,7 @@ class TestMetricsServiceClient : public MetricsServiceClient {
   SystemProfileProto::Channel GetChannel() override;
   bool IsExtendedStableChannel() override;
   std::string GetVersionString() override;
+  void OnEnvironmentUpdate(std::string* serialized_environment) override;
   void CollectFinalMetricsForLog(base::OnceClosure done_callback) override;
   std::unique_ptr<MetricsLogUploader> CreateUploader(
       const GURL& server_url,
@@ -63,8 +64,9 @@ class TestMetricsServiceClient : public MetricsServiceClient {
   bool IsReportingPolicyManaged() override;
   EnableMetricsDefault GetMetricsReportingDefaultState() override;
   std::string GetAppPackageNameIfLoggable() override;
-  bool ShouldResetClientIdsOnClonedInstall() override;
+  bool ShouldResetUkmClientIdOnClonedInstall() override;
   MetricsLogStore::StorageLimits GetStorageLimits() const override;
+  bool IsMetricsDebugDataAllowed() const override;
 
   // Adds/removes |user_id| from the set of user ids that have metrics consent
   // as true.
@@ -72,6 +74,9 @@ class TestMetricsServiceClient : public MetricsServiceClient {
   void RemoveMetricUploadForUserId(uint64_t user_id);
 
   const std::string& get_client_id() const { return client_id_; }
+  const std::string& last_environment_for_crash_reporting() const {
+    return last_environment_for_crash_reporting_;
+  }
   // Returns a weak ref to the last created uploader.
   TestMetricsLogUploader* uploader() { return uploader_.get(); }
   void set_version_string(const std::string& str) { version_string_ = str; }
@@ -85,8 +90,8 @@ class TestMetricsServiceClient : public MetricsServiceClient {
   void set_enable_default(EnableMetricsDefault enable_default) {
     enable_default_ = enable_default;
   }
-  void set_should_reset_client_ids_on_cloned_install(bool state) {
-    should_reset_client_ids_on_cloned_install_ = state;
+  void set_should_reset_ukm_client_id_on_cloned_install(bool state) {
+    should_reset_ukm_client_id_on_cloned_install_ = state;
   }
   void set_max_ongoing_log_size_bytes(size_t bytes) {
     storage_limits_.ongoing_log_queue_limits.max_log_size_bytes = bytes;
@@ -105,15 +110,20 @@ class TestMetricsServiceClient : public MetricsServiceClient {
       variations::SyntheticTrialRegistry* registry) {
     synthetic_trial_registry_ = registry;
   }
+  void set_metrics_debug_data_allowed(bool allowed) {
+    metrics_debug_data_allowed_ = allowed;
+  }
 
  private:
   std::string client_id_{"0a94430b-18e5-43c8-a657-580f7e855ce1"};
   std::string version_string_{"5.0.322.0-64-devel"};
+  std::string last_environment_for_crash_reporting_;
   int32_t product_ = ChromeUserMetricsExtension::CHROME;
   bool reporting_is_managed_ = false;
   bool is_extended_stable_channel_ = false;
   EnableMetricsDefault enable_default_ = EnableMetricsDefault::DEFAULT_UNKNOWN;
-  bool should_reset_client_ids_on_cloned_install_ = false;
+  bool should_reset_ukm_client_id_on_cloned_install_ = false;
+  bool metrics_debug_data_allowed_ = true;
   MetricsLogStore::StorageLimits storage_limits_ =
       MetricsServiceClient::GetStorageLimits();
   std::set<uint64_t> allowed_user_ids_;

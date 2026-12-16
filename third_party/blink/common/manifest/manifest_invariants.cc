@@ -7,6 +7,7 @@
 #include <optional>
 #include <string_view>
 
+#include "base/i18n/unicode_string_util.h"
 #include "base/notreached.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
@@ -15,8 +16,7 @@
 #include "third_party/blink/public/common/manifest/manifest.h"
 #include "third_party/blink/public/common/manifest/manifest_util.h"
 #include "third_party/blink/public/common/scheme_registry.h"
-#include "third_party/icu/source/common/unicode/uchar.h"
-#include "third_party/icu/source/common/unicode/utf16.h"
+#include "third_party/blink/public/mojom/manifest/display_mode.mojom-shared.h"
 #include "url/gurl.h"
 #include "url/origin.h"
 #include "url/url_constants.h"
@@ -101,6 +101,8 @@ std::string_view ManifestInvariantErrorToString(ManifestInvariantError error) {
     case ManifestInvariantError::kIconSrcInvalidScheme:
       return "Manifest icon urls must be http, https, data, or match the "
              "document scheme.";
+    case ManifestInvariantError::kDisplayModeInvalid:
+      return "Manifest display mode is invalid.";
   }
   NOTREACHED();
 }
@@ -152,13 +154,9 @@ std::optional<ManifestInvariantError> Manifest::ValidateInvariants() const {
         if (!extension.starts_with(u".") || extension.length() <= 1) {
           return ManifestInvariantError::kFileHandlerInvalidExtension;
         }
-        for (size_t i = 0; i < extension.length();) {
-          UChar32 c;
-          U16_NEXT(extension, i, extension.length(), c);
-          if (base::IsUnicodeControl(c) || u_charType(c) == U_FORMAT_CHAR) {
-            return ManifestInvariantError::
-                kFileHandlerExtensionContainsControlOrFormat;
-          }
+        if (base::i18n::ContainsUnicodeControlOrFormat(extension)) {
+          return ManifestInvariantError::
+              kFileHandlerExtensionContainsControlOrFormat;
         }
       }
     }
@@ -273,6 +271,13 @@ std::optional<ManifestInvariantError> Manifest::ValidateInvariants() const {
         !icon.src.SchemeIs(origin.scheme())) {
       return ManifestInvariantError::kIconSrcInvalidScheme;
     }
+  }
+
+  // `display` may be `kUndefined` (omitted) or a valid manifest display mode,
+  // not CSS-only modes such as `kPictureInPicture`.
+  if (display() != mojom::DisplayMode::kUndefined &&
+      !IsValidManifestDisplayMode(display())) {
+    return ManifestInvariantError::kDisplayModeInvalid;
   }
 
   return std::nullopt;

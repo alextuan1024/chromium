@@ -4,8 +4,6 @@
 
 package org.chromium.chrome.browser.ntp_customization.theme_sync.data;
 
-import android.content.Context;
-
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -136,19 +134,29 @@ public class NtpBackgroundDataGroup implements Iterable<NtpBackgroundDataBase> {
         return jsonArray;
     }
 
-    /** Returns the NtpBackgroundDataGroup object from the given JSON representation. */
-    public static NtpBackgroundDataGroup fromJson(Context context, JSONObject json)
+    /**
+     * Returns the NtpBackgroundDataGroup object from the given JSON representation.
+     *
+     * @param json The JSON representation of the group.
+     * @param profileBaseName The base name of the profile which owns the image files.
+     */
+    public static NtpBackgroundDataGroup fromJson(JSONObject json, String profileBaseName)
             throws JSONException {
-        return fromJson(context, json.getJSONArray(DATA_LIST_KEY));
+        return fromJson(json.getJSONArray(DATA_LIST_KEY), profileBaseName);
     }
 
-    /** Returns the NtpBackgroundDataGroup object from the given JSONArray. */
-    public static NtpBackgroundDataGroup fromJson(Context context, JSONArray jsonArray)
+    /**
+     * Returns the NtpBackgroundDataGroup object from the given JSONArray.
+     *
+     * @param jsonArray The JSONArray representation of the list of background data.
+     * @param profileBaseName The base name of the profile which owns the image files.
+     */
+    public static NtpBackgroundDataGroup fromJson(JSONArray jsonArray, String profileBaseName)
             throws JSONException {
         List<NtpBackgroundDataBase> dataList = new ArrayList<>();
         for (int i = 0; i < jsonArray.length(); i++) {
             NtpBackgroundDataBase data =
-                    NtpBackgroundDataUtils.fromJson(context, jsonArray.getJSONObject(i));
+                    NtpBackgroundDataUtils.fromJson(jsonArray.getJSONObject(i), profileBaseName);
             if (data != null) {
                 dataList.add(data);
             }

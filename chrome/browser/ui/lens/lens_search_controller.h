@@ -250,8 +250,9 @@ class LensSearchController {
   // Clears the visual selection thumbnail on the searchbox.
   void ClearVisualSelectionThumbnail();
 
-  // Sets a callback to be invoked when a thumbnail is created.
-  void SetThumbnailCreatedCallback(
+  // Sets a callback to be invoked when a thumbnail is created. Virtual for
+  // testing.
+  virtual void SetThumbnailCreatedCallback(
       base::RepeatingCallback<void(const std::string&)> callback);
 
   // Registers a callback to be invoked when Lens is about to open on this tab.
@@ -450,11 +451,6 @@ class LensSearchController {
   bool RunLensEligibilityChecks(
       lens::LensOverlayInvocationSource invocation_source,
       base::RepeatingClosure permission_granted_callback);
-
-  // Returns true if the session should be routed to the contextual tasks side
-  // panel.
-  bool ShouldEnableContextualTasksRouting(
-      lens::LensOverlayInvocationSource invocation_source);
 
   // Callback used by the query controller to notify the search controller of
   // the response to the initial image upload request.

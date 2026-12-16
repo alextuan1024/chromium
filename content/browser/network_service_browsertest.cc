@@ -5,6 +5,7 @@
 #include "services/network/network_service.h"
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <optional>
 
@@ -20,10 +21,14 @@
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/json/values_util.h"
+#include "base/location.h"
 #include "base/memory/memory_pressure_level.h"
 #include "base/memory/ref_counted_memory.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/memory_coordinator/scoped_memory_pressure_level_override.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/synchronization/waitable_event.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/run_until.h"
@@ -31,6 +36,7 @@
 #include "base/test/test_future.h"
 #include "base/test/test_timeouts.h"
 #include "base/threading/platform_thread.h"
+#include "base/threading/thread_restrictions.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "components/os_crypt/async/browser/key_provider.h"
@@ -39,6 +45,7 @@
 #include "components/os_crypt/async/browser/test_utils.h"
 #include "components/os_crypt/async/common/algorithm.mojom.h"
 #include "components/os_crypt/async/common/encryptor.h"
+#include "content/browser/network_service_instance_impl.h"
 #include "content/browser/storage_partition_impl.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/browser_thread.h"
@@ -56,6 +63,7 @@
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "content/public/test/content_browser_test.h"
+#include "content/public/test/content_browser_test_content_browser_client.h"
 #include "content/public/test/content_browser_test_utils.h"
 #include "content/public/test/simple_url_loader_test_helper.h"
 #include "content/public/test/test_utils.h"
@@ -78,6 +86,7 @@
 #include "sandbox/policy/features.h"
 #include "services/cert_verifier/public/mojom/cert_verifier_service_factory.mojom.h"
 #include "services/network/public/cpp/features.h"
+#include "services/network/public/cpp/network_service_buildflags.h"
 #include "services/network/public/cpp/network_switches.h"
 #include "services/network/public/cpp/resource_request.h"
 #include "services/network/public/cpp/simple_url_loader.h"
@@ -103,7 +112,6 @@
 
 #include "base/files/memory_mapped_file.h"
 #include "base/files/scoped_temp_file.h"
-#include "base/memory/scoped_refptr.h"
 #include "base/rand_util.h"
 #include "content/browser/network/network_service_process_tracker_win.h"
 #include "content/common/features.h"
@@ -860,8 +868,10 @@ void FlushCookies(
 }
 
 mojo::PendingRemote<network::mojom::NetworkContext>
-CreateNetworkContextForPaths(network::mojom::NetworkContextFilePathsPtr paths,
-                             const base::FilePath& cache_path) {
+CreateNetworkContextForPaths(
+    network::mojom::NetworkContextFilePathsPtr paths,
+    const base::FilePath& cache_path,
+    [[maybe_unused]] bool enable_sct_auditing = false) {
   network::mojom::NetworkContextParamsPtr context_params =
       network::mojom::NetworkContextParams::New();
   context_params->file_paths = std::move(paths);
@@ -871,6 +881,12 @@ CreateNetworkContextForPaths(network::mojom::NetworkContextFilePathsPtr paths,
   context_params->enable_encrypted_cookies = false;
   context_params->http_cache_enabled = true;
   context_params->file_paths->http_cache_directory = cache_path;
+#if BUILDFLAG(IS_CT_SUPPORTED)
+  if (enable_sct_auditing) {
+    context_params->sct_auditing_mode =
+        network::mojom::SCTAuditingMode::kEnhancedSafeBrowsingReporting;
+  }
+#endif  // BUILDFLAG(IS_CT_SUPPORTED)
 
 #if BUILDFLAG(IS_WIN)
   // TODO(crbug.com/377940976): Remove this once the background sequence runner
@@ -946,6 +962,10 @@ static const FailureType kFailureTypes[] = {
 
 static const base::FilePath::CharType kCookieDatabaseName[] =
     FILE_PATH_LITERAL("TestCookies");
+static const base::FilePath::CharType kDeviceBoundSessionsDatabaseName[] =
+    FILE_PATH_LITERAL("TestDeviceBoundSessions");
+static const base::FilePath::CharType kSCTAuditingPendingReportsFileName[] =
+    FILE_PATH_LITERAL("TestSCTAuditingPendingReports");
 static const base::FilePath::CharType kNetworkSubpath[] =
     FILE_PATH_LITERAL("Network");
 
@@ -1400,6 +1420,183 @@ IN_PROC_BROWSER_TEST_F(MAYBE_NetworkServiceDataMigrationBrowserTest,
   EXPECT_EQ(kCookieValue, cookies[0].Value());
 }
 
+// Creates a network context that reads from `dir`/Network, migrating from
+// `dir`, and waits until the migration has finished. Device bound sessions are
+// not enabled for the context, so nothing opens the database and its bytes can
+// be compared afterwards.
+void MigrateDeviceBoundSessionsIn(const base::FilePath& dir) {
+  auto file_paths = network::mojom::NetworkContextFilePaths::New();
+  file_paths->data_directory = dir.Append(kNetworkSubpath);
+  file_paths->unsandboxed_data_path = dir;
+  file_paths->cookie_database_name = base::FilePath(kCookieDatabaseName);
+  file_paths->device_bound_sessions_database_name =
+      base::FilePath(kDeviceBoundSessionsDatabaseName);
+  file_paths->trigger_migration = true;
+
+  mojo::Remote<network::mojom::NetworkContext> network_context(
+      CreateNetworkContextForPaths(std::move(file_paths),
+                                   dir.Append(FILE_PATH_LITERAL("Cache"))));
+  mojo::Remote<network::mojom::CookieManager> cookie_manager;
+  network_context->GetCookieManager(
+      cookie_manager.BindNewPipeAndPassReceiver());
+  GetCookies(cookie_manager);
+}
+
+// The device bound sessions database must move together with the cookies that
+// its sessions protect.
+IN_PROC_BROWSER_TEST_F(MAYBE_NetworkServiceDataMigrationBrowserTest,
+                       MigratesDeviceBoundSessions) {
+  base::ScopedAllowBlockingForTesting allow_blocking;
+
+  base::FilePath tempdir;
+  ASSERT_TRUE(base::CreateTemporaryDirInDir(
+      shell()->web_contents()->GetBrowserContext()->GetPath(),
+      /*prefix=*/FILE_PATH_LITERAL(""), &tempdir));
+  const base::FilePath old_db =
+      tempdir.Append(kDeviceBoundSessionsDatabaseName);
+  const base::FilePath new_db =
+      tempdir.Append(kNetworkSubpath).Append(kDeviceBoundSessionsDatabaseName);
+  ASSERT_TRUE(base::WriteFile(old_db, "database"));
+  ASSERT_TRUE(base::WriteFile(sql::Database::JournalPath(old_db), "journal"));
+
+  base::HistogramTester histogram_tester;
+  MigrateDeviceBoundSessionsIn(tempdir);
+  histogram_tester.ExpectUniqueSample("NetworkService.GrantSandboxResult",
+                                      /*sample=kSuccess=*/0,
+                                      /*expected_bucket_count=*/1);
+
+  std::string contents;
+  ASSERT_TRUE(base::ReadFileToString(new_db, &contents));
+  EXPECT_EQ("database", contents);
+  ASSERT_TRUE(
+      base::ReadFileToString(sql::Database::JournalPath(new_db), &contents));
+  EXPECT_EQ("journal", contents);
+  EXPECT_FALSE(base::PathExists(old_db));
+  EXPECT_FALSE(base::PathExists(sql::Database::JournalPath(old_db)));
+}
+
+// Earlier versions migrated without the device bound sessions database and left
+// it behind. The stale copy is deleted and must not replace the database that
+// has been in use since.
+IN_PROC_BROWSER_TEST_F(MAYBE_NetworkServiceDataMigrationBrowserTest,
+                       DeletesDeviceBoundSessionsLeftBehind) {
+  base::ScopedAllowBlockingForTesting allow_blocking;
+
+  base::FilePath tempdir;
+  ASSERT_TRUE(base::CreateTemporaryDirInDir(
+      shell()->web_contents()->GetBrowserContext()->GetPath(),
+      /*prefix=*/FILE_PATH_LITERAL(""), &tempdir));
+  const base::FilePath network_dir = tempdir.Append(kNetworkSubpath);
+  const base::FilePath old_db =
+      tempdir.Append(kDeviceBoundSessionsDatabaseName);
+  const base::FilePath new_db =
+      network_dir.Append(kDeviceBoundSessionsDatabaseName);
+  ASSERT_TRUE(base::CreateDirectory(network_dir));
+  ASSERT_TRUE(base::WriteFile(network_dir.Append(kCheckpointFileName), ""));
+  ASSERT_TRUE(base::WriteFile(old_db, "stale"));
+  ASSERT_TRUE(base::WriteFile(sql::Database::JournalPath(old_db), "stale"));
+  ASSERT_TRUE(base::WriteFile(new_db, "current"));
+
+  base::HistogramTester histogram_tester;
+  MigrateDeviceBoundSessionsIn(tempdir);
+  histogram_tester.ExpectUniqueSample("NetworkService.GrantSandboxResult",
+                                      /*sample=kMigrationAlreadySucceeded=*/10,
+                                      /*expected_bucket_count=*/1);
+
+  std::string contents;
+  ASSERT_TRUE(base::ReadFileToString(new_db, &contents));
+  EXPECT_EQ("current", contents);
+  EXPECT_FALSE(base::PathExists(sql::Database::JournalPath(new_db)));
+  EXPECT_FALSE(base::PathExists(old_db));
+  EXPECT_FALSE(base::PathExists(sql::Database::JournalPath(old_db)));
+}
+
+// Creates a network context that reads from `dir`/Network, migrating from
+// `dir`, and waits until the migration has finished. Enables SCT auditing so
+// `SCTAuditingHandler::SetMode()` does not clear the persisted pending reports
+// file on startup.
+void MigrateSCTAuditingPendingReportsIn(const base::FilePath& dir) {
+  auto file_paths = network::mojom::NetworkContextFilePaths::New();
+  file_paths->data_directory = dir.Append(kNetworkSubpath);
+  file_paths->unsandboxed_data_path = dir;
+  file_paths->cookie_database_name = base::FilePath(kCookieDatabaseName);
+  file_paths->sct_auditing_pending_reports_file_name =
+      base::FilePath(kSCTAuditingPendingReportsFileName);
+  file_paths->trigger_migration = true;
+
+  mojo::Remote<network::mojom::NetworkContext> network_context(
+      CreateNetworkContextForPaths(std::move(file_paths),
+                                   dir.Append(FILE_PATH_LITERAL("Cache")),
+                                   /*enable_sct_auditing=*/true));
+  mojo::Remote<network::mojom::CookieManager> cookie_manager;
+  network_context->GetCookieManager(
+      cookie_manager.BindNewPipeAndPassReceiver());
+  GetCookies(cookie_manager);
+}
+
+// Verifies that the SCT auditing pending reports file is copied from the
+// unsandboxed data directory to the sandboxed network data directory and
+// deleted from the unsandboxed directory during migration.
+IN_PROC_BROWSER_TEST_F(MAYBE_NetworkServiceDataMigrationBrowserTest,
+                       MigratesSCTAuditingPendingReports) {
+  base::ScopedAllowBlockingForTesting allow_blocking;
+
+  base::FilePath tempdir;
+  ASSERT_TRUE(base::CreateTemporaryDirInDir(
+      shell()->web_contents()->GetBrowserContext()->GetPath(),
+      /*prefix=*/FILE_PATH_LITERAL(""), &tempdir));
+  const base::FilePath old_file =
+      tempdir.Append(kSCTAuditingPendingReportsFileName);
+  const base::FilePath new_file =
+      tempdir.Append(kNetworkSubpath)
+          .Append(kSCTAuditingPendingReportsFileName);
+  ASSERT_TRUE(base::WriteFile(old_file, "reports"));
+
+  base::HistogramTester histogram_tester;
+  MigrateSCTAuditingPendingReportsIn(tempdir);
+  histogram_tester.ExpectUniqueSample("NetworkService.GrantSandboxResult",
+                                      /*sample=kSuccess=*/0,
+                                      /*expected_bucket_count=*/1);
+
+  std::string contents;
+  ASSERT_TRUE(base::ReadFileToString(new_file, &contents));
+  EXPECT_EQ("reports", contents);
+  EXPECT_FALSE(base::PathExists(old_file));
+}
+
+// Verifies that if migration has already completed, a stale SCT auditing
+// pending reports file remaining in the unsandboxed data directory is deleted
+// without overwriting the file in the sandboxed network data directory.
+IN_PROC_BROWSER_TEST_F(MAYBE_NetworkServiceDataMigrationBrowserTest,
+                       DeletesSCTAuditingPendingReportsLeftBehind) {
+  base::ScopedAllowBlockingForTesting allow_blocking;
+
+  base::FilePath tempdir;
+  ASSERT_TRUE(base::CreateTemporaryDirInDir(
+      shell()->web_contents()->GetBrowserContext()->GetPath(),
+      /*prefix=*/FILE_PATH_LITERAL(""), &tempdir));
+  const base::FilePath network_dir = tempdir.Append(kNetworkSubpath);
+  const base::FilePath old_file =
+      tempdir.Append(kSCTAuditingPendingReportsFileName);
+  const base::FilePath new_file =
+      network_dir.Append(kSCTAuditingPendingReportsFileName);
+  ASSERT_TRUE(base::CreateDirectory(network_dir));
+  ASSERT_TRUE(base::WriteFile(network_dir.Append(kCheckpointFileName), ""));
+  ASSERT_TRUE(base::WriteFile(old_file, "stale"));
+  ASSERT_TRUE(base::WriteFile(new_file, "current"));
+
+  base::HistogramTester histogram_tester;
+  MigrateSCTAuditingPendingReportsIn(tempdir);
+  histogram_tester.ExpectUniqueSample("NetworkService.GrantSandboxResult",
+                                      /*sample=kMigrationAlreadySucceeded=*/10,
+                                      /*expected_bucket_count=*/1);
+
+  std::string contents;
+  ASSERT_TRUE(base::ReadFileToString(new_file, &contents));
+  EXPECT_EQ("current", contents);
+  EXPECT_FALSE(base::PathExists(old_file));
+}
+
 // A test where a caller specifies both `data_directory` and
 // `unsandboxed_data_path` but does not wish migration to occur. The data should
 // be in `unsandboxed_data_path` in this case.
@@ -1629,6 +1826,154 @@ IN_PROC_BROWSER_TEST_F(NetworkServiceInProcessBrowserTest, Basic) {
   EXPECT_TRUE(NavigateToURL(shell(), test_url));
   ASSERT_EQ(net::OK,
             LoadBasicRequest(partition->GetNetworkContext(), test_url));
+}
+
+class NetworkServiceInProcessDedicatedThreadBrowserTest
+    : public NetworkServiceInProcessBrowserTest {
+ public:
+  void SetUpOnMainThread() override {
+    // Install the `ContentBrowserClient` override once during
+    // `SetUpOnMainThread()` rather than mutating `ContentClient::browser_`
+    // mid-test while background threads are active.
+    browser_client_ = std::make_unique<ShutdownAwareContentBrowserClient>();
+    NetworkServiceInProcessBrowserTest::SetUpOnMainThread();
+  }
+
+ protected:
+  // Marks the browser as shutting down for the remainder of the test so
+  // `StoragePartitionImpl`'s Mojo disconnect handler does not attempt to
+  // restart a stopped dedicated network thread during browser teardown.
+  void MarkBrowserAsShuttingDown() { browser_client_->MarkAsShuttingDown(); }
+
+ private:
+  class ShutdownAwareContentBrowserClient
+      : public ContentBrowserTestContentBrowserClient {
+   public:
+    bool IsShuttingDown() override {
+      return is_shutting_down_.load(std::memory_order_acquire);
+    }
+
+    void MarkAsShuttingDown() {
+      is_shutting_down_.store(true, std::memory_order_release);
+    }
+
+   private:
+    std::atomic<bool> is_shutting_down_{false};
+  };
+
+  base::test::ScopedFeatureList feature_{kNetworkServiceDedicatedThread};
+  std::unique_ptr<ShutdownAwareContentBrowserClient> browser_client_;
+};
+
+class NetworkServiceInProcessDedicatedThreadRestartBrowserTest
+    : public NetworkServiceInProcessBrowserTest {
+ private:
+  // Disable `kCompressionDictionaryTransport` so `StoragePartitionImpl` does
+  // not attach an on-disk `SharedDictionaryManagerOnDisk` to the default
+  // `NetworkContext`. In-process `RestartNetworkService()` destroys the old
+  // `NetworkContext` (closing its `SQLitePersistentSharedDictionaryStore`
+  // asynchronously on a ThreadPool sequence) while immediately creating a
+  // replacement `NetworkContext` opening the same SQLite DB on a different
+  // sequence, which flakily races on Windows.
+  base::test::ScopedFeatureList feature_{
+      {kNetworkServiceDedicatedThread},
+      {network::features::kCompressionDictionaryTransport}};
+};
+
+// Verifies that restarting an in-process network service reuses the existing
+// dedicated network thread and continues serving requests.
+IN_PROC_BROWSER_TEST_F(NetworkServiceInProcessDedicatedThreadRestartBrowserTest,
+                       RestartReusesDedicatedThread) {
+  GURL test_url = embedded_test_server()->GetURL("foo.com", "/echo");
+  StoragePartitionImpl* partition =
+      static_cast<StoragePartitionImpl*>(shell()
+                                             ->web_contents()
+                                             ->GetBrowserContext()
+                                             ->GetDefaultStoragePartition());
+  ASSERT_EQ(net::OK,
+            LoadBasicRequest(partition->GetNetworkContext(), test_url));
+
+  auto get_thread_id = [](scoped_refptr<base::SequencedTaskRunner> runner) {
+    base::test::TestFuture<base::PlatformThreadId> future;
+    runner->PostTaskAndReplyWithResult(
+        FROM_HERE, base::BindOnce(&base::PlatformThread::CurrentId),
+        future.GetCallback());
+    return future.Take();
+  };
+
+  const base::PlatformThreadId io_thread_id =
+      get_thread_id(GetIOThreadTaskRunner({}));
+  const base::PlatformThreadId network_thread_id_before =
+      get_thread_id(GetNetworkTaskRunner());
+  EXPECT_NE(network_thread_id_before, base::PlatformThread::CurrentId());
+  EXPECT_NE(network_thread_id_before, io_thread_id);
+
+  RestartNetworkService();
+
+  const base::PlatformThreadId network_thread_id_after =
+      get_thread_id(GetNetworkTaskRunner());
+  EXPECT_EQ(network_thread_id_before, network_thread_id_after);
+
+  // Flush so `StoragePartitionImpl` observes the disconnect and rebinds its
+  // `NetworkContext` against the restarted in-process `NetworkService`.
+  partition->FlushNetworkInterfaceForTesting();
+  EXPECT_EQ(net::OK,
+            LoadBasicRequest(partition->GetNetworkContext(), test_url));
+}
+
+// Verifies that `ShutDownNetworkService()` followed by
+// `StopNetworkServiceDedicatedThread()` destroys the in-process
+// `NetworkService` and drains queued network-thread tasks before returning.
+IN_PROC_BROWSER_TEST_F(NetworkServiceInProcessDedicatedThreadBrowserTest,
+                       StopDedicatedThreadDrainsQueuedTasks) {
+  GURL test_url = embedded_test_server()->GetURL("foo.com", "/echo");
+  StoragePartitionImpl* partition =
+      static_cast<StoragePartitionImpl*>(shell()
+                                             ->web_contents()
+                                             ->GetBrowserContext()
+                                             ->GetDefaultStoragePartition());
+  ASSERT_EQ(net::OK,
+            LoadBasicRequest(partition->GetNetworkContext(), test_url));
+
+  scoped_refptr<base::SequencedTaskRunner> network_task_runner =
+      GetNetworkTaskRunner();
+  ASSERT_TRUE(network_task_runner);
+
+  base::WaitableEvent task_started;
+  base::WaitableEvent shutdown_called;
+  std::atomic<bool> service_alive_before_shutdown{false};
+  std::atomic<bool> chained_task_ran{false};
+  std::atomic<bool> service_destroyed_after_shutdown{false};
+  network_task_runner->PostTask(
+      FROM_HERE, base::BindLambdaForTesting([&]() {
+        base::ScopedAllowBaseSyncPrimitivesForTesting allow_wait;
+        service_alive_before_shutdown.store(
+            network::NetworkService::GetNetworkServiceForTesting() != nullptr,
+            std::memory_order_release);
+        task_started.Signal();
+        shutdown_called.Wait();
+        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, base::BindLambdaForTesting([&]() {
+              service_destroyed_after_shutdown.store(
+                  network::NetworkService::GetNetworkServiceForTesting() ==
+                      nullptr,
+                  std::memory_order_release);
+              chained_task_ran.store(true, std::memory_order_release);
+            }));
+      }));
+
+  MarkBrowserAsShuttingDown();
+  {
+    base::ScopedAllowBaseSyncPrimitivesForTesting allow_wait;
+    task_started.Wait();
+    ShutDownNetworkService();
+    EXPECT_FALSE(GetNetworkTaskRunner());
+    shutdown_called.Signal();
+    StopNetworkServiceDedicatedThread();
+  }
+  EXPECT_TRUE(service_alive_before_shutdown.load(std::memory_order_acquire));
+  EXPECT_TRUE(chained_task_ran.load(std::memory_order_acquire));
+  EXPECT_TRUE(service_destroyed_after_shutdown.load(std::memory_order_acquire));
 }
 
 class NetworkServiceInvalidLogBrowserTest : public ContentBrowserTest {

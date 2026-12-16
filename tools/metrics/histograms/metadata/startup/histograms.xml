@@ -120,17 +120,8 @@ chromium-metrics-reviews@google.com.
       summary="when web extensions were loaded at startup"/>
 </variants>
 
-<histogram name="Startup.AfterStartupTaskCount" units="units"
-    expires_after="2025-10-26">
-  <owner>michaeln@chromium.org</owner>
-  <summary>
-    The number of after-startup tasks that were queued prior to startup
-    completion and deferred until that time.
-  </summary>
-</histogram>
-
 <histogram name="Startup.AfterStartupTaskDelayedUntilTime" units="ms"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>michaeln@chromium.org</owner>
   <improvement direction="LOWER_IS_BETTER"/>
   <summary>
@@ -541,7 +532,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.Android.Cold.{FirstDrawSurface}.TimeToFirstDraw"
-    units="ms" expires_after="2027-04-11">
+    units="ms" expires_after="2027-06-13">
   <owner>nafisabedin@google.com</owner>
   <owner>yfriedman@chromium.org</owner>
   <improvement direction="LOWER_IS_BETTER"/>
@@ -565,7 +556,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.Android.Cold.{StartupType}.TimeSpentInBinder"
-    units="ms" expires_after="2027-04-11">
+    units="ms" expires_after="2027-06-13">
   <owner>nafisabedin@google.com</owner>
   <owner>yfriedman@chromium.org</owner>
   <improvement direction="LOWER_IS_BETTER"/>
@@ -584,7 +575,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.Android.Cold.{StartupType}.TotalBinderTransactions"
-    units="counts" expires_after="2027-04-11">
+    units="counts" expires_after="2027-06-13">
   <owner>nafisabedin@google.com</owner>
   <owner>yfriedman@chromium.org</owner>
   <improvement direction="LOWER_IS_BETTER"/>
@@ -614,7 +605,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.Android.FirstDrawCompletedTime" units="ms"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>hanxi@chromium.org</owner>
   <owner>wychen@chromium.org</owner>
   <summary>
@@ -639,7 +630,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.Android.InitializeFeatureListTime" units="ms"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>martinkong@google.com</owner>
   <owner>agrieve@chromium.org</owner>
   <improvement direction="LOWER_IS_BETTER"/>
@@ -688,7 +679,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.Android.MainIntentIsColdStart" enum="Boolean"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>nafisabedin@google.com</owner>
   <owner>yfriedman@chromium.org</owner>
   <summary>
@@ -708,7 +699,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.Android.OptionalPromoTypeShown"
-    enum="OptionalPromoType" expires_after="2027-03-25">
+    enum="OptionalPromoType" expires_after="2027-05-30">
   <owner>mschillaci@google.com</owner>
   <owner>agazal@google.com</owner>
   <owner>twellington@google.com</owner>
@@ -735,7 +726,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.Android.Temperature" enum="AndroidStartupTemperature"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>nafisabedin@google.com</owner>
   <owner>yfriedman@chromium.org</owner>
   <summary>
@@ -757,7 +748,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.BringToForegroundReason"
-    enum="BooleanBringToForegroundReason" expires_after="2027-04-11">
+    enum="BooleanBringToForegroundReason" expires_after="2027-06-13">
   <owner>peter@chromium.org</owner>
   <summary>
     Records the cause, each time Chrome is brought to the foreground. Currently
@@ -767,7 +758,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.BrowserMainRunnerImplInitializeLongTime" units="ms"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>robliao@chromium.org</owner>
   <improvement direction="LOWER_IS_BETTER"/>
   <summary>
@@ -776,7 +767,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.BrowserMessageLoopFirstIdle{StartupTemperature}"
-    units="ms" expires_after="2027-04-04">
+    units="ms" expires_after="2027-06-06">
   <owner>gab@chromium.org</owner>
   <owner>etienneb@chromium.org</owner>
   <improvement direction="LOWER_IS_BETTER"/>
@@ -798,7 +789,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Startup.BrowserMessageLoopStart.To.NonEmptyPaint2.NoSleep{StartupTemperature}"
-    units="ms" expires_after="2027-04-06">
+    units="ms" expires_after="2027-06-06">
   <owner>olivierli@chromium.org</owner>
   <owner>fdoray@chromium.org</owner>
   <owner>catan-team@chromium.org</owner>
@@ -895,7 +886,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.BrowserWindow.FirstPaint{StartupTemperature}"
-    units="ms" expires_after="2027-04-11">
+    units="ms" expires_after="2027-06-13">
   <owner>gab@chromium.org</owner>
 <!-- expires-never: used to diagnose regressions to Startup.FirstWebContents.NonEmptyPaint3 -->
 
@@ -1132,7 +1123,7 @@ chromium-metrics-reviews@google.com.
   <owner>fdoray@chromium.org</owner>
   <owner>gab@chromium.org</owner>
   <owner>chrdavis@microsoft.com</owner>
-  <owner>louisl@microsoft.com</owner>
+  <owner>toddreif@microsoft.com</owner>
   <summary>
     Whether a WM_COPYDATA payload tagged as a direct launch could be read as a
     URI, and if not, why, including when it holds an empty URI. Recorded once
@@ -1150,7 +1141,7 @@ chromium-metrics-reviews@google.com.
   <owner>fdoray@chromium.org</owner>
   <owner>gab@chromium.org</owner>
   <owner>chrdavis@microsoft.com</owner>
-  <owner>louisl@microsoft.com</owner>
+  <owner>toddreif@microsoft.com</owner>
   <summary>
     The HRESULT of registering with the Windows shell for direct launch.
     Recorded when direct launch is initialized, and again each time the default
@@ -1168,7 +1159,7 @@ chromium-metrics-reviews@google.com.
   <owner>fdoray@chromium.org</owner>
   <owner>gab@chromium.org</owner>
   <owner>chrdavis@microsoft.com</owner>
-  <owner>louisl@microsoft.com</owner>
+  <owner>toddreif@microsoft.com</owner>
   <summary>
     Whether the OS supports direct launch. Recorded once during startup by the
     process singleton for the default user data dir, once it has checked the OS
@@ -1181,7 +1172,7 @@ chromium-metrics-reviews@google.com.
   <owner>fdoray@chromium.org</owner>
   <owner>gab@chromium.org</owner>
   <owner>chrdavis@microsoft.com</owner>
-  <owner>louisl@microsoft.com</owner>
+  <owner>toddreif@microsoft.com</owner>
   <summary>
     Recorded each time the Windows shell hands a launch of the browser's Start
     menu or taskbar tile straight to the running browser process, instead of
@@ -1196,7 +1187,7 @@ chromium-metrics-reviews@google.com.
   <owner>fdoray@chromium.org</owner>
   <owner>gab@chromium.org</owner>
   <owner>chrdavis@microsoft.com</owner>
-  <owner>louisl@microsoft.com</owner>
+  <owner>toddreif@microsoft.com</owner>
   <summary>
     Whether the browser uses a user data dir other than the default one, e.g.
     one given with the --user-data-dir switch, or cannot tell. Such an instance
@@ -1518,12 +1509,6 @@ chromium-metrics-reviews@google.com.
     user did not have a Chrome browser window open in the previous session, this
     metric is not recorded.
 
-    If kWebUIReloadButtonDeferBrowserViewShow is enabled, the browser window
-    display is deferred until the initial WebUI is ready. The measurement
-    initiates using the first active WebContents without requiring its strict
-    visibility, and the measurement is recorded in the same way once that
-    WebContents gets to complete its first non-empty painting.
-
     Do not modify this metric in any way without contacting
     chrome-ds@google.com.
 
@@ -1652,7 +1637,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.IOSColdStartType.ForegroundLaunchesOnly"
-    enum="IOSColdStartType" expires_after="2027-04-01">
+    enum="IOSColdStartType" expires_after="2027-06-06">
   <owner>junov@chromium.org</owner>
   <owner>justincohen@chromium.org</owner>
   <summary>
@@ -1719,7 +1704,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.Launch.InfoBar.{StartupLaunchInfoBarType}.Interaction"
-    enum="StartupLaunchInfoBarInteraction" expires_after="2027-04-11">
+    enum="StartupLaunchInfoBarInteraction" expires_after="2027-06-13">
   <owner>atharvmaan@chromium.org</owner>
   <owner>top-chrome-desktop-ui@google.com</owner>
   <summary>
@@ -1728,7 +1713,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.Launch.InfoBar.{StartupLaunchInfoBarType}.Shown"
-    units="times" expires_after="2027-04-11">
+    units="times" expires_after="2027-06-13">
   <owner>atharvmaan@chromium.org</owner>
   <owner>top-chrome-desktop-ui@google.com</owner>
   <summary>
@@ -1738,7 +1723,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.Launch.{StartupLaunchMode}.PreferenceChanged"
-    enum="BooleanEnabled" expires_after="2027-04-11">
+    enum="BooleanEnabled" expires_after="2027-06-13">
   <owner>atharvmaan@chromium.org</owner>
   <owner>top-chrome-desktop-ui@google.com</owner>
   <summary>
@@ -1788,7 +1773,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.MobileSessionStartAction"
-    enum="MobileSessionStartAction" expires_after="2027-04-04">
+    enum="MobileSessionStartAction" expires_after="2027-06-06">
   <owner>thegreenfrog@chromium.org</owner>
   <owner>olivierrobin@chromium.org</owner>
   <summary>
@@ -1798,7 +1783,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.MobileSessionStartFromApps"
-    enum="MobileSessionCallerApp" expires_after="2027-04-11">
+    enum="MobileSessionCallerApp" expires_after="2027-06-13">
   <owner>thegreenfrog@chromium.org</owner>
   <owner>olivierrobin@chromium.org</owner>
   <summary>The calling application (if any).</summary>
@@ -1821,7 +1806,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Startup.Renderer.LoadTime.ApplicationStartToRendererStartRunLoop"
-    units="ms" expires_after="2027-04-04">
+    units="ms" expires_after="2027-06-06">
   <owner>spvm@chromium.org</owner>
   <owner>etienneb@chromium.org</owner>
   <improvement direction="LOWER_IS_BETTER"/>
@@ -1839,7 +1824,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.Renderer.LoadTime.ChromeMainToRendererStartRunLoop"
-    units="ms" expires_after="2027-04-11">
+    units="ms" expires_after="2027-06-13">
   <owner>spvm@chromium.org</owner>
   <owner>etienneb@chromium.org</owner>
   <improvement direction="LOWER_IS_BETTER"/>
@@ -1855,7 +1840,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Startup.Renderer.LoadTime.ProcessCreationToRendererStartRunLoop"
-    units="ms" expires_after="2027-04-04">
+    units="ms" expires_after="2027-06-06">
   <owner>spvm@chromium.org</owner>
   <owner>etienneb@chromium.org</owner>
   <improvement direction="LOWER_IS_BETTER"/>
@@ -1993,7 +1978,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Startup.{Process}.LoadTime.PreReadFile" units="ms"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>spvm@chromium.org</owner>
   <owner>fdoray@chromium.org</owner>
   <owner>etienneb@chromium.org</owner>

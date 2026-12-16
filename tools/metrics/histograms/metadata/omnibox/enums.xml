@@ -26,17 +26,21 @@ chromium-metrics-reviews@google.com.
 
 <enums>
 
+<!-- LINT.IfChange(ActionInSuggestType) -->
+
 <enum name="ActionInSuggestType">
   <summary>The type of Omnibox Action in Suggest.</summary>
   <int value="0" label="Unknown"/>
   <int value="1" label="Call"/>
   <int value="2" label="Directions"/>
-  <int value="3" label="Website"/>
+  <int value="3" label="(Obsolete) Website. Removed in 2023/05."/>
   <int value="4" label="Reviews"/>
   <int value="5" label="Aim"/>
   <int value="6" label="Lens"/>
   <int value="7" label="TabSwitch"/>
 </enum>
+
+<!-- LINT.ThenChange(//components/omnibox/browser/actions/omnibox_action_in_suggest.cc:ActionInSuggestUmaType) -->
 
 <!-- LINT.IfChange(AimEligibilityRequestStatus) -->
 
@@ -76,6 +80,8 @@ chromium-metrics-reviews@google.com.
   <int value="3" label="Implicit"/>
   <int value="4" label="NTP Create Image Button"/>
   <int value="5" label="NTP Gallery Button"/>
+  <int value="6" label="Contextual Ask Shortcut"/>
+  <int value="7" label="Contextual Suggestion"/>
 </enum>
 
 <!-- LINT.ThenChange(//chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/fusebox/FuseboxMetrics.java:AiModeActivationSource,//ios/chrome/browser/composebox/shared/metrics/composebox_metrics_constants.h:AiModeActivationSource) -->
@@ -248,6 +254,8 @@ chromium-metrics-reviews@google.com.
   <int value="6" label="Suggested Tab"/>
   <int value="7" label="Recent Tab"/>
   <int value="8" label="Drive Files"/>
+  <int value="9" label="Contextual Ask Shortcut"/>
+  <int value="10" label="Contextual Suggestion"/>
 </enum>
 
 <!-- LINT.ThenChange(//chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/fusebox/FuseboxMetrics.java:FuseboxAttachmentButtonType,//ios/chrome/browser/composebox/shared/metrics/composebox_metrics_constants.h:FuseboxAttachmentButtonType) -->
@@ -262,6 +270,7 @@ chromium-metrics-reviews@google.com.
   <int value="4" label="IOException while reading"/>
   <int value="5" label="OutOfMemoryError while reading"/>
   <int value="6" label="Bytes read but not decodable by platform decoder"/>
+  <int value="7" label="ContentProvider failure"/>
 </enum>
 
 <!-- LINT.ThenChange(//chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/fusebox/FuseboxMetrics.java:FuseboxAttachmentReadResult) -->
@@ -337,30 +346,6 @@ chromium-metrics-reviews@google.com.
 
 <!-- LINT.ThenChange(//components/omnibox/browser/geolocation_header_service.h:GeolocationHeaderPrimeLocationOutcome) -->
 
-<enum name="GroupId">
-  <summary>
-    Suggestion group IDs toggled visible or hidden in the omnibox result list.
-    Reflects the omnibox::GroupId enum values for the Polaris zero-prefix
-    suggestions in //third_party/omnibox_proto/groups.proto.
-  </summary>
-  <int value="0" label="UNKNOWN (uncategorized)"/>
-  <int value="1" label="INVALID (unexpected)"/>
-  <int value="2" label="GROUP_PREVIOUS_SEARCH_RELATED"/>
-  <int value="3" label="GROUP_PREVIOUS_SEARCH_RELATED_ENTITY_CHIPS"/>
-  <int value="4" label="GROUP_TRENDS"/>
-  <int value="5" label="GROUP_TRENDS_ENTITY_CHIPS"/>
-  <int value="6" label="GROUP_RELATED_QUERIES"/>
-  <int value="7" label="GROUP_VISITED_DOC_RELATED"/>
-</enum>
-
-<enum name="HistoryClusterKeywordType">
-  <int value="0" label="Unknown"/>
-  <int value="1" label="EntityCategory"/>
-  <int value="2" label="EntityAlias"/>
-  <int value="3" label="Entity"/>
-  <int value="4" label="SearchTerms"/>
-</enum>
-
 <!-- LINT.IfChange(MigrationMatch) -->
 
 <enum name="MigrationMatch">
@@ -372,6 +357,15 @@ chromium-metrics-reviews@google.com.
 </enum>
 
 <!-- LINT.ThenChange(//components/search_engines/template_url_prepopulate_data_resolver.cc:MigrationMatch) -->
+
+<!-- LINT.IfChange(MobileFuseboxChipType) -->
+
+<enum name="MobileFuseboxChipType">
+  <int value="0" label="Attachment"/>
+  <int value="1" label="Tool"/>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/fusebox/FuseboxMetrics.java:MobileFuseboxChipType) -->
 
 <!-- LINT.IfChange(MobileFuseboxDriveDocumentType) -->
 
@@ -424,6 +418,53 @@ chromium-metrics-reviews@google.com.
 
 <!-- LINT.ThenChange(//components/search_engines/search_engine_type.h:BuiltinEngineType) -->
 
+<!-- LINT.IfChange(OmniboxCrossProcessUnloadEligibility) -->
+
+<enum name="OmniboxCrossProcessUnloadEligibility">
+  <int value="0" label="Eligible: regular web page">
+    Cross-process unload eligible for delayed frame unload where the outgoing
+    document was a non-error HTTP or HTTPS web page (excluding remote New Tab
+    Pages).
+  </int>
+  <int value="1" label="Eligible: New Tab Page">
+    Cross-process unload eligible for delayed frame unload where the outgoing
+    document was a New Tab Page (excluding Split View NTP, which shares the Top
+    Chrome WebUI process and is recorded under other WebUI, and
+    extension-overridden NTPs, which are recorded under other).
+  </int>
+  <int value="2" label="Eligible: other WebUI">
+    Cross-process unload eligible for delayed frame unload where the outgoing
+    document was a non-NTP WebUI (chrome://, chrome-untrusted://, or
+    devtools://, including Split View NTP) or native browser page
+    (chrome-native://).
+  </int>
+  <int value="3" label="Eligible: other or error page">
+    Cross-process unload eligible for delayed frame unload where the outgoing
+    document was an error page or used another non-HTTP(S), non-WebUI,
+    non-native scheme (for example, chrome-extension://, file://, or data:).
+  </int>
+  <int value="4" label="Ineligible: audio playing">
+    Cross-process unload where the WebContents was currently audible.
+  </int>
+  <int value="5" label="Ineligible: media capture active">
+    Cross-process unload where user/display media capture or WebContents capture
+    was active.
+  </int>
+  <int value="6" label="Ineligible: Picture-in-Picture active">
+    Cross-process unload where video or document Picture-in-Picture was active.
+  </int>
+  <int value="7" label="Ineligible: WebContents not visible">
+    Cross-process unload where the WebContents was hidden or occluded at commit
+    time.
+  </int>
+  <int value="8" label="Ineligible: active hardware capability">
+    Cross-process unload where an active USB, Bluetooth, HID, or Serial
+    capability was held.
+  </int>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/browser/page_load_metrics/observers/omnibox_suggestion_used_page_load_metrics_observer.h:OmniboxCrossProcessUnloadEligibility) -->
+
 <enum name="OmniboxEnteredKeywordMode2">
   <int value="0" label="invalid"/>
   <int value="1" label="via tab"/>
@@ -471,6 +512,20 @@ chromium-metrics-reviews@google.com.
 </enum>
 
 <!-- LINT.ThenChange(//chrome/browser/ui/webui/omnibox_everywhere/omnibox_everywhere_ui.h:OmniboxEverywhereScreenshareOption) -->
+
+<!-- LINT.IfChange(OmniboxEverywhereWindowChipResult) -->
+
+<enum name="OmniboxEverywhereWindowChipResult">
+  <summary>What happened when the user clicked a window chip.</summary>
+  <int value="0" label="Attached"/>
+  <int value="1" label="Stale chip"/>
+  <int value="2" label="Window closed"/>
+  <int value="3" label="Window not visible"/>
+  <int value="4" label="Busy"/>
+  <int value="5" label="Capture or attach failed"/>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/browser/ui/webui/omnibox_everywhere/omnibox_everywhere_ui.h:OmniboxEverywhereWindowChipResult) -->
 
 <!-- LINT.IfChange(OmniboxInlineLocationSuggestionShown) -->
 
@@ -592,6 +647,7 @@ chromium-metrics-reviews@google.com.
   <int value="10" label="AimGenPrompt"/>
   <int value="11" label="AgentTask"/>
   <int value="12" label="SearchMore"/>
+  <int value="13" label="Flagship"/>
 </enum>
 
 <!-- LINT.ThenChange(//components/omnibox/common/omnibox_metrics_utils.cc:ToolMode,//chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/fusebox/FuseboxMetrics.java:ToolMode) -->
@@ -838,6 +894,20 @@ chromium-metrics-reviews@google.com.
   </int>
 </enum>
 
+<!-- LINT.IfChange(SuggestDeletionUrlThirdPartyStatus) -->
+
+<enum name="SuggestDeletionUrlThirdPartyStatus">
+  <summary>
+    Validation status of a non-empty suggestion deletion URL supplied by a
+    third-party (non-Google) search engine.
+  </summary>
+  <int value="0" label="Same-origin HTTP(S)"/>
+  <int value="1" label="Cross-origin HTTP(S)"/>
+  <int value="2" label="Invalid or non-HTTP(S)"/>
+</enum>
+
+<!-- LINT.ThenChange(//components/omnibox/browser/base_search_provider.h:SuggestDeletionUrlThirdPartyStatus) -->
+
 <enum name="SuggestionPedalType">
   <summary>
     Type of pedal shown or selected in the omnibox suggestion list.
@@ -876,7 +946,7 @@ chromium-metrics-reviews@google.com.
   <int value="31" label="Manage Chrome settings"/>
   <int value="32" label="Manage Chrome downloads"/>
   <int value="33" label="View Chrome history"/>
-  <int value="34" label="Share this page"/>
+  <int value="34" label="(Obsolete) Share this page"/>
   <int value="35" label="Manage Chrome accessibility"/>
   <int value="36" label="Customize Chrome fonts"/>
   <int value="37" label="Manage Chrome themes"/>
@@ -907,7 +977,9 @@ chromium-metrics-reviews@google.com.
   <int value="1" label="Aborted: User canceled"/>
   <int value="2" label="Aborted: Navigated away"/>
   <int value="3" label="Aborted: Permission denied"/>
-  <int value="4" label="Refused: Account consent declined"/>
+  <int value="4"
+      label="(Obsolete) Refused: Account consent declined. Deprecated as of
+             11/2026."/>
   <int value="5" label="Refused: Account mismatch"/>
   <int value="6" label="Refused: Error"/>
   <int value="7" label="Refused: Other or missing reason"/>
@@ -955,6 +1027,16 @@ chromium-metrics-reviews@google.com.
 </enum>
 
 <!-- LINT.ThenChange(//ui/webui/resources/cr_components/composebox/composebox_voice_search.ts:VoiceSearchError) -->
+
+<!-- LINT.IfChange(VoiceSearchIntentLaunchResult) -->
+
+<enum name="VoiceSearchIntentLaunchResult">
+  <int value="0" label="Success"/>
+  <int value="1" label="Failed (no activity or start failure)"/>
+  <int value="2" label="SecurityException"/>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/voice/VoiceRecognitionIntentHandler.java:VoiceSearchIntentLaunchResult) -->
 
 <!-- LINT.IfChange(VoiceSearchQuerySource) -->
 

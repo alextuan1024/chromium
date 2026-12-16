@@ -8,6 +8,7 @@
 #include <optional>
 
 #include "base/auto_reset.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/no_destructor.h"
 #include "base/observer_list.h"
@@ -55,6 +56,7 @@ class PrefetchResponseReader;
 class PrefetchService;
 class PrefetchServingHandle;
 class PrefetchSingleRedirectHop;
+class PrefetchStalenessAtomicState;
 class PrefetchStreamingURLLoader;
 enum class PrefetchPotentialCandidateServingResult;
 enum class PrefetchProbeResult;
@@ -300,6 +302,21 @@ class CONTENT_EXPORT PrefetchContainer
   // its dependencies).
   bool IsPrefetchStale() const override;
 
+  // Returns the thread-safe `PrefetchStalenessAtomicState` whose `IsStale()`
+  // becomes `true` in `OnStale()`. The returned state can outlive `this`, is
+  // set to stale at the latest on `this`'s destruction, and can be read on any
+  // thread (e.g. for deduplication off the UI thread), while
+  // `IsPrefetchStale()` can be called only on the UI thread. This method itself
+  // can be called on any thread while `this` is alive, provided non-UI callers
+  // externally synchronize against UI-thread destruction of `this`.
+  //
+  // Note: this can be different from `IsPrefetchStale()` because the
+  // expiration of `PrefetchCacheableDuration()` makes `IsPrefetchStale()`
+  // `true` but doesn't call `OnStale()`. See the comment of `OnStale()` and
+  // https://crbug.com/551306029.
+  scoped_refptr<const PrefetchStalenessAtomicState> GetStalenessAtomicState()
+      const;
+
   // The current URL being fetched.
   GURL GetCurrentURL() const;
 
@@ -346,6 +363,12 @@ class CONTENT_EXPORT PrefetchContainer
 
   // Adds `url` (the next URL to prefetch) to |redirect_chain_|.
   void AddRedirectHop(const GURL& url);
+
+  // Returns the number of entries in `redirect_chain_` (1 for the initial
+  // URL plus the number of redirect hops added via `AddRedirectHop()`).
+  // TODO(crbug.com/568991236): Remove this method once the first-redirect
+  // check is migrated to Connection Allowlist side.
+  size_t GetRedirectChainSize() const { return redirect_chain_.size(); }
 
   // Performs the actual modification to `resource_request_` upon redirect.
   void UpdateResourceRequest(
@@ -565,6 +588,8 @@ class CONTENT_EXPORT PrefetchContainer
     return is_likely_ahead_of_prerender_;
   }
 
+  bool ShouldBypassDataPipeTee() const { return should_bypass_data_pipe_tee_; }
+
   // Merge a new `prefetch_request` into this `PrefetchContainer`.
   //
   // See also `PrefetchService::AddPrefetchContainerInternal()`.
@@ -590,6 +615,7 @@ class CONTENT_EXPORT PrefetchContainer
       base::PassKey<PrefetchServingHandle>) const;
   void SetProbeResult(base::PassKey<PrefetchServingHandle>,
                       PrefetchProbeResult probe_result);
+  void UpdateStalenessIfNeeded(base::PassKey<PrefetchServingHandle>);
   static std::optional<PreloadingTriggeringOutcome>
   TriggeringOutcomeFromStatusForServingHandle(
       base::PassKey<PrefetchServingHandle>,
@@ -671,8 +697,8 @@ class CONTENT_EXPORT PrefetchContainer
       const network::mojom::URLResponseHead& head);
   void NotifyPrefetchRequestComplete();
 
-  // Notifies observers when the prefetch becomes stale, if not already
-  // notified.
+  // Updates `staleness_atomic_state_` when the prefetch becomes stale (or on
+  // dtor).
   void OnStale();
 
   // ----------------------------------------------------------------
@@ -698,7 +724,8 @@ class CONTENT_EXPORT PrefetchContainer
   // Records `Prefetch.PrefetchContainer.ServedCount`.
   void RecordPrefetchContainerServedCountHistogram();
 
-  // Records `Prefetch.BlockUntilHeadDuration.*` UMAs.
+  // Records `Prefetch.BlockUntilHeadDuration2.*` (and deprecated
+  // `Prefetch.BlockUntilHeadDuration.*`) UMAs.
   void RecordBlockUntilHeadDurationHistogram(
       const std::optional<base::TimeDelta>& blocked_duration,
       bool served,
@@ -859,14 +886,18 @@ class CONTENT_EXPORT PrefetchContainer
   // True iff the destructor was called.
   bool is_in_dtor_ = false;
 
-  // True if `OnPrefetchStale()` has already been notified to observers.
-  // Per `PrefetchContainerObserver` at-most-once contract, this latch prevents
-  // duplicate notifications across multiple failure transitions and dtor.
-  // TODO(crbug.com/551306029): Eventually this should be the same as the return
-  // value of `PrefetchContainer::IsPrefetchStale()`. After that, rename this to
-  // `is_stale_` and make `PrefetchContainer::IsPrefetchStale()` refer to
-  // `is_stale_`.
-  bool is_stale_notified_ = false;
+  // Holds the monotonic cross-thread staleness state, marked stale in
+  // `OnStale()` on failure transitions or in the dtor.
+  // TODO(crbug.com/551306029): Eventually `IsStale()` should be the same as the
+  // return value of `PrefetchContainer::IsPrefetchStale()`, and
+  // `PrefetchContainer::IsPrefetchStale()` should refer to
+  // `staleness_atomic_state_->IsStale()`.
+  //
+  // This is held in a `PrefetchStalenessAtomicState` (written only on the UI
+  // thread in `OnStale()`) so that it can be read on any thread via
+  // `GetStalenessAtomicState()`, and even after `this` is destroyed. Never
+  // null.
+  const scoped_refptr<PrefetchStalenessAtomicState> staleness_atomic_state_;
 
   // True during notifying `observers_`.
   // This is used to `DUMP_WILL_BE_CHECK()` the disallowed operations during
@@ -880,6 +911,7 @@ class CONTENT_EXPORT PrefetchContainer
 
   bool is_likely_ahead_of_prerender_ = false;
   const bool matches_burst_query_param_;
+  const bool should_bypass_data_pipe_tee_;
 
   // The time that the latest earlier prefetch unmatch happened that this
   // prefetch could've been served to.

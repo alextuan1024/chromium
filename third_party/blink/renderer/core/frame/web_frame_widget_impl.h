@@ -123,6 +123,7 @@ class WebLocalFrameImpl;
 class WebPlugin;
 class WebViewImpl;
 class WidgetBase;
+enum class NavigationLowLatencyEvent;
 class WidgetEventHandler;
 class ScreenMetricsEmulator;
 
@@ -382,6 +383,8 @@ class CORE_EXPORT WebFrameWidgetImpl
 
   AnimationFrameTimingInfo* RecordRenderingUpdateEndTime(
       base::TimeTicks) override;
+  base::TimeTicks CurrentRenderStartTime() const override;
+  uint64_t LastBeginMainFrameSourceId() const override;
   void OnFirstContentfulPaint() override;
   void MarkConditional(const AtomicString& name,
                        base::TimeTicks start_time,
@@ -433,7 +436,6 @@ class CORE_EXPORT WebFrameWidgetImpl
                                      const WebString& value) override;
   void ClearEditCommands() override;
   bool IsPasting() override;
-  bool HandlingSelectRange() override;
   void CalculateSelectionBounds(gfx::Rect& anchor_in_root_frame,
                                 gfx::Rect& focus_in_root_frame) override;
   void ReleaseMouseLockAndPointerCaptureForTesting() override;
@@ -458,6 +460,7 @@ class CORE_EXPORT WebFrameWidgetImpl
                              const gfx::Rect& drag_obj_rect);
 
   bool DoingDragAndDrop() { return doing_drag_and_drop_; }
+  bool HandlingSelectRange();
   static void SetIgnoreInputEvents(
       const base::UnguessableToken& browsing_context_group_token,
       bool value);
@@ -483,10 +486,6 @@ class CORE_EXPORT WebFrameWidgetImpl
       CrossVariantMojoReceiver<
           mojom::blink::RenderInputRouterClientInterfaceBase>
           initial_viz_rir_client) override;
-  void InitializeCompositingFromPreviousWidget(
-      const display::ScreenInfos& screen_infos,
-      const cc::LayerTreeSettings* settings,
-      WebFrameWidget& previous_widget) override;
   void SetCompositorVisible(bool visible) override;
   void WarmUpCompositor() override;
   gfx::Size Size() override;
@@ -669,6 +668,10 @@ class CORE_EXPORT WebFrameWidgetImpl
   // Pause all rendering (main and compositor thread) in the compositor.
   [[nodiscard]] std::unique_ptr<cc::ScopedPauseRendering> PauseRendering();
 
+  // FrameWidget overrides.
+  void RegisterForCommitObservation(CommitObserver* observer) override;
+  void UnregisterFromCommitObservation(CommitObserver* observer) override;
+
   // Returns the maximum bounds for buffers allocated for rasterization and
   // compositing. This is is max texture size for GPU compositing and a browser
   // chosen limit in software mode.
@@ -824,6 +827,10 @@ class CORE_EXPORT WebFrameWidgetImpl
   void UpdateNavigationStateForCompositor(ukm::SourceId source_id,
                                           const KURL& url);
 
+  // Arms or tightens Android page-load low-latency frame deadlines on the
+  // compositor for top-most main frames.
+  void UpdateNavigationLowLatency(NavigationLowLatencyEvent event);
+
   // Propagates the HistoryItem's ItemSequenceNumber to the compositor. This is
   // used as part of a RenderFrameMetadata which is sent to the browser when the
   // compositor submits a frame.
@@ -962,7 +969,6 @@ class CORE_EXPORT WebFrameWidgetImpl
                          cc::PaintBenchmarkResult& result) override;
   KURL GetURLForDebugTrace() override;
   float GetTestingDeviceScaleFactorOverride() override;
-  void CountDroppedPointerDownForEventTiming(unsigned count) override;
   // mojom::blink::FrameWidget overrides.
   void DragTargetDragEnter(const WebDragData&,
                            const gfx::PointF& point_in_viewport,
@@ -1058,6 +1064,7 @@ class CORE_EXPORT WebFrameWidgetImpl
   void WaitForPageScaleAnimationForTesting(
       WaitForPageScaleAnimationForTestingCallback callback) override;
   void MoveCaret(const gfx::Point& point_in_dips) override;
+  void StopMiddleClickAutoscroll() override;
 
 #if BUILDFLAG(IS_IOS)
   void StartAutoscrollForSelectionToPoint(
@@ -1131,10 +1138,6 @@ class CORE_EXPORT WebFrameWidgetImpl
 
   mojom::blink::FrameWidgetHost* GetAssociatedFrameWidgetHost() const;
 
-  void InitializeCompositingInternal(const display::ScreenInfos& screen_infos,
-                                     const cc::LayerTreeSettings* settings,
-                                     WebFrameWidget* previous_widget);
-
   // Notifies RenderWidgetHostImpl that the frame widget has painted something.
   void DidMeaningfulLayout(WebMeaningfulLayout layout_type);
 
@@ -1154,6 +1157,7 @@ class CORE_EXPORT WebFrameWidgetImpl
   // Helper function to process events while pointer locked.
   void PointerLockMouseEvent(const WebCoalescedInputEvent&);
   bool IsPointerLocked();
+  void UpdatePointerLockInputState();
 
   // The fullscreen granted status from the most recent VisualProperties update.
   bool IsFullscreenGranted();
@@ -1192,6 +1196,11 @@ class CORE_EXPORT WebFrameWidgetImpl
 
   // True when `this` should ignore input events.
   bool ShouldIgnoreInputEvents();
+
+  // Returns true when rendering lifecycle hooks should be recorded for timing:
+  // outside a re-entrant BeginMainFrame call and while the local root window
+  // exists and is not context-paused (e.g. during modal dialogs or printing).
+  bool ShouldRecordRenderingUpdate() const;
 
   // Triggers onmove event for window.
   void EnqueueMoveEvent();
@@ -1280,11 +1289,13 @@ class CORE_EXPORT WebFrameWidgetImpl
   // points to the root of that subtree.
   Member<WebLocalFrameImpl> local_root_;
 
-  mojom::blink::DisplayMode display_mode_;
+  mojom::blink::DisplayMode display_mode_ =
+      mojom::blink::DisplayMode::kUndefined;
   mojom::blink::ApplicationContext application_context_ =
       mojom::blink::ApplicationContext::kNone;
-  ui::mojom::blink::WindowShowState window_show_state_;
-  bool resizable_;
+  ui::mojom::blink::WindowShowState window_show_state_ =
+      ui::mojom::blink::WindowShowState::kDefault;
+  bool resizable_ = true;
 
   std::vector<gfx::Rect> viewport_segments_
       ALLOW_DISCOURAGED_TYPE("Will be passed to FrameVisualProperties");
@@ -1345,9 +1356,24 @@ class CORE_EXPORT WebFrameWidgetImpl
   Member<ScreenMetricsEmulator> device_emulator_;
 
   Member<AnimationFrameTimingMonitor> animation_frame_timing_monitor_;
+  // Tracks whether WebFrameWidgetImpl::BeginMainFrame is currently on the stack
+  // so that nested BeginMainFrame calls and synchronous lifecycle/paint updates
+  // triggered during BeginMainFrame (e.g. hover/animation steps before
+  // UpdateVisualState runs the real rendering lifecycle update) are ignored by
+  // AnimationFrameTimingMonitor and Event Timing.
+  bool in_begin_main_frame_ = false;
+  // Render start time captured at the start of an unpaused, non-nested
+  // BeginMainFrame, cleared once the corresponding UpdateLifecycle(kAll) or
+  // DidBeginMainFrame completes.
+  base::TimeTicks current_render_start_time_;
+  // Most recent non-zero BeginFrameId::source_id from an unpaused, non-nested
+  // BeginMainFrame. Used by Event Timing to detect GPU crashes across frames
+  // (crbug.com/324877581).
+  uint64_t last_begin_main_frame_source_id_ = 0;
 
   // Receiving document; see ResetScrollTimingForNewDocument().
   WeakMember<Document> scroll_timing_document_;
+  HeapHashSet<WeakMember<CommitObserver>> commit_observers_;
   base::TimeTicks scroll_timing_cutoff_;
   // Delayed read for records published after a scroll-end notification.
   TaskHandle scroll_timing_retry_;

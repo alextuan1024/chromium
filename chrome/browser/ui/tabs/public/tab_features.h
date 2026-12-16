@@ -88,7 +88,6 @@ class PwaInstallPageActionController;
 class QwacWebContentsObserver;
 class ReadAnythingController;
 class RecentlyAudibleHelper;
-class RecordReplayPageActionController;
 class RevokedPermissionsTabHelper;
 class SadTabHelper;
 class SearchEngineChoiceTabHelper;
@@ -102,7 +101,6 @@ class SoundContentSettingObserver;
 class StorageAccessAPITabHelper;
 class SupervisedUserNavigationObserver;
 class TabCaptureContentsBorderHelper;
-class TabContextDecryptionTokenTabHelper;
 class TabDialogs;
 class TabResourceUsageTabHelper;
 class TabUIHelper;
@@ -151,6 +149,12 @@ namespace actor::ui {
 class ActorUiTabControllerInterface;
 }  // namespace actor::ui
 
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+namespace agents {
+class AgentTabController;
+}  // namespace agents
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+
 namespace chrome_browser_net {
 class NetErrorTabHelper;
 }  // namespace chrome_browser_net
@@ -187,10 +191,6 @@ namespace contextual_cueing {
 class ContextualCueingController;
 class ContextualCueingWebContentsObserver;
 }  // namespace contextual_cueing
-
-namespace contextual_search {
-class ContextualSearchCueTabState;
-}  // namespace contextual_search
 
 namespace contextual_tasks {
 class ContextualTasksTabNavigationObserver;
@@ -234,6 +234,7 @@ class GlicSidePanelCoordinator;
 class GlicSelectionObserver;
 class GlicWebDragObserver;
 class QuickAnswersTool;
+class SelectionContextSender;
 class SelectionOverlayController;
 class SelectionSuggestionTool;
 class GlicPageFeaturesManager;
@@ -321,13 +322,8 @@ namespace tasks {
 class TaskTabHelper;
 }  // namespace tasks
 
-#if !BUILDFLAG(IS_ANDROID)
-namespace record_replay {
-class RecordReplayClient;
-}  // namespace record_replay
-#endif
-
 namespace lens {
+class GoogleSearchSuggestionTool;
 class LensSuggestionTool;
 class TabContextualizationController;
 }  // namespace lens
@@ -408,6 +404,7 @@ class TabAlertController;
 class TabAttachmentTracker;
 class TabCreationMetricsController;
 class TabDialogManager;
+class TabFreezingVoteController;
 class TabInterface;
 
 // This class owns the core controllers for features that are scoped to a given
@@ -459,6 +456,10 @@ class TabFeatures {
   void WillDiscardContents(tabs::TabInterface* tab,
                            content::WebContents* old_contents,
                            content::WebContents* new_contents);
+
+  // Creates or destroys the Glic selection sender and observer to match
+  // `GlicEnabling::IsEnabledForProfile(profile)`.
+  void UpdateGlicSelectionState(tabs::TabInterface* tab, Profile* profile);
 
   std::unique_ptr<TabUIHelper> tab_ui_helper_;
 
@@ -516,7 +517,7 @@ class TabFeatures {
   std::unique_ptr<enterprise_net::EnterpriseProxyTabHelper>
       enterprise_proxy_tab_helper_;
 
-  // Holds subscriptions for TabInterface callbacks.
+  // Holds subscriptions for TabInterface and feature-lifecycle callbacks.
   std::vector<base::CallbackListSubscription> tab_subscriptions_;
 
   // Responsible for managing the "Intent Picker" page action.
@@ -555,10 +556,6 @@ class TabFeatures {
   // Responsible for managing the "Zoom" page action and bubble.
   std::unique_ptr<zoom::ZoomViewController> zoom_view_controller_;
 
-  // Responsible for managing the "Record/Replay" page action.
-  std::unique_ptr<RecordReplayPageActionController>
-      record_replay_page_action_controller_;
-
   // Responsible for managing the "JS Optimizations" page action.
   std::unique_ptr<JsOptimizationsPageActionController>
       js_optimizations_page_action_controller_;
@@ -594,6 +591,7 @@ class TabFeatures {
   std::unique_ptr<glic::GlicInstanceHelper> glic_instance_helper_;
   std::unique_ptr<glic::GlicTabIndicatorHelper> glic_tab_indicator_helper_;
   std::unique_ptr<glic::GlicSidePanelCoordinator> glic_side_panel_coordinator_;
+  std::unique_ptr<glic::SelectionContextSender> glic_selection_context_sender_;
   std::unique_ptr<glic::GlicSelectionObserver> glic_selection_observer_;
   std::unique_ptr<glic::GlicWebDragObserver> glic_web_drag_observer_;
   std::unique_ptr<selection::SuggestionService> selection_suggestion_service_;
@@ -603,6 +601,8 @@ class TabFeatures {
   std::unique_ptr<lens::LensSuggestionTool> lens_suggestion_tool_;
   std::unique_ptr<glic::SelectionOverlayController>
       glic_selection_overlay_controller_;
+  std::unique_ptr<lens::GoogleSearchSuggestionTool>
+      google_search_suggestion_tool_;
 
   std::unique_ptr<glic::GlicPageFeaturesManager> glic_page_features_manager_;
   std::unique_ptr<glic::GlicMarketingPageTabHelper>
@@ -615,10 +615,6 @@ class TabFeatures {
 
   // Per-tab eligibility state for the glic contextual cue.
   std::unique_ptr<glic::GlicCueTabState> glic_cue_tab_state_;
-
-  // Per-tab eligibility state for the contextual search contextual cue.
-  std::unique_ptr<contextual_search::ContextualSearchCueTabState>
-      contextual_search_cue_tab_state_;
 
   std::unique_ptr<memory_saver::MemorySaverChipController>
       memory_saver_chip_controller_;
@@ -713,10 +709,6 @@ class TabFeatures {
       ask_before_http_dialog_controller_;
 
   std::unique_ptr<actor::ActorSurfaceTabHelper> actor_surface_tab_helper_;
-
-#if !BUILDFLAG(IS_ANDROID)
-  std::unique_ptr<record_replay::RecordReplayClient> record_replay_client_;
-#endif
 
   std::unique_ptr<lens::TabContextualizationController>
       tab_contextualization_controller_;
@@ -818,6 +810,7 @@ class TabFeatures {
 #endif
 
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  std::unique_ptr<agents::AgentTabController> agent_tab_controller_;
   std::unique_ptr<extensions::NavigationExtensionEnabler>
       navigation_extension_enabler_;
 #endif
@@ -832,6 +825,8 @@ class TabFeatures {
       filter_navigation_observer_;
 
   std::unique_ptr<TabAttachmentTracker> tab_attachment_tracker_;
+
+  std::unique_ptr<TabFreezingVoteController> tab_freezing_vote_controller_;
 
   // Prefetches zero-prefix suggestions on opening or switching to an NTP.
   std::unique_ptr<ZeroSuggestPrefetchTabHelper>
@@ -860,9 +855,6 @@ class TabFeatures {
 
   std::unique_ptr<TabCaptureContentsBorderHelper>
       tab_capture_contents_border_helper_;
-
-  std::unique_ptr<TabContextDecryptionTokenTabHelper>
-      tab_context_decryption_token_tab_helper_;
 
   std::unique_ptr<v8_compile_hints::V8CompileHintsTabHelper>
       v8_compile_hints_tab_helper_;

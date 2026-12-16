@@ -14,8 +14,11 @@ import path from 'node:path';
 // https://eslint.org/docs/latest/extend/selectors#known-issues
 // where forward slashes are not properly escaped in regular expressions
 // appearing in AST selectors.
-export const LIT_IMPORT_REGEX =
-    ['resources', 'lit', 'v3_0', 'lit.rollup.js$'].join('\\u002F');
+export const LIT_IMPORT_REGEX = '(' +
+    ['(?:resources|third_party)', 'lit', 'v3_0', 'lit.rollup.js$'].join(
+        '\\u002F') +
+    '|' + ['resources', 'cr_elements', 'i18n_html.js$'].join('\\u002F') +
+    '|^(?:\\.\\.?\\u002F)+i18n_html\\.js$)';
 
 export const POLYMER_ELEMENT_EXTENDS_MIXIN_SELECTOR =
     'CallExpression[callee.name=/Mixin(Polymer)?$/][arguments.0.name="PolymerElement"]';
@@ -23,12 +26,92 @@ export const POLYMER_ELEMENT_EXTENDS_MIXIN_SELECTOR =
 export const PROPERTIES_METHOD_PROPERTY_SELECTOR =
     'ClassBody > MethodDefinition[key.name="properties"] > FunctionExpression > BlockStatement > ReturnStatement > ObjectExpression > Property';
 
+export const HTML_COMMENT_REGEX = /<!--[\s\S]*?-->/g;
+
+const OPEN_TAG_START_REGEX = /^<([a-zA-Z][a-zA-Z0-9-]*)/;
+const ID_ATTRIBUTE_REGEX = /\bid="([^\s"]+)"/;
+
+export interface OpenTagInfo {
+  tagName: string;
+  // Value of the tag's static `id="..."` attribute, if present.
+  tagId: string;
+  // Whether the scan offset is currently inside a double-quoted attribute
+  // value.
+  inQuote: boolean;
+}
+
+// Returns info about the unclosed HTML opening tag containing `offset` in
+// `raw` (a single template quasi with HTML comments already stripped), or null
+// if `offset` is outside any opening tag (e.g. in text content or a closing
+// tag).
+//
+// `prevOpenTag` carries state from the end of the previous quasi so that
+// opening tags spanning `${...}` interpolations retain their `tagName`,
+// `tagId`, and `inQuote` state.
+export function getOpenTagAtOffset(
+    raw: string, offset: number, prevOpenTag: OpenTagInfo|null): OpenTagInfo|
+    null {
+  let tagName = prevOpenTag ? prevOpenTag.tagName : '';
+  let inheritedTagId = prevOpenTag ? prevOpenTag.tagId : '';
+  let inQuote = prevOpenTag ? prevOpenTag.inQuote : false;
+  let tagStartIndex = prevOpenTag ? 0 : -1;
+
+  // Walk up to `offset`, toggling `inQuote` on `"` and resetting when an
+  // unquoted `>` closes the current opening tag.
+  for (let i = 0; i < offset; i++) {
+    const ch = raw[i]!;
+    if (tagName !== '') {
+      if (ch === '"') {
+        inQuote = !inQuote;
+      } else if (!inQuote && ch === '>') {
+        tagName = '';
+        inheritedTagId = '';
+        tagStartIndex = -1;
+      }
+    } else if (ch === '<') {
+      const match = OPEN_TAG_START_REGEX.exec(raw.slice(i));
+      if (match) {
+        tagName = match[1]!;
+        inQuote = false;
+        tagStartIndex = i;
+        i += match[0].length - 1;
+      }
+    }
+  }
+
+  if (tagName === '') {
+    return null;
+  }
+
+  // Scan forward to the closing `>` of this opening tag so `id="..."` is found
+  // even when it appears after `offset` in the same quasi.
+  let scanInQuote = inQuote;
+  let tagEndIndex = raw.length;
+  for (let i = offset; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (ch === '"') {
+      scanInQuote = !scanInQuote;
+    } else if (!scanInQuote && ch === '>') {
+      tagEndIndex = i;
+      break;
+    }
+  }
+
+  const fullTagChunk = raw.slice(tagStartIndex, tagEndIndex);
+  const idMatch = ID_ATTRIBUTE_REGEX.exec(fullTagChunk);
+  return {
+    tagName,
+    tagId: idMatch ? idMatch[1]! : inheritedTagId,
+    inQuote,
+  };
+}
+
 export const THIS_MEMBER_EXPRESSION_QUERY = esquery.parse(
     'MemberExpression[object.type="ThisExpression"], ' +
     'MemberExpression[object.type="Identifier"][object.name="this"]');
 
-export function isCrLitElementType(
-    type: ts.Type, checker: ts.TypeChecker,
+export function matchesTypeInHierarchy(
+    type: ts.Type, checker: ts.TypeChecker, predicate: (t: ts.Type) => boolean,
     visited: Set<ts.Type> = new Set()): boolean {
   const nonNullableType = checker.getNonNullableType(type);
   if (visited.has(nonNullableType)) {
@@ -36,7 +119,7 @@ export function isCrLitElementType(
   }
   visited.add(nonNullableType);
 
-  if (nonNullableType.symbol?.name === 'CrLitElement') {
+  if (predicate(nonNullableType)) {
     return true;
   }
 
@@ -47,20 +130,22 @@ export function isCrLitElementType(
 
   if ((nonNullableType.flags & ts.TypeFlags.TypeParameter) !== 0) {
     const constraint = checker.getBaseConstraintOfType(nonNullableType);
-    return !!constraint && isCrLitElementType(constraint, checker, visited);
+    return !!constraint &&
+        matchesTypeInHierarchy(constraint, checker, predicate, visited);
   }
 
   if ((nonNullableType.flags & ts.TypeFlags.Union) !== 0) {
     const union = nonNullableType as ts.UnionType;
     return union.types.length > 0 &&
         union.types.every(
-            (t: ts.Type) => isCrLitElementType(t, checker, visited));
+            (t: ts.Type) =>
+                matchesTypeInHierarchy(t, checker, predicate, visited));
   }
 
   if ((nonNullableType.flags & ts.TypeFlags.Intersection) !== 0) {
     const intersection = nonNullableType as ts.IntersectionType;
     return intersection.types.some(
-        (t: ts.Type) => isCrLitElementType(t, checker, visited));
+        (t: ts.Type) => matchesTypeInHierarchy(t, checker, predicate, visited));
   }
 
   if ((nonNullableType.flags & ts.TypeFlags.Object) !== 0 &&
@@ -69,10 +154,16 @@ export function isCrLitElementType(
     const baseTypes = checker.getBaseTypes(nonNullableType as ts.InterfaceType);
     return baseTypes.some(
         (baseType: ts.BaseType) =>
-            isCrLitElementType(baseType, checker, visited));
+            matchesTypeInHierarchy(baseType, checker, predicate, visited));
   }
 
   return false;
+}
+
+export function isCrLitElementType(
+    type: ts.Type, checker: ts.TypeChecker): boolean {
+  return matchesTypeInHierarchy(
+      type, checker, t => t.symbol?.name === 'CrLitElement');
 }
 
 export function isCrLitElementSubclass(
@@ -333,25 +424,43 @@ export function extractTemplateFromFile(
 export function extractTemplatesFromFile(
     templateFile: ts.SourceFile,
     context: TSESLint.RuleContext<string, readonly unknown[]>,
-    sourceFiles: ts.SourceFile[] = []): TSESTree.BlockStatement[] {
+    sourceFiles: ts.SourceFile[] = [],
+    visited: Set<ts.SourceFile> = new Set()): TSESTree.BlockStatement[] {
+  if (visited.has(templateFile)) {
+    return [];
+  }
+  visited.add(templateFile);
+
   const templateAst = parseSourceFile(templateFile, context);
   const blocks: TSESTree.BlockStatement[] = [];
-  const templateDir = path.posix.dirname(templateFile.fileName);
-  for (const statement of templateAst.body) {
-    if (isType(statement, Node.ImportDeclaration) &&
-        statement.importKind === 'value' && statement.specifiers.length > 0 &&
-        statement.source.value.endsWith('.html.js')) {
-      const subTemplateFilename = path.posix.join(
-          templateDir,
-          statement.source.value.replace(/\.html\.js$/, '.html.ts'));
-      const subTemplateFile =
-          sourceFiles.find(f => f.fileName === subTemplateFilename);
-      if (subTemplateFile) {
-        blocks.push(
-            ...extractTemplatesFromFile(subTemplateFile, context, sourceFiles));
+  if (sourceFiles.length > 0) {
+    const services = ESLintUtils.getParserServices(context);
+    const checker = services.program.getTypeChecker();
+    for (const statement of templateFile.statements) {
+      if (!ts.isImportDeclaration(statement) || !statement.importClause ||
+          statement.importClause.isTypeOnly ||
+          !ts.isStringLiteral(statement.moduleSpecifier) ||
+          !statement.moduleSpecifier.text.endsWith('.html.js')) {
+        continue;
       }
-      continue;
+      const {name, namedBindings} = statement.importClause;
+      const hasValueSpecifier = !!name ||
+          (!!namedBindings &&
+           (ts.isNamespaceImport(namedBindings) ||
+            namedBindings.elements.some(e => !e.isTypeOnly)));
+      if (!hasValueSpecifier) {
+        continue;
+      }
+      const symbol = checker.getSymbolAtLocation(statement.moduleSpecifier);
+      const subTemplateFile = symbol?.valueDeclaration;
+      if (subTemplateFile && ts.isSourceFile(subTemplateFile) &&
+          sourceFiles.includes(subTemplateFile)) {
+        blocks.push(...extractTemplatesFromFile(
+            subTemplateFile, context, sourceFiles, visited));
+      }
     }
+  }
+  for (const statement of templateAst.body) {
     const decl = isType(statement, Node.ExportNamedDeclaration) ?
         statement.declaration :
         statement;

@@ -93,6 +93,7 @@
 <translation id="2640367368802736659">Chromium 提示：使用 Google 智能镜头搜索所见内容</translation>
 <translation id="2650312721222849884">要查看您在其他设备上用 Chromium 打开的标签页，请开启同步功能</translation>
 <translation id="2684230048001240293">将 Chromium 设为默认同步您所有设备上的标签页、密码和付款信息</translation>
+<translation id="2718579559592158649">使用 Chromium 自动浏览功能处理各种事务</translation>
 <translation id="2730884209570016437">由于另一个应用正在使用您的相机，因此 Chromium 无法使用。</translation>
 <translation id="2798503587425057129">打开 Chromium 阅读清单。</translation>
 <translation id="28276745681323897">您可以<ph name="BEGIN_LINK" />管理要将哪些 Chromium 数据保存<ph name="END_LINK" />到您的 Google 账号。
@@ -286,11 +287,11 @@
 <translation id="6680609900732453726">关闭 Chromium 后，通过设备身份验证确保浏览数据的私密性</translation>
 <translation id="6696512128741076907">将 Chromium 设为默认浏览器，即可直接打开其他应用中的链接。</translation>
 <translation id="6752854822223394465">贵组织正在设置 Chromium…</translation>
-<translation id="6777348401413221846">介绍如何将 Chromium 设为默认浏览器的全屏视频：在 iOS 中打开 Chromium 设置，点按“默认浏览器应用”，然后选择“Chromium”。</translation>
 <translation id="6794054469102824109">打开 Chromium 恐龙游戏。</translation>
 <translation id="6820823224820483452">Chromium 无法检查所有密码。请明天再试。</translation>
 <translation id="6830782797004194206">使用 Chromium 自动填充功能更快地登录</translation>
 <translation id="6831043979455480757">翻译</translation>
+<translation id="6832746847700888936">试用 Chromium 中的 Gemini</translation>
 <translation id="6852419005633611413">从主屏幕上的程序坞更快速地访问 Chromium</translation>
 <translation id="6852799557929001644">在此设备上的其他应用中使用 Chromium 中保存的密码和其他信息。</translation>
 <translation id="6911341667534646387">请继续使用您的 Google 账号中的 Chromium 数据</translation>
@@ -321,6 +322,7 @@
 <translation id="7531461704633548377">来自 Chromium</translation>
 <translation id="7554983317097061001">Chromium 提示：将 Chromium 移至程序坞</translation>
 <translation id="7576863740961052505">管理 Chromium 设置</translation>
+<translation id="7656340475565475526">让 Chromium 代您浏览</translation>
 <translation id="7674213385180944843">打开“设置”&gt;“隐私”&gt;“相机”&gt;“Chromium”，然后开启相机。</translation>
 <translation id="7733418656985455268">Chromium 提示：使用智能镜头搜索</translation>
 <translation id="7747820849741499258">在 Chromium 中搜索</translation>
@@ -364,6 +366,7 @@
 <translation id="8663480472502753423">让 Chromium 保持最新状态</translation>
 <translation id="8671588626059602995">确保所有链接一律在 Chromium 中打开。</translation>
 <translation id="8685813584220679697">登录此网站和 Chromium。</translation>
+<translation id="86879825373524322">Chromium 中的 Gemini 可在标签页中运行自动浏览功能，帮助您轻松完成各种任务，例如预约、创建购物车等。它会显示处理步骤，并在执行敏感操作前请您确认。您可以随时停止或接管操作。</translation>
 <translation id="8697693743327341604">无论您是采纳还是忽略某条建议，Chromium 都会据此进行调整，以便日后为您提供更贴合需求的建议。</translation>
 <translation id="869832267508702259">将 Chromium 设为默认浏览器，即可在浏览任何内容时获取 Gemini 数据分析</translation>
 <translation id="8698780336333802489">导入到 Chromium</translation>

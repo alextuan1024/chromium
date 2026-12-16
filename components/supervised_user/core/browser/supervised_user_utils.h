@@ -10,6 +10,7 @@
 #include <variant>
 #include <vector>
 
+#include "base/i18n/language_tag.h"
 #include "components/safe_search_api/url_checker.h"
 #include "components/supervised_user/core/browser/proto/families_common.pb.h"
 #include "components/supervised_user/core/browser/proto/parent_access_callback.pb.h"
@@ -27,7 +28,9 @@ enum class FilteringBehaviorReason {
 };
 
 // A Java counterpart will be generated for this enum.
-// Values are stored in prefs under kDefaultSupervisedUserFilteringBehavior.
+// `FilteringBehavior` is a component of `supervised_user::WebFilteringResult`
+// and is an implementation detail for ultimate url handling. Prefer to use
+// high-level `WebFilteringResult::IsAllowed` or `WebFilteringResult::IsBlocked`
 // GENERATED_JAVA_ENUM_PACKAGE: org.chromium.chrome.browser.superviseduser
 enum class FilteringBehavior : int {
   kAllow = 0,
@@ -98,7 +101,7 @@ GURL NormalizeUrl(const GURL& url);
 // `filtering_reason` is the reason for blocking the url, which is reflected
 // in the subtitle of the PACP widget.
 GURL GetParentAccessURL(
-    const std::string& locale,
+    const base::i18n::LanguageTag& locale,
     const GURL& blocked_url,
     supervised_user::FilteringBehaviorReason filtering_reason);
 }  // namespace supervised_user

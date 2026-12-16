@@ -14,7 +14,6 @@
 #include <vector>
 
 #include "base/files/file_path.h"
-#include "base/files/scoped_temp_dir.h"
 #include "base/functional/callback_forward.h"
 #include "base/functional/function_ref.h"
 #include "base/time/time.h"
@@ -31,6 +30,10 @@ struct CrxComponent;
 inline constexpr char kArchAmd64[] = "x86_64";
 inline constexpr char kArchIntel[] = "x86";
 inline constexpr char kArchArm64[] = "arm64";
+inline constexpr char kUrlFetcherPartialDir[] = "url_fetcher_partial";
+inline constexpr base::FilePath::CharType kPartialPayloadFileName[] =
+    FILE_PATH_LITERAL("payload.part");
+inline constexpr base::TimeDelta kPartialDownloadTtl = base::Days(7);
 
 // Defines a name-value pair that represents an installer attribute.
 // Installer attributes are component-specific metadata, which may be serialized
@@ -39,6 +42,13 @@ using InstallerAttribute = std::pair<std::string, std::string>;
 
 // Returns true if the |status_code| represents a server error 5xx.
 bool IsHttpServerError(int status_code);
+
+// Returns true if the `status_code` represents a client error 4xx.
+bool IsHttpClientError(int status_code);
+
+// Returns the milliseconds elapsed since `start`, rounded down, or 0 if `start`
+// is later than now.
+uint64_t ElapsedMillisecondsSince(base::TimeTicks start);
 
 // Deletes the file and its directory, if the directory is empty. If the
 // parent directory is not empty, the function ignores deleting the directory.
@@ -105,14 +115,15 @@ bool RetryFileOperation(
     size_t tries = 5,
     base::TimeDelta time_between_tries = base::Seconds(1));
 
+// Returns the parent directory where `CreateTempDirectory()` allocates
+// temporary directories, without creating anything on disk. Returns
+// `std::nullopt` if the directory cannot be determined.
+std::optional<base::FilePath> GetTempDirectory();
+
 // Creates a temporary directory, with platform specific overrides
 // for ChromeOS where `/tmp` can have insufficient space.
 bool CreateTempDirectory(const base::FilePath::StringType& prefix,
                          base::FilePath* new_temp_path);
-
-// Creates a temporary directory with a ScopedTempDir, with platform specific
-// overrides for ChromeOS where `/tmp` can have insufficient space.
-bool CreateScopedTempDirectory(base::ScopedTempDir& dir);
 
 // UTF8 conversions between `std::string` and the `StringType` type found in
 // the `base::FilePath` and `base::CommandLine` classes.
@@ -134,6 +145,34 @@ constexpr std::string StringTypeToUTF8(
 void CleanupDirectoriesOlderThan(const base::FilePath& dir,
                                  const base::FilePath::StringType& matcher,
                                  base::TimeDelta older_than);
+
+// Returns `<cache_root>/url_fetcher_partial/<sha256_prefix(app_id)>` (a 32-char
+// lowercase hex prefix of SHA-256 of `app_id`), or an empty path if
+// `cache_root` or `app_id` is empty.
+base::FilePath GetPartialDownloadAppDir(const base::FilePath& cache_root,
+                                        const std::string& app_id);
+
+// Deletes the directory returned by `GetPartialDownloadAppDir(cache_root,
+// app_id)` and prunes `url_fetcher_partial` if empty. Does nothing if
+// `url_fetcher_partial` is a link, and removes a linked app directory without
+// following it. Callers must serialize this with partial downloads under
+// `cache_root` (e.g., on the same sequence or when no downloads are in flight).
+// `cache_root` must not be writable by less-privileged users.
+void PurgePartialDownloads(const base::FilePath& cache_root,
+                           const std::string& app_id);
+
+// Deletes stale or invalid partial download entries under `cache_root` and
+// prunes empty app directories and `url_fetcher_partial`. A download directory
+// is stale when the last-modified time of `payload.part` (or of the directory
+// itself, if `payload.part` is missing) is older than `cutoff`; fresh
+// directories without `payload.part` are kept. Links under
+// `url_fetcher_partial` are removed without being followed, and nothing is done
+// if `cache_root` is empty or `url_fetcher_partial` itself is a link. Callers
+// must serialize this with partial downloads under `cache_root` (e.g., on the
+// downloads are in flight). `cache_root` must not be writable by
+// less-privileged users.
+void CleanupStalePartialDownloads(const base::FilePath& cache_root,
+                                  base::Time cutoff);
 
 }  // namespace update_client
 

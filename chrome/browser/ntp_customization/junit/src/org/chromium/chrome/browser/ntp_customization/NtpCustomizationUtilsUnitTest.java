@@ -6,6 +6,7 @@ package org.chromium.chrome.browser.ntp_customization;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -64,12 +65,14 @@ import androidx.core.content.ContextCompat;
 import androidx.core.view.ViewCompat;
 import androidx.test.core.app.ApplicationProvider;
 
+import org.json.JSONException;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.ArgumentCaptor;
+import org.mockito.Captor;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
@@ -91,6 +94,7 @@ import org.chromium.chrome.browser.ntp_customization.theme.chrome_colors.NtpThem
 import org.chromium.chrome.browser.ntp_customization.theme.chrome_colors.NtpThemeColorUtils;
 import org.chromium.chrome.browser.ntp_customization.theme.daily_refresh.NtpThemeDailyRefreshManager;
 import org.chromium.chrome.browser.ntp_customization.theme.theme_collections.CustomBackgroundInfo;
+import org.chromium.chrome.browser.ntp_customization.theme.theme_collections.CustomBackgroundInfo.CustomBackgroundInfoVersion;
 import org.chromium.chrome.browser.ntp_customization.theme.upload_image.BackgroundImageInfo;
 import org.chromium.chrome.browser.ntp_customization.theme_sync.data.NtpBackgroundDataColor;
 import org.chromium.chrome.browser.ntp_customization.theme_sync.data.NtpBackgroundDataImageBase;
@@ -99,10 +103,18 @@ import org.chromium.chrome.browser.ntp_customization.theme_sync.data.NtpBackgrou
 import org.chromium.chrome.browser.ntp_customization.theme_sync.data.PlatformType;
 import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
 import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
+import org.chromium.chrome.browser.preferences.Pref;
+import org.chromium.chrome.browser.profiles.Profile;
+import org.chromium.chrome.browser.profiles.ProfileKey;
+import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.ui.native_page.NativePage;
+import org.chromium.chrome.browser.util.HashUtil;
 import org.chromium.components.image_fetcher.ImageFetcher;
 import org.chromium.components.image_fetcher.ImageFetcher.Params;
+import org.chromium.components.image_fetcher.ImageFetcherConfig;
+import org.chromium.components.prefs.PrefService;
+import org.chromium.components.user_prefs.UserPrefs;
 import org.chromium.ui.base.WindowAndroid;
 import org.chromium.ui.edge_to_edge.EdgeToEdgeStateProvider;
 import org.chromium.ui.test.util.MockitoHelper;
@@ -114,6 +126,7 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.nio.file.Files;
 
 /** Unit tests for {@link NtpCustomizationUtils} */
 @RunWith(BaseRobolectricTestRunner.class)
@@ -128,7 +141,11 @@ public class NtpCustomizationUtilsUnitTest {
     private static final String STREAM_ERROR_MESSAGE = "Stream error";
     private static final String COLLECTION_ID = "id";
     private static final String DAILY_REFRESH_COLLECTION_ID = "daily_id";
+    // Old and new images for daily refresh tests.
+    private static final GURL PREVIOUS_IMAGE_URL = JUnitTestGURLs.BLUE_1;
+    private static final GURL ROTATED_IMAGE_URL = JUnitTestGURLs.BLUE_2;
     private static final float DAILY_REFRESH_LANDSCAPE_SCALE = 2.f;
+    private static final int DAILY_REFRESH_PRIMARY_COLOR = Color.GREEN;
     // Material falls back to this when no candidate color survives quantization, e.g. for a fully
     // transparent or otherwise chroma-less bitmap. See the vendored
     // third_party/material_color_utilities/src/java/score/Score.java (Score#score fallback).
@@ -136,11 +153,17 @@ public class NtpCustomizationUtilsUnitTest {
 
     @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
 
+    @Captor private ArgumentCaptor<NtpBackgroundDataThemeCollection> mRotatedDataCaptor;
+
+    @Mock private Callback<NtpBackgroundDataThemeCollection> mOnDailyRefreshImageMoved;
     @Mock private Tab mTab;
     @Mock private Drawable mDrawable;
     @Mock private NtpCustomizationConfigManager mConfigManager;
     @Mock private WindowAndroid mWindowAndroid;
     @Mock private NtpCustomizationUtils.Natives mMockJni;
+    @Mock private NtpCustomizationPolicyManager mPolicyManager;
+    @Mock private Profile mProfile;
+    @Mock private ProfileKey mProfileKey;
 
     private Context mContext;
     private Resources mResources;
@@ -163,12 +186,34 @@ public class NtpCustomizationUtilsUnitTest {
     public void tearDown() {
         // Clean up preferences to not affect other tests.
         NtpCustomizationUtils.resetSharedPreferenceForTesting();
+        ChromeSharedPreferences.getInstance().removeKey(ChromePreferenceKeys.IS_DSE_GOOGLE);
         ColorUtils.setInNightModeForTesting(false);
         // Clean up files.
-        NtpCustomizationUtils.maybeDeleteFile(NtpCustomizationUtils.createBackgroundImageFile());
         NtpCustomizationUtils.maybeDeleteFile(
-                NtpCustomizationUtils.createDailyRefreshBackgroundImageFile());
+                NtpCustomizationUtils.createBackgroundImageFile(
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME));
+        NtpCustomizationUtils.maybeDeleteFile(
+                NtpCustomizationUtils.createDailyRefreshBackgroundImageFile(
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME));
+        NtpCustomizationUtils.deleteThemeImageFileDir(
+                NtpCustomizationUtils.NTP_THEME_COLLECTION_IMAGES_DIR,
+                ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         mEdgeToEdgeStateProvider.detach();
+    }
+
+    @Test
+    public void testGetProfileBaseNameForThemeImages_lastUsedProfile() {
+        final String profileBaseName = "Profile 1";
+        testGetProfileBaseNameForThemeImagesImpl(
+                /* lastUsedProfileBaseName= */ profileBaseName,
+                /* expectedProfileBaseName= */ profileBaseName);
+    }
+
+    @Test
+    public void testGetProfileBaseNameForThemeImages_noLastUsedProfile() {
+        testGetProfileBaseNameForThemeImagesImpl(
+                /* lastUsedProfileBaseName= */ null,
+                /* expectedProfileBaseName= */ ProfileManager.DEFAULT_PROFILE_BASE_NAME);
     }
 
     @Test
@@ -240,50 +285,183 @@ public class NtpCustomizationUtilsUnitTest {
     }
 
     @Test
+    @EnableFeatures(ChromeFeatureList.NEW_TAB_PAGE_CUSTOMIZATION_THEME_SYNC)
+    public void testIsNTPCustomizationSyncEnabledWithWindowAndroid_ThemeSyncEnabled() {
+        NtpCustomizationPolicyManager.setInstanceForTesting(mPolicyManager);
+        when(mPolicyManager.getPolicyThemeColor()).thenReturn(null);
+
+        when(mPolicyManager.isNtpCustomBackgroundEnabled()).thenReturn(false);
+        assertFalse(
+                NtpCustomizationUtils.isNTPCustomizationSyncEnabled(
+                        mWindowAndroid, /* isLff= */ true));
+        assertFalse(
+                NtpCustomizationUtils.isNTPCustomizationSyncEnabled(
+                        mWindowAndroid, /* isLff= */ false));
+
+        when(mPolicyManager.isNtpCustomBackgroundEnabled()).thenReturn(true);
+        assertTrue(
+                NtpCustomizationUtils.isNTPCustomizationSyncEnabled(
+                        mWindowAndroid, /* isLff= */ true));
+        assertTrue(
+                NtpCustomizationUtils.isNTPCustomizationSyncEnabled(
+                        mWindowAndroid, /* isLff= */ false));
+
+        // Setting BrowserThemeColor policy disables sync for both phones and LFF devices.
+        when(mPolicyManager.getPolicyThemeColor()).thenReturn(Color.BLUE);
+        assertFalse(
+                NtpCustomizationUtils.isNTPCustomizationSyncEnabled(
+                        mWindowAndroid, /* isLff= */ true));
+        assertFalse(
+                NtpCustomizationUtils.isNTPCustomizationSyncEnabled(
+                        mWindowAndroid, /* isLff= */ false));
+        when(mPolicyManager.getPolicyThemeColor()).thenReturn(null);
+
+        // Disabling edge-to-edge only affects phones; LFF devices remain unaffected.
+        mEdgeToEdgeStateProvider.detach();
+        assertFalse(
+                NtpCustomizationUtils.isNTPCustomizationSyncEnabled(
+                        mWindowAndroid, /* isLff= */ false));
+        assertTrue(
+                NtpCustomizationUtils.isNTPCustomizationSyncEnabled(
+                        mWindowAndroid, /* isLff= */ true));
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.NEW_TAB_PAGE_CUSTOMIZATION_THEME_SYNC)
+    public void testIsNTPCustomizationSyncEnabledWithWindowAndroid_ThemeSyncDisabled() {
+        NtpCustomizationPolicyManager.setInstanceForTesting(mPolicyManager);
+        when(mPolicyManager.isNtpCustomBackgroundEnabled()).thenReturn(true);
+        when(mPolicyManager.getPolicyThemeColor()).thenReturn(null);
+
+        assertTrue(
+                NtpCustomizationUtils.isNtpThemeEditableByUser(mWindowAndroid, /* isLff= */ true));
+        assertTrue(
+                NtpCustomizationUtils.isNtpThemeEditableByUser(mWindowAndroid, /* isLff= */ false));
+
+        assertFalse(
+                NtpCustomizationUtils.isNTPCustomizationSyncEnabled(
+                        mWindowAndroid, /* isLff= */ true));
+        assertFalse(
+                NtpCustomizationUtils.isNTPCustomizationSyncEnabled(
+                        mWindowAndroid, /* isLff= */ false));
+    }
+
+    @Test
     public void testIsNtpThemeCustomizationEnabledWithWindowAndroid() {
         NtpCustomizationPolicyManager policyManager = mock(NtpCustomizationPolicyManager.class);
         NtpCustomizationPolicyManager.setInstanceForTesting(policyManager);
+        when(policyManager.getPolicyThemeColor()).thenReturn(null);
 
         // Case 1: returns false on tablet if policy is disabled.
         when(policyManager.isNtpCustomBackgroundEnabled()).thenReturn(false);
         assertFalse(
-                NtpCustomizationUtils.isNtpThemeCustomizationEnabled(
-                        mWindowAndroid, /* isLff= */ true));
+                NtpCustomizationUtils.isNtpThemeEditableByUser(mWindowAndroid, /* isLff= */ true));
 
         // Case 2: Tablet - return true regardless of EdgeToEdge.
         when(policyManager.isNtpCustomBackgroundEnabled()).thenReturn(true);
         assertTrue(
-                NtpCustomizationUtils.isNtpThemeCustomizationEnabled(
-                        mWindowAndroid, /* isLff= */ true));
+                NtpCustomizationUtils.isNtpThemeEditableByUser(mWindowAndroid, /* isLff= */ true));
 
         // Case 3: Phone - should return true if EdgeToEdge is enabled.
         assertTrue(
-                NtpCustomizationUtils.isNtpThemeCustomizationEnabled(
-                        mWindowAndroid, /* isLff= */ false));
+                NtpCustomizationUtils.isNtpThemeEditableByUser(mWindowAndroid, /* isLff= */ false));
 
         // Case 4: Phone - should return false if EdgeToEdge is disabled.
         mEdgeToEdgeStateProvider.releaseSetDecorFitsSystemWindowToken(0);
         assertFalse(
-                NtpCustomizationUtils.isNtpThemeCustomizationEnabled(
-                        mWindowAndroid, /* isLff= */ false));
+                NtpCustomizationUtils.isNtpThemeEditableByUser(mWindowAndroid, /* isLff= */ false));
         mEdgeToEdgeStateProvider.detach();
     }
 
     @Test
     @EnableFeatures({ChromeFeatureList.USE_WEB_UI_NTP_ANDROID})
+    @DisableFeatures({ChromeFeatureList.USE_WEB_UI_NTP_3P_DSE})
     public void testIsNtpThemeCustomizationEnabledWithWindowAndroid_WebUiNtpEnabled() {
         DeviceInfo.setIsDesktopForTesting(true);
         // Skips the early exit: !isNtpThemeCustomizationEnabledByPolicy()
         NtpCustomizationPolicyManager policyManager = mock(NtpCustomizationPolicyManager.class);
         NtpCustomizationPolicyManager.setInstanceForTesting(policyManager);
         when(policyManager.isNtpCustomBackgroundEnabled()).thenReturn(true);
+        when(policyManager.getPolicyThemeColor()).thenReturn(null);
 
+        assertTrue(
+                NtpCustomizationUtils.isNtpThemeSupportedForDevice(
+                        mWindowAndroid, /* isLff= */ false));
+        assertTrue(
+                NtpCustomizationUtils.isNtpThemeSupportedForDevice(
+                        mWindowAndroid, /* isLff= */ true));
+        assertFalse(NtpCustomizationUtils.isNtpThemeEditableByUser());
         assertFalse(
-                NtpCustomizationUtils.isNtpThemeCustomizationEnabled(
+                NtpCustomizationUtils.isNtpThemeEditableByUser(mWindowAndroid, /* isLff= */ false));
+        assertFalse(
+                NtpCustomizationUtils.isNtpThemeEditableByUser(mWindowAndroid, /* isLff= */ true));
+
+        // Switching to a 3P DSE without USE_WEB_UI_NTP_3P_DSE shows the Java NTP, so theme
+        // customization is supported and editable again.
+        ChromeSharedPreferences.getInstance()
+                .writeBoolean(ChromePreferenceKeys.IS_DSE_GOOGLE, false);
+        assertTrue(
+                NtpCustomizationUtils.isNtpThemeSupportedForDevice(
+                        mWindowAndroid, /* isLff= */ true));
+        assertTrue(NtpCustomizationUtils.isNtpThemeEditableByUser());
+        assertTrue(
+                NtpCustomizationUtils.isNtpThemeEditableByUser(mWindowAndroid, /* isLff= */ true));
+    }
+
+    @Test
+    @DisableFeatures({ChromeFeatureList.USE_WEB_UI_NTP_ANDROID})
+    public void testIsNtpThemeSupportedForDevice_DesktopWithoutWebUiNtpEnabled() {
+        DeviceInfo.setIsDesktopForTesting(true);
+        NtpCustomizationPolicyManager.setInstanceForTesting(mPolicyManager);
+        when(mPolicyManager.isNtpCustomBackgroundEnabled()).thenReturn(true);
+        when(mPolicyManager.getPolicyThemeColor()).thenReturn(null);
+
+        assertTrue(
+                NtpCustomizationUtils.isNtpThemeSupportedForDevice(
+                        mWindowAndroid, /* isLff= */ true));
+        assertTrue(
+                NtpCustomizationUtils.isNtpThemeSupportedForDevice(
+                        mWindowAndroid, /* isLff= */ false));
+        assertTrue(NtpCustomizationUtils.isNtpThemeEditableByUser());
+        assertTrue(
+                NtpCustomizationUtils.isNtpThemeEditableByUser(mWindowAndroid, /* isLff= */ true));
+    }
+
+    @Test
+    public void testIsNtpThemeSupportedForDevice() {
+        NtpCustomizationPolicyManager.setInstanceForTesting(mPolicyManager);
+
+        // Tablet / LFF and edge-to-edge phones stay supported even while policies disable editing.
+        when(mPolicyManager.isNtpCustomBackgroundEnabled()).thenReturn(true);
+        when(mPolicyManager.getPolicyThemeColor()).thenReturn(Color.BLUE);
+        assertTrue(
+                NtpCustomizationUtils.isNtpThemeSupportedForDevice(
+                        mWindowAndroid, /* isLff= */ true));
+        assertTrue(
+                NtpCustomizationUtils.isNtpThemeSupportedForDevice(
                         mWindowAndroid, /* isLff= */ false));
         assertFalse(
-                NtpCustomizationUtils.isNtpThemeCustomizationEnabled(
+                NtpCustomizationUtils.isNtpThemeEditableByUser(mWindowAndroid, /* isLff= */ false));
+
+        when(mPolicyManager.isNtpCustomBackgroundEnabled()).thenReturn(false);
+        assertTrue(
+                NtpCustomizationUtils.isNtpThemeSupportedForDevice(
                         mWindowAndroid, /* isLff= */ true));
+        assertTrue(
+                NtpCustomizationUtils.isNtpThemeSupportedForDevice(
+                        mWindowAndroid, /* isLff= */ false));
+        assertFalse(
+                NtpCustomizationUtils.isNtpThemeEditableByUser(mWindowAndroid, /* isLff= */ true));
+
+        // Non-edge-to-edge phones remain gated out.
+        mEdgeToEdgeStateProvider.releaseSetDecorFitsSystemWindowToken(0);
+        assertFalse(
+                NtpCustomizationUtils.isNtpThemeSupportedForDevice(
+                        mWindowAndroid, /* isLff= */ false));
+        assertTrue(
+                NtpCustomizationUtils.isNtpThemeSupportedForDevice(
+                        mWindowAndroid, /* isLff= */ true));
+        mEdgeToEdgeStateProvider.detach();
     }
 
     @Test
@@ -292,6 +470,7 @@ public class NtpCustomizationUtilsUnitTest {
         NtpCustomizationPolicyManager policyManager = mock(NtpCustomizationPolicyManager.class);
         NtpCustomizationPolicyManager.setInstanceForTesting(policyManager);
         when(policyManager.isNtpCustomBackgroundEnabled()).thenReturn(true);
+        when(policyManager.getPolicyThemeColor()).thenReturn(null);
 
         assertEquals(NtpBackgroundType.DEFAULT, NtpCustomizationUtils.getNtpBackgroundType());
 
@@ -318,8 +497,10 @@ public class NtpCustomizationUtilsUnitTest {
     public void testDeleteBackgroundImageFile() {
         // Saves the bitmap to a file on the disk.
         Bitmap bitmap = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888);
-        File file = NtpCustomizationUtils.createBackgroundImageFile();
-        NtpCustomizationUtils.saveBitmapImageToFile(bitmap, file);
+        File file =
+                NtpCustomizationUtils.createBackgroundImageFile(
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
+        NtpCustomizationUtils.saveBitmapImageToFile(bitmap, file, /* useJpeg= */ false);
         RobolectricUtil.runAllBackgroundAndUi(); // Wait for async file operations.
 
         assertTrue(file.exists());
@@ -332,8 +513,10 @@ public class NtpCustomizationUtilsUnitTest {
     public void testSaveAndReadBackgroundImage() {
         // Saves the bitmap to a file on the disk.
         Bitmap bitmap = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888);
-        File file = NtpCustomizationUtils.createBackgroundImageFile();
-        NtpCustomizationUtils.saveBitmapImageToFile(bitmap, file);
+        File file =
+                NtpCustomizationUtils.createBackgroundImageFile(
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
+        NtpCustomizationUtils.saveBitmapImageToFile(bitmap, file, /* useJpeg= */ false);
         RobolectricUtil.runAllBackgroundAndUi(); // Wait for async file operations.
 
         // Reads the bitmap from the file.
@@ -351,7 +534,8 @@ public class NtpCustomizationUtilsUnitTest {
     @Test
     public void testReadNtpBackgroundImage_customPath() {
         File customFile =
-                NtpCustomizationUtils.createUploadImageFileInDirForTesting("customImage.png");
+                NtpCustomizationUtils.createUploadImageFileInDirForTesting(
+                        "customImage.png", ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         testReadNtpBackgroundImageImpl(customFile.getAbsolutePath());
     }
 
@@ -359,16 +543,21 @@ public class NtpCustomizationUtilsUnitTest {
         Bitmap bitmap = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888);
         File targetFile;
         if (filePath == null || filePath.isEmpty()) {
-            targetFile = NtpCustomizationUtils.createBackgroundImageFile();
+            targetFile =
+                    NtpCustomizationUtils.createBackgroundImageFile(
+                            ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         } else {
             targetFile = new File(filePath);
         }
-        NtpCustomizationUtils.saveBitmapImageToFile(bitmap, targetFile);
+        NtpCustomizationUtils.saveBitmapImageToFile(bitmap, targetFile, /* useJpeg= */ false);
         RobolectricUtil.runAllBackgroundAndUi(); // Wait for async file operations.
 
         Callback<Bitmap> callback = MockitoHelper.mockCallback();
         NtpCustomizationUtils.readNtpBackgroundImage(
-                callback, /* executor= */ Runnable::run, filePath);
+                callback,
+                /* executor= */ Runnable::run,
+                filePath,
+                ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         RobolectricUtil.runAllBackgroundAndUi();
 
         ArgumentCaptor<Bitmap> captor = ArgumentCaptor.forClass(Bitmap.class);
@@ -452,7 +641,6 @@ public class NtpCustomizationUtilsUnitTest {
 
         NtpThemeColorFromHexInfo colorInfo =
                 new NtpThemeColorFromHexInfo(
-                        mContext,
                         backgroundColorLight,
                         backgroundColorDark,
                         primaryColorLight,
@@ -513,15 +701,24 @@ public class NtpCustomizationUtilsUnitTest {
 
         // Create background image files.
         Bitmap bitmap = Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888);
-        File imageFile = NtpCustomizationUtils.createBackgroundImageFile();
-        File dailyRefreshImageFile = NtpCustomizationUtils.createDailyRefreshBackgroundImageFile();
-        File uploadImageFile = NtpCustomizationUtils.createUploadImageFileInDirForTesting("test");
+        File imageFile =
+                NtpCustomizationUtils.createBackgroundImageFile(
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
+        File dailyRefreshImageFile =
+                NtpCustomizationUtils.createDailyRefreshBackgroundImageFile(
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
+        File uploadImageFile =
+                NtpCustomizationUtils.createUploadImageFileInDirForTesting(
+                        "test", ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         File themeCollectionImageFile =
-                NtpCustomizationUtils.createThemeCollectionImageFileInDirForTesting("test_theme");
-        NtpCustomizationUtils.saveBitmapImageToFile(bitmap, imageFile);
-        NtpCustomizationUtils.saveBitmapImageToFile(bitmap, dailyRefreshImageFile);
-        NtpCustomizationUtils.saveBitmapImageToFile(bitmap, uploadImageFile);
-        NtpCustomizationUtils.saveBitmapImageToFile(bitmap, themeCollectionImageFile);
+                NtpCustomizationUtils.createThemeCollectionImageFileInDirForTesting(
+                        "test_theme", ProfileManager.DEFAULT_PROFILE_BASE_NAME);
+        NtpCustomizationUtils.saveBitmapImageToFile(bitmap, imageFile, /* useJpeg= */ false);
+        NtpCustomizationUtils.saveBitmapImageToFile(
+                bitmap, dailyRefreshImageFile, /* useJpeg= */ false);
+        NtpCustomizationUtils.saveBitmapImageToFile(bitmap, uploadImageFile, /* useJpeg= */ false);
+        NtpCustomizationUtils.saveBitmapImageToFile(
+                bitmap, themeCollectionImageFile, /* useJpeg= */ false);
         RobolectricUtil.runAllBackgroundAndUi();
         assertTrue(imageFile.exists());
         assertTrue(dailyRefreshImageFile.exists());
@@ -530,7 +727,8 @@ public class NtpCustomizationUtilsUnitTest {
 
         // Call reset.
         NtpCustomizationUtils.removeAllNtpBackgroundDataFromSharedPreference();
-        NtpCustomizationUtils.deleteAllNtpBackgroundImageFiles();
+        NtpCustomizationUtils.deleteAllNtpBackgroundImageFiles(
+                ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         RobolectricUtil.runAllBackgroundAndUi();
 
         // Verify all keys are removed.
@@ -590,7 +788,8 @@ public class NtpCustomizationUtilsUnitTest {
         SharedPreferencesManager sharedPreferencesManager = ChromeSharedPreferences.getInstance();
         sharedPreferencesManager.writeInt(NTP_CUSTOMIZATION_BACKGROUND_TYPE, IMAGE_FROM_DISK);
 
-        NtpCustomizationUtils.resetNtpCustomBackgroundDataForPolicy();
+        NtpCustomizationUtils.resetNtpCustomBackgroundDataForPolicy(
+                ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         RobolectricUtil.runAllBackgroundAndUi();
 
         assertFalse(sharedPreferencesManager.contains(NTP_CUSTOMIZATION_BACKGROUND_TYPE));
@@ -609,11 +808,14 @@ public class NtpCustomizationUtilsUnitTest {
         String syncHistoryKey =
                 ChromePreferenceKeys.NTP_CUSTOMIZATION_SYNC_HISTORY_DATA.createKey("history_test");
         sharedPreferencesManager.writeString(syncHistoryKey, "history_data");
-        File dailyRefreshFile = NtpCustomizationUtils.createDailyRefreshBackgroundImageFile();
+        File dailyRefreshFile =
+                NtpCustomizationUtils.createDailyRefreshBackgroundImageFile(
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         dailyRefreshFile.createNewFile();
         assertTrue(dailyRefreshFile.exists());
 
-        NtpCustomizationUtils.resetNtpCustomBackgroundDataForPolicy();
+        NtpCustomizationUtils.resetNtpCustomBackgroundDataForPolicy(
+                ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         RobolectricUtil.runAllBackgroundAndUi();
 
         assertFalse(sharedPreferencesManager.contains(NTP_CUSTOMIZATION_BACKGROUND_TYPE));
@@ -634,7 +836,8 @@ public class NtpCustomizationUtilsUnitTest {
         dailyRefreshFile.createNewFile();
         assertTrue(dailyRefreshFile.exists());
 
-        NtpCustomizationUtils.resetNtpCustomBackgroundDataForPolicy();
+        NtpCustomizationUtils.resetNtpCustomBackgroundDataForPolicy(
+                ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         RobolectricUtil.runAllBackgroundAndUi();
 
         assertFalse(sharedPreferencesManager.contains(syncHistoryKey));
@@ -690,7 +893,6 @@ public class NtpCustomizationUtilsUnitTest {
 
         NtpThemeColorFromHexInfo colorInfo =
                 new NtpThemeColorFromHexInfo(
-                        mContext,
                         backgroundColorLight,
                         backgroundColorDark,
                         primaryColorLight,
@@ -1168,21 +1370,73 @@ public class NtpCustomizationUtilsUnitTest {
         assertNull(NtpCustomizationUtils.getCustomBackgroundInfoFromSharedPreference());
 
         CustomBackgroundInfo info =
-                new CustomBackgroundInfo(JUnitTestGURLs.URL_1, COLLECTION_ID, false, true);
+                createCustomBackgroundInfoWithAttributions(JUnitTestGURLs.URL_1);
         NtpCustomizationUtils.setCustomBackgroundInfoToSharedPreference(info);
 
-        CustomBackgroundInfo restoredInfo =
-                NtpCustomizationUtils.getCustomBackgroundInfoFromSharedPreference();
-        assertEquals(JUnitTestGURLs.URL_1, restoredInfo.backgroundUrl);
-        assertEquals(COLLECTION_ID, restoredInfo.collectionId);
-        assertFalse(restoredInfo.isUploadedImage);
-        assertTrue(restoredInfo.isDailyRefreshEnabled);
+        assertCustomBackgroundInfoEquals(
+                info, NtpCustomizationUtils.getCustomBackgroundInfoFromSharedPreference());
+    }
+
+    @Test
+    public void testGetCustomBackgroundInfo_legacyVersion_hasNoAttributions() {
+        ChromeSharedPreferences.getInstance()
+                .writeString(
+                        NTP_CUSTOMIZATION_BACKGROUND_INFO,
+                        JUnitTestGURLs.URL_1.getSpec() + "|" + COLLECTION_ID + "|false|true");
+
+        assertCustomBackgroundInfoEquals(
+                new CustomBackgroundInfo(
+                        JUnitTestGURLs.URL_1,
+                        COLLECTION_ID,
+                        /* isUploadedImage= */ false,
+                        /* isDailyRefreshEnabled= */ true,
+                        /* attributionLine1= */ null,
+                        /* attributionLine2= */ null,
+                        GURL.emptyGURL()),
+                NtpCustomizationUtils.getCustomBackgroundInfoFromSharedPreference());
+    }
+
+    @Test
+    public void testGetCustomBackgroundInfo_unknownVersion_returnsNull() throws JSONException {
+        ChromeSharedPreferences.getInstance()
+                .writeString(
+                        NTP_CUSTOMIZATION_BACKGROUND_INFO,
+                        createCustomBackgroundInfoWithAttributions(JUnitTestGURLs.URL_1)
+                                .toJson()
+                                .put(
+                                        CustomBackgroundInfo.VERSION_KEY,
+                                        CustomBackgroundInfoVersion.JSON_V1 + 1)
+                                .toString());
+
+        assertNull(NtpCustomizationUtils.getCustomBackgroundInfoFromSharedPreference());
+    }
+
+    @Test
+    public void testGetCustomBackgroundInfo_malformedJson_returnsNull() {
+        ChromeSharedPreferences.getInstance()
+                .writeString(NTP_CUSTOMIZATION_BACKGROUND_INFO, "{not_json");
+
+        assertNull(NtpCustomizationUtils.getCustomBackgroundInfoFromSharedPreference());
+    }
+
+    @Test
+    public void testGetCustomBackgroundInfo_invalidBackgroundUrl_returnsNull() {
+        NtpCustomizationUtils.setCustomBackgroundInfoToSharedPreference(
+                createCustomBackgroundInfoWithAttributions(GURL.emptyGURL()));
+        assertTrue(
+                ChromeSharedPreferences.getInstance().contains(NTP_CUSTOMIZATION_BACKGROUND_INFO));
+
+        assertNull(NtpCustomizationUtils.getCustomBackgroundInfoFromSharedPreference());
     }
 
     @Test
     public void testRemoveCustomBackgroundInfoFromSharedPreference() {
         CustomBackgroundInfo info =
-                new CustomBackgroundInfo(JUnitTestGURLs.URL_1, COLLECTION_ID, false, true);
+                new CustomBackgroundInfo(
+                        JUnitTestGURLs.URL_1,
+                        COLLECTION_ID,
+                        /* isUploadedImage= */ false,
+                        /* isDailyRefreshEnabled= */ true);
         NtpCustomizationUtils.setCustomBackgroundInfoToSharedPreference(info);
         NtpCustomizationUtils.removeCustomBackgroundInfoFromSharedPreference();
         assertNull(NtpCustomizationUtils.getCustomBackgroundInfoFromSharedPreference());
@@ -1262,7 +1516,10 @@ public class NtpCustomizationUtilsUnitTest {
                 new CustomBackgroundInfo(JUnitTestGURLs.URL_1, COLLECTION_ID, false, true);
         NtpBackgroundDataThemeCollection themeCollectionData =
                 new NtpBackgroundDataThemeCollection(
-                        PlatformType.ANDROID, customBackgroundInfo, /* previewBitmap= */ null);
+                        PlatformType.ANDROID,
+                        customBackgroundInfo,
+                        /* previewBitmap= */ null,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         testSaveBackgroundInfoImpl(themeCollectionData);
     }
 
@@ -1274,7 +1531,8 @@ public class NtpCustomizationUtilsUnitTest {
                         /* backgroundImageInfo= */ null,
                         /* bitmap= */ null,
                         Color.RED,
-                        /* fileIdHash= */ null);
+                        /* fileIdHash= */ null,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         testSaveBackgroundInfoImpl(uploadImageData);
     }
 
@@ -1287,7 +1545,8 @@ public class NtpCustomizationUtilsUnitTest {
                         /* backgroundImageInfo= */ null,
                         bitmap,
                         /* primaryColor= */ null,
-                        "uniqueHash");
+                        "uniqueHash",
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         testSaveBackgroundInfoImpl(uploadImageData);
     }
 
@@ -1301,7 +1560,8 @@ public class NtpCustomizationUtilsUnitTest {
                         /* backgroundImageInfo= */ null,
                         bitmap,
                         /* primaryColor= */ null,
-                        "themeHash");
+                        "themeHash",
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         testSaveBackgroundInfoImpl(themeCollectionData);
     }
 
@@ -1326,9 +1586,12 @@ public class NtpCustomizationUtilsUnitTest {
             expectedSavedFile =
                     NtpCustomizationUtils.createThemeImageFileInDir(
                             ntpBackgroundImageData.getFileIdHash(),
-                            ntpBackgroundImageData.getImageDirName());
+                            ntpBackgroundImageData.getImageDirName(),
+                            ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         } else {
-            expectedSavedFile = NtpCustomizationUtils.createBackgroundImageFile();
+            expectedSavedFile =
+                    NtpCustomizationUtils.createBackgroundImageFile(
+                            ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         }
         assertTrue(expectedSavedFile.exists());
 
@@ -1358,7 +1621,9 @@ public class NtpCustomizationUtilsUnitTest {
 
         // Clean up
         if (ntpBackgroundImageData != null && ntpBackgroundImageData.getFileIdHash() != null) {
-            NtpCustomizationUtils.deleteThemeImageFileDir(ntpBackgroundImageData.getImageDirName());
+            NtpCustomizationUtils.deleteThemeImageFileDir(
+                    ntpBackgroundImageData.getImageDirName(),
+                    ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         } else {
             NtpCustomizationUtils.maybeDeleteFile(expectedSavedFile);
         }
@@ -1380,7 +1645,8 @@ public class NtpCustomizationUtilsUnitTest {
                         /* backgroundImageInfo= */ null,
                         /* bitmap= */ null,
                         /* primaryColor= */ null,
-                        themeHash);
+                        themeHash,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
 
         NtpCustomizationUtils.saveBackgroundInfo(
                 themeCollectionData,
@@ -1400,94 +1666,127 @@ public class NtpCustomizationUtilsUnitTest {
     }
 
     @Test
-    public void testCommitThemeCollectionDailyRefresh() {
-        // 1. Set up daily refresh info.
-        // BackgroundImageInfo for daily refresh
-        Matrix portraitMatrix = new Matrix();
-        portraitMatrix.setScale(1.f, 1.f);
-        Matrix landscapeMatrix = new Matrix();
-        landscapeMatrix.setScale(2.f, 2.f);
-        BackgroundImageInfo dailyRefreshImageInfo =
-                new BackgroundImageInfo(
-                        portraitMatrix, landscapeMatrix, new Point(100, 200), new Point(200, 100));
-        NtpCustomizationUtils.updateDailyRefreshBackgroundImageInfo(dailyRefreshImageInfo);
-
-        // Primary color for daily refresh
-        int dailyRefreshColor = Color.GREEN;
-        NtpCustomizationUtils.setDailyRefreshCustomizedPrimaryColorToSharedPreference(
-                dailyRefreshColor);
-
-        // CustomBackgroundInfo for daily refresh
-        CustomBackgroundInfo dailyRefreshCustomInfo =
-                new CustomBackgroundInfo(
-                        JUnitTestGURLs.URL_2,
-                        /* collectionId= */ "daily_id",
-                        /* isUploadedImage= */ false,
-                        /* isDailyRefreshEnabled= */ true);
-        NtpCustomizationUtils.setDailyRefreshCustomBackgroundInfoToSharedPreference(
-                dailyRefreshCustomInfo);
-
-        // Create daily refresh background image file.
-        Bitmap bitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
-        File dailyRefreshFile = NtpCustomizationUtils.createDailyRefreshBackgroundImageFile();
-        NtpCustomizationUtils.saveBitmapImageToFile(bitmap, dailyRefreshFile);
-        RobolectricUtil.runAllBackgroundAndUi(); // Wait for async file operations.
-        assertTrue(dailyRefreshFile.exists());
-
-        // Ensure main file doesn't exist yet, or is different.
-        File mainFile = NtpCustomizationUtils.createBackgroundImageFile();
-        if (mainFile.exists()) {
-            mainFile.delete();
-        }
+    @DisableFeatures(ChromeFeatureList.NEW_TAB_PAGE_CUSTOMIZATION_THEME_SYNC)
+    public void testCommitThemeCollectionDailyRefresh_syncDisabled_movesToMainFile() {
+        setUpDailyRefreshRotationToCommit();
+        File mainFile =
+                NtpCustomizationUtils.createBackgroundImageFile(
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         assertFalse(mainFile.exists());
 
-        // 2. Call the method under test.
-        NtpCustomizationUtils.commitThemeCollectionDailyRefresh();
+        NtpCustomizationUtils.commitThemeCollectionDailyRefresh(
+                mOnDailyRefreshImageMoved, ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         RobolectricUtil.runAllBackgroundAndUi(); // Wait for async file operations.
 
-        // 3. Assertions.
-        // Check that regular preferences are updated.
-        BackgroundImageInfo mainImageInfo = NtpCustomizationUtils.readNtpBackgroundImageInfo();
-        assertNotNull(mainImageInfo);
+        assertDailyRefreshCommitted();
         assertEquals(
-                BackgroundImageInfo.matrixToString(portraitMatrix),
-                BackgroundImageInfo.matrixToString(mainImageInfo.getPortraitMatrix()));
-        assertEquals(
-                BackgroundImageInfo.matrixToString(landscapeMatrix),
-                BackgroundImageInfo.matrixToString(mainImageInfo.getLandscapeMatrix()));
-
-        assertEquals(
-                Integer.valueOf(dailyRefreshColor),
-                NtpCustomizationUtils.getCustomizedPrimaryColorFromSharedPreference());
-
-        CustomBackgroundInfo mainCustomInfo =
-                NtpCustomizationUtils.getCustomBackgroundInfoFromSharedPreference();
-        assertNotNull(mainCustomInfo);
-        assertEquals(dailyRefreshCustomInfo.backgroundUrl, mainCustomInfo.backgroundUrl);
-        assertEquals(dailyRefreshCustomInfo.collectionId, mainCustomInfo.collectionId);
-
-        // Check that daily refresh preferences are removed.
-        assertNull(NtpCustomizationUtils.readDailyRefreshNtpBackgroundImageInfo());
-        assertNull(
-                NtpCustomizationUtils.getDailyRefreshCustomizedPrimaryColorFromSharedPreference());
-        assertNull(NtpCustomizationUtils.getDailyRefreshCustomBackgroundInfoFromSharedPreference());
-
-        // Check file rename.
+                mainFile.getAbsolutePath(),
+                NtpCustomizationUtils.getBackgroundImageFilePathFromSharedPreference());
         assertTrue(mainFile.exists());
-        assertFalse(dailyRefreshFile.exists());
+        assertFalse(
+                NtpCustomizationUtils.createDailyRefreshBackgroundImageFile(
+                                ProfileManager.DEFAULT_PROFILE_BASE_NAME)
+                        .exists());
+        verify(mOnDailyRefreshImageMoved, never()).onResult(any());
+    }
 
-        // Verify committing when daily refresh primary color is unset clears the existing primary
-        // color.
-        NtpCustomizationUtils.commitThemeCollectionDailyRefresh();
+    @Test
+    public void testCommitThemeCollectionDailyRefresh_noPrimaryColor_clearsCurrentColor() {
+        setUpDailyRefreshRotationToCommit();
+        NtpCustomizationUtils.removeDailyRefreshCustomizedPrimaryColorFromSharedPreference();
+
+        NtpCustomizationUtils.commitThemeCollectionDailyRefresh(
+                mOnDailyRefreshImageMoved, ProfileManager.DEFAULT_PROFILE_BASE_NAME);
+        RobolectricUtil.runAllBackgroundAndUi();
+
         assertNull(NtpCustomizationUtils.getCustomizedPrimaryColorFromSharedPreference());
+    }
+
+    @Test
+    public void testCommitThemeCollectionDailyRefresh_noDailyRefreshInfo_doesNothing() {
+        File previousFile = setUpDailyRefreshRotationToCommit();
+        NtpCustomizationUtils.removeDailyRefreshCustomBackgroundInfoFromSharedPreference();
+
+        NtpCustomizationUtils.commitThemeCollectionDailyRefresh(
+                mOnDailyRefreshImageMoved, ProfileManager.DEFAULT_PROFILE_BASE_NAME);
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        // The current background and its image file are untouched.
+        assertEquals(
+                PREVIOUS_IMAGE_URL,
+                NtpCustomizationUtils.getCustomBackgroundInfoFromSharedPreference().backgroundUrl);
+        assertEquals(
+                previousFile.getAbsolutePath(),
+                NtpCustomizationUtils.getBackgroundImageFilePathFromSharedPreference());
+        assertEquals(
+                Integer.valueOf(Color.RED),
+                NtpCustomizationUtils.getCustomizedPrimaryColorFromSharedPreference());
+        assertTrue(previousFile.exists());
+        verify(mOnDailyRefreshImageMoved, never()).onResult(any());
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.NEW_TAB_PAGE_CUSTOMIZATION_THEME_SYNC)
+    public void testCommitThemeCollectionDailyRefresh_syncEnabled_movesImageAndNotifiesCallback() {
+        setUpDailyRefreshRotationToCommit();
+        File rotatedFile = getThemeCollectionImageFile(ROTATED_IMAGE_URL);
+        assertFalse(rotatedFile.exists());
+
+        NtpCustomizationUtils.commitThemeCollectionDailyRefresh(
+                mOnDailyRefreshImageMoved, ProfileManager.DEFAULT_PROFILE_BASE_NAME);
+        RobolectricUtil.runAllBackgroundAndUi(); // Wait for async file operations.
+
+        assertDailyRefreshCommitted();
+        assertEquals(
+                rotatedFile.getAbsolutePath(),
+                NtpCustomizationUtils.getBackgroundImageFilePathFromSharedPreference());
+        assertTrue(rotatedFile.exists());
+        assertFalse(
+                NtpCustomizationUtils.createDailyRefreshBackgroundImageFile(
+                                ProfileManager.DEFAULT_PROFILE_BASE_NAME)
+                        .exists());
+        assertFalse(
+                NtpCustomizationUtils.createBackgroundImageFile(
+                                ProfileManager.DEFAULT_PROFILE_BASE_NAME)
+                        .exists());
+
+        verify(mOnDailyRefreshImageMoved).onResult(mRotatedDataCaptor.capture());
+        NtpBackgroundDataThemeCollection rotatedData = mRotatedDataCaptor.getValue();
+        assertCustomBackgroundInfoEquals(
+                createRotatedDailyRefreshInfo(), rotatedData.getCustomBackgroundInfo());
+        assertEquals(
+                NtpCustomizationUtils.getFileIdHashFromUrl(ROTATED_IMAGE_URL),
+                rotatedData.getFileIdHash());
+        assertEquals(Integer.valueOf(DAILY_REFRESH_PRIMARY_COLOR), rotatedData.getPrimaryColor());
+        assertEquals(createPrefetchedImageInfo(), rotatedData.getBackgroundImageInfo());
+        assertTrue(rotatedData.isBitmapSaved());
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.NEW_TAB_PAGE_CUSTOMIZATION_THEME_SYNC)
+    public void testCommitThemeCollectionDailyRefresh_noDailyRefreshFile_doesNotNotifyCallback() {
+        setUpDailyRefreshRotationToCommit();
+        NtpCustomizationUtils.maybeDeleteFile(
+                NtpCustomizationUtils.createDailyRefreshBackgroundImageFile(
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME));
+
+        NtpCustomizationUtils.commitThemeCollectionDailyRefresh(
+                mOnDailyRefreshImageMoved, ProfileManager.DEFAULT_PROFILE_BASE_NAME);
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        assertDailyRefreshCommitted();
+        assertFalse(getThemeCollectionImageFile(ROTATED_IMAGE_URL).exists());
+        verify(mOnDailyRefreshImageMoved, never()).onResult(any());
     }
 
     @Test
     public void testSaveAndReadDailyRefreshBackgroundImage() {
         // Saves the bitmap to a file on the disk.
         Bitmap bitmap = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888);
-        File dailyRefreshFile = NtpCustomizationUtils.createDailyRefreshBackgroundImageFile();
-        NtpCustomizationUtils.saveBitmapImageToFile(bitmap, dailyRefreshFile);
+        File dailyRefreshFile =
+                NtpCustomizationUtils.createDailyRefreshBackgroundImageFile(
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
+        NtpCustomizationUtils.saveBitmapImageToFile(bitmap, dailyRefreshFile, /* useJpeg= */ false);
         RobolectricUtil.runAllBackgroundAndUi(); // Wait for async file operations.
 
         // Reads the bitmap from the file.
@@ -1567,7 +1866,7 @@ public class NtpCustomizationUtilsUnitTest {
     }
 
     @Test
-    public void testSaveDailyRefreshBackgroundInfo() {
+    public void testSaveDailyRefreshBackgroundInfo() throws IOException {
         CustomBackgroundInfo customBackgroundInfo = startSavingDailyRefreshBackgroundInfo();
 
         // Nothing is saved until the image file has been written.
@@ -1575,6 +1874,9 @@ public class NtpCustomizationUtilsUnitTest {
 
         RobolectricUtil.runAllBackgroundAndUi(); // Wait for async file operations.
         assertDailyRefreshDataSaved(customBackgroundInfo);
+        assertIsJpegFile(
+                NtpCustomizationUtils.createDailyRefreshBackgroundImageFile(
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME));
     }
 
     @Test
@@ -1607,7 +1909,10 @@ public class NtpCustomizationUtilsUnitTest {
     @Test
     public void testSaveDailyRefreshBackgroundInfo_writeFailed() {
         // The image can't be written to a directory.
-        assertTrue(NtpCustomizationUtils.createDailyRefreshBackgroundImageFile().mkdir());
+        assertTrue(
+                NtpCustomizationUtils.createDailyRefreshBackgroundImageFile(
+                                ProfileManager.DEFAULT_PROFILE_BASE_NAME)
+                        .mkdir());
 
         startSavingDailyRefreshBackgroundInfo();
         RobolectricUtil.runAllBackgroundAndUi(); // Wait for async file operations.
@@ -1744,7 +2049,8 @@ public class NtpCustomizationUtilsUnitTest {
     @Test
     public void testGetBitmapFromUriAsync_SingleReadSuccess() throws IOException {
         String fileName = TEST_FILE_NAME;
-        String expectedFileIdHash = fileName + FILE_ID_HASH_SUFFIX;
+        String expectedFileIdHash =
+                HashUtil.getSha256Hash(new HashUtil.Params(fileName + FILE_ID_HASH_SUFFIX));
         byte[] bitmapBytes = new byte[] {1, 2, 3, 4, 5};
         Uri uri = mock(Uri.class);
         ContentResolver contentResolver = mock(ContentResolver.class);
@@ -1762,7 +2068,8 @@ public class NtpCustomizationUtilsUnitTest {
     @Test
     public void testGetBitmapFromUriAsync_ExceedsMaxSizeCap() throws IOException {
         String fileName = LARGE_FILE_NAME;
-        String expectedFileIdHash = fileName + FILE_ID_HASH_SUFFIX;
+        String expectedFileIdHash =
+                HashUtil.getSha256Hash(new HashUtil.Params(fileName + FILE_ID_HASH_SUFFIX));
         byte[] largeBytes = new byte[25 * 1024 * 1024 + 100];
         Uri uri = mock(Uri.class);
         ContentResolver contentResolver = mock(ContentResolver.class);
@@ -1779,7 +2086,8 @@ public class NtpCustomizationUtilsUnitTest {
     @Test
     public void testGetBitmapFromUriAsync_StreamIOException() throws IOException {
         String fileName = ERROR_FILE_NAME;
-        String expectedFileIdHash = fileName + FILE_ID_HASH_SUFFIX;
+        String expectedFileIdHash =
+                HashUtil.getSha256Hash(new HashUtil.Params(fileName + FILE_ID_HASH_SUFFIX));
         String errorMessage = STREAM_ERROR_MESSAGE;
         Uri uri = mock(Uri.class);
         ContentResolver contentResolver = mock(ContentResolver.class);
@@ -1796,7 +2104,8 @@ public class NtpCustomizationUtilsUnitTest {
     @Test
     public void testGetBitmapFromUriAsync_DecodingFailed() throws IOException {
         String fileName = INVALID_FILE_NAME;
-        String expectedFileIdHash = fileName + FILE_ID_HASH_SUFFIX;
+        String expectedFileIdHash =
+                HashUtil.getSha256Hash(new HashUtil.Params(fileName + FILE_ID_HASH_SUFFIX));
         byte[] bitmapBytes = new byte[] {1, 2, 3};
         Uri uri = mock(Uri.class);
         ContentResolver contentResolver = mock(ContentResolver.class);
@@ -1821,7 +2130,8 @@ public class NtpCustomizationUtilsUnitTest {
     @Test
     public void testGetBitmapFromUriAsync_NullInputStream() throws IOException {
         String fileName = NULL_FILE_NAME;
-        String expectedFileIdHash = fileName + FILE_ID_HASH_SUFFIX;
+        String expectedFileIdHash =
+                HashUtil.getSha256Hash(new HashUtil.Params(fileName + FILE_ID_HASH_SUFFIX));
         Uri uri = mock(Uri.class);
         ContentResolver contentResolver = mock(ContentResolver.class);
         when(contentResolver.openInputStream(uri)).thenReturn(null);
@@ -1836,7 +2146,8 @@ public class NtpCustomizationUtilsUnitTest {
     @Test
     public void testGetBitmapFromUriAsync_AssetFileDescriptorExceedsMaxSize() throws IOException {
         String fileName = LARGE_FILE_NAME;
-        String expectedFileIdHash = fileName + FILE_ID_HASH_SUFFIX;
+        String expectedFileIdHash =
+                HashUtil.getSha256Hash(new HashUtil.Params(fileName + FILE_ID_HASH_SUFFIX));
         Uri uri = mock(Uri.class);
         ContentResolver contentResolver = mock(ContentResolver.class);
         AssetFileDescriptor afd =
@@ -1866,7 +2177,8 @@ public class NtpCustomizationUtilsUnitTest {
     @Test
     public void testGetBitmapFromUriAsync_AssetFileDescriptorException() throws IOException {
         String fileName = TEST_FILE_NAME;
-        String expectedFileIdHash = fileName + FILE_ID_HASH_SUFFIX;
+        String expectedFileIdHash =
+                HashUtil.getSha256Hash(new HashUtil.Params(fileName + FILE_ID_HASH_SUFFIX));
         byte[] bitmapBytes = new byte[] {70, 80, 90};
         Uri uri = mock(Uri.class);
         ContentResolver contentResolver = mock(ContentResolver.class);
@@ -1893,14 +2205,42 @@ public class NtpCustomizationUtilsUnitTest {
 
     @Test
     public void testThemeTipBottomSheetShownTimestamp() {
-        assertFalse(NtpCustomizationUtils.isThemeTipBottomSheetShownFromSharedPreference());
+        Profile profile = mock(Profile.class);
+        Profile incognitoProfile = mock(Profile.class);
+        when(profile.getOriginalProfile()).thenReturn(profile);
+        when(incognitoProfile.getOriginalProfile()).thenReturn(profile);
+        PrefService prefService = PrefService.createForTesting();
+        UserPrefs.setPrefServiceForTesting(profile, prefService);
+
+        assertFalse(NtpCustomizationUtils.isThemeTipBottomSheetShown(profile));
+        assertEquals(0, NtpCustomizationUtils.getThemeTipBottomSheetShownTimestamp(profile));
 
         long timestamp = 100L;
-        NtpCustomizationUtils.setThemeTipBottomSheetShownTimestampToSharedPreference(timestamp);
+        NtpCustomizationUtils.setThemeTipBottomSheetShownTimestamp(profile, timestamp);
         assertEquals(
-                timestamp,
-                NtpCustomizationUtils.getThemeTipBottomSheetShownTimestampFromSharedPreference());
-        assertTrue(NtpCustomizationUtils.isThemeTipBottomSheetShownFromSharedPreference());
+                timestamp, NtpCustomizationUtils.getThemeTipBottomSheetShownTimestamp(profile));
+        assertTrue(NtpCustomizationUtils.isThemeTipBottomSheetShown(profile));
+        // Off-the-record profiles share the value of their original profile.
+        assertTrue(NtpCustomizationUtils.isThemeTipBottomSheetShown(incognitoProfile));
+
+        NtpCustomizationUtils.resetThemeTipBottomSheetShownTimestampForTesting(profile);
+        assertFalse(NtpCustomizationUtils.isThemeTipBottomSheetShown(profile));
+    }
+
+    @Test
+    public void testThemeSnackbarShown() {
+        Profile profile = mock(Profile.class);
+        Profile incognitoProfile = mock(Profile.class);
+        when(profile.getOriginalProfile()).thenReturn(profile);
+        when(incognitoProfile.getOriginalProfile()).thenReturn(profile);
+        PrefService prefService = PrefService.createForTesting();
+        UserPrefs.setPrefServiceForTesting(profile, prefService);
+
+        assertFalse(NtpCustomizationUtils.isThemeSnackbarShown(profile));
+
+        NtpCustomizationUtils.setThemeSnackbarShown(incognitoProfile, true);
+        assertTrue(NtpCustomizationUtils.isThemeSnackbarShown(profile));
+        assertTrue(prefService.getBoolean(Pref.NTP_CUSTOMIZATION_THEME_SNACKBAR_SHOWN));
     }
 
     @Test
@@ -1919,7 +2259,7 @@ public class NtpCustomizationUtilsUnitTest {
             Uri uri, String fileName, ContentResolver contentResolver) {
         Context context = spy(mContext);
         when(context.getContentResolver()).thenReturn(contentResolver);
-        when(uri.getLastPathSegment()).thenReturn(fileName);
+        when(uri.toString()).thenReturn(fileName);
 
         NtpCustomizationUtils.OnImageLoadedCallback callback =
                 mock(NtpCustomizationUtils.OnImageLoadedCallback.class);
@@ -1958,7 +2298,8 @@ public class NtpCustomizationUtilsUnitTest {
     private void runAssetFileDescriptorSuccessTest(long afdLength, byte[] bitmapBytes)
             throws IOException {
         String fileName = TEST_FILE_NAME;
-        String expectedFileIdHash = fileName + FILE_ID_HASH_SUFFIX;
+        String expectedFileIdHash =
+                HashUtil.getSha256Hash(new HashUtil.Params(fileName + FILE_ID_HASH_SUFFIX));
         Uri uri = mock(Uri.class);
         ContentResolver contentResolver = mock(ContentResolver.class);
         AssetFileDescriptor afd = setupMockAssetFileDescriptor(contentResolver, uri, afdLength);
@@ -1975,19 +2316,30 @@ public class NtpCustomizationUtilsUnitTest {
     }
 
     @Test
-    public void testGetFileName() {
-        String expectedFileName = TEST_FILE_NAME;
-        String directoryPath = "path" + File.separator + "to" + File.separator;
-        assertNull(NtpCustomizationUtils.getFileName(/* path= */ null));
-        assertNull(NtpCustomizationUtils.getFileName(""));
-        assertEquals(expectedFileName, NtpCustomizationUtils.getFileName(expectedFileName));
+    public void testGetFileIdHashFromUrl() {
+        assertNull(NtpCustomizationUtils.getFileIdHashFromUrl(/* url= */ null));
+        assertNull(NtpCustomizationUtils.getFileIdHashFromUrl(GURL.emptyGURL()));
+        assertNull(NtpCustomizationUtils.getFileIdHashFromUrl(JUnitTestGURLs.INVALID_URL));
+
+        // A URL with only a root path "/" still gets a valid file name.
         assertEquals(
-                expectedFileName,
-                NtpCustomizationUtils.getFileName(
-                        File.separator + directoryPath + expectedFileName));
-        assertEquals(
-                expectedFileName,
-                NtpCustomizationUtils.getFileName(directoryPath + expectedFileName));
+                "bb68db1cad2e167ad64ae238ad107f5a7147e50563c9062ada1f66415e042b02",
+                NtpCustomizationUtils.getFileIdHashFromUrl(JUnitTestGURLs.URL_1));
+
+        // Different hosts with the same path get different file names.
+        String red1Hash = NtpCustomizationUtils.getFileIdHashFromUrl(JUnitTestGURLs.RED_1);
+        String blue1Hash = NtpCustomizationUtils.getFileIdHashFromUrl(JUnitTestGURLs.BLUE_1);
+        assertNotNull(red1Hash);
+        assertNotNull(blue1Hash);
+        assertNotEquals(red1Hash, blue1Hash);
+
+        // Different query strings with the same path get different file names.
+        String searchHash = NtpCustomizationUtils.getFileIdHashFromUrl(JUnitTestGURLs.SEARCH_URL);
+        String search2Hash =
+                NtpCustomizationUtils.getFileIdHashFromUrl(JUnitTestGURLs.SEARCH_2_URL);
+        assertNotNull(searchHash);
+        assertNotNull(search2Hash);
+        assertNotEquals(searchHash, search2Hash);
     }
 
     @Test
@@ -2213,10 +2565,249 @@ public class NtpCustomizationUtilsUnitTest {
                         /* syncedBackgroundData= */ null));
     }
 
+    @Test
+    public void testShouldSkipOsThemeColor_andPolicyReset() {
+        SharedPreferencesManager prefsManager = ChromeSharedPreferences.getInstance();
+        assertFalse(NtpCustomizationUtils.shouldSkipOsThemeColor());
+
+        NtpCustomizationUtils.setShouldSkipOsThemeColor(true);
+        assertTrue(
+                prefsManager.readBoolean(
+                        ChromePreferenceKeys.NTP_CUSTOMIZATION_SKIP_OS_THEME_COLOR, false));
+        assertTrue(NtpCustomizationUtils.shouldSkipOsThemeColor());
+
+        NtpCustomizationUtils.setShouldSkipOsThemeColor(false);
+        assertFalse(
+                prefsManager.contains(ChromePreferenceKeys.NTP_CUSTOMIZATION_SKIP_OS_THEME_COLOR));
+        assertFalse(NtpCustomizationUtils.shouldSkipOsThemeColor());
+
+        // Policy-disabled state forces OS dynamic colors on, and policy cleanup removes the key.
+        NtpCustomizationUtils.setShouldSkipOsThemeColor(true);
+        NtpCustomizationPolicyManager.setInstanceForTesting(mPolicyManager);
+        when(mPolicyManager.isNtpCustomBackgroundEnabled()).thenReturn(false);
+        assertFalse(NtpCustomizationUtils.shouldSkipOsThemeColor());
+
+        when(mPolicyManager.isNtpCustomBackgroundEnabled()).thenReturn(true);
+        NtpCustomizationUtils.resetNtpCustomBackgroundDataForPolicy(
+                ProfileManager.DEFAULT_PROFILE_BASE_NAME);
+        RobolectricUtil.runAllBackgroundAndUi();
+        assertFalse(NtpCustomizationUtils.shouldSkipOsThemeColor());
+    }
+
+    @Test
+    public void testIsNtpThemeEditableByUser_PolicyThemeColor() {
+        ChromeSharedPreferences.getInstance()
+                .writeBoolean(ChromePreferenceKeys.NTP_CUSTOMIZATION_BACKGROUND_ENABLED, true);
+        ChromeSharedPreferences.getInstance()
+                .removeKey(ChromePreferenceKeys.NTP_CUSTOMIZATION_POLICY_THEME_COLOR);
+        NtpCustomizationPolicyManager.createInstanceForTesting();
+
+        assertTrue(NtpCustomizationUtils.isNtpThemeCustomizationEnabledByPolicy());
+        assertTrue(NtpCustomizationUtils.isNtpThemeEditableByUser());
+        assertTrue(
+                NtpCustomizationUtils.isNtpThemeEditableByUser(mWindowAndroid, /* isLff= */ true));
+
+        ChromeSharedPreferences.getInstance()
+                .writeInt(ChromePreferenceKeys.NTP_CUSTOMIZATION_POLICY_THEME_COLOR, Color.BLUE);
+        NtpCustomizationPolicyManager.createInstanceForTesting();
+
+        assertTrue(NtpCustomizationUtils.isNtpThemeCustomizationEnabledByPolicy());
+        assertFalse(NtpCustomizationUtils.isNtpThemeEditableByUser());
+        assertFalse(
+                NtpCustomizationUtils.isNtpThemeEditableByUser(mWindowAndroid, /* isLff= */ true));
+        assertFalse(
+                NtpCustomizationUtils.isNtpThemeEditableByUser(mWindowAndroid, /* isLff= */ false));
+    }
+
+    @Test
+    public void testGetNtpBackgroundType_PolicyThemeColor() {
+        NtpCustomizationUtils.setNtpBackgroundTypeToSharedPreference(IMAGE_FROM_DISK);
+
+        ChromeSharedPreferences.getInstance()
+                .writeInt(ChromePreferenceKeys.NTP_CUSTOMIZATION_POLICY_THEME_COLOR, Color.BLUE);
+        NtpCustomizationPolicyManager.createInstanceForTesting();
+        assertEquals(COLOR_FROM_HEX, NtpCustomizationUtils.getNtpBackgroundType());
+
+        ChromeSharedPreferences.getInstance()
+                .removeKey(ChromePreferenceKeys.NTP_CUSTOMIZATION_POLICY_THEME_COLOR);
+        NtpCustomizationPolicyManager.createInstanceForTesting();
+        assertEquals(IMAGE_FROM_DISK, NtpCustomizationUtils.getNtpBackgroundType());
+
+        ChromeSharedPreferences.getInstance()
+                .writeInt(ChromePreferenceKeys.NTP_CUSTOMIZATION_POLICY_THEME_COLOR, Color.BLUE);
+        ChromeSharedPreferences.getInstance()
+                .writeBoolean(ChromePreferenceKeys.NTP_CUSTOMIZATION_BACKGROUND_ENABLED, false);
+        NtpCustomizationPolicyManager.createInstanceForTesting();
+        assertEquals(DEFAULT, NtpCustomizationUtils.getNtpBackgroundType());
+    }
+
+    @Test
+    public void testGetPrimaryColorFromCustomizedThemeColor_PolicyThemeColor() {
+        int seedColor = Color.parseColor("#1A73E8");
+        ChromeSharedPreferences.getInstance()
+                .writeInt(ChromePreferenceKeys.NTP_CUSTOMIZATION_POLICY_THEME_COLOR, seedColor);
+        NtpCustomizationPolicyManager.createInstanceForTesting();
+        NtpCustomizationUtils.setCustomizedPrimaryColorToSharedPreference(Color.RED);
+
+        ColorUtils.setInNightModeForTesting(false);
+        Integer lightPrimary =
+                NtpCustomizationUtils.getPrimaryColorFromCustomizedThemeColor(
+                        mContext, /* checkDailyRefresh= */ false);
+        assertNotNull(lightPrimary);
+        assertEquals(
+                NtpCustomizationPolicyManager.getPolicyPrimaryColor(mContext, seedColor),
+                lightPrimary.intValue());
+
+        ColorUtils.setInNightModeForTesting(true);
+        Integer darkPrimary =
+                NtpCustomizationUtils.getPrimaryColorFromCustomizedThemeColor(
+                        mContext, /* checkDailyRefresh= */ false);
+        assertNotNull(darkPrimary);
+        assertEquals(
+                NtpCustomizationPolicyManager.getPolicyPrimaryColor(mContext, seedColor),
+                darkPrimary.intValue());
+        assertFalse(lightPrimary.equals(darkPrimary));
+    }
+
+    @Test
+    @EnableFeatures({ChromeFeatureList.USE_WEB_UI_NTP_ANDROID})
+    @DisableFeatures({ChromeFeatureList.USE_WEB_UI_NTP_3P_DSE})
+    public void testGetPrimaryColorFromCustomizedThemeColor_PolicyThemeColor_WebUiNtpEnabled() {
+        DeviceInfo.setIsDesktopForTesting(true);
+        int seedColor = Color.parseColor("#1A73E8");
+        ChromeSharedPreferences.getInstance()
+                .writeInt(ChromePreferenceKeys.NTP_CUSTOMIZATION_POLICY_THEME_COLOR, seedColor);
+        NtpCustomizationPolicyManager.createInstanceForTesting();
+
+        // Cached BrowserThemeColor must not apply when WebUI NTP is shown on Android Desktop,
+        // while isNtpThemeSupportedForDevice() remains true so policy observation stays active.
+        assertTrue(
+                NtpCustomizationUtils.isNtpThemeSupportedForDevice(
+                        mWindowAndroid, /* isLff= */ true));
+        assertFalse(
+                NtpCustomizationUtils.isNtpThemeEditableByUser(mWindowAndroid, /* isLff= */ true));
+        assertNull(NtpCustomizationUtils.getEffectivePolicyThemeColor());
+        assertEquals(DEFAULT, NtpCustomizationUtils.getNtpBackgroundType());
+        assertNull(
+                NtpCustomizationUtils.getPrimaryColorFromCustomizedThemeColor(
+                        mContext, /* checkDailyRefresh= */ false));
+
+        // WebUI-synced / user themes in SharedPreferences must still be served by
+        // getNtpBackgroundType() and getPrimaryColorFromCustomizedThemeColor() when WebUI NTP is
+        // active, without being overridden by BrowserThemeColor.
+        int userColor = Color.GREEN;
+        NtpCustomizationUtils.setNtpBackgroundTypeToSharedPreference(COLOR_FROM_HEX);
+        ChromeSharedPreferences.getInstance()
+                .writeInt(ChromePreferenceKeys.NTP_CUSTOMIZATION_PRIMARY_COLOR, userColor);
+        assertEquals(COLOR_FROM_HEX, NtpCustomizationUtils.getNtpBackgroundType());
+        assertEquals(
+                Integer.valueOf(userColor),
+                NtpCustomizationUtils.getPrimaryColorFromCustomizedThemeColor(
+                        mContext, /* checkDailyRefresh= */ false));
+
+        // When WebUI NTP is not shown (3P DSE with USE_WEB_UI_NTP_3P_DSE disabled),
+        // BrowserThemeColor applies to the Java NTP.
+        ChromeSharedPreferences.getInstance()
+                .writeBoolean(ChromePreferenceKeys.IS_DSE_GOOGLE, false);
+        assertTrue(
+                NtpCustomizationUtils.isNtpThemeSupportedForDevice(
+                        mWindowAndroid, /* isLff= */ true));
+        assertEquals(
+                Integer.valueOf(seedColor), NtpCustomizationUtils.getEffectivePolicyThemeColor());
+        assertEquals(COLOR_FROM_HEX, NtpCustomizationUtils.getNtpBackgroundType());
+        assertEquals(
+                Integer.valueOf(
+                        NtpCustomizationPolicyManager.getPolicyPrimaryColor(mContext, seedColor)),
+                NtpCustomizationUtils.getPrimaryColorFromCustomizedThemeColor(
+                        mContext, /* checkDailyRefresh= */ false));
+    }
+
+    @Test
+    public void testSaveBackgroundImageFile_themeCollection_savesAsJpeg() throws IOException {
+        Bitmap bitmap =
+                Bitmap.createBitmap(/* width= */ 100, /* height= */ 100, Bitmap.Config.ARGB_8888);
+        bitmap.eraseColor(Color.WHITE);
+        NtpBackgroundDataThemeCollection themeCollectionData =
+                new NtpBackgroundDataThemeCollection(
+                        PlatformType.ANDROID,
+                        createDailyRefreshInfo(JUnitTestGURLs.URL_1),
+                        /* backgroundImageInfo= */ null,
+                        bitmap,
+                        /* primaryColor= */ null,
+                        /* fileIdHash= */ null,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
+        File file =
+                NtpCustomizationUtils.createBackgroundImageFile(
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
+
+        NtpCustomizationUtils.saveBackgroundImageFile(themeCollectionData, bitmap);
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        assertIsJpegFile(file);
+        Bitmap decoded = NtpCustomizationUtils.readNtpBackgroundImageImpl(file);
+        assertNotNull(decoded);
+        assertEquals(bitmap.getWidth(), decoded.getWidth());
+        assertEquals(bitmap.getHeight(), decoded.getHeight());
+    }
+
+    @Test
+    public void testSaveBackgroundImageFile_uploadedImage_savesAsPng() throws IOException {
+        Bitmap bitmap =
+                Bitmap.createBitmap(/* width= */ 10, /* height= */ 10, Bitmap.Config.ARGB_8888);
+        bitmap.eraseColor(Color.TRANSPARENT);
+        bitmap.setPixel(/* x= */ 0, /* y= */ 0, Color.BLUE);
+        NtpBackgroundDataUploadImage uploadImageData =
+                new NtpBackgroundDataUploadImage(
+                        PlatformType.ANDROID,
+                        /* backgroundImageInfo= */ null,
+                        bitmap,
+                        /* primaryColor= */ null,
+                        /* fileIdHash= */ null,
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
+        File file =
+                NtpCustomizationUtils.createBackgroundImageFile(
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME);
+
+        NtpCustomizationUtils.saveBackgroundImageFile(uploadImageData, bitmap);
+        RobolectricUtil.runAllBackgroundAndUi();
+
+        byte[] bytes = Files.readAllBytes(file.toPath());
+        assertTrue(bytes.length >= 4);
+        // PNG files start with 0x89, 'P', 'N', 'G'.
+        assertEquals((byte) 0x89, bytes[0]);
+        assertEquals((byte) 0x50, bytes[1]);
+        assertEquals((byte) 0x4E, bytes[2]);
+        assertEquals((byte) 0x47, bytes[3]);
+        Bitmap decoded = NtpCustomizationUtils.readNtpBackgroundImageImpl(file);
+        assertNotNull(decoded);
+        assertTrue(bitmap.sameAs(decoded));
+    }
+
+    @Test
+    public void testCreateImageFetchers_useExpectedConfigs() {
+        when(mProfile.getProfileKey()).thenReturn(mProfileKey);
+
+        ImageFetcher diskCachedFetcher = NtpCustomizationUtils.createImageFetcher(mProfile);
+        ImageFetcher networkFetcher = NtpCustomizationUtils.createNetworkImageFetcher(mProfile);
+
+        assertEquals(ImageFetcherConfig.IN_MEMORY_WITH_DISK_CACHE, diskCachedFetcher.getConfig());
+        assertEquals(ImageFetcherConfig.NETWORK_ONLY, networkFetcher.getConfig());
+        diskCachedFetcher.destroy();
+        networkFetcher.destroy();
+    }
+
+    private static void assertIsJpegFile(File file) throws IOException {
+        byte[] bytes = Files.readAllBytes(file.toPath());
+        assertTrue(bytes.length >= 3);
+        // JPEG files start with 0xFF, 0xD8, 0xFF.
+        assertEquals((byte) 0xFF, bytes[0]);
+        assertEquals((byte) 0xD8, bytes[1]);
+        assertEquals((byte) 0xFF, bytes[2]);
+    }
+
     private NtpBackgroundDataColor createColorData(
             @NtpThemeColorId int colorId, boolean isDailyRefreshEnabled) {
-        return new NtpBackgroundDataColor(
-                mContext, PlatformType.ANDROID, colorId, isDailyRefreshEnabled);
+        return new NtpBackgroundDataColor(PlatformType.ANDROID, colorId, isDailyRefreshEnabled);
     }
 
     /** Persists a Chrome color with the given color ID and daily refresh setting locally. */
@@ -2237,7 +2828,8 @@ public class NtpCustomizationUtilsUnitTest {
                 /* backgroundImageInfo= */ null,
                 /* bitmap= */ null,
                 primaryColor,
-                /* fileIdHash= */ null);
+                /* fileIdHash= */ null,
+                ProfileManager.DEFAULT_PROFILE_BASE_NAME);
     }
 
     private static CustomBackgroundInfo createCustomBackgroundInfo() {
@@ -2248,6 +2840,15 @@ public class NtpCustomizationUtilsUnitTest {
                 /* isDailyRefreshEnabled= */ false);
     }
 
+    /** Returns the info of an image of {@link #DAILY_REFRESH_COLLECTION_ID} with daily refresh. */
+    private static CustomBackgroundInfo createDailyRefreshInfo(GURL url) {
+        return new CustomBackgroundInfo(
+                url,
+                DAILY_REFRESH_COLLECTION_ID,
+                /* isUploadedImage= */ false,
+                /* isDailyRefreshEnabled= */ true);
+    }
+
     /**
      * Sets the background to a theme collection with daily refresh, and starts saving the next
      * daily refresh image of the collection.
@@ -2256,27 +2857,13 @@ public class NtpCustomizationUtilsUnitTest {
      */
     private static CustomBackgroundInfo startSavingDailyRefreshBackgroundInfo() {
         NtpCustomizationUtils.setCustomBackgroundInfoToSharedPreference(
-                new CustomBackgroundInfo(
-                        JUnitTestGURLs.URL_2,
-                        DAILY_REFRESH_COLLECTION_ID,
-                        /* isUploadedImage= */ false,
-                        /* isDailyRefreshEnabled= */ true));
-        CustomBackgroundInfo customBackgroundInfo =
-                new CustomBackgroundInfo(
-                        JUnitTestGURLs.URL_1,
-                        DAILY_REFRESH_COLLECTION_ID,
-                        /* isUploadedImage= */ false,
-                        /* isDailyRefreshEnabled= */ true);
-        Matrix landscapeMatrix = new Matrix();
-        landscapeMatrix.setScale(DAILY_REFRESH_LANDSCAPE_SCALE, DAILY_REFRESH_LANDSCAPE_SCALE);
+                createDailyRefreshInfo(JUnitTestGURLs.URL_2));
+        CustomBackgroundInfo customBackgroundInfo = createDailyRefreshInfo(JUnitTestGURLs.URL_1);
         NtpCustomizationUtils.saveDailyRefreshBackgroundInfo(
                 customBackgroundInfo,
-                Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888),
-                new BackgroundImageInfo(
-                        new Matrix(),
-                        landscapeMatrix,
-                        /* portraitWindowSize= */ null,
-                        /* landscapeWindowSize= */ null));
+                Bitmap.createBitmap(/* width= */ 10, /* height= */ 10, Bitmap.Config.ARGB_8888),
+                createPrefetchedImageInfo(),
+                ProfileManager.DEFAULT_PROFILE_BASE_NAME);
         return customBackgroundInfo;
     }
 
@@ -2292,7 +2879,10 @@ public class NtpCustomizationUtilsUnitTest {
      * #startSavingDailyRefreshBackgroundInfo} exist.
      */
     private static void assertDailyRefreshDataSaved(CustomBackgroundInfo customBackgroundInfo) {
-        assertTrue(NtpCustomizationUtils.createDailyRefreshBackgroundImageFile().exists());
+        assertTrue(
+                NtpCustomizationUtils.createDailyRefreshBackgroundImageFile(
+                                ProfileManager.DEFAULT_PROFILE_BASE_NAME)
+                        .exists());
         CustomBackgroundInfo restoredInfo =
                 NtpCustomizationUtils.getDailyRefreshCustomBackgroundInfoFromSharedPreference();
         assertNotNull(restoredInfo);
@@ -2307,5 +2897,128 @@ public class NtpCustomizationUtilsUnitTest {
         expectedLandscapeMatrix.setScale(
                 DAILY_REFRESH_LANDSCAPE_SCALE, DAILY_REFRESH_LANDSCAPE_SCALE);
         assertEquals(expectedLandscapeMatrix, restoredMatrices.getLandscapeMatrix());
+    }
+
+    private static CustomBackgroundInfo createCustomBackgroundInfoWithAttributions(
+            GURL backgroundUrl) {
+        return new CustomBackgroundInfo(
+                backgroundUrl,
+                COLLECTION_ID,
+                /* isUploadedImage= */ false,
+                /* isDailyRefreshEnabled= */ true,
+                /* attributionLine1= */ "Attribution line 1",
+                /* attributionLine2= */ "Attribution line 2",
+                JUnitTestGURLs.URL_3);
+    }
+
+    private void testGetProfileBaseNameForThemeImagesImpl(
+            @Nullable String lastUsedProfileBaseName, String expectedProfileBaseName) {
+        SharedPreferencesManager prefs = ChromeSharedPreferences.getInstance();
+        if (lastUsedProfileBaseName != null) {
+            prefs.writeString(
+                    ChromePreferenceKeys.PROFILES_LAST_USED_PROFILE_BASE_NAME,
+                    lastUsedProfileBaseName);
+        }
+
+        assertEquals(
+                expectedProfileBaseName, NtpCustomizationUtils.getProfileBaseNameForThemeImages());
+        prefs.removeKey(ChromePreferenceKeys.PROFILES_LAST_USED_PROFILE_BASE_NAME);
+    }
+
+    /** Asserts that all fields of {@code expectedInfo} and {@code actualInfo} match. */
+    private static void assertCustomBackgroundInfoEquals(
+            CustomBackgroundInfo expectedInfo, @Nullable CustomBackgroundInfo actualInfo) {
+        assertNotNull(actualInfo);
+        assertEquals(expectedInfo.backgroundUrl, actualInfo.backgroundUrl);
+        assertEquals(expectedInfo.collectionId, actualInfo.collectionId);
+        assertEquals(expectedInfo.isUploadedImage, actualInfo.isUploadedImage);
+        assertEquals(expectedInfo.isDailyRefreshEnabled, actualInfo.isDailyRefreshEnabled);
+        assertEquals(expectedInfo.attributionLine1, actualInfo.attributionLine1);
+        assertEquals(expectedInfo.attributionLine2, actualInfo.attributionLine2);
+        assertEquals(expectedInfo.attributionActionUrl, actualInfo.attributionActionUrl);
+    }
+
+    /** Returns the info of {@link #ROTATED_IMAGE_URL} with daily refresh and attributions. */
+    private static CustomBackgroundInfo createRotatedDailyRefreshInfo() {
+        return new CustomBackgroundInfo(
+                ROTATED_IMAGE_URL,
+                DAILY_REFRESH_COLLECTION_ID,
+                /* isUploadedImage= */ false,
+                /* isDailyRefreshEnabled= */ true,
+                /* attributionLine1= */ "Rotated attribution line 1",
+                /* attributionLine2= */ "Rotated attribution line 2",
+                JUnitTestGURLs.URL_3);
+    }
+
+    /**
+     * Sets up a theme collection background ({@link #PREVIOUS_IMAGE_URL}) and a pre-fetched next
+     * image ({@link #ROTATED_IMAGE_URL}) ready to commit.
+     *
+     * @return The current image file in theme_collection_images/.
+     */
+    private static File setUpDailyRefreshRotationToCommit() {
+        NtpCustomizationUtils.setNtpBackgroundTypeToSharedPreference(
+                NtpBackgroundType.THEME_COLLECTION);
+        NtpCustomizationUtils.setCustomBackgroundInfoToSharedPreference(
+                createDailyRefreshInfo(PREVIOUS_IMAGE_URL));
+        NtpCustomizationUtils.setCustomizedPrimaryColorToSharedPreference(Color.RED);
+        File previousFile = getThemeCollectionImageFile(PREVIOUS_IMAGE_URL);
+        saveBitmapToFile(previousFile);
+        NtpCustomizationUtils.setBackgroundImageFilePathToSharedPreference(
+                previousFile.getAbsolutePath());
+
+        NtpCustomizationUtils.updateDailyRefreshBackgroundImageInfo(createPrefetchedImageInfo());
+        NtpCustomizationUtils.setDailyRefreshCustomizedPrimaryColorToSharedPreference(
+                DAILY_REFRESH_PRIMARY_COLOR);
+        NtpCustomizationUtils.setDailyRefreshCustomBackgroundInfoToSharedPreference(
+                createRotatedDailyRefreshInfo());
+        saveBitmapToFile(
+                NtpCustomizationUtils.createDailyRefreshBackgroundImageFile(
+                        ProfileManager.DEFAULT_PROFILE_BASE_NAME));
+        return previousFile;
+    }
+
+    /** Returns the matrices of the pre-fetched daily refresh image. */
+    private static BackgroundImageInfo createPrefetchedImageInfo() {
+        Matrix landscapeMatrix = new Matrix();
+        landscapeMatrix.setScale(DAILY_REFRESH_LANDSCAPE_SCALE, DAILY_REFRESH_LANDSCAPE_SCALE);
+        return new BackgroundImageInfo(
+                new Matrix(),
+                landscapeMatrix,
+                /* portraitWindowSize= */ null,
+                /* landscapeWindowSize= */ null);
+    }
+
+    /** Returns the file of a theme collection image in theme_collection_images/. */
+    private static File getThemeCollectionImageFile(GURL url) {
+        return NtpCustomizationUtils.createThemeCollectionImageFileInDirForTesting(
+                NtpCustomizationUtils.getFileIdHashFromUrl(url),
+                ProfileManager.DEFAULT_PROFILE_BASE_NAME);
+    }
+
+    /** Saves a bitmap to {@code file} and waits for it to exist. */
+    private static void saveBitmapToFile(File file) {
+        NtpCustomizationUtils.saveBitmapImageToFile(
+                Bitmap.createBitmap(/* width= */ 1, /* height= */ 1, Bitmap.Config.ARGB_8888),
+                file,
+                /* useJpeg= */ false);
+        RobolectricUtil.runAllBackgroundAndUi();
+        assertTrue(file.exists());
+    }
+
+    /**
+     * Asserts that the rotated image from {@link #setUpDailyRefreshRotationToCommit} is now saved
+     * as the current background and the daily refresh keys are cleared.
+     */
+    private static void assertDailyRefreshCommitted() {
+        assertCustomBackgroundInfoEquals(
+                createRotatedDailyRefreshInfo(),
+                NtpCustomizationUtils.getCustomBackgroundInfoFromSharedPreference());
+        assertEquals(
+                Integer.valueOf(DAILY_REFRESH_PRIMARY_COLOR),
+                NtpCustomizationUtils.getCustomizedPrimaryColorFromSharedPreference());
+        assertEquals(
+                createPrefetchedImageInfo(), NtpCustomizationUtils.readNtpBackgroundImageInfo());
+        assertNoDailyRefreshDataSaved();
     }
 }

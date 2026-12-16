@@ -93,6 +93,7 @@
 <translation id="2640367368802736659">‏‫Chromium کی تجویز: آپ جو کچھ دیکھتے ہیں اسے Google لینز کے ذریعے تلاش کریں</translation>
 <translation id="2650312721222849884">‏اپنے ٹیبز کو دیکھنے کے لئے جہاں بھی آپ Chromium استعمال کرتے ہیں، سِنک کو آن کریں</translation>
 <translation id="2684230048001240293">‏اپنے ٹیبز، پاس ورڈز اور ادائیگی کی معلومات کو اپنے تمام آلات پر سنک کرنے کیلئے Chromium کو بطور ڈیفالٹ براؤزر سیٹ کریں</translation>
+<translation id="2718579559592158649">‏‫Chromium آٹو براؤز کے ساتھ کام مکمل کریں</translation>
 <translation id="2730884209570016437">‏Chromium آپ کا کیمرا استعمال نہیں کر سکتا ہے کیونکہ یہ کسی دوسری ایپلیکیشن کے زیر استعمال ہے</translation>
 <translation id="2798503587425057129">‏Chromium کی پڑھنے کی فہرست کھولتا ہے۔</translation>
 <translation id="28276745681323897">‏آپ اس بات کا نظم کر سکتے ہیں کہ آپ کے Google اکاؤنٹ میں <ph name="BEGIN_LINK" />Chromium کا کون سا ڈیٹا محفوظ کیا جائے<ph name="END_LINK" />۔
@@ -121,6 +122,7 @@
 اکاؤنٹس سوئچ کرنے سے پہلے چند منٹ انتظار کرنے کی کوشش کریں۔ اگر آپ ابھی اکاؤنٹس سوئچ کرتے ہیں تو یہ ڈیٹا حذف ہو جائے گا۔</translation>
 <translation id="3440830787838130530">‏‫Google پاس ورڈ مینیجر میں اپنے فیملی گروپ کے ساتھ پاس ورڈ کی کاپی کا آسانی اور محفوظ طریقے سے اشتراک کریں</translation>
 <translation id="3445351634096573377">‏پیغامات اور دستاویزات کے لنکس کو براہ راست Chromium میں کھولیں۔</translation>
+<translation id="3452692166512968448">‏‫Chromium میں Gemini آپ کے ٹیبز میں کام کرنے اور آپ کے دیے گئے ٹاسکس کو مکمل کرنے کے لیے آٹو براؤز کا استعمال کرتا ہے۔ <ph name="BEGIN_LINK" />مزید جانیں<ph name="END_LINK" /></translation>
 <translation id="3472200483164753384">‏Chromium Canary پر تعاون یافتہ نہیں ہے</translation>
 <translation id="347967311580159871">‏آپ کے Chromium کے تجربے کو بہتر بنانے کے لیے ڈیٹا کا استعمال کرنے والی مزید ترتیبات کے لیے <ph name="BEGIN_LINK" />Google سروسز<ph name="END_LINK" /> پر جائیں۔</translation>
 <translation id="3512168799938877162">‏آپ کے پاس ورڈ کا اشتراک نہیں کیا گیا۔ اپنا انٹرنیٹ کنکشن چیک کریں اور یقینی بنائیں کہ آپ Chromium میں سائن ان ہیں۔ پھر، دوبارہ کوشش کریں۔</translation>
@@ -286,11 +288,11 @@
 <translation id="6680609900732453726">‏اپنا Chromium بند کرنے پر آلے کی توثیق کی مدد سے اپنی براؤزنگ کو نجی رکھیں</translation>
 <translation id="6696512128741076907">‏دیگر ایپس سے فوری طور پر لنکس کھولنے کے لیے Chromium کو بطور ڈیفالٹ سیٹ کریں۔</translation>
 <translation id="6752854822223394465">‏آپ کی تنظیم Chromium سیٹ اپ کر رہی ہے...</translation>
-<translation id="6777348401413221846">‏‫Chromium کو بطور ڈیفالٹ سیٹ کرنے کے طریقے کی فُل اسکرین ویڈیو: iOS میں Chromium کی ترتیبات کھولیں، "ڈیفالٹ براؤزر ایپ" پر تھپتھپائیں اور Chromium کو منتخب کریں۔</translation>
 <translation id="6794054469102824109">‏Chromium ڈائنو گیم کھلتی ہے۔</translation>
 <translation id="6820823224820483452">‏Chromium سبھی پاس ورڈز چیک نہیں کر سکا۔ کل دوبارہ کوشش کریں۔</translation>
 <translation id="6830782797004194206">‏‫Chromium آٹو فل کے ساتھ تیزی سے سائن ان کریں</translation>
 <translation id="6831043979455480757">ترجمہ کریں</translation>
+<translation id="6832746847700888936">‏‫Chromium میں Gemini آزمائیں</translation>
 <translation id="6852419005633611413">‏اپنے ہوم اسکرین ڈاک سے Chromium تک تیزی سے رسائی حاصل کریں</translation>
 <translation id="6852799557929001644">‏اس آلے پر موجود دیگر ایپس پر اپنے Chromium پاس ورڈز اور مزید تک رسائی حاصل کریں۔</translation>
 <translation id="6911341667534646387">‏اپنے Google اکاؤنٹ میں Chromium ڈیٹا استعمال کرتے رہیں</translation>
@@ -321,6 +323,7 @@
 <translation id="7531461704633548377">‏‫Chromium سے</translation>
 <translation id="7554983317097061001">‏‫Chromium کی تجویز: ڈاک پر Chromium کو منتقل کریں</translation>
 <translation id="7576863740961052505">‏‫Chromium کی ترتیبات کا نظم کریں</translation>
+<translation id="7656340475565475526">‏‫Chromium کو آپ کے لیے براؤز کرنے دیں</translation>
 <translation id="7674213385180944843">‏ترتیبات &gt; رازداری &gt; کیمرا &gt; Chromium کو کھولیں اور کیمرا آن کریں۔</translation>
 <translation id="7733418656985455268">‏‫Chromium تجویز: لینز کے ساتھ تلاش کریں</translation>
 <translation id="7747820849741499258">‏Chromium میں تلاش کریں</translation>
@@ -364,6 +367,7 @@
 <translation id="8663480472502753423">‏Chromium کو اپ ٹو ڈیٹ رکھیں</translation>
 <translation id="8671588626059602995">‏یقینی بنائیں کہ تمام لنکس ہمیشہ Chromium میں کھلیں۔</translation>
 <translation id="8685813584220679697">‏اس سائٹ اور Chromium پر سائن ان کریں۔</translation>
+<translation id="86879825373524322">‏‫Chromium میں Gemini آپ کے ٹیبز میں کام کرنے اور اپوائنٹمنٹس بُک کرنے، شاپنگ کارٹس بنانے اور مزید بہت کچھ کرنے میں آپ کی مدد کرنے کے لیے آٹو براؤز کا استعمال کرتا ہے۔ یہ اپنے اقدامات دکھاتا ہے اور حساس اقدامات کرنے سے پہلے تصدیق کرنے کی کوشش کرتا ہے۔ آپ اسے کسی بھی وقت روک سکتے ہیں یا کنٹرول کر سکتے ہیں۔</translation>
 <translation id="8697693743327341604">‏اگر آپ کسی تجویز کو منتخب کرتے ہیں یا نظر انداز کرتے ہیں تو Chromium مستقبل میں آپ کو مزید متعلقہ تجاویز دکھانے میں مدد کے لیے موافقت کرے گا۔</translation>
 <translation id="869832267508702259">‏آپ جہاں بھی براؤز کرتے ہیں Gemini کی بصیرتیں حاصل کرنے کے لیے Chromium کو اپنا ڈیفالٹ بنائیں</translation>
 <translation id="8698780336333802489">‏‫Chromium پر درآمد کریں</translation>

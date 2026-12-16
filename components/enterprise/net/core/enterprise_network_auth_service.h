@@ -11,26 +11,34 @@
 
 #include "base/containers/id_map.h"
 #include "base/functional/callback.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/observer_list.h"
 #include "base/observer_list_types.h"
 #include "base/scoped_observation.h"
 #include "base/time/time.h"
+#include "base/timer/timer.h"
 #include "base/types/expected.h"
 #include "components/enterprise/net/core/types.h"
 #include "components/keyed_service/core/keyed_service.h"
 #include "components/signin/public/base/oauth_consumer_id.h"
 #include "components/signin/public/identity_manager/identity_manager.h"
 #include "components/version_info/channel.h"
+#include "google_apis/gaia/core_account_id.h"
 #include "google_apis/gaia/google_service_auth_error.h"
 #include "net/http/http_request_headers.h"
 #include "url/gurl.h"
 
+namespace network {
+class SharedURLLoaderFactory;
+}  // namespace network
+
 namespace signin {
+class AccessTokenFetcher;
 struct AccessTokenInfo;
 class AccountManagedStatusFinder;
-class PrimaryAccountAccessTokenFetcher;
 }  // namespace signin
 
 class PrefService;
@@ -54,7 +62,8 @@ enum class TokenFetchError {
   kAuthError = 6,
   kCanceled = 7,
   kInapplicableServer = 8,
-  kMaxValue = kInapplicableServer,
+  kTimeout = 9,
+  kMaxValue = kTimeout,
 };
 // LINT.ThenChange(//tools/metrics/histograms/enums.xml:EnterpriseNetworkTokenFetchError)
 
@@ -79,11 +88,17 @@ class EnterpriseNetworkAuthService : public KeyedService,
 
   using AccessTokenCallback =
       base::OnceCallback<void(AccessTokenResult result)>;
+  using GetURLLoaderFactoryCallback =
+      base::RepeatingCallback<scoped_refptr<network::SharedURLLoaderFactory>()>;
 
-  EnterpriseNetworkAuthService(signin::IdentityManager* identity_manager,
-                               PrefService* pref_service,
-                               enterprise::ProfileIdService* profile_id_service,
-                               version_info::Channel channel);
+  EnterpriseNetworkAuthService(
+      signin::IdentityManager* identity_manager,
+      PrefService* pref_service,
+      enterprise::ProfileIdService* profile_id_service,
+      version_info::Channel channel,
+      GetURLLoaderFactoryCallback url_loader_factory_callback =
+          base::NullCallback(),
+      bool is_isolated_mode = false);
   EnterpriseNetworkAuthService(const EnterpriseNetworkAuthService&) = delete;
   EnterpriseNetworkAuthService& operator=(const EnterpriseNetworkAuthService&) =
       delete;
@@ -103,6 +118,7 @@ class EnterpriseNetworkAuthService : public KeyedService,
       signin_metrics::SourceForRefreshTokenOperation token_operation_source)
       override;
   void OnRefreshTokensLoaded() override;
+  void OnExtendedAccountInfoUpdated(const AccountInfo& info) override;
   void OnIdentityManagerShutdown(
       signin::IdentityManager* identity_manager) override;
 
@@ -118,10 +134,15 @@ class EnterpriseNetworkAuthService : public KeyedService,
                                 AccessTokenCallback callback);
 
   // Resolves extra headers specified by `extra_headers` using identity and user
-  // preferences. Supported variable placeholders: `${profile_id}` and
-  // `${accept_language}`. Unsupported `kVariable` headers are dropped.
+  // preferences. Supported variable placeholders: `${profile_id}`,
+  // `${accept_language}`, and `${is_isolated_mode}`. Unsupported `kVariable`
+  // headers are dropped.
   virtual net::HttpRequestHeaders ResolveExtraHeaders(
       const std::vector<ProxyExtraHeader>& extra_headers) const;
+
+  // Returns whether this service belongs to an enterprise isolated mode
+  // profile.
+  bool is_isolated_mode() const { return is_isolated_mode_; }
 
   // Returns the number of currently active in-flight token fetch requests.
   size_t GetPendingTokenFetchCountForTesting() const {
@@ -149,17 +170,19 @@ class EnterpriseNetworkAuthService : public KeyedService,
 
   struct PendingTokenFetch {
     PendingTokenFetch();
-    PendingTokenFetch(
-        std::unique_ptr<signin::PrimaryAccountAccessTokenFetcher> fetcher,
-        AccessTokenCallback callback,
-        base::TimeTicks start_time);
-    PendingTokenFetch(PendingTokenFetch&&) noexcept;
-    PendingTokenFetch& operator=(PendingTokenFetch&&) noexcept;
+    PendingTokenFetch(std::unique_ptr<signin::AccessTokenFetcher> fetcher,
+                      CoreAccountId account_id,
+                      AccessTokenCallback callback,
+                      base::TimeTicks start_time);
+    PendingTokenFetch(const PendingTokenFetch&) = delete;
+    PendingTokenFetch& operator=(const PendingTokenFetch&) = delete;
     ~PendingTokenFetch();
 
-    std::unique_ptr<signin::PrimaryAccountAccessTokenFetcher> fetcher;
+    std::unique_ptr<signin::AccessTokenFetcher> fetcher;
+    CoreAccountId account_id;
     AccessTokenCallback callback;
     base::TimeTicks start_time;
+    base::OneShotTimer timeout_timer;
   };
 
   // Cancels all pending access token requests and responds to their
@@ -182,10 +205,20 @@ class EnterpriseNetworkAuthService : public KeyedService,
                             GoogleServiceAuthError error,
                             signin::AccessTokenInfo access_token_info);
 
+  void OnAccessTokenFetchTimeout(int fetch_id);
+
   const raw_ptr<signin::IdentityManager> identity_manager_;
   const raw_ptr<PrefService> pref_service_;
   const raw_ptr<enterprise::ProfileIdService> profile_id_service_;
   const version_info::Channel channel_;
+  GetURLLoaderFactoryCallback url_loader_factory_callback_;
+  const bool is_isolated_mode_ = false;
+
+  // Set when an account managed-status check timed out transiently so
+  // `OnExtendedAccountInfoUpdated()` can trigger a single immediate refresh
+  // once managed status finishes loading (without firing on unrelated metadata
+  // updates).
+  std::optional<CoreAccountId> managed_status_timed_out_account_id_;
 
   // In-flight account managed status checks.
   base::IDMap<std::unique_ptr<PendingManagedStatusCheck>>

@@ -12,7 +12,7 @@ export function getHtml(this: SettingsSearchEngineListDialogElement) {
     class="${this.pickerWithMoreEnginesEnabled_ ? 'fixed-height' : ''}">
   <div slot="header">
     <h2 class="title">${this.getTitle_()}</h2>
-    <div class="subtitle">${this.getSubtitle_()}</div>
+    <div class="subtitle settings-supporting-text">${this.getSubtitle_()}</div>
     <cr-button id="moreEnginesButton"
         ?hidden="${!this.pickerWithMoreEnginesEnabled_}"
         @click="${this.onMoreEnginesClick_}">
@@ -47,7 +47,9 @@ export function getHtml(this: SettingsSearchEngineListDialogElement) {
         $i18n{saveGuestChoiceText}
       </cr-checkbox>
     ` : ''}
-    <cr-button id="cancelButton" @click="${this.onCancelClick_}">
+    <cr-button id="cancelButton"
+        class="${this.settingsRefresh2026Enabled_ ? 'tonal-button' : ''}"
+        @click="${this.onCancelClick_}">
       $i18n{searchEnginesCancelButton}
     </cr-button>
     <cr-button id="setAsDefaultButton" class="action-button"

@@ -50,6 +50,8 @@ class AndroidAutofillProviderBridge {
     // The user explicitly requested passkeys to be shown. Even if no passkeys
     // are available, call the framework to allow using fallback entry points.
     virtual void OnTriggerPasskeyRequest() = 0;
+
+    virtual void OnSessionEndedByContextSwitch() = 0;
   };
 
   // A helper struct to reference a field in a form.
@@ -78,6 +80,7 @@ class AndroidAutofillProviderBridge {
 
   // Shows a Datalist popup.
   virtual void ShowDatalistPopup(base::span<const SelectOption> options,
+                                 const gfx::RectF& bounds,
                                  bool is_rtl) = 0;
 
   // Hides the Datalist popup, if any is showing.
@@ -93,12 +96,6 @@ class AndroidAutofillProviderBridge {
   // changed.
   virtual void OnFormFieldVisibilitiesDidChange(
       base::span<const int> indices) = 0;
-
-  // Informs the Java side that `field` has new `bounds`.
-  // TODO(crbug.com/40929724): Make naming consistent across events, e.g.,
-  // `OnFormFieldDidScroll`.
-  // TODO(crbug.com/40929724): Combine with `OnFormFieldDidChange`?
-  virtual void OnTextFieldDidScroll(const FieldInfo& field) = 0;
 
   // Informs the Java side that the form was submitted.
   virtual void OnFormSubmitted(mojom::SubmissionSource submission_source) = 0;

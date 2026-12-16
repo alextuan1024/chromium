@@ -138,6 +138,10 @@ class AbandonedPageLoadMetricsObserver
                            base::TimeTicks time_to_compare) {
     return !time_to_compare.is_null() && event_time > time_to_compare;
   }
+  static bool IsEventAtOrAfter(base::TimeTicks event_time,
+                               base::TimeTicks time_to_compare) {
+    return !time_to_compare.is_null() && event_time >= time_to_compare;
+  }
   static std::string NavigationMilestoneToString(
       NavigationMilestone navigation_milestone);
   static std::string GetMilestoneHistogramNameWithoutPrefixSuffix(
@@ -210,9 +214,6 @@ class AbandonedPageLoadMetricsObserver
   // mark them specifically to avoid skewing the timings.
   ObservePolicy OnPrerenderStart(content::NavigationHandle* navigation_handle,
                                  const GURL& currently_committed_url) override;
-  ObservePolicy OnFencedFramesStart(
-      content::NavigationHandle* navigation_handle,
-      const GURL& currently_committed_url) override;
   void OnPrimaryPageRenderProcessGone() override;
 
  protected:
@@ -337,9 +338,8 @@ class AbandonedPageLoadMetricsObserver
   base::TimeTicks first_hidden_timestamp_;
   bool started_in_foreground_ = false;
 
-  // Timestamp of the first and latest `OnShown()` call.
+  // Timestamp of the first `OnShown()` call.
   base::TimeTicks first_shown_timestamp_;
-  base::TimeTicks last_shown_timestamp_;
 
   // Whether we've previously logged backgrounding/hiding time. This is useful
   // because we will keep observing when backgrounding/hiding happens, unlike
@@ -408,7 +408,7 @@ void AbandonedPageLoadMetricsObserver::LogUKMHistogramsForAbandonMetrics(
         (first_hidden_timestamp_ - navigation_start_time_).InMilliseconds());
   }
 
-  if (IsEventAfter(event_time, renderer_process_init_time_)) {
+  if (IsEventAtOrAfter(event_time, renderer_process_init_time_)) {
     builder.SetRendererProcessInitTime(
         (renderer_process_init_time_ - navigation_start_time_)
             .InMilliseconds());
@@ -421,8 +421,8 @@ AbandonedPageLoadMetricsObserver::LogUKMHistogramsForMilestoneMetrics(
     T& builder,
     base::TimeTicks event_time) {
   NavigationMilestoneSet milestones;
-  if (IsEventAfter(event_time,
-                   latest_navigation_handle_timing_.loader_start_time)) {
+  if (IsEventAtOrAfter(event_time,
+                       latest_navigation_handle_timing_.loader_start_time)) {
     builder.SetLoaderStartTime(
         (latest_navigation_handle_timing_.loader_start_time -
          navigation_start_time_)
@@ -433,11 +433,11 @@ AbandonedPageLoadMetricsObserver::LogUKMHistogramsForMilestoneMetrics(
   if (latest_navigation_handle_timing_.first_loader_callback_time !=
           latest_navigation_handle_timing_
               .non_redirect_response_loader_callback_time &&
-      IsEventAfter(
+      IsEventAtOrAfter(
           event_time,
           latest_navigation_handle_timing_.first_loader_callback_time)) {
     builder.SetFirstRedirectResponseReceived(true);
-    if (IsEventAfter(
+    if (IsEventAtOrAfter(
             event_time,
             latest_navigation_handle_timing_.first_request_start_time)) {
       builder.SetFirstRedirectedRequestStartTime(
@@ -457,7 +457,7 @@ AbandonedPageLoadMetricsObserver::LogUKMHistogramsForMilestoneMetrics(
   if (non_redirect_response_recieved) {
     milestones.Put(NavigationMilestone::kNonRedirectResponseStart);
   }
-  if (IsEventAfter(
+  if (IsEventAtOrAfter(
           event_time,
           latest_navigation_handle_timing_.non_redirected_request_start_time)) {
     builder.SetNonRedirectedRequestStartTime(
@@ -466,7 +466,7 @@ AbandonedPageLoadMetricsObserver::LogUKMHistogramsForMilestoneMetrics(
             .InMilliseconds());
   }
 
-  if (IsEventAfter(
+  if (IsEventAtOrAfter(
           event_time,
           latest_navigation_handle_timing_.navigation_commit_sent_time)) {
     builder.SetCommitSentTime(
@@ -476,7 +476,7 @@ AbandonedPageLoadMetricsObserver::LogUKMHistogramsForMilestoneMetrics(
     milestones.Put(NavigationMilestone::kCommitSent);
   }
 
-  if (IsEventAfter(
+  if (IsEventAtOrAfter(
           event_time,
           latest_navigation_handle_timing_.navigation_commit_received_time)) {
     builder.SetCommitReceivedTime(
@@ -486,7 +486,7 @@ AbandonedPageLoadMetricsObserver::LogUKMHistogramsForMilestoneMetrics(
     milestones.Put(NavigationMilestone::kCommitReceived);
   }
 
-  if (IsEventAfter(
+  if (IsEventAtOrAfter(
           event_time,
           latest_navigation_handle_timing_.navigation_did_commit_time)) {
     builder.SetDidCommitTime(
@@ -497,8 +497,8 @@ AbandonedPageLoadMetricsObserver::LogUKMHistogramsForMilestoneMetrics(
   }
 
   for (const auto& loading_milestone : loading_milestones_) {
-    if (!IsEventAfter(event_time,
-                      loading_milestone.second + navigation_start_time_)) {
+    if (!IsEventAtOrAfter(event_time,
+                          loading_milestone.second + navigation_start_time_)) {
       continue;
     }
     milestones.Put(loading_milestone.first);

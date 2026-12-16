@@ -7,6 +7,7 @@ package org.chromium.chrome.browser.bookmarks;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -74,6 +75,7 @@ public class BookmarkImageFetcherTest {
 
     @Captor private ArgumentCaptor<Drawable> mDrawableCaptor;
     @Captor private ArgumentCaptor<Pair<Drawable, Drawable>> mFolderDrawablesCaptor;
+    @Captor private ArgumentCaptor<ImageFetcher.Params> mParamsCaptor;
 
     private final BookmarkId mFolderId = new BookmarkId(/* id= */ 1, BookmarkType.NORMAL);
     private final BookmarkId mBookmarkId1 = new BookmarkId(/* id= */ 2, BookmarkType.NORMAL);
@@ -136,11 +138,9 @@ public class BookmarkImageFetcherTest {
                             mActivity = activity;
 
                             // Setup BookmarkModel.
-                            doReturn(true).when(mBookmarkModel).doesBookmarkExist(any());
                             doReturn(Arrays.asList(mBookmarkId1, mBookmarkId2))
                                     .when(mBookmarkModel)
                                     .getChildIds(mFolderId);
-                            doReturn(mFolderItem).when(mBookmarkModel).getBookmarkById(mFolderId);
                             doReturn(mAccountBookmark1)
                                     .when(mBookmarkModel)
                                     .getBookmarkById(mBookmarkId1);
@@ -230,21 +230,16 @@ public class BookmarkImageFetcherTest {
     @Test
     public void testFetchImageForBookmarkWithFaviconFallback_withShoppingSpecifics() {
         String metaImageUrl = "https://shoppingmeta.com/";
-        PowerBookmarkMeta meta =
-                PowerBookmarkMeta.newBuilder()
-                        .setShoppingSpecifics(
-                                ShoppingSpecifics.newBuilder().setProductClusterId(1234L).build())
-                        .setLeadImage(Image.newBuilder().setUrl(metaImageUrl).build())
-                        .build();
-
-        doReturn(meta).when(mBookmarkModel).getPowerBookmarkMeta(mBookmarkId1);
+        doReturn(createShoppingMeta(metaImageUrl))
+                .when(mBookmarkModel)
+                .getPowerBookmarkMeta(mBookmarkId1);
         mBookmarkImageFetcher.fetchImageForBookmarkWithFaviconFallback(
                 mAccountBookmark1, 100, mDrawableCallback);
 
-        ArgumentCaptor<ImageFetcher.Params> paramsArgumentCaptor =
-                ArgumentCaptor.forClass(ImageFetcher.Params.class);
-        verify(mImageFetcher).fetchImage(paramsArgumentCaptor.capture(), any());
-        assertEquals(paramsArgumentCaptor.getValue().url, metaImageUrl);
+        verify(mImageFetcher).fetchImage(mParamsCaptor.capture(), any());
+        assertEquals(mParamsCaptor.getValue().url, metaImageUrl);
+        assertTrue(mParamsCaptor.getValue().blockLocalRequests);
+        assertTrue(mParamsCaptor.getValue().boundDownloadSize);
 
         verify(mDrawableCallback).onResult(mDrawableCaptor.capture());
         // There shouldn't be any interaction with favicon helper since an image was found.

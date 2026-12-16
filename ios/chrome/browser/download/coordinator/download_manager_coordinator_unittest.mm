@@ -10,15 +10,20 @@
 
 #import "base/apple/foundation_util.h"
 #import "base/files/file_util.h"
+#import "base/files/scoped_temp_dir.h"
+#import "base/functional/bind.h"
+#import "base/functional/callback_helpers.h"
 #import "base/run_loop.h"
 #import "base/strings/sys_string_conversions.h"
 #import "base/strings/utf_string_conversions.h"
+#import "base/task/thread_pool/thread_pool_instance.h"
 #import "base/test/ios/wait_util.h"
 #import "base/test/metrics/histogram_tester.h"
 #import "base/test/metrics/user_action_tester.h"
 #import "base/test/scoped_feature_list.h"
 #import "components/prefs/pref_service.h"
 #import "components/sync/test/test_sync_service.h"
+#import "ios/chrome/browser/download/model/auto_deletion/auto_deletion_service.h"
 #import "ios/chrome/browser/download/model/confirm_download_closing_overlay.h"
 #import "ios/chrome/browser/download/model/confirm_download_replacing_overlay.h"
 #import "ios/chrome/browser/download/model/document_download_tab_helper.h"
@@ -41,7 +46,6 @@
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_ios.h"
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_list.h"
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_opener.h"
-#import "ios/chrome/browser/shared/public/commands/browser_coordinator_commands.h"
 #import "ios/chrome/browser/shared/public/commands/command_dispatcher.h"
 #import "ios/chrome/browser/shared/public/commands/download_list_commands.h"
 #import "ios/chrome/browser/shared/public/commands/gemini_commands.h"
@@ -58,6 +62,7 @@
 #import "ios/chrome/test/ios_chrome_scoped_testing_local_state.h"
 #import "ios/chrome/test/scoped_key_window.h"
 #import "ios/web/public/test/fakes/fake_download_task.h"
+#import "ios/web/public/test/fakes/fake_navigation_context.h"
 #import "ios/web/public/test/fakes/fake_web_state.h"
 #import "ios/web/public/test/web_task_environment.h"
 #import "net/base/apple/url_conversions.h"
@@ -475,8 +480,17 @@ TEST_F(DownloadManagerCoordinatorTest, Close) {
 
 // Tests presenting Open In... menu without actually opening the download.
 TEST_F(DownloadManagerCoordinatorTest, OpenIn) {
+  base::ScopedTempDir temp_dir;
+  ASSERT_TRUE(temp_dir.CreateUniqueTempDir());
+  test::SetDownloadsDirectoryForTesting(&temp_dir.GetPath());
+  base::ScopedClosureRunner reset_downloads_dir(base::BindOnce([] {
+    base::ThreadPoolInstance::Get()->FlushForTesting();
+    test::SetDownloadsDirectoryForTesting(nullptr);
+  }));
+
   auto task = CreateTestTask();
   web::FakeDownloadTask* task_ptr = task.get();
+  task_ptr->SetIdentifier(@"test_id");
   tab_helper()->SetCurrentDownload(std::move(task));
   coordinator_.downloadTask = task_ptr->GetWeakPtr();
   [coordinator_ start];
@@ -487,10 +501,6 @@ TEST_F(DownloadManagerCoordinatorTest, OpenIn) {
   ASSERT_EQ([DownloadManagerViewController class], [view_controller class]);
 
   id download_view_controller_mock = OCMPartialMock(view_controller);
-  id dispatcher_mock = OCMProtocolMock(@protocol(BrowserCoordinatorCommands));
-  [browser_->GetCommandDispatcher()
-      startDispatchingToTarget:dispatcher_mock
-                   forProtocol:@protocol(BrowserCoordinatorCommands)];
   id download_list_dispatcher_mock =
       OCMProtocolMock(@protocol(DownloadListCommands));
   [browser_->GetCommandDispatcher()
@@ -525,6 +535,12 @@ TEST_F(DownloadManagerCoordinatorTest, OpenIn) {
     // coordinator_ is deallocated.
     [view_controller.delegate
         downloadManagerViewControllerDidStartDownload:view_controller];
+
+    // Write a dummy downloaded file at the task's temp response path so the
+    // file move completes and populates the final path.
+    const base::FilePath response_path = task_ptr->GetResponsePath();
+    ASSERT_TRUE(base::CreateDirectory(response_path.DirName()));
+    ASSERT_TRUE(base::WriteFile(response_path, "test_content"));
 
     // Complete the download before presenting Open In... menu.
     task_ptr->SetDone(true);
@@ -1001,8 +1017,17 @@ TEST_F(DownloadManagerCoordinatorTest, ViewController) {
 // Tests opening the downloaded file. Verifies that the file URL is safely
 // constructed (escaped) and dispatched via `OpenNewTabCommand`.
 TEST_F(DownloadManagerCoordinatorTest, OpenDownloadedFile) {
+  base::ScopedTempDir temp_dir;
+  ASSERT_TRUE(temp_dir.CreateUniqueTempDir());
+  test::SetDownloadsDirectoryForTesting(&temp_dir.GetPath());
+  base::ScopedClosureRunner reset_downloads_dir(base::BindOnce([] {
+    base::ThreadPoolInstance::Get()->FlushForTesting();
+    test::SetDownloadsDirectoryForTesting(nullptr);
+  }));
+
   std::unique_ptr<web::FakeDownloadTask> task = CreateTestTask();
   web::FakeDownloadTask* task_ptr = task.get();
+  task_ptr->SetIdentifier(@"test_id");
 
   // Configure the task with an unsafe filename.
   task_ptr->SetGeneratedFileName(base::FilePath("file name %2e%2e%2f.zip"));
@@ -1026,6 +1051,12 @@ TEST_F(DownloadManagerCoordinatorTest, OpenDownloadedFile) {
     [viewController.delegate
         downloadManagerViewControllerDidStartDownload:viewController];
   }
+
+  // Write a dummy downloaded file at the task's temp response path so the file
+  // move completes and populates the final path.
+  const base::FilePath response_path = task_ptr->GetResponsePath();
+  ASSERT_TRUE(base::CreateDirectory(response_path.DirName()));
+  ASSERT_TRUE(base::WriteFile(response_path, "test_content"));
 
   // Complete the download.
   task_ptr->SetDone(true);
@@ -1120,6 +1151,123 @@ TEST_F(DownloadManagerCoordinatorTest,
 
   [coordinator_ clearPresentedState];
 
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForUIElementTimeout, ^{
+    return base_view_controller_.presentedViewController == nil;
+  }));
+}
+
+// Tests that a committed cross-document navigation cleans up a kNotStarted
+// download, dismisses the download banner, and allows subsequent downloads to
+// present normally.
+TEST_F(DownloadManagerCoordinatorTest,
+       DismissesNotStartedBannerOnCommittedCrossDocumentNavigation) {
+  web_state_->WasShown();
+  tab_helper()->SetDelegate(coordinator_);
+  tab_helper()->SetCurrentDownload(CreateTestTask());
+
+  ASSERT_TRUE(coordinator_.viewController);
+  ASSERT_EQ(1U, base_view_controller_.childViewControllers.count);
+
+  web::FakeNavigationContext context;
+  context.SetHasCommitted(true);
+  context.SetIsSameDocument(false);
+  web_state_->OnNavigationFinished(&context);
+
+  EXPECT_FALSE(tab_helper()->has_download_task());
+  EXPECT_FALSE(coordinator_.viewController);
+  EXPECT_EQ(0U, base_view_controller_.childViewControllers.count);
+
+  // Verify a new download offered on the navigated page presents cleanly.
+  tab_helper()->SetCurrentDownload(CreateTestTask());
+  EXPECT_TRUE(tab_helper()->has_download_task());
+  EXPECT_TRUE(coordinator_.viewController);
+  EXPECT_EQ(1U, base_view_controller_.childViewControllers.count);
+}
+
+// Tests that starting a download does not present the Auto-deletion action
+// sheet when another download task is already tracked, preserving the first
+// tracked task while still starting the second download.
+TEST_F(DownloadManagerCoordinatorTest,
+       DoesNotPresentAutoDeletionActionSheetWhenAnotherTaskIsTracked) {
+  base::test::ScopedFeatureList feature_list(
+      kDownloadAutoDeletionFeatureEnabled);
+  GetApplicationContext()->GetLocalState()->SetBoolean(
+      prefs::kDownloadAutoDeletionEnabled, true);
+
+  std::unique_ptr<web::FakeDownloadTask> first_task = CreateTestTask();
+  auto_deletion::AutoDeletionService* service =
+      GetApplicationContext()->GetAutoDeletionService();
+  service->SetDownloadTask(first_task.get());
+
+  web_state_->WasShown();
+  tab_helper()->SetDelegate(coordinator_);
+  std::unique_ptr<web::FakeDownloadTask> second_task = CreateTestTask();
+  web::FakeDownloadTask* second_task_ptr = second_task.get();
+  tab_helper()->SetCurrentDownload(std::move(second_task));
+
+  DownloadManagerViewController* view_controller =
+      base::apple::ObjCCastStrict<DownloadManagerViewController>(
+          base_view_controller_.childViewControllers.firstObject);
+  ASSERT_TRUE(view_controller);
+
+  @autoreleasepool {
+    [view_controller.delegate
+        downloadManagerViewControllerDidStartDownload:view_controller];
+  }
+
+  EXPECT_EQ(web::DownloadTask::State::kInProgress, second_task_ptr->GetState());
+  EXPECT_EQ(nil, base_view_controller_.presentedViewController);
+  EXPECT_TRUE(service->IsTrackingTask(first_task.get()));
+  EXPECT_FALSE(service->IsTrackingTask(second_task_ptr));
+}
+
+// Tests that starting a download whose banner was created while another task
+// held the tracking slot claims the slot and presents the Auto-deletion action
+// sheet once the prior task has cleared.
+TEST_F(DownloadManagerCoordinatorTest,
+       PresentsAutoDeletionActionSheetWhenPriorTrackedTaskCleared) {
+  base::test::ScopedFeatureList feature_list(
+      kDownloadAutoDeletionFeatureEnabled);
+  GetApplicationContext()->GetLocalState()->SetBoolean(
+      prefs::kDownloadAutoDeletionEnabled, true);
+
+  std::unique_ptr<web::FakeDownloadTask> first_task = CreateTestTask();
+  auto_deletion::AutoDeletionService* service =
+      GetApplicationContext()->GetAutoDeletionService();
+  service->SetDownloadTask(first_task.get());
+
+  web_state_->WasShown();
+  tab_helper()->SetDelegate(coordinator_);
+  std::unique_ptr<web::FakeDownloadTask> second_task = CreateTestTask();
+  web::FakeDownloadTask* second_task_ptr = second_task.get();
+  tab_helper()->SetCurrentDownload(std::move(second_task));
+  ASSERT_FALSE(service->IsTrackingTask(second_task_ptr));
+
+  // Destroying the first task frees the single tracking slot before the user
+  // starts the second download.
+  first_task.reset();
+
+  DownloadManagerViewController* view_controller =
+      base::apple::ObjCCastStrict<DownloadManagerViewController>(
+          base_view_controller_.childViewControllers.firstObject);
+  ASSERT_TRUE(view_controller);
+
+  @autoreleasepool {
+    [view_controller.delegate
+        downloadManagerViewControllerDidStartDownload:view_controller];
+  }
+
+  EXPECT_EQ(web::DownloadTask::State::kInProgress, second_task_ptr->GetState());
+  EXPECT_TRUE(service->IsTrackingTask(second_task_ptr));
+  ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForUIElementTimeout, ^{
+    UIViewController* presented_view_controller =
+        base_view_controller_.presentedViewController;
+    return
+        [presented_view_controller isKindOfClass:[UIAlertController class]] &&
+        !presented_view_controller.beingPresented;
+  }));
+
+  [coordinator_ clearPresentedState];
   ASSERT_TRUE(WaitUntilConditionOrTimeout(kWaitForUIElementTimeout, ^{
     return base_view_controller_.presentedViewController == nil;
   }));

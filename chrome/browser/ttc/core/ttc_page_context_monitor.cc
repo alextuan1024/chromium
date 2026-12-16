@@ -9,93 +9,61 @@
 #include <utility>
 
 #include "base/check.h"
-#include "base/check_deref.h"
 #include "base/functional/bind.h"
+#include "base/location.h"
+#include "base/memory/weak_ptr.h"
+#include "base/process/kill.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/types/expected.h"
-#include "chrome/browser/actor/enterprise_policy_checker.h"
-#include "chrome/browser/page_content_annotations/page_content_extraction_service_factory.h"
-#include "chrome/browser/profiles/profile.h"
-#include "chrome/browser/ttc/core/features.h"
+#include "chrome/browser/ttc/core/page_context_result.h"
 #include "chrome/browser/ttc/core/page_context_util.h"
 #include "chrome/browser/ttc/core/session_controller_impl.h"
 #include "chrome/browser/ttc/core/session_journal_impl.h"
+#include "chrome/browser/ttc/core/states.h"
+#include "components/actor/core/aggregated_journal.h"
 #include "components/actor/core/journal_details_builder.h"
-#include "components/page_content_annotations/core/page_content_annotations_features.h"
-#include "components/page_content_annotations/core/page_content_extraction_types.h"
+#include "components/optimization_guide/content/browser/page_content_proto_provider.h"
 #include "components/pdf/common/constants.h"
+#include "components/ttc/app/public/page_context_types.h"
+#include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/page.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_observer.h"
 #include "third_party/blink/public/mojom/content_extraction/ai_page_content.mojom.h"
+#include "third_party/blink/public/mojom/content_extraction/ai_page_content_metadata.mojom.h"
 #include "url/gurl.h"
 
 namespace ttc {
-
-namespace {
-
-// Builds the result for APC that PCES has extracted, gated on its eligibility
-// for server upload. Shares `page_content` rather than copying it.
-PageContextResult BuildPageContextResult(
-    page_content_annotations::RefCountedAnnotatedPageContentPtr page_content,
-    bool is_eligible_for_server_upload) {
-  if (!page_content) {
-    return base::unexpected(
-        page_content_annotations::FetchPageContextError::kUnknown);
-  }
-  if (!is_eligible_for_server_upload) {
-    return base::unexpected(page_content_annotations::FetchPageContextError::
-                                kPageContextNotEligible);
-  }
-  return PageContext(std::move(page_content));
-}
-
-blink::mojom::AIPageContentOptionsPtr CreateActionableOptions() {
-  auto options = optimization_guide::ActionableAIPageContentOptions(
-      page_content_annotations::features::
-          IsAnnotatedPageContentOnCriticalPath());
-  if (page_content_annotations::features::
-          ShouldAnnotatedPageContentExcludeAdRelated()) {
-    options->non_salient_content_config =
-        blink::mojom::NonSalientContentConfig::New();
-    options->non_salient_content_config->exclude_ad_related = true;
-  }
-  return options;
-}
-
-bool IsPdf(const content::Page& page) {
-  return page.GetContentsMimeType() == pdf::kPDFMimeType;
-}
-
-}  // namespace
 
 TtcPageContextMonitor::TtcPageContextMonitor(
     content::WebContents& web_contents,
     SessionControllerImpl& session_controller,
     const actor::EnterprisePolicyChecker* enterprise_policy_checker,
     PageContextInvalidatedCallback on_page_context_invalidated,
-    PageContextFetchedCallback on_page_context_fetched)
+    PageContextFetchedCallback on_page_context_fetched,
+    bool refresh_immediately)
     : content::WebContentsObserver(&web_contents),
       session_controller_(session_controller),
       enterprise_policy_checker_(enterprise_policy_checker),
-      extraction_service_(CHECK_DEREF(
-          page_content_annotations::PageContentExtractionServiceFactory::
-              GetForProfile(Profile::FromBrowserContext(
-                  web_contents.GetBrowserContext())))),
       on_page_context_invalidated_(std::move(on_page_context_invalidated)),
       on_page_context_fetched_(std::move(on_page_context_fetched)) {
   CHECK(on_page_context_invalidated_);
   CHECK(on_page_context_fetched_);
   session_controller_observation_.Observe(&session_controller);
-  extraction_service_observation_.Observe(&extraction_service_.get());
-
-  // Extract or retrieve cached context for the currently displayed page,
-  // since PCES may have fired a completed page fetch before this object is
-  // created.
-  FetchPageContext();
+  if ((refresh_immediately ||
+       session_controller_->GetSpeaker() == Speaker::kUser) &&
+      !web_contents.ShouldShowLoadingUI()) {
+    RefreshPageContext();
+  }
 }
 
 TtcPageContextMonitor::~TtcPageContextMonitor() = default;
+
+bool TtcPageContextMonitor::HasPendingRefresh() const {
+  return fetch_weak_ptr_factory_.HasWeakPtrs() ||
+         weak_ptr_factory_.HasWeakPtrs();
+}
 
 bool TtcPageContextMonitor::IsFetchingForTesting() const {
   return fetch_weak_ptr_factory_.HasWeakPtrs();
@@ -105,169 +73,38 @@ SessionJournalImpl& TtcPageContextMonitor::GetJournal() {
   return session_controller_->GetJournal();
 }
 
-void TtcPageContextMonitor::RefreshPageContext() {
-  if (!web_contents() || web_contents()->IsCrashed()) {
+void TtcPageContextMonitor::DidFinishNavigation(
+    content::NavigationHandle* navigation_handle) {
+  if (!navigation_handle->IsInPrimaryMainFrame() ||
+      !navigation_handle->HasCommitted()) {
+    return;
+  }
+  if (navigation_handle->IsSameDocument() &&
+      !navigation_handle->ShouldUpdateHistory()) {
     return;
   }
 
-  content::Page& page = web_contents()->GetPrimaryPage();
-  const GURL& url = page.GetMainDocument().GetLastCommittedURL();
-
-  if (enterprise_policy_checker_ &&
-      enterprise_policy_checker_->Evaluate(url) ==
-          actor::EnterprisePolicyChecker::UrlBlockReason::kExplicitlyBlocked) {
-    GetJournal().Log("TtcPageContextEnterpriseBlocked",
-                     actor::JournalDetailsBuilder().Add("url", url).Build());
-    return;
-  }
-
-  pending_cached_notification_.Cancel();
-
-  if (IsPdf(page)) {
-    PostPdfPageContext(page);
-    return;
-  }
-
-  if (kTtcPageContentMode.Get() == TtcPageContentMode::kActionable) {
-    optimization_guide::GetAIPageContent(
-        web_contents(), CreateActionableOptions(),
-        base::BindOnce(
-            &TtcPageContextMonitor::OnActionablePageContentFetched,
-            fetch_weak_ptr_factory_.GetWeakPtr(),
-            GetJournal().BeginAsyncEvent("TtcPageContextRefresh",
-                                         actor::JournalDetailsBuilder()
-                                             .Add("url", url)
-                                             .Add("kind", "actionable")
-                                             .Build()),
-            page.GetWeakPtr()));
-    return;
-  }
-  // As in FetchPageContext(), PCES notifies OnPageContentExtracted() when this
-  // refresh extracts new APC, which forwards it to `on_page_context_fetched_`.
-  // `OnFetchCompleted` only tracks the in-flight request and closes the async
-  // journal event.
-  extraction_service_->RefreshExtractedPageContentAndEligibilityForPage(
-      page,
-      base::BindOnce(&TtcPageContextMonitor::OnFetchCompleted,
-                     fetch_weak_ptr_factory_.GetWeakPtr(),
-                     GetJournal().BeginAsyncEvent("TtcPageContextRefresh",
-                                                  actor::JournalDetailsBuilder()
-                                                      .Add("url", url)
-                                                      .Add("kind", "default")
-                                                      .Build())));
-}
-
-void TtcPageContextMonitor::FetchPageContext() {
-  CHECK(web_contents());
-
-  content::Page& page = web_contents()->GetPrimaryPage();
-  const GURL& url = page.GetMainDocument().GetLastCommittedURL();
-
-  // If enterprise policy explicitly blocks the URL, suppress context extraction
-  // immediately: do not trigger async extraction, and do not notify cached
-  // context.
-  if (enterprise_policy_checker_ &&
-      enterprise_policy_checker_->Evaluate(url) ==
-          actor::EnterprisePolicyChecker::UrlBlockReason::kExplicitlyBlocked) {
-    GetJournal().Log("TtcPageContextEnterpriseBlocked",
-                     actor::JournalDetailsBuilder().Add("url", url).Build());
-    return;
-  }
-
-  if (IsPdf(page)) {
-    PostPdfPageContext(page);
-    return;
-  }
-
-  // PCES may have a cached extraction for this page. If so, use it; if not,
-  // fetch one async.
-  if (std::optional<page_content_annotations::ExtractedPageContentResult>
-          extracted =
-              extraction_service_->GetExtractedPageContentAndEligibilityForPage(
-                  page)) {
-    // Notify async so callbacks are never invoked synchronously during
-    // construction.
-    CHECK(pending_cached_notification_.IsCancelled());
-    pending_cached_notification_.Reset(base::BindOnce(
-        &TtcPageContextMonitor::MaybeNotifyPageContextFetched,
-        base::Unretained(this), page.GetWeakPtr(),
-        BuildPageContextResult(std::move(extracted->page_content),
-                               extracted->is_eligible_for_server_upload)));
-    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE, pending_cached_notification_.callback());
-  } else {
-    // PCES will call its own fetch method, triggering OnPageContentExtracted,
-    // when this async method actually extracts new APC.
-    extraction_service_->GetExtractedPageContentAndEligibilityForPageAsync(
-        page,
-        base::BindOnce(
-            &TtcPageContextMonitor::OnFetchCompleted,
-            fetch_weak_ptr_factory_.GetWeakPtr(),
-            GetJournal().BeginAsyncEvent(
-                "TtcPageContextFetch",
-                actor::JournalDetailsBuilder().Add("url", url).Build())),
-        /*trigger_if_not_cached=*/true);
-  }
-}
-
-void TtcPageContextMonitor::OnPageContentReset(content::Page& current_page,
-                                               bool is_same_document) {
-  if (!IsMonitoredPage(current_page)) {
-    return;
-  }
-
-  // Deliberately not gated on IsUrlSupportedForPageContext(), so that
+  // Deliberately not gated on `GetPageRestrictionForUrl()`, so that
   // observers learn that context for the previous page no longer applies.
-  pending_cached_notification_.Cancel();
-  weak_ptr_factory_.InvalidateWeakPtrs();
+  last_reported_restriction_.reset();
+  CancelPendingWork();
   on_page_context_invalidated_.Run();
-
-  // OnPageContentExtracted() ignores PDF text, so report the PDF now.
-  if (IsPdf(current_page)) {
-    PostPdfPageContext(current_page);
-  }
-}
-
-void TtcPageContextMonitor::OnPageContentExtracted(
-    content::Page& page,
-    page_content_annotations::PageContent page_content) {
-  // PCES fetches page content for multiple tabs. Check that this is the
-  // right page before notifying.
-  if (!IsMonitoredPage(page)) {
-    return;
-  }
-  // PDF text is not supported as page context.
-  if (!page_content_annotations::IsAnnotatedPageContentPtr(page_content)) {
-    return;
-  }
-
-  pending_cached_notification_.Cancel();
-  weak_ptr_factory_.InvalidateWeakPtrs();
-  // PCES caches the eligibility of non-PDF content before notifying observers,
-  // so the synchronous lookup reflects `page_content`.
-  MaybeNotifyPageContextFetched(
-      page.GetWeakPtr(),
-      BuildPageContextResult(
-          page_content_annotations::GetAnnotatedPageContentPtrFromPageContent(
-              std::move(page_content)),
-          extraction_service_->GetServerUploadEligibilityForPage(page).value_or(
-              false)));
 }
 
 void TtcPageContextMonitor::PrimaryMainFrameRenderProcessGone(
     base::TerminationStatus status) {
-  // The page's content is gone, and PCES won't report anything for the page
-  // until it's reloaded. Report it as not eligible, which only shares its
-  // origin, rather than checking whether its URL is supported: the crashed
-  // main document no longer has one.
-  GetJournal().Log("TtcPageContextRendererGone", {});
-  pending_cached_notification_.Cancel();
-  fetch_weak_ptr_factory_.InvalidateWeakPtrs();
-  weak_ptr_factory_.InvalidateWeakPtrs();
-  on_page_context_fetched_.Run(
-      web_contents()->GetPrimaryPage(),
-      base::unexpected(page_content_annotations::FetchPageContextError::
-                           kPageContextNotEligible));
+  // Normal termination (e.g. fast shutdown while closing a tab or browser
+  // window) is not a renderer crash. Tab teardown clears page context instead.
+  if (!web_contents()->IsCrashed()) {
+    return;
+  }
+  // The page's content is gone until it is reloaded. Report it as restricted
+  // rather than checking whether its URL is supported: the crashed main
+  // document no longer has one.
+  CancelPendingWork();
+  NotifyPageContextFetched(web_contents()->GetPrimaryPage().GetWeakPtr(),
+                           base::unexpected(PageContextError::Restricted(
+                               PageRestrictionReason::kRendererUnavailable)));
 }
 
 void TtcPageContextMonitor::OnSpeakerChanged(Speaker speaker) {
@@ -276,107 +113,153 @@ void TtcPageContextMonitor::OnSpeakerChanged(Speaker speaker) {
   }
 }
 
+void TtcPageContextMonitor::RefreshPageContext() {
+  if (!web_contents() || last_reported_restriction_.has_value()) {
+    return;
+  }
+
+  CancelPendingWork();
+  content::Page& page = web_contents()->GetPrimaryPage();
+  if (MaybeNotifyImmediatePageContext(page)) {
+    return;
+  }
+
+  const GURL& url = page.GetMainDocument().GetLastCommittedURL();
+  pending_refresh_journal_event_ = GetJournal().BeginAsyncEvent(
+      "TtcPageContextRefresh",
+      actor::JournalDetailsBuilder().Add("url", url).Build());
+  // TODO(crbug.com/590474045): Wire `<meta>` tag extraction (e.g.
+  // `max_meta_elements` or `PageContentMetadataObserver`) if TTC needs
+  // meta-tag-based `PageContextEligibility` rules beyond frame URLs.
+  optimization_guide::GetAIPageContent(
+      web_contents(), CreateActionablePageContentOptions(),
+      base::BindOnce(&TtcPageContextMonitor::OnPageContentFetched,
+                     fetch_weak_ptr_factory_.GetWeakPtr(), page.GetWeakPtr()));
+}
+
+void TtcPageContextMonitor::CancelPendingWork() {
+  pending_refresh_journal_event_.reset();
+  fetch_weak_ptr_factory_.InvalidateWeakPtrs();
+  weak_ptr_factory_.InvalidateWeakPtrs();
+}
+
 bool TtcPageContextMonitor::IsMonitoredPage(const content::Page& page) const {
   return web_contents() && &page == &web_contents()->GetPrimaryPage();
 }
 
-void TtcPageContextMonitor::PostPdfPageContext(content::Page& page) {
-  CHECK(IsPdf(page));
-  GetJournal().Log("TtcPageContextPdf",
-                   actor::JournalDetailsBuilder()
-                       .Add("url", page.GetMainDocument().GetLastCommittedURL())
-                       .Build());
-  // We do not extract APC for a PDF, so report it like a page whose content
-  // couldn't be extracted: the tab is still shared if the page's URL is
-  // supported.
-  pending_cached_notification_.Reset(base::BindOnce(
-      &TtcPageContextMonitor::MaybeNotifyPageContextFetched,
-      base::Unretained(this), page.GetWeakPtr(),
-      base::unexpected(
-          page_content_annotations::FetchPageContextError::kUnknown)));
+bool TtcPageContextMonitor::MaybeNotifyImmediatePageContext(
+    content::Page& page) {
+  if (web_contents()->IsCrashed()) {
+    PostRestrictedPageContext(page,
+                              PageRestrictionReason::kRendererUnavailable);
+    return true;
+  }
+
+  const GURL& url = page.GetMainDocument().GetLastCommittedURL();
+  if (std::optional<PageRestrictionReason> restriction =
+          GetPageRestrictionForUrlSync(url, enterprise_policy_checker_)) {
+    PostRestrictedPageContext(page, *restriction);
+    return true;
+  }
+
+  // We do not extract APC for a PDF. Report it like a fetch failure so tab
+  // metadata can still be shared if the URL is allowed.
+  if (page.GetContentsMimeType() == pdf::kPDFMimeType) {
+    GetJournal().Log("TtcPageContextPdf",
+                     actor::JournalDetailsBuilder().Add("url", url).Build());
+    MaybeNotifyPageContextFetched(
+        page, base::unexpected(PageContextError::FetchFailed()),
+        /*page_metadata=*/nullptr);
+    return true;
+  }
+
+  return false;
+}
+
+void TtcPageContextMonitor::PostRestrictedPageContext(
+    content::Page& page,
+    PageRestrictionReason reason) {
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-      FROM_HERE, pending_cached_notification_.callback());
+      FROM_HERE,
+      base::BindOnce(&TtcPageContextMonitor::NotifyPageContextFetched,
+                     weak_ptr_factory_.GetWeakPtr(), page.GetWeakPtr(),
+                     base::unexpected(PageContextError::Restricted(reason))));
 }
 
 void TtcPageContextMonitor::MaybeNotifyPageContextFetched(
-    base::WeakPtr<content::Page> weak_page,
-    PageContextResult result) {
-  if (!weak_page || !IsMonitoredPage(*weak_page)) {
-    return;
-  }
-  IsUrlSupportedForPageContext(
-      weak_page->GetMainDocument().GetLastCommittedURL(),
-      enterprise_policy_checker_,
-      base::BindOnce(&TtcPageContextMonitor::NotifyPageContextFetched,
-                     weak_ptr_factory_.GetWeakPtr(), weak_page,
-                     std::move(result)));
+    content::Page& page,
+    PageContextResult result,
+    blink::mojom::PageMetadataPtr page_metadata) {
+  const GURL& url = page.GetMainDocument().GetLastCommittedURL();
+  GetPageRestrictionForUrl(
+      url, enterprise_policy_checker_, std::move(page_metadata),
+      base::BindOnce(
+          [](PageContextResult result,
+             std::optional<PageRestrictionReason> url_restriction)
+              -> PageContextResult {
+            if (url_restriction.has_value()) {
+              return base::unexpected(
+                  PageContextError::Restricted(*url_restriction));
+            }
+            return result;
+          },
+          std::move(result))
+          .Then(base::BindOnce(&TtcPageContextMonitor::NotifyPageContextFetched,
+                               weak_ptr_factory_.GetWeakPtr(),
+                               page.GetWeakPtr())));
 }
 
 void TtcPageContextMonitor::NotifyPageContextFetched(
     base::WeakPtr<content::Page> weak_page,
-    PageContextResult result,
-    bool is_url_supported) {
-  // The URL support check may complete asynchronously, by which time the
+    PageContextResult result) {
+  // The URL restriction check may complete asynchronously, by which time the
   // monitored page may have changed.
   if (!weak_page || !IsMonitoredPage(*weak_page)) {
     return;
   }
   const GURL& url = weak_page->GetMainDocument().GetLastCommittedURL();
-  if (!is_url_supported) {
-    GetJournal().Log("TtcPageContextBlocked",
-                     actor::JournalDetailsBuilder().Add("url", url).Build());
-    // TODO(b/555804152): Figure out how to send specific error messages to
-    // the server.
-    on_page_context_fetched_.Run(
-        *weak_page,
-        base::unexpected(page_content_annotations::FetchPageContextError::
-                             kPageContextNotEligible));
+  if (!result.has_value() && result.error().restriction.has_value()) {
+    const PageRestrictionReason reason = *result.error().restriction;
+    if (last_reported_restriction_ == reason) {
+      return;
+    }
+    last_reported_restriction_ = reason;
+    GetJournal().Log("TtcPageContextBlocked", actor::JournalDetailsBuilder()
+                                                  .Add("url", url)
+                                                  .Add("reason", reason)
+                                                  .Build());
+    on_page_context_fetched_.Run(*weak_page, std::move(result));
     return;
   }
+  last_reported_restriction_.reset();
   GetJournal().Log("TtcPageContextUpdated",
                    actor::JournalDetailsBuilder().Add("url", url).Build());
-  on_page_context_fetched_.Run(*weak_page, result);
+  on_page_context_fetched_.Run(*weak_page, std::move(result));
 }
 
-void TtcPageContextMonitor::OnFetchCompleted(
-    std::unique_ptr<actor::AggregatedJournal::PendingAsyncEntry> journal_event,
-    std::optional<page_content_annotations::ExtractedPageContentResult>
-        result) {
-  journal_event->EndEntry(actor::JournalDetailsBuilder()
-                              .Add("success", result.has_value())
-                              .Build());
-}
-
-void TtcPageContextMonitor::OnActionablePageContentFetched(
-    std::unique_ptr<actor::AggregatedJournal::PendingAsyncEntry> journal_event,
+void TtcPageContextMonitor::OnPageContentFetched(
     base::WeakPtr<content::Page> weak_page,
-    optimization_guide::AIPageContentResultOrError actionable_result) {
-  journal_event->EndEntry(actor::JournalDetailsBuilder()
-                              .Add("success", actionable_result.has_value())
-                              .Build());
+    optimization_guide::AIPageContentResultOrError result) {
+  CHECK(pending_refresh_journal_event_);
+  std::exchange(pending_refresh_journal_event_, nullptr)
+      ->EndEntry(actor::JournalDetailsBuilder()
+                     .Add("success", result.has_value())
+                     .Build());
+  fetch_weak_ptr_factory_.InvalidateWeakPtrs();
   if (!weak_page || !IsMonitoredPage(*weak_page)) {
     return;
   }
-  if (!actionable_result.has_value() &&
-      !web_contents()->GetPrimaryMainFrame()->IsRenderFrameLive()) {
+  if (!result.has_value()) {
+    if (web_contents()->GetPrimaryMainFrame()->IsRenderFrameLive()) {
+      MaybeNotifyPageContextFetched(
+          *weak_page, base::unexpected(PageContextError::FetchFailed()),
+          /*page_metadata=*/nullptr);
+    }
     return;
   }
 
-  pending_cached_notification_.Cancel();
-  weak_ptr_factory_.InvalidateWeakPtrs();
-  if (!actionable_result.has_value()) {
-    MaybeNotifyPageContextFetched(
-        weak_page,
-        base::unexpected(
-            page_content_annotations::FetchPageContextError::kUnknown));
-    return;
-  }
-
-  MaybeNotifyPageContextFetched(
-      weak_page,
-      PageContext(base::MakeRefCounted<
-                  page_content_annotations::RefCountedAnnotatedPageContent>(
-          std::move(actionable_result->proto))));
+  MaybeNotifyPageContextFetched(*weak_page, std::move(result->proto),
+                                std::move(result->metadata));
 }
 
 }  // namespace ttc

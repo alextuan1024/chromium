@@ -85,7 +85,10 @@ public class PageInfoConnectionSecurityController implements PageInfoSubpageCont
 
     @Override
     public void onSubpageRemoved() {
-        mActiveView = null;
+        if (mActiveView != null) {
+            mActiveView.dismissCertificateViewer();
+            mActiveView = null;
+        }
     }
 
     private void loadIdentityInfo() {
@@ -143,9 +146,9 @@ public class PageInfoConnectionSecurityController implements PageInfoSubpageCont
             String summary,
             String details,
             boolean showResetDecisionsLabel,
-            byte[][] certChain,
+            @JniType("std::vector<std::string>") byte[][] certChain,
             boolean isCert1Qwac,
-            byte[][] twoQwacCertChain,
+            @JniType("std::vector<std::string>") byte[][] twoQwacCertChain,
             String qwacIdentity) {
         mViewParams.iconResId = iconResId;
         mViewParams.iconTint = iconTint;
@@ -206,6 +209,11 @@ public class PageInfoConnectionSecurityController implements PageInfoSubpageCont
     }
 
     public void destroy() {
+        mView.dismissCertificateViewer();
+        if (mActiveView != null) {
+            mActiveView.dismissCertificateViewer();
+            mActiveView = null;
+        }
         if (mNativeConnectionSecurityController == null) return;
         mNativeConnectionSecurityController.destroy();
         mNativeConnectionSecurityController = null;

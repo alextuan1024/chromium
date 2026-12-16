@@ -22,6 +22,7 @@
 #include "base/time/time.h"
 #include "components/contextual_tasks/public/features.h"
 #include "components/omnibox/browser/omnibox_prefs.h"
+#include "components/omnibox/common/input_state.h"
 #include "components/omnibox/common/logger.h"
 #include "components/omnibox/common/omnibox_feature_configs.h"
 #include "components/omnibox/common/omnibox_features.h"
@@ -201,7 +202,7 @@ bool GetResponseFromPrefs(const PrefService* prefs,
 bool IsToolAllowed(const omnibox::SearchboxConfig& config,
                    omnibox::ToolMode tool_mode) {
   for (const auto& tool_config : config.tool_configs()) {
-    if (tool_config.tool() == tool_mode) {
+    if (tool_config.tool_key() == tool_mode) {
       return true;
     }
   }
@@ -316,7 +317,7 @@ AimEligibilityService::AimEligibilityService(
     TemplateURLService* template_url_service,
     scoped_refptr<network::SharedURLLoaderFactory> url_loader_factory,
     signin::IdentityManager* identity_manager,
-    const std::string& locale,
+    const base::i18n::LanguageTag& locale,
     Configuration configuration)
     : pref_service_(pref_service),
       template_url_service_(template_url_service),
@@ -388,18 +389,8 @@ AimEligibilityService::~AimEligibilityService() {
   }
 }
 
-// static
-bool AimEligibilityService::IsIetfBcp47(const std::string& locale) {
-  return locale.find('_') == std::string::npos;
-}
-
-std::string AimEligibilityService::GetLocale() const {
-  std::string locale = GetLocaleImpl();
-  DCHECK(IsIetfBcp47(locale))
-      << "GetLocaleImpl() must return a BCP 47 formatted locale with hyphens, "
-         "not underscores: "
-      << locale;
-  return locale;
+base::i18n::LanguageTag AimEligibilityService::GetLocale() const {
+  return GetLocaleImpl();
 }
 
 std::string AimEligibilityService::GetCountryCode() const {
@@ -420,7 +411,8 @@ std::string AimEligibilityService::GetCountryCode() const {
 bool AimEligibilityService::IsLanguage(const std::string& language) const {
   // Locale follows BCP 47 format; e.g., en-US, fr-FR, ja-JP.
   // See ui/base/l10n/l10n_util.h
-  return base::StartsWith(GetLocale(), language, base::CompareCase::SENSITIVE);
+  return base::StartsWith(GetLocale().tag_string(), language,
+                          base::CompareCase::SENSITIVE);
 }
 
 base::CallbackListSubscription
@@ -628,13 +620,20 @@ void AimEligibilityService::ConfigureRequestCookiesAndCredentials(
     bool use_oauth) const {
   if (use_oauth) {
     request->credentials_mode = network::mojom::CredentialsMode::kOmit;
-  } else {
-    request->credentials_mode = network::mojom::CredentialsMode::kInclude;
-    // Set the SiteForCookies to the request URL's site to avoid cookie
-    // blocking.
-    request->site_for_cookies = net::SiteForCookies::FromUrl(request->url);
+    request->load_flags = net::LOAD_DO_NOT_SAVE_COOKIES;
+    return;
   }
-  request->load_flags = net::LOAD_DO_NOT_SAVE_COOKIES;
+
+  request->credentials_mode = network::mojom::CredentialsMode::kInclude;
+  // Set the SiteForCookies to the request URL's site to avoid cookie blocking.
+  request->site_for_cookies = net::SiteForCookies::FromUrl(request->url);
+  if (configuration_.is_off_the_record ||
+      !base::FeatureList::IsEnabled(
+          omnibox::kAimServerEligibilitySaveCookiesEnabled)) {
+    request->load_flags = net::LOAD_DO_NOT_SAVE_COOKIES;
+  } else {
+    request->load_flags = net::LOAD_NORMAL;
+  }
 }
 
 GaiaId AimEligibilityService::GetActiveAccount() const {
@@ -714,10 +713,7 @@ AimEligibilityService::GetMostRecentResponseSource() const {
 
 const omnibox::SearchboxConfig* AimEligibilityService::GetSearchboxConfig()
     const {
-  // If the response has `SearchboxConfig` and the PEC API Feature is enabled,
-  // use `SearchboxConfig`.
-  if (most_recent_response_.has_searchbox_config() &&
-      base::FeatureList::IsEnabled(omnibox::kAimUsePecApi)) {
+  if (most_recent_response_.has_searchbox_config()) {
     return &most_recent_response_.searchbox_config();
   }
 
@@ -972,6 +968,9 @@ void AimEligibilityService::UpdateMostRecentResponse(
   // notify subscribers synchronously. This ensures the in-memory state is
   // correct.
   most_recent_response_ = response_proto;
+  if (most_recent_response_.has_searchbox_config()) {
+    omnibox::FillMissingKeys(*most_recent_response_.mutable_searchbox_config());
+  }
   most_recent_response_source_ = response_source;
   most_recent_response_auth_method_ = auth_method;
 
@@ -1006,6 +1005,9 @@ void AimEligibilityService::LoadMostRecentResponse() {
   }
 
   most_recent_response_ = prefs_response;
+  if (most_recent_response_.has_searchbox_config()) {
+    omnibox::FillMissingKeys(*most_recent_response_.mutable_searchbox_config());
+  }
   most_recent_response_source_ = EligibilityResponseSource::kPrefs;
 }
 
@@ -1013,7 +1015,7 @@ GURL AimEligibilityService::GetRequestUrl(
     RequestSource request_source,
     const TemplateURLService* template_url_service,
     signin::IdentityManager* identity_manager,
-    const std::string& locale) {
+    const base::i18n::LanguageTag& locale) {
   if (!search::DefaultSearchProviderIsGoogle(template_url_service)) {
     return GURL();
   }
@@ -1043,14 +1045,14 @@ GURL AimEligibilityService::GetRequestUrl(
   // Append locale if mode is `kGetWithLocale`.
   if (GetServerEligibilityRequestMode() ==
       ServerEligibilityRequestMode::kGetWithLocale) {
-    url = net::AppendQueryParameter(url, "client_locale", locale);
+    url = net::AppendQueryParameter(url, "client_locale", locale.tag_string());
   }
 
   if (base::FeatureList::IsEnabled(
           omnibox::kAimEligibilityForceUsCountryCode)) {
     url = net::AppendQueryParameter(url, "client_country", "us");
   } else if (base::FeatureList::IsEnabled(
-          omnibox::kAimServerEligibilityIncludeClientCountry)) {
+                 omnibox::kAimServerEligibilityIncludeClientCountry)) {
     std::string country_code = GetCountryCode();
     url = net::AppendQueryParameter(url, "client_country", country_code);
   }
@@ -1092,7 +1094,7 @@ GURL AimEligibilityService::GetRequestUrl(
 
 void AimEligibilityService::ScheduleServerEligibilityRequest(
     RequestSource request_source,
-    const std::string& locale) {
+    const base::i18n::LanguageTag& locale) {
   bool is_debounced = false;
   if (base::FeatureList::IsEnabled(omnibox::kAimEligibilityServiceDebounce)) {
     if (request_debounce_timer_.IsRunning()) {
@@ -1110,7 +1112,7 @@ void AimEligibilityService::ScheduleServerEligibilityRequest(
 
 void AimEligibilityService::StartServerEligibilityRequest(
     RequestSource request_source,
-    const std::string& locale) {
+    const base::i18n::LanguageTag& locale) {
   if (IsManualOverrideActive() && request_source != RequestSource::kUser) {
     return;
   }
@@ -1145,14 +1147,6 @@ void AimEligibilityService::StartServerEligibilityRequest(
 
   ConfigureRequestCookiesAndCredentials(request.get(), use_oauth);
 
-  // The user may be signed in or not. But we only care about experiment IDs
-  // from the variations server, which do not require the signed-in version of
-  // this method.
-  variations::AppendVariationsHeaderUnknownSignedIn(
-      request->url,
-      configuration_.is_off_the_record ? variations::InIncognito::kYes
-                                       : variations::InIncognito::kNo,
-      request.get());
   // If mode is POST with Proto, set method to POST.
   if (GetServerEligibilityRequestMode() ==
       ServerEligibilityRequestMode::kPostWithProto) {
@@ -1211,7 +1205,7 @@ void AimEligibilityService::StartServerEligibilityRequest(
 
 void AimEligibilityService::OnAccessTokenAvailable(
     RequestSource request_source,
-    const std::string& locale,
+    const base::i18n::LanguageTag& locale,
     GaiaId pending_request_account,
     std::unique_ptr<network::ResourceRequest> request,
     GoogleServiceAuthError error,
@@ -1249,17 +1243,22 @@ void AimEligibilityService::OnAccessTokenAvailable(
 
 void AimEligibilityService::SendServerEligibilityRequest(
     RequestSource request_source,
-    const std::string& locale,
+    const base::i18n::LanguageTag& locale,
     GaiaId request_account,
     std::unique_ptr<network::ResourceRequest> request,
     AuthenticationMethod auth_method) {
-  active_loader_ = network::SimpleURLLoader::Create(std::move(request),
-                                                    kRequestTrafficAnnotation);
+  // The user may be signed in or not. But we only care about experiment IDs
+  // from the variations server, which do not require the signed-in version of
+  // this method.
+  active_loader_ = variations::CreateSimpleURLLoaderWithVariationsHeader(
+      std::move(request),
+      variations::InIncognitoFromBool(configuration_.is_off_the_record),
+      variations::SignedIn::kUnknown, kRequestTrafficAnnotation);
 
   if (GetServerEligibilityRequestMode() ==
       ServerEligibilityRequestMode::kPostWithProto) {
     omnibox::AimEligibilityClientRequest client_request;
-    client_request.set_client_locale(locale);
+    client_request.set_client_locale(std::string(locale.tag_string()));
     std::string request_body;
     client_request.SerializeToString(&request_body);
     active_loader_->AttachStringForUpload(request_body,

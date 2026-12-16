@@ -20,25 +20,6 @@ chromium-metrics-reviews@google.com.
 
 <histograms>
 
-<variants name="ChromeInitiatorLocation">
-  <variant name="Backward" summary="Initiated by a back navigation"/>
-  <variant name="BookmarkBar" summary="Initiated from BookmarkBar"/>
-  <variant name="ContextMenuOpenLink"
-      summary="Initiated by opening a link from the context menu"/>
-  <variant name="ContextMenuSearch"
-      summary="Initiated by searching the selected text from the context menu"/>
-  <variant name="FormSubmission" summary="Initiated by a form submission"/>
-  <variant name="Forward" summary="Initiated by a forward navigation"/>
-  <variant name="LinkClick" summary="Initiated by a link click"/>
-  <variant name="NewTabPage" summary="Initiated from NewTabPage"/>
-  <variant name="OmniboxDefaultSearchEngine"
-      summary="Initiated from OmniboxDefaultSearchEngine"/>
-  <variant name="OmniboxDirectUrlInput"
-      summary="Initiated from OmniboxDirectUrlInput"/>
-  <variant name="Other" summary="Initiated from other"/>
-  <variant name="Reload" summary="Initiated by a reload navigation"/>
-</variants>
-
 <variants name="ExperimentalPreloadingPrediction">
   <variant name="OnPointerHoverWithMotionEstimator"
       summary="Predictor based on pointer hover, except if the pointer
@@ -52,9 +33,30 @@ chromium-metrics-reviews@google.com.
   <variant name="Positive" summary=""/>
 </variants>
 
-<variants name="InitiatorLocation">
-  <variant name="All"
-      summary="All initiator locations. No additional condition."/>
+<variants name="InstantLoad">
+  <variant name="All" summary="All navigations. No additional condition."/>
+  <variant name="None" summary="No instant load technology was used."/>
+  <variant name="NoneButDiskCache"
+      summary="Navigation was served by disk cache without instant load
+               technology."/>
+  <variant name="Prefetch" summary="Prefetch was used."/>
+  <variant name="Prefetch.WithoutPrePrefetch"
+      summary="Prefetch that was not constructed from a PrePrefetch was used.
+               Only recorded when `kPrefetchOffTheMainThread` is enabled."/>
+  <variant name="Prefetch.WithPrePrefetch"
+      summary="Prefetch that was constructed from a PrePrefetch was used.
+               Only recorded when `kPrefetchOffTheMainThread` is enabled."/>
+  <variant name="Prerender" summary="Prerender was used."/>
+</variants>
+
+<variants name="NavigationDestinationSuffix">
+  <variant name="All" summary="All navigations"/>
+  <variant name="SRP" summary="Navigation to Google Search Result Page"/>
+</variants>
+
+<!-- LINT.IfChange(NavigationInitiator) -->
+
+<variants name="NavigationInitiator">
   <variant name="Backward" summary="Initiated by a back navigation"/>
   <variant name="BookmarkBar" summary="Initiated from BookmarkBar"/>
   <variant name="ContextMenuOpenLink"
@@ -65,23 +67,29 @@ chromium-metrics-reviews@google.com.
   <variant name="Forward" summary="Initiated by a forward navigation"/>
   <variant name="LinkClick" summary="Initiated by a link click"/>
   <variant name="NewTabPage" summary="Initiated from NewTabPage"/>
+  <variant name="NewTabPageAiMode"
+      summary="Initiated from New Tab Page AI Mode"/>
+  <variant name="NewTabPageRealbox" summary="Initiated from NewTabPageRealbox"/>
+  <variant name="OmniboxAiMode" summary="Initiated from Omnibox AI Mode"/>
   <variant name="OmniboxDefaultSearchEngine"
       summary="Initiated from OmniboxDefaultSearchEngine"/>
   <variant name="OmniboxDirectUrlInput"
       summary="Initiated from OmniboxDirectUrlInput"/>
   <variant name="Other" summary="Initiated from other"/>
   <variant name="Reload" summary="Initiated by a reload navigation"/>
+  <variant name="WebViewLoadUrl" summary="Initiated from WebView.loadUrl()"/>
+  <variant name="WebViewNavigate"
+      summary="Initiated from WebViewCompat.navigate()"/>
 </variants>
 
-<variants name="NavigationDestinationSuffix">
-  <variant name="All" summary="All navigations"/>
-  <variant name="SRP" summary="Navigation to Google Search Result Page"/>
-</variants>
+<!-- LINT.ThenChange(//components/page_load_metrics/browser/navigation_initiator.h:PageLoadMetricsNavigationInitiator|//chrome/browser/page_load_metrics/chrome_navigation_initiator.h:ChromeNavigationInitiator|//android_webview/browser/page_load_metrics/aw_navigation_initiator.h:AwNavigationInitiator) -->
 
 <variants name="PrefetchDataPipeTeeStateLoadingOrSizeExceeded">
   <variant name="Loading" summary=""/>
   <variant name="SizeExceeded" summary=""/>
 </variants>
+
+<!-- LINT.IfChange(PreloadingPredictor) -->
 
 <variants name="PreloadingPredictor">
   <variant name="BackButtonHover"
@@ -127,6 +135,7 @@ chromium-metrics-reviews@google.com.
   <variant name="OmniboxTouchDownPredirector"
       summary="When the preloading URL is predicted from the default search
                suggest due to the user touching down on an Omnibox Search
+               suggestion or pressing the Enter key down to open the default
                suggestion."/>
   <variant name="PointerDownOnAnchor"
       summary="When a pointerdown event happens on a HTTP/HTTPS anchor."/>
@@ -159,6 +168,8 @@ chromium-metrics-reviews@google.com.
       summary="When preloading is triggered by a deterministic viewport-based
                heuristic."/>
 </variants>
+
+<!-- LINT.ThenChange() -->
 
 <variants name="PreloadingType">
   <variant name="NoStatePrefetch" summary=""/>
@@ -208,22 +219,6 @@ chromium-metrics-reviews@google.com.
 <variants name="PreloadServingMetricsPrerenderFallbackMatchSuffix">
   <variant name=".Match0" summary="For the first prefetch matching."/>
   <variant name=".Match1" summary="For the second prefetch matching."/>
-</variants>
-
-<variants name="UsedInstantLoad">
-  <variant name="All" summary="All navigations. No additional condition."/>
-  <variant name="NoInstantLoad" summary="No instant load technology was used."/>
-  <variant name="NoInstantLoadDiskCache"
-      summary="Navigation was served by disk cache without instant load
-               technology."/>
-  <variant name="Prefetch" summary="Prefetch was used."/>
-  <variant name="Prefetch.WithoutPrePrefetch"
-      summary="Prefetch that was not constructed from a PrePrefetch was used.
-               Only recorded when `kPrefetchOffTheMainThread` is enabled."/>
-  <variant name="Prefetch.WithPrePrefetch"
-      summary="Prefetch that was constructed from a PrePrefetch was used.
-               Only recorded when `kPrefetchOffTheMainThread` is enabled."/>
-  <variant name="Prerender" summary="Prerender was used."/>
 </variants>
 
 <variants name="WithPreloadSuffix">
@@ -321,7 +316,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Preloading.Predictor.{PreloadingPredictor}.Precision"
-    enum="PredictorConfusionMatrix" expires_after="2027-04-11">
+    enum="PredictorConfusionMatrix" expires_after="2027-06-13">
   <owner>isaboori@google.com</owner>
   <owner>spelchat@chromium.org</owner>
   <owner>sreejakshetty@chromium.org</owner>
@@ -338,7 +333,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Preloading.Predictor.{PreloadingPredictor}.Recall"
-    enum="PredictorConfusionMatrix" expires_after="2027-04-11">
+    enum="PredictorConfusionMatrix" expires_after="2027-06-13">
   <owner>isaboori@google.com</owner>
   <owner>spelchat@chromium.org</owner>
   <owner>sreejakshetty@chromium.org</owner>
@@ -356,7 +351,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Preloading.Prefetch.PrefetchDataPipeTeeCloneFailed.{PrefetchDataPipeTeeStateLoadingOrSizeExceeded}"
-    units="count" expires_after="2027-04-11">
+    units="count" expires_after="2027-06-13">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -373,7 +368,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Preloading.Prefetch.PrefetchDataPipeTeeDtorState"
-    enum="PrefetchDataPipeTeeState" expires_after="2027-03-21">
+    enum="PrefetchDataPipeTeeState" expires_after="2027-05-23">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -381,6 +376,18 @@ chromium-metrics-reviews@google.com.
     destructor.
 
     It is used for investigation crbug.com/374039756.
+  </summary>
+</histogram>
+
+<histogram name="Preloading.Prefetch.PrefetchResponseReaderBypassedDataPipeTee"
+    enum="Boolean" expires_after="2027-09-12">
+  <owner>kenoss@chromium.org</owner>
+  <owner>chrome-prerendering@google.com</owner>
+  <summary>
+    Records whether `PrefetchResponseReader::OnReceiveResponse` bypassed
+    `PrefetchDataPipeTee` (`true`) or instantiated `PrefetchDataPipeTee`
+    (`false`). Recorded once per servable non-redirect prefetch response
+    received.
   </summary>
 </histogram>
 
@@ -497,7 +504,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Preloading.{PreloadingType}.Attempt.{PreloadingPredictor}.Precision"
-    enum="PredictorConfusionMatrix" expires_after="2027-03-14">
+    enum="PredictorConfusionMatrix" expires_after="2027-05-23">
   <owner>isaboori@google.com</owner>
   <owner>spelchat@chromium.org</owner>
   <owner>sreejakshetty@chromium.org</owner>
@@ -517,7 +524,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Preloading.{PreloadingType}.Attempt.{PreloadingPredictor}.Recall"
-    enum="PredictorConfusionMatrix" expires_after="2027-04-11">
+    enum="PredictorConfusionMatrix" expires_after="2027-06-13">
   <owner>isaboori@google.com</owner>
   <owner>spelchat@chromium.org</owner>
   <owner>sreejakshetty@chromium.org</owner>
@@ -538,7 +545,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Preloading.{PreloadingType}.Attempt.{PreloadingPredictor}.TriggeringOutcome"
-    enum="PreloadingTriggeringOutcome" expires_after="2027-04-11">
+    enum="PreloadingTriggeringOutcome" expires_after="2027-06-13">
   <owner>spelchat@chromium.org</owner>
   <owner>sreejakshetty@chromium.org</owner>
   <owner>jbroman@chromium.org</owner>
@@ -554,42 +561,46 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram
-    name="PreloadServingMetrics.PageLoad.Clients.PaintTiming.NavigationToFirstContentfulPaint.WithoutFiltering.{InitiatorLocation}.{NavigationDestinationSuffix}.{UsedInstantLoad}"
-    units="ms" expires_after="2027-04-11">
-  <owner>kenoss@chromium.org</owner>
-  <owner>chrome-prerendering@google.com</owner>
-  <summary>
-    FirstContentfulPaint without foreground filtering.
-
-    Recorded when {InitiatorLocation}, {NavigationDestinationSuffix}, and
-    {UsedInstantLoad}.
-  </summary>
-  <token key="InitiatorLocation" variants="InitiatorLocation"/>
-  <token key="NavigationDestinationSuffix"
-      variants="NavigationDestinationSuffix"/>
-  <token key="UsedInstantLoad" variants="UsedInstantLoad"/>
-</histogram>
-
-<histogram
-    name="PreloadServingMetrics.PageLoad.Clients.PaintTiming.NavigationToFirstContentfulPaint.{InitiatorLocation}.{NavigationDestinationSuffix}.{UsedInstantLoad}"
-    units="ms" expires_after="2027-04-11">
+    name="PreloadServingMetrics.PageLoad.Clients.PaintTiming.NavigationToFirstContentfulPaint.InitiatedBy{NavigationInitiator}.To{NavigationDestinationSuffix}.InstantLoad{InstantLoad}"
+    units="ms" expires_after="2027-06-08">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
     FirstContentfulPaint.
 
-    Recorded when {InitiatorLocation}, {NavigationDestinationSuffix}, and
-    {UsedInstantLoad}.
+    Recorded for {NavigationDestinationSuffix}, {NavigationInitiator}.
+    {InstantLoad}
   </summary>
-  <token key="InitiatorLocation" variants="InitiatorLocation"/>
+  <token key="InstantLoad" variants="InstantLoad"/>
   <token key="NavigationDestinationSuffix"
       variants="NavigationDestinationSuffix"/>
-  <token key="UsedInstantLoad" variants="UsedInstantLoad"/>
+  <token key="NavigationInitiator" variants="NavigationInitiator">
+    <variant name="All" summary="Initiated from any location"/>
+  </token>
+</histogram>
+
+<histogram
+    name="PreloadServingMetrics.PageLoad.Clients.PaintTiming.NavigationToFirstContentfulPaint.WithoutFiltering.InitiatedBy{NavigationInitiator}.To{NavigationDestinationSuffix}.InstantLoad{InstantLoad}"
+    units="ms" expires_after="2027-06-08">
+  <owner>kenoss@chromium.org</owner>
+  <owner>chrome-prerendering@google.com</owner>
+  <summary>
+    FirstContentfulPaint without foreground filtering.
+
+    Recorded for {NavigationDestinationSuffix}, {NavigationInitiator}.
+    {InstantLoad}
+  </summary>
+  <token key="InstantLoad" variants="InstantLoad"/>
+  <token key="NavigationDestinationSuffix"
+      variants="NavigationDestinationSuffix"/>
+  <token key="NavigationInitiator" variants="NavigationInitiator">
+    <variant name="All" summary="Initiated from any location"/>
+  </token>
 </histogram>
 
 <histogram
     name="PreloadServingMetrics.PageLoad.Clients.PaintTiming.NavigationToFirstContentfulPaint.{WithPreloadSuffix}"
-    units="ms" expires_after="2027-04-04">
+    units="ms" expires_after="2027-06-06">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -598,47 +609,56 @@ chromium-metrics-reviews@google.com.
     Recorded when {WithPreloadSuffix}.
 
     Note: This is going to be obsolete. Use
-    PreloadServingMetrics.PageLoad.Clients.PaintTiming.NavigationToFirstContentfulPaint.All.All.{{UsedInstantLoad}}
+    PreloadServingMetrics.PageLoad.Clients.PaintTiming.NavigationToFirstContentfulPaint.InitiatedByAll.ToAll.InstantLoad{{InstantLoad}}
     instead.
   </summary>
   <token key="WithPreloadSuffix" variants="WithPreloadSuffix"/>
 </histogram>
 
 <histogram
-    name="PreloadServingMetrics.PageLoad.Clients.PaintTiming.NavigationToLargestContentfulPaint2.{InitiatorLocation}.{NavigationDestinationSuffix}.{UsedInstantLoad}"
-    units="ms" expires_after="2027-02-07">
+    name="PreloadServingMetrics.PageLoad.Clients.PaintTiming.NavigationToLargestContentfulPaint2.InitiatedBy{NavigationInitiator}.To{NavigationDestinationSuffix}.InstantLoad{InstantLoad}"
+    units="ms" expires_after="2027-06-08">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
     LargestContentfulPaint.
 
-    Recorded when {InitiatorLocation}, {NavigationDestinationSuffix}, and
-    {UsedInstantLoad}.
+    Recorded for {NavigationDestinationSuffix}, {NavigationInitiator}.
+    {InstantLoad}
   </summary>
-  <token key="InitiatorLocation" variants="InitiatorLocation"/>
+  <token key="InstantLoad" variants="InstantLoad"/>
   <token key="NavigationDestinationSuffix"
       variants="NavigationDestinationSuffix"/>
-  <token key="UsedInstantLoad" variants="UsedInstantLoad"/>
+  <token key="NavigationInitiator" variants="NavigationInitiator">
+    <variant name="All" summary="Initiated from any location"/>
+  </token>
 </histogram>
 
 <histogram
-    name="PreloadServingMetrics.{ChromeInitiatorLocation}.{NavigationDestinationSuffix}"
-    enum="UsedInstantLoad" expires_after="2027-04-11">
+    name="PreloadServingMetrics.UsedInstantLoad.InitiatedBy{NavigationInitiator}.To{NavigationDestinationSuffix}"
+    enum="UsedInstantLoad" expires_after="2027-06-04">
+  <owner>nhiroki@chromium.org</owner>
   <owner>robertlin@chromium.org</owner>
+  <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
-    Recorded when navigation finishes. Records the instant load technology used
-    for the navigation. Evaluated for {ChromeInitiatorLocation} and for
-    {NavigationDestinationSuffix}.
+    Records the instant load technology used for a navigation. Recorded when a
+    committed primary main-frame navigation (including prerender activation and
+    BackForwardCache restore) completes, enters BackForwardCache, or the app
+    enters background.
+
+    Recorded for {NavigationDestinationSuffix} {NavigationInitiator}.
   </summary>
-  <token key="ChromeInitiatorLocation" variants="ChromeInitiatorLocation"/>
   <token key="NavigationDestinationSuffix"
       variants="NavigationDestinationSuffix"/>
+  <token key="NavigationInitiator" variants="NavigationInitiator">
+    <variant name="All" summary="Initiated from any location"/>
+  </token>
 </histogram>
 
 <histogram
     name="{PreloadServingMetricsPrefix}.PrefetchMatchMetrics.ActualMatchThen.TimeFromPrefetchContainerAddedToMatchStart"
-    units="ms" expires_after="2027-04-11">
+    units="ms" expires_after="2027-06-13">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -653,7 +673,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="{PreloadServingMetricsPrefix}.PrefetchMatchMetrics.Count"
-    units="count" expires_after="2027-04-11">
+    units="count" expires_after="2027-06-13">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -666,7 +686,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="{PreloadServingMetricsPrefix}.PrefetchMatchMetrics.ExistsPaop"
-    units="bool" expires_after="2027-04-11">
+    units="bool" expires_after="2027-06-13">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -681,7 +701,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="{PreloadServingMetricsPrefix}.PrefetchMatchMetrics.ExistsPaopThen.PotentialCandidateCollectResultAndServableStateAndMatcherAction"
-    units="code" expires_after="2027-03-21">
+    units="code" expires_after="2027-05-23">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -699,7 +719,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="{PreloadServingMetricsPrefix}.PrefetchMatchMetrics.ExistsPaopThen.PotentialCandidateServingResultAndServableStateAndMatcherAction"
-    units="code" expires_after="2027-04-11">
+    units="code" expires_after="2027-06-13">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -715,7 +735,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="{PreloadServingMetricsPrefix}.PrefetchMatchMetrics.ExistsPaopThen.PrefetchStatus"
-    enum="PrefetchStatus" expires_after="2027-04-11">
+    enum="PrefetchStatus" expires_after="2027-06-13">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -730,7 +750,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="{PreloadServingMetricsPrefix}.PrefetchMatchMetrics.ExistsPaopThen.QueueIndexPlus1"
-    units="count" expires_after="2027-04-11">
+    units="count" expires_after="2027-06-13">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -746,7 +766,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="{PreloadServingMetricsPrefix}.PrefetchMatchMetrics.ExistsPaopThen.QueueSize"
-    units="count" expires_after="2027-04-11">
+    units="count" expires_after="2027-06-13">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -761,7 +781,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="{PreloadServingMetricsPrefix}.PrefetchMatchMetrics.ExistsPaopThen.ServableStateAndMatcherAction"
-    units="code" expires_after="2027-04-11">
+    units="code" expires_after="2027-06-13">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -777,7 +797,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="{PreloadServingMetricsPrefix}.PrefetchMatchMetrics.IsPotentialMatch"
-    units="bool" expires_after="2027-04-11">
+    units="bool" expires_after="2027-06-13">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -792,7 +812,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="{PreloadServingMetricsPrefix}.PrefetchMatchMetrics.IsPotentialMatch.WithAheadOfPrerender"
-    units="bool" expires_after="2027-04-11">
+    units="bool" expires_after="2027-06-13">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -808,7 +828,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="{PreloadServingMetricsPrefix}.PrefetchMatchMetrics.PotentialMatchThen.IsActualMatch"
-    units="bool" expires_after="2027-04-11">
+    units="bool" expires_after="2027-06-13">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -822,7 +842,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="{PreloadServingMetricsPrefix}.PrefetchMatchMetrics.PotentialMatchThen.MatchDuration{PreloadServingMetricsActualMatchSuffix}"
-    units="ms" expires_after="2027-04-04">
+    units="ms" expires_after="2027-06-06">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -839,7 +859,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="{PreloadServingMetricsPrefix}.PrefetchMatchMetrics.PotentialMatchThen.NumberOfInitialCandidates"
-    units="count" expires_after="2027-04-11">
+    units="count" expires_after="2027-06-13">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -855,7 +875,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="{PreloadServingMetricsPrefix}.PrefetchMatchMetrics.PotentialMatchThen.NumberOfInitialCandidatesBlockUntilHead"
-    units="count" expires_after="2027-04-11">
+    units="count" expires_after="2027-06-13">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -871,7 +891,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="{PreloadServingMetricsPrefix}.PrefetchMatchMetrics.PotentialMatchThen.PotentialCandidateServingResult.Last"
-    enum="PrefetchPotentialCandidateServingResult" expires_after="2027-04-11">
+    enum="PrefetchPotentialCandidateServingResult" expires_after="2027-06-13">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>
@@ -887,7 +907,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="{PreloadServingMetricsPrefix}.PrefetchMatchMetrics.PotentialMatchThen.WithAheadOfPrerender.PotentialCandidateServingResult"
-    enum="PrefetchPotentialCandidateServingResult" expires_after="2027-04-11">
+    enum="PrefetchPotentialCandidateServingResult" expires_after="2027-06-13">
   <owner>kenoss@chromium.org</owner>
   <owner>chrome-prerendering@google.com</owner>
   <summary>

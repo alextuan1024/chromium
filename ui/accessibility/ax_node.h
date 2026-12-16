@@ -265,6 +265,7 @@ class AX_EXPORT AXNode final {
   // Set the node's accessibility data. This may be done during initialization
   // or later when the node data changes.
   void SetData(const AXNodeData& src);
+  void SetData(AXNodeData&& src);
 
   // Update this node's location. This is separate from |SetData| just because
   // changing only the location is common and should be more efficient than
@@ -459,10 +460,6 @@ class AX_EXPORT AXNode final {
   bool IsOrderedSet() const;
   std::optional<int> GetPosInSet() const;
   std::optional<int> GetSetSize() const;
-
-  // Returns true if this node is a <menubar> or <menulist> that was given the
-  // list role because its contents violate the menu content model.
-  bool IsContentViolatedMenu() const;
 
   // Helpers for GetPosInSet and GetSetSize.
   // Returns true if the role of ordered set matches the role of item.
@@ -797,6 +794,25 @@ class AX_EXPORT AXNode final {
   AXNode* ComputeFirstUnignoredChildRecursive(bool crossing) const;
   AXNode* ComputeNextUnignoredSibling(bool crossing) const;
   AXNode* ComputePreviousUnignoredSibling(bool crossing) const;
+
+  // These do not check whether a tree update is in progress. They are for
+  // walks inside this class which have already checked that once at their
+  // entry point. The walks stay in this node's own tree. With `crossing`, they
+  // can consult a hosted tree and return its root, but do not walk into it.
+  AXNode* GetFirstChildUnchecked() const;
+  AXNode* GetLastChildUnchecked() const;
+  AXNode* GetNextSiblingUnchecked() const;
+  AXNode* GetPreviousSiblingUnchecked() const;
+  AXNode* ComputeNextUnignoredSiblingUnchecked(bool crossing) const;
+  AXNode* ComputePreviousUnignoredSiblingUnchecked(bool crossing) const;
+  AXNode* GetNextUnignoredSiblingUnchecked() const;
+  AXNode* GetPreviousUnignoredSiblingUnchecked() const;
+  using UncheckedUnignoredChildIterator =
+      ChildIteratorBase<AXNode,
+                        &AXNode::GetNextUnignoredSiblingUnchecked,
+                        &AXNode::GetPreviousUnignoredSiblingUnchecked,
+                        &AXNode::GetFirstUnignoredChild,
+                        &AXNode::GetLastUnignoredChild>;
 
   // Returns the manager of the tree that this node hosts, or nullptr.
   AXTreeManager* GetHostedChildTreeManager() const;

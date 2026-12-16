@@ -25,7 +25,6 @@ buildflag_header("buildflags") {
     "ALLOW_CRITICAL_MEMORY_PRESSURE_HANDLING_IN_FOREGROUND=$allow_critical_memory_pressure_handling_in_foreground",
     "MBI_MODE_PER_RENDER_PROCESS_HOST=$_mbi_mode_per_render_process_host",
     "MBI_MODE_PER_SITE_INSTANCE=$_mbi_mode_per_site_instance",
-    "ENABLE_MEMORY_COORDINATOR_INTERNALS=$enable_memory_coordinator_internals",
   ]
 }
 
@@ -142,7 +141,11 @@ source_set("common") {
     "lazy_shared_url_loader_factory.cc",
     "lazy_shared_url_loader_factory.h",
     "media/cdm_info.cc",
+    "memory_coordinator/background_policy.cc",
+    "memory_coordinator/background_policy.h",
     "memory_coordinator/constants.h",
+    "memory_coordinator/forwarding_memory_consumer_registry.cc",
+    "memory_coordinator/forwarding_memory_consumer_registry.h",
     "memory_coordinator/memory_consumer_group_controller.h",
     "memory_coordinator/memory_consumer_group_host.h",
     "memory_coordinator/memory_consumer_registry.cc",
@@ -161,8 +164,6 @@ source_set("common") {
     "process_type.cc",
     "pseudonymization_salt.cc",
     "pseudonymization_salt.h",
-    "scheduler_loop_quarantine_task_observer.cc",
-    "scheduler_loop_quarantine_task_observer.h",
     "service_worker/forwarded_race_network_request_url_loader_factory.cc",
     "service_worker/forwarded_race_network_request_url_loader_factory.h",
     "service_worker/race_network_request_read_buffer_manager.cc",
@@ -285,11 +286,6 @@ source_set("common") {
   libs = []
   ldflags = []
 
-  allow_circular_includes_from = [
-    ":mojo_bindings",
-    "//content/public/common:interfaces",
-  ]
-
   if (is_posix) {
     sources += [
       "shared_file_util.cc",
@@ -409,18 +405,8 @@ source_set("common") {
 
   if (use_clang_profiling_inside_sandbox) {
     sources += [ "profiling_utils.cc" ]
+    deps += [ "//build/config/compiler:compiler_buildflags" ]
   }
-}
-
-# This is used by content/shell as well, which we don't want to depend on the
-# entire content/common.
-component("main_frame_counter") {
-  defines = [ "IS_MAIN_FRAME_COUNTER_IMPL" ]
-  sources = [
-    "main_frame_counter.cc",
-    "main_frame_counter.h",
-  ]
-  deps = [ "//base" ]
 }
 
 # See comment at the top of //content/BUILD.gn for how this works.

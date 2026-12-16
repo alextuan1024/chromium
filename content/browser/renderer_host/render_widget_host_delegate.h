@@ -18,6 +18,7 @@
 #include "content/common/content_export.h"
 #include "content/public/browser/global_routing_id.h"
 #include "content/public/common/drop_data.h"
+#include "content/public/common/page_visibility_state.h"
 #include "services/metrics/public/cpp/ukm_recorder.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
 #include "third_party/blink/public/common/page/drag_operation.h"
@@ -25,8 +26,10 @@
 #include "third_party/blink/public/mojom/input/input_handler.mojom-shared.h"
 #include "third_party/blink/public/mojom/manifest/application_context.mojom.h"
 #include "third_party/blink/public/mojom/manifest/display_mode.mojom.h"
+#include "third_party/skia/include/core/SkColor.h"
 #include "ui/base/mojom/window_show_state.mojom-forward.h"
 #include "ui/base/ui_base_types.h"
+#include "ui/color/color_provider_key.h"
 #include "ui/gfx/geometry/point_f.h"
 #include "ui/gfx/mojom/delegated_ink_point_renderer.mojom.h"
 #include "ui/gfx/native_ui_types.h"
@@ -169,6 +172,19 @@ class CONTENT_EXPORT RenderWidgetHostDelegate {
   virtual void PasteAndMatchStyle() = 0;
   virtual void SelectAll() = 0;
 
+  // Send OS Cut/Copy/Paste/SelectAll/SelectAroundCaret actions directly to
+  // `widget_host` while preserving delegate-level tracking (interaction time,
+  // metrics, and paste observers).
+  virtual void CutForWidget(RenderWidgetHostImpl* widget_host) {}
+  virtual void CopyForWidget(RenderWidgetHostImpl* widget_host) {}
+  virtual void PasteForWidget(RenderWidgetHostImpl* widget_host) {}
+  virtual void SelectAllForWidget(RenderWidgetHostImpl* widget_host) {}
+  virtual void SelectAroundCaretForWidget(
+      RenderWidgetHostImpl* widget_host,
+      blink::mojom::SelectionGranularity granularity,
+      bool should_show_handle,
+      bool should_show_context_menu) {}
+
   // Requests the renderer to move the selection extent to a new position.
   virtual void MoveRangeSelectionExtent(const gfx::Point& extent) {}
 
@@ -235,6 +251,22 @@ class CONTENT_EXPORT RenderWidgetHostDelegate {
 
   // Returns whether the associated tab is in fullscreen mode.
   virtual bool IsFullscreen();
+
+  // Returns the visibility state reported to the pages hosted by this
+  // delegate, taking capturing and Picture-in-Picture into account. Delegates
+  // without a visibility concept report kVisible.
+  virtual PageVisibilityState GetPageVisibilityState() const;
+
+  // Returns the per-page base background color last set by the embedder
+  // (see `WebContents::SetPageBaseBackgroundColor()`), if any. Nullopt means
+  // the blink default should be used. May be transparent (e.g. WebUI
+  // overlays and bubbles); callers that require opacity must check it.
+  virtual std::optional<SkColor> GetBaseBackgroundColor();
+
+  // Returns the color mode (light/dark) associated with this widget's view,
+  // honoring per-profile or Incognito themes rather than the process-wide
+  // web NativeTheme.
+  virtual ui::ColorProviderKey::ColorMode GetColorMode() const;
 
   // Returns true if the widget's frame content needs to be stored before
   // eviction and displayed until a new frame is generated. If false, a white
@@ -402,6 +434,17 @@ class CONTENT_EXPORT RenderWidgetHostDelegate {
   // line of death (the top of the top-level main frame). See
   // crbug.com/424995036.
   virtual gfx::Rect ConstrainPopupBounds(const gfx::Rect& bounds);
+
+  // Updates the bounds of an already-shown popup widget after applying bounds
+  // constraints and active permission prompt exclusion checks.
+  // `render_widget_host` must be non-null and may be synchronously destroyed
+  // if the updated bounds are not permitted.
+  virtual void SetPopupWidgetBounds(RenderWidgetHostImpl* render_widget_host,
+                                    const gfx::Rect& bounds);
+
+  // Returns the line of death in screen coordinates, or std::nullopt if popups
+  // are not constrained to it. See ConstrainPopupBounds().
+  virtual std::optional<int> GetPopupLineOfDeath();
 
   // Returns the amount that this view has been resized by a showing virtual
   // keyboard or 0 if the virtual keyboard is hidden or in a mode that doesn't

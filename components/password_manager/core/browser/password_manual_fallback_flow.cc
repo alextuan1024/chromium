@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <string>
 
 #include "base/check.h"
 #include "base/check_deref.h"
@@ -30,11 +31,13 @@
 #include "components/password_manager/core/browser/password_form_cache.h"
 #include "components/password_manager/core/browser/password_form_digest.h"
 #include "components/password_manager/core/browser/password_manager_client.h"
+#include "components/password_manager/core/browser/password_manager_constants.h"
 #include "components/password_manager/core/browser/password_manager_driver.h"
 #include "components/password_manager/core/browser/password_manager_metrics_util.h"
 #include "components/password_manager/core/browser/password_manager_util.h"
 #include "components/password_manager/core/browser/password_manual_fallback_metrics_recorder.h"
 #include "components/password_manager/core/browser/password_store/password_form_converters.h"
+#include "components/password_manager/core/browser/password_string.h"
 #include "components/password_manager/core/browser/password_ui_utils.h"
 #include "components/password_manager/core/browser/ui/credential_ui_entry.h"
 #include "url/gurl.h"
@@ -126,6 +129,17 @@ PasswordManualFallbackFlow::PasswordManualFallbackFlow(
 
 PasswordManualFallbackFlow::~PasswordManualFallbackFlow() {
   CancelBiometricReauthIfOngoing();
+  // Hiding the popup must not call back into `this`, which is being destroyed,
+  // possibly together with its driver (e.g. when its frame is deleted).
+  weak_ptr_factory_.InvalidateWeakPtrs();
+  // The weak pointers are gone, so the popup reports no filling product.
+  // Matching session IDs identify it as ours.
+  if (autofill_client_ && last_session_id_ &&
+      last_session_id_ ==
+          autofill_client_->GetSessionIdForCurrentAutofillSuggestions()) {
+    autofill_client_->HideSuggestions(
+        autofill::SuggestionHidingReason::kStaleData, /*product=*/std::nullopt);
+  }
   form_fetcher_->RemoveConsumer(this);
 }
 
@@ -263,7 +277,7 @@ void PasswordManualFallbackFlow::DidSelectSuggestion(
           form->username_element_renderer_id,
           form->password_element_renderer_id,
           GetUsernameFromLabel(suggestion.labels[0][0].value),
-          std::u16string(entry_payload.password.length(), '*'));
+          std::u16string(kPasswordPreviewMask));
       break;
     }
     case autofill::SuggestionType::kPasswordFieldByFieldFilling: {
@@ -363,12 +377,18 @@ void PasswordManualFallbackFlow::DidAcceptSuggestion(
           payload, /*on_allowed=*/base::BindOnce(
               &PasswordManualFallbackFlow::MaybeAuthenticateBeforeFilling,
               weak_ptr_factory_.GetWeakPtr(),
-              base::BindOnce(&PasswordManagerDriver::FillField,
-                             base::Unretained(password_manager_driver_),
-                             field_id_.renderer_id, payload.password,
-                             autofill::FieldPropertiesFlags::
-                                 kAutofilledPasswordFormFilledViaManualFallback,
-                             base::DoNothing()),
+              base::BindOnce(
+                  [](PasswordManagerDriver* driver,
+                     autofill::FieldRendererId field_id,
+                     const PasswordString& password) {
+                    driver->FillField(
+                        field_id, password.value(),
+                        autofill::FieldPropertiesFlags::
+                            kAutofilledPasswordFormFilledViaManualFallback,
+                        base::DoNothing());
+                  },
+                  base::Unretained(password_manager_driver_),
+                  field_id_.renderer_id, payload.password),
 
               // Request reauth if filling the password on a non password field.
               form ? field_id_.renderer_id != form->password_element_renderer_id
@@ -434,10 +454,6 @@ void PasswordManualFallbackFlow::OnTabSelected(
   NOTREACHED();
 }
 
-bool PasswordManualFallbackFlow::IsSearching() const {
-  return false;
-}
-
 autofill::FieldGlobalId PasswordManualFallbackFlow::GetQueriedFieldId() const {
   return field_id_;
 }
@@ -475,8 +491,8 @@ void PasswordManualFallbackFlow::RunFlowImpl(
       std::move(suggestions),
       autofill::AutofillSuggestionTriggerSource::kManualFallbackPasswords,
       /*form_control_ax_id=*/0, autofill::PopupAnchorType::kField);
-  autofill_client_->ShowAutofillSuggestions(open_args,
-                                            weak_ptr_factory_.GetWeakPtr());
+  last_session_id_ = autofill_client_->ShowAutofillSuggestions(
+      open_args, weak_ptr_factory_.GetWeakPtr());
 }
 
 void PasswordManualFallbackFlow::MaybeAuthenticateBeforeFilling(

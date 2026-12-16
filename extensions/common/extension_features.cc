@@ -14,9 +14,6 @@ namespace extensions_features {
 // API Features
 ///////////////////////////////////////////////////////////////////////////////
 
-BASE_FEATURE(kApiAlarmsClearAllReturnUndefined,
-             base::FEATURE_ENABLED_BY_DEFAULT);
-
 BASE_FEATURE(kApiTabsSplitView, base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kApiContentSettingsClipboard, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -35,6 +32,26 @@ BASE_FEATURE(kApiContextualTasksPrivateAba, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kApiGlicPrivate, base::FEATURE_ENABLED_BY_DEFAULT);
 
+BASE_FEATURE(kApiGlicPrivateTabSharing, base::FEATURE_DISABLED_BY_DEFAULT);
+
+const base::FeatureParam<std::string> kGlicTabSharingUploadGrpcUrlParam(
+    &kApiGlicPrivateTabSharing,
+    /*name=*/"upload_grpc_url",
+    /*default_value=*/
+    "https://geminiweb-pa.googleapis.com/$rpc/"
+    "assistant.lamda.bard.GeminiWebService/ProcessFile");
+
+const base::FeatureParam<std::string> kGlicTabSharingUploadScottyUrlParam(
+    &kApiGlicPrivateTabSharing,
+    /*name=*/"upload_scotty_url",
+    /*default_value=*/"https://push.clients6.google.com/upload/");
+
+const base::FeatureParam<std::string>
+    kGlicTabSharingDisableContextSharingListParam(
+        &kApiGlicPrivateTabSharing,
+        /*name=*/"disable_context_sharing_list",
+        /*default_value=*/"");
+
 BASE_FEATURE(kApiEnterpriseReportingPrivateOnDataMaskingRulesTriggered,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -46,8 +63,7 @@ BASE_FEATURE(kApiGlicAccessFromGoogleWebpage,
 
 BASE_FEATURE(kApiGlicAccessFromPromotionPage, base::FEATURE_ENABLED_BY_DEFAULT);
 
-BASE_FEATURE(kApiGlicAccessFromWebContinuity,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kApiGlicAccessFromWebContinuity, base::FEATURE_ENABLED_BY_DEFAULT);
 
 const base::FeatureParam<std::string> kProdPromptEndpointUrlParam(
     &kApiGlicAccessFromGoogleWebpage,
@@ -92,16 +108,17 @@ BASE_FEATURE(kApiRuntimeGetDocumentId, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kWebRequestSecurityInfo, base::FEATURE_DISABLED_BY_DEFAULT);
 
-BASE_FEATURE(kWebRequestPerContextEventDispatch,
-             base::FEATURE_ENABLED_BY_DEFAULT);
-
 BASE_FEATURE(kApiDesktopAndroidNativeMessaging,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kApiDesktopAndroidNativeMessagingBypassExtensionAllowlist,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kApiSidebar, base::FEATURE_DISABLED_BY_DEFAULT);
+
+BASE_FEATURE(kApiAgent, base::FEATURE_DISABLED_BY_DEFAULT);
+
+BASE_FEATURE(kApiAgentProvider, base::FEATURE_DISABLED_BY_DEFAULT);
 
 ///////////////////////////////////////////////////////////////////////////////
 // Other Features
@@ -131,10 +148,20 @@ BASE_FEATURE(kComponentExtensionAllowWorkerChromeResources,
 BASE_FEATURE(kCrxInstallerVerifyReloadedManifest,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
-BASE_FEATURE(kCWSReviewPromptingNativeUI, base::FEATURE_DISABLED_BY_DEFAULT);
+// Not launched on desktop Android.
+BASE_FEATURE(kCWSReviewPromptingNativeUI,
+#if BUILDFLAG(IS_ANDROID)
+             base::FEATURE_DISABLED_BY_DEFAULT
+#else
+             base::FEATURE_ENABLED_BY_DEFAULT
+#endif
+);
 
 BASE_FEATURE(kDeclarativeNetRequestRestrictResponseHeaderValueMatching,
              base::FEATURE_ENABLED_BY_DEFAULT);
+
+BASE_FEATURE(kDeferExtensionServiceWorkerStartup,
+             base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kEnableWebHidInWebView, base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -151,9 +178,14 @@ BASE_FEATURE(kExtensionDebuggerStrictPolicyRestrictions,
 BASE_FEATURE(kExtensionDownloaderPublisherProofByUpdateUrl,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
+BASE_FEATURE(kExtensionGetDynamicRulesOffThread,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
 BASE_FEATURE(kExtensionLocalizationGuid, base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kExtensionIconVariants, base::FEATURE_DISABLED_BY_DEFAULT);
+
+BASE_FEATURE(kExtensionIsolatedModeSettings, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kExtensionsBackgroundCompilation,
              base::FEATURE_DISABLED_BY_DEFAULT);
@@ -181,6 +213,8 @@ BASE_FEATURE(kExtensionOpenTabSetInitiatorOrigin,
 
 BASE_FEATURE(kExtensionProtocolHandlers, base::FEATURE_ENABLED_BY_DEFAULT);
 
+BASE_FEATURE(kExtensionStorageGetOffThread, base::FEATURE_DISABLED_BY_DEFAULT);
+
 BASE_FEATURE(kExtensionTabContextMenu, base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kExtensionsMenuAccessControl,
@@ -205,6 +239,9 @@ BASE_FEATURE(kForceWebRequestProxyForTest, base::FEATURE_DISABLED_BY_DEFAULT);
 BASE_FEATURE(kInitialWebUIWithoutExtensions, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kLaunchWindowsNativeHostsDirectly,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
+BASE_FEATURE(kRestrictScriptInjectionInMimeHandlerHostDocument,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kSafeBrowsingCrxAllowlistAutoDisable,

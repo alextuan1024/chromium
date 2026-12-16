@@ -332,6 +332,9 @@ HEADLESS_MODE_PROTOCOL_TEST(SetZoomedWindowBounds,
 HEADLESS_MODE_PROTOCOL_TEST(PrintToPdfTinyPage,
                             "shared/print-to-pdf-tiny-page.js")
 
+HEADLESS_MODE_PROTOCOL_TEST(PrintToPdfPaperSizeRoundsToZero,
+                            "shared/print-to-pdf-paper-size-rounds-to-zero.js")
+
 HEADLESS_MODE_PROTOCOL_TEST(ScreenDetailsMultipleScreens,
                             "shared/screen-details-multiple-screens.js")
 
@@ -445,6 +448,10 @@ HEADLESS_MODE_PROTOCOL_TEST(WindowScreenSizeOrientation,
 HEADLESS_MODE_PROTOCOL_TEST(AutofillTriggerCreditCard,
                             "autofill/autofill-trigger-credit-card.js")
 
+HEADLESS_MODE_PROTOCOL_TEST(
+    AutofillTriggerAfterPrerenderActivation,
+    "autofill/autofill-trigger-after-prerender-activation.js")
+
 HEADLESS_MODE_PROTOCOL_TEST(DispatchMouseEventScreenCoordinates,
                             "shared/dispatch-mouse-event-screen-coordinates.js")
 
@@ -537,6 +544,10 @@ HEADLESS_MODE_PROTOCOL_TEST(InteractionMediaFeatures,
 
 HEADLESS_MODE_PROTOCOL_TEST(StorageCookiesIsolatedByContext,
                             "storage/storage-cookies-isolated-by-context.js")
+
+HEADLESS_MODE_PROTOCOL_TEST(
+    CreateTargetUsesSessionBrowserContext,
+    "target/create-target-uses-session-browser-context.js")
 
 class HeadlessModeProtocolBrowserTestWithDownload
     : public HeadlessModeProtocolBrowserTest {

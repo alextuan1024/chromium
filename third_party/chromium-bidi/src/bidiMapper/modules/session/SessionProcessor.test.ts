@@ -22,6 +22,7 @@ import sinon from 'sinon';
 
 import type {CdpClient} from '../../../cdp/CdpClient.js';
 import {
+  type GoogSession,
   InvalidArgumentException,
   Session,
   SessionNotCreatedException,
@@ -54,7 +55,7 @@ describe('SessionProcessor', () => {
     } as unknown as sinon.SinonStubbedInstance<CdpClient>;
     browsingContextStorage = new BrowsingContextStorage();
     initConnection = sinon.stub<[MapperOptions], Promise<void>>().resolves();
-    aclManager = new AclManager(browsingContextStorage);
+    aclManager = new AclManager(browsingContextStorage, sinon.stub());
     sessionProcessor = new SessionProcessor(
       eventManager,
       browserCdpClient,
@@ -70,11 +71,47 @@ describe('SessionProcessor', () => {
       });
 
       assert.notProperty(result.capabilities, 'goog:sessionType');
+      assert.strictEqual(result.capabilities.browserName, 'Chrome');
+      assert.strictEqual(result.capabilities.browserVersion, '140.0.0.0');
       assert.isFalse(aclManager.isEnabled());
       assert.isTrue(aclManager.isCommandAllowed('network.addIntercept'));
     });
 
-    it('enables empty ACL when goog:sessionType is restricted in alwaysMatch', async () => {
+    it('extracts browserName and browserVersion for HeadlessChrome product', async () => {
+      browserCdpClient.sendCommand.resolves({
+        protocolVersion: '1.3',
+        product: 'HeadlessChrome/159.0.8154.13',
+        revision: '@0000000000000000000000000000000000000000',
+        userAgent: 'Mozilla/5.0',
+        jsVersion: '1.0',
+      });
+
+      const result = await sessionProcessor.new({
+        capabilities: {},
+      });
+
+      assert.strictEqual(result.capabilities.browserName, 'HeadlessChrome');
+      assert.strictEqual(result.capabilities.browserVersion, '159.0.8154.13');
+    });
+
+    it('falls back to product and revision when product has no slash', async () => {
+      browserCdpClient.sendCommand.resolves({
+        protocolVersion: '1.3',
+        product: 'Chromium',
+        revision: '12345',
+        userAgent: 'Mozilla/5.0',
+        jsVersion: '1.0',
+      });
+
+      const result = await sessionProcessor.new({
+        capabilities: {},
+      });
+
+      assert.strictEqual(result.capabilities.browserName, 'Chromium');
+      assert.strictEqual(result.capabilities.browserVersion, '12345');
+    });
+
+    it('enables the ACL without grants when goog:sessionType is restricted in alwaysMatch', async () => {
       const result = await sessionProcessor.new({
         capabilities: {
           alwaysMatch: {
@@ -85,14 +122,11 @@ describe('SessionProcessor', () => {
 
       assert.strictEqual(result.capabilities['goog:sessionType'], 'restricted');
       assert.isTrue(aclManager.isEnabled());
-      assert.deepEqual(aclManager.getAcl(), {
-        default: {commands: [], events: []},
-        perNavigable: {},
-      });
+      // The session starts without grants.
       assert.isFalse(aclManager.isCommandAllowed('browsingContext.getTree'));
     });
 
-    it('enables empty ACL when goog:sessionType is restricted in firstMatch', async () => {
+    it('enables the ACL without grants when goog:sessionType is restricted in firstMatch', async () => {
       const result = await sessionProcessor.new({
         capabilities: {
           firstMatch: [
@@ -105,10 +139,7 @@ describe('SessionProcessor', () => {
 
       assert.strictEqual(result.capabilities['goog:sessionType'], 'restricted');
       assert.isTrue(aclManager.isEnabled());
-      assert.deepEqual(aclManager.getAcl(), {
-        default: {commands: [], events: []},
-        perNavigable: {},
-      });
+      // The session starts without grants.
       assert.isFalse(aclManager.isCommandAllowed('browsingContext.getTree'));
     });
 
@@ -421,37 +452,75 @@ describe('SessionProcessor', () => {
     });
   });
 
-  describe('setAcl', () => {
+  describe('requestAccess', () => {
     it('delegates to the ACL manager in a restricted session', async () => {
       aclManager.enable();
-      const acl = {
-        default: {
-          commands: ['browsingContext.getTree', 'browsingContext.navigate'],
-        },
-      };
-      const reason = 'Fill in the checkout form.';
+      const params = {
+        grants: [{commands: ['browsingContext.getTree'], events: []}],
+        reason: 'Fill in the checkout form.',
+      } satisfies GoogSession.RequestAccessParameters;
       const result = {
-        acl: {default: {commands: ['browsingContext.getTree']}},
-        denied: {acl: {default: {commands: ['browsingContext.navigate']}}},
-      };
-      const updateAcl = sinon.stub(aclManager, 'updateAcl').resolves(result);
+        grants: [
+          {
+            grant: 'grant-1',
+            source: 'agent',
+            reason: 'Fill in the checkout form.',
+            commands: ['browsingContext.getTree'],
+            events: [],
+            context: null,
+            active: true,
+          },
+        ],
+      } satisfies GoogSession.RequestAccessResult;
+      const requestAccess = sinon
+        .stub(aclManager, 'requestAccess')
+        .resolves(result);
 
-      assert.deepEqual(await sessionProcessor.setAcl({acl, reason}), result);
-      sinon.assert.calledOnceWithExactly(updateAcl, acl, reason);
+      assert.deepEqual(await sessionProcessor.requestAccess(params), result);
+      sinon.assert.calledOnceWithExactly(requestAccess, params);
     });
 
     it('throws UnsupportedOperationException in a standard session', async () => {
-      const updateAcl = sinon.stub(aclManager, 'updateAcl');
+      const requestAccess = sinon.stub(aclManager, 'requestAccess');
 
       let error: unknown;
       try {
-        await sessionProcessor.setAcl({acl: {}});
+        await sessionProcessor.requestAccess({
+          grants: [{commands: ['browsingContext.getTree'], events: []}],
+        });
       } catch (err) {
         error = err;
       }
-
       assert.instanceOf(error, UnsupportedOperationException);
-      sinon.assert.notCalled(updateAcl);
+      assert.include(
+        (error as Error).message,
+        "Command 'goog:session.requestAccess' requires a restricted session.",
+      );
+      sinon.assert.notCalled(requestAccess);
+    });
+  });
+
+  describe('revokeAccess', () => {
+    it('delegates to the ACL manager in a restricted session', () => {
+      aclManager.enable();
+      const params = {
+        grants: ['grant-1'],
+      } satisfies GoogSession.RevokeAccessParameters;
+      const revokeAccess = sinon.stub(aclManager, 'revokeAccess');
+
+      assert.deepEqual(sessionProcessor.revokeAccess(params), {});
+      sinon.assert.calledOnceWithExactly(revokeAccess, params);
+    });
+
+    it('throws UnsupportedOperationException in a standard session', () => {
+      const revokeAccess = sinon.stub(aclManager, 'revokeAccess');
+
+      assert.throws(
+        () => sessionProcessor.revokeAccess({grants: ['grant-1']}),
+        UnsupportedOperationException,
+        "Command 'goog:session.revokeAccess' requires a restricted session.",
+      );
+      sinon.assert.notCalled(revokeAccess);
     });
   });
 });

@@ -61,7 +61,6 @@ public class NewTabPageUtils {
         int INCOGNITO = 1;
         int CREATE_IMAGE = 2;
         int ADD_IMAGE = 3;
-        // TODO(crbug.com/568005713): Show both chips. Only the incognito chip is shown for now.
         int ADD_IMAGE_AND_CREATE_IMAGE = 4;
         int NUM_ENTRIES = 5;
     }
@@ -103,8 +102,10 @@ public class NewTabPageUtils {
         targetView.setLayoutParams(marginLayoutParams);
     }
 
-    /** Returns the {@link PaddingStyle} for NTP Aurora. */
+    /** Returns the {@link PaddingStyle} for NTP Aurora, or DEFAULT if NTP Aurora is disabled. */
     public static @PaddingStyle int getPaddingStyleForAurora() {
+        if (!isNtpAuroraEnabled()) return PaddingStyle.DEFAULT;
+
         return ChromeFeatures.NtpAuroraPaddingStyle.getValue();
     }
 
@@ -234,8 +235,7 @@ public class NewTabPageUtils {
      * skipped for {@link PaddingStyle#DEFAULT}.
      */
     private static boolean shouldKeepFeedAlignedWithoutComposeplate() {
-        return isNtpAuroraEnabled()
-                && getPaddingStyleForAurora() != PaddingStyle.DEFAULT
+        return getPaddingStyleForAurora() != PaddingStyle.DEFAULT
                 && getLayoutTypeForAuroraV2() != LayoutType.DEFAULT;
     }
 

@@ -35,7 +35,6 @@ import android.util.Size;
 import android.view.ContextThemeWrapper;
 import android.view.LayoutInflater;
 import android.view.View;
-import android.view.View.MeasureSpec;
 import android.view.ViewGroup.LayoutParams;
 import android.view.ViewStub;
 import android.widget.FrameLayout;
@@ -642,10 +641,7 @@ public final class TabGridViewBinderUnitTest {
 
     /** Measures and lays out the detached card with the size of its LayoutParams. */
     private void layoutViewGroup() {
-        mViewGroup.measure(
-                MeasureSpec.makeMeasureSpec(mLayoutParams.width, MeasureSpec.EXACTLY),
-                MeasureSpec.makeMeasureSpec(mLayoutParams.height, MeasureSpec.EXACTLY));
-        mViewGroup.layout(0, 0, mLayoutParams.width, mLayoutParams.height);
+        RobolectricUtil.measureAndLayout(mViewGroup, mLayoutParams.width, mLayoutParams.height);
     }
 
     private void assertThumbnailPlaceholderColor(boolean isSelected) {
@@ -784,5 +780,77 @@ public final class TabGridViewBinderUnitTest {
                 mContext.getString(
                         R.string.accessibility_tabstrip_tab_pinned_picture_in_picture, title),
                 mTabTitleView.getContentDescription());
+    }
+
+    @Test
+    public void testUnsetTabActionState_hidesActionButton() {
+        TabActionListener listener = mock(TabActionListener.class);
+        mModel.set(TabProperties.TAB_ACTION_STATE, TabActionState.UNSET);
+        mModel.set(
+                TabProperties.TAB_ACTION_BUTTON_DATA,
+                new TabActionButtonData(TabActionButtonType.CLOSE, listener));
+
+        // Binding action button data for a read-only card must not assert or show the button.
+        TabGridViewBinder.bindTab(mModel, mViewGroup, TabProperties.TAB_ACTION_BUTTON_DATA);
+
+        assertEquals(View.INVISIBLE, mActionButton.getVisibility());
+        assertNull(mActionButton.getDrawable());
+        assertNull(mActionButton.getBackground());
+        assertFalse(mActionButton.isFocusable());
+        assertEquals(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO, mActionButton.getImportantForAccessibility());
+    }
+
+    @Test
+    public void testClosableToUnsetTabActionState_hidesAndClearsActionButton() {
+        TabActionListener listener = mock(TabActionListener.class);
+        mModel.set(
+                TabProperties.TAB_ACTION_BUTTON_DATA,
+                new TabActionButtonData(TabActionButtonType.CLOSE, listener));
+        TabGridViewBinder.bindTab(mModel, mViewGroup, TabProperties.TAB_ACTION_BUTTON_DATA);
+        assertEquals(View.VISIBLE, mActionButton.getVisibility());
+        assertNotNull(mActionButton.getDrawable());
+        assertTrue(mActionButton.isFocusable());
+
+        mModel.set(TabProperties.TAB_ACTION_STATE, TabActionState.UNSET);
+        TabGridViewBinder.bindTab(mModel, mViewGroup, TabProperties.TAB_ACTION_BUTTON_DATA);
+
+        assertEquals(View.INVISIBLE, mActionButton.getVisibility());
+        assertNull(mActionButton.getDrawable());
+        assertNull(mActionButton.getBackground());
+        assertFalse(mActionButton.isFocusable());
+        assertEquals(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO, mActionButton.getImportantForAccessibility());
+    }
+
+    @Test
+    public void testSelectableTabActionState_showsSelectionToggle() {
+        TabActionListener listener = mock(TabActionListener.class);
+        mModel.set(TabProperties.TAB_ACTION_STATE, TabActionState.SELECTABLE);
+        mModel.set(
+                TabProperties.TAB_ACTION_BUTTON_DATA,
+                new TabActionButtonData(TabActionButtonType.SELECT, listener));
+
+        TabGridViewBinder.bindTab(mModel, mViewGroup, TabProperties.TAB_ACTION_BUTTON_DATA);
+
+        assertEquals(View.VISIBLE, mActionButton.getVisibility());
+        assertNotNull(mActionButton.getBackground());
+        assertNotNull(mActionButton.getDrawable());
+        assertFalse(mActionButton.isFocusable());
+    }
+
+    @Test
+    public void testUnsetTabActionState_keepsAlertIndicatorInsideCard() {
+        mModel.set(TabProperties.TAB_ACTION_STATE, TabActionState.UNSET);
+        mModel.set(TabProperties.ALERT_STATE, TabAlert.AUDIO_PLAYING);
+
+        TabGridViewBinder.bindTab(mModel, mViewGroup, TabProperties.ALERT_STATE);
+        layoutViewGroup();
+
+        // The alert indicator is constrained to the hidden action button, so it must keep its
+        // position next to the button slot instead of moving past the card's end edge.
+        View cardView = mViewGroup.findViewById(R.id.card_view);
+        assertEquals(View.VISIBLE, mAlertIndicatorView.getVisibility());
+        assertTrue(mAlertIndicatorView.getRight() <= cardView.getRight());
     }
 }

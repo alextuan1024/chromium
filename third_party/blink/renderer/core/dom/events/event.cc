@@ -22,6 +22,7 @@
 
 #include "third_party/blink/renderer/core/dom/events/event.h"
 
+#include "base/check.h"
 #include "third_party/blink/renderer/core/dom/css_pseudo_element.h"
 #include "third_party/blink/renderer/core/dom/events/event_dispatcher.h"
 #include "third_party/blink/renderer/core/dom/events/event_path.h"
@@ -48,8 +49,19 @@
 #include "third_party/blink/renderer/platform/bindings/script_state.h"
 #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+#include "third_party/blink/renderer/platform/wtf/size_assertions.h"
 
 namespace blink {
+
+struct SameSizeAsEvent : public ScriptWrappable, public DOMOriginUtils {
+  AtomicString type;
+  probe::AsyncTaskContext async_task_context;
+  base::TimeTicks platform_time_stamp;
+  Member<void*> members[5];
+  uint8_t flags_and_enums[4];
+};
+
+ASSERT_SIZE(Event, SameSizeAsEvent);
 
 Event::Event() : Event(g_empty_atom, Bubbles::kNo, Cancelable::kNo) {
   was_initialized_ = false;
@@ -81,6 +93,10 @@ Event::Event(const AtomicString& event_type,
              ComposedMode composed_mode,
              base::TimeTicks platform_time_stamp)
     : type_(event_type),
+      platform_time_stamp_(platform_time_stamp),
+      current_target_(nullptr),
+      handling_passive_(PassiveMode::kNotPassiveDefault),
+      event_phase_(Event::PhaseType::kNone),
       bubbles_(bubbles == Bubbles::kYes),
       cancelable_(cancelable == Cancelable::kYes),
       composed_(composed_mode == ComposedMode::kComposed),
@@ -95,10 +111,7 @@ Event::Event(const AtomicString& event_type,
       fire_only_capture_listeners_at_target_(false),
       fire_only_non_capture_listeners_at_target_(false),
       copy_event_path_from_underlying_event_(false),
-      handling_passive_(PassiveMode::kNotPassiveDefault),
-      event_phase_(Event::PhaseType::kNone),
-      current_target_(nullptr),
-      platform_time_stamp_(platform_time_stamp) {}
+      is_in_dispatch_post_process_(false) {}
 
 Event::Event(const AtomicString& event_type,
              const EventInit* initializer,
@@ -259,16 +272,20 @@ void Event::preventDefault() {
     prevent_default_called_on_uncancelable_event_ = true;
 }
 
-EventTarget* Event::target() const {
-  // Pseudo-elements must never be exposed to script, but `target_` can be one
-  // while script can observe this event. For example, while default event
-  // handlers run, `target_` is a pseudo-element with activation behavior (see
-  // EventDispatcher::DispatchEventPostProcess()), and script run from there
-  // (e.g. a DOMActivate listener) can read the target of an event it kept.
-  // Also, the targets of coalesced and predicted pointer events are set to the
-  // raw dispatch node. Expose the originating element instead, or null if the
-  // pseudo-element is no longer connected (e.g. it has been disposed).
-  Node* node = target_ ? target_->ToNode() : nullptr;
+// static
+EventTarget* Event::ResolvePseudoElementTarget(EventTarget* target) {
+  // Pseudo-elements must not be exposed where an EventTarget is expected
+  // (script-facing pseudo-elements use the CSSPseudoElement proxy, never the
+  // internal PseudoElement node), but targets and relatedTargets can be
+  // pseudo-elements while script can observe the event. For example, while
+  // default event handlers run, `target_` is a pseudo-element with activation
+  // behavior (see EventDispatcher::DispatchEventPostProcess()), and script run
+  // from there (e.g. a DOMActivate listener) can read the target of an event
+  // it kept. Also, the targets of coalesced and predicted pointer events are
+  // set to the raw dispatch node. Expose the originating element instead, or
+  // null if the pseudo-element is no longer connected (e.g. it has been
+  // disposed).
+  Node* node = target ? target->ToNode() : nullptr;
   if (auto* pseudo_element = DynamicTo<PseudoElement>(node)) {
     if (!pseudo_element->isConnected()) {
       return nullptr;
@@ -279,7 +296,46 @@ EventTarget* Event::target() const {
     return originating_element;
   }
   DCHECK(!node || !node->IsPseudoElement());
-  return target_.Get();
+  return target;
+}
+
+// static
+void Event::CheckNotPseudoElement(EventTarget* target) {
+  if (!target) {
+    return;
+  }
+  const Node* node = target->ToNode();
+  CHECK(!node || !node->IsPseudoElement());
+}
+
+EventTarget* Event::target() const {
+  return ResolvePseudoElementTarget(target_.Get());
+}
+
+EventTarget* Event::targetForBindings() const {
+  // While default event handlers and activation behavior run, `target_` is the
+  // raw dispatch node so that they can recognize it, and it is only retargeted
+  // at the end of EventDispatcher::DispatchEventPostProcess(). Script can run
+  // in between (e.g. a DOMActivate listener reading the target of a click
+  // event it kept), so expose what that final step will set (the target
+  // retargeted against the top of the event path, or null if that is in a
+  // shadow tree), to never expose nodes in shadow trees, including user-agent
+  // ones. A non-Node target means script dispatched this event to one from
+  // there, and its listeners see it unchanged.
+  if (is_in_dispatch_post_process_ && target_ && target_->ToNode()) {
+    CHECK(RuntimeEnabledFeatures::
+              RetargetEventTargetInDefaultEventHandlersEnabled());
+    CHECK(HasEventPath());
+    // The window event context can be missing only if a nested dispatch of
+    // this event from there returned early before EnsureWindowEventContext()
+    // (e.g. with an empty event path or an empty PointerEvent type).
+    if (!event_path_->HasWindowEventContext()) {
+      return nullptr;
+    }
+    return ResolvePseudoElementTarget(
+        event_path_->GetWindowEventContext().Target());
+  }
+  return target();
 }
 
 void Event::SetTarget(EventTarget* target) {
@@ -459,7 +515,9 @@ CSSPseudoElement* Event::pseudoTarget() const {
   }
 
   Element* originating_element = pseudo_element_target_->element();
-  if (Retarget(originating_element) == originating_element) {
+  // `RawTarget()` gets retargeted when events bubble out of the current shadow
+  // root. We shouldn't reveal the `PseudoElement` in this case.
+  if (originating_element && RawTarget() == originating_element) {
     return pseudo_element_target_.Get();
   }
   return nullptr;

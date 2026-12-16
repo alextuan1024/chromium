@@ -31,7 +31,6 @@
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/sessions/tab_restore_service_factory.h"
 #include "chrome/browser/sharing_hub/sharing_hub_features.h"
-#include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/skills/skills_service_factory.h"
 #include "chrome/browser/translate/chrome_translate_client.h"
 #include "chrome/browser/ttc/core/states.h"
@@ -49,6 +48,7 @@
 #include "chrome/browser/ui/profiles/profile_view_utils.h"
 #include "chrome/browser/ui/side_panel/side_panel_entry_id.h"
 #include "chrome/browser/ui/side_panel/side_panel_ui.h"
+#include "chrome/browser/ui/tabs/organizer/organizer_panel_controller.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/toolbar/chrome_labs/chrome_labs_utils.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
@@ -69,8 +69,6 @@
 #include "components/policy/core/common/policy_pref_names.h"
 #include "components/prefs/pref_service.h"
 #include "components/sessions/core/tab_restore_service.h"
-#include "components/signin/public/base/consent_level.h"
-#include "components/signin/public/identity_manager/identity_manager.h"
 #include "components/skills/features.h"
 #include "components/subscription_eligibility/ai_subscription_tier_names.h"
 #include "components/tab_groups/tab_group_id.h"
@@ -81,6 +79,7 @@
 #include "content/public/common/profiling.h"
 #include "extensions/browser/extension_registrar.h"
 #include "extensions/browser/extension_registry.h"
+#include "extensions/browser/extension_registry_observer.h"
 #include "extensions/buildflags/buildflags.h"
 #include "printing/buildflags/buildflags.h"
 #include "ui/actions/actions.h"
@@ -91,6 +90,8 @@
 
 #if BUILDFLAG(IS_CHROMEOS)
 #include "chrome/browser/ash/boca/on_task/on_task_locked_controller.h"
+#include "chrome/browser/glic/selection/selection_overlay_controller.h"
+#include "chrome/browser/glic/selection/selection_toolbar_controller.h"
 #include "chrome/browser/platform_util.h"
 #include "chrome/browser/ui/chromeos/locked_state/locked_state_controller.h"
 #include "components/session_manager/core/session_manager.h"
@@ -811,7 +812,6 @@ void BrowserCommandController::InitCommandState() {
       IDC_SHOW_TABS_FROM_OTHER_DEVICES_SIDE_PANEL,
       TabsFromOtherDevicesSidePanelCoordinator::IsSupported(profile()));
   command_updater_->UpdateCommandEnabled(IDC_SHOW_DOWNLOADS, true);
-  command_updater_->UpdateCommandEnabled(IDC_SHOW_COMMENTS_SIDE_PANEL, true);
   command_updater_->UpdateCommandEnabled(IDC_FIND_AND_EDIT_MENU, true);
   command_updater_->UpdateCommandEnabled(IDC_SAVE_AND_SHARE_MENU, true);
   command_updater_->UpdateCommandEnabled(IDC_SHOW_READING_MODE, true);
@@ -832,6 +832,7 @@ void BrowserCommandController::InitCommandState() {
                                          !guest_session);
   command_updater_->UpdateCommandEnabled(IDC_SHOW_SYNC_SETTINGS, true);
   command_updater_->UpdateCommandEnabled(IDC_SHOW_SYNC_PASSPHRASE_DIALOG, true);
+  command_updater_->UpdateCommandEnabled(IDC_SHOW_PASSKEY_UNLOCK, true);
   command_updater_->UpdateCommandEnabled(IDC_TURN_ON_SYNC, true);
   command_updater_->UpdateCommandEnabled(IDC_SHOW_SIGNIN_WHEN_PAUSED, true);
   command_updater_->UpdateCommandEnabled(IDC_SHOW_SIGNIN, true);
@@ -1254,13 +1255,18 @@ void BrowserCommandController::UpdateCommandsForZoomState() {
     }
   }
 
-  if (!contents) {
+  // The zoom commands act on the focused side panel contents rather than on
+  // the active tab, so enable them according to what they would zoom. There
+  // can be side panel contents to zoom even when there is no active tab.
+  content::WebContents* const zoom_target = GetZoomTargetWebContents(browser_);
+  if (!zoom_target) {
     return;
   }
-  command_updater_->UpdateCommandEnabled(IDC_ZOOM_PLUS, CanZoomIn(contents));
+  command_updater_->UpdateCommandEnabled(IDC_ZOOM_PLUS, CanZoomIn(zoom_target));
   command_updater_->UpdateCommandEnabled(IDC_ZOOM_NORMAL,
-                                         CanResetZoom(contents));
-  command_updater_->UpdateCommandEnabled(IDC_ZOOM_MINUS, CanZoomOut(contents));
+                                         CanResetZoom(zoom_target));
+  command_updater_->UpdateCommandEnabled(IDC_ZOOM_MINUS,
+                                         CanZoomOut(zoom_target));
 
   if (zoom_controller) {
     if (auto* const zoom_action = FindAction(kActionZoomNormal, browser_)) {
@@ -1420,9 +1426,6 @@ void BrowserCommandController::UpdateCommandsForFullscreenMode() {
   command_updater_->UpdateCommandEnabled(IDC_CHROME_TIPS, show_main_ui);
   command_updater_->UpdateCommandEnabled(IDC_CHROME_WHATS_NEW, show_main_ui);
 #endif
-  command_updater_->UpdateCommandEnabled(IDC_SHARING_HUB, show_main_ui);
-  command_updater_->UpdateCommandEnabled(IDC_SHARING_HUB_SCREENSHOT,
-                                         show_main_ui);
   command_updater_->UpdateCommandEnabled(IDC_SHOW_APP_MENU, show_main_ui);
   command_updater_->UpdateCommandEnabled(IDC_SHOW_MANAGEMENT_PAGE, true);
 
@@ -1497,8 +1500,9 @@ void BrowserCommandController::UpdateCommandsForLockedFullscreenMode() {
   bool is_locked_fullscreen =
       platform_util::IsBrowserLockedFullscreen(browser_);
   // Sanity check to make sure this function is called only on state change.
-  CHECK_NE(is_locked_fullscreen, is_locked_fullscreen_,
-           base::NotFatalUntil::M162);
+  // TODO(crbug.com/587953336): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK_NE(is_locked_fullscreen, is_locked_fullscreen_);
   if (is_locked_fullscreen == is_locked_fullscreen_) {
     return;
   }
@@ -1522,12 +1526,23 @@ void BrowserCommandController::UpdateCommandsForLockedFullscreenMode() {
       UpdateTabSwitchingCommandState();
       UpdateCommandsForFind();
     }
+    if (auto* browser_window = window()) {
+      browser_window->CloseTabSearchBubble();
+    }
     if (auto* const action = FindAction(kActionSidePanelShowGlic, browser_)) {
       action->SetVisible(false);
     }
-    if (auto* const action =
-            FindAction(kActionGlicSmartSelectionToolbar, browser_)) {
-      action->SetVisible(false);
+    if (auto* const toolbar_controller =
+            glic::SelectionToolbarController::From(browser_)) {
+      toolbar_controller->UpdateState();
+    }
+    // The selection overlay isn't a glic instance, so close it here.
+    for (tabs::TabInterface* tab : *browser_->GetTabStripModel()) {
+      if (auto* overlay = glic::SelectionOverlayController::FromTabWebContents(
+              tab->GetContents());
+          overlay && overlay->IsOverlayShowing()) {
+        overlay->Close();
+      }
     }
     if (auto* service =
             glic::GlicKeyedServiceFactory::GetGlicKeyedService(profile())) {
@@ -1547,10 +1562,19 @@ void BrowserCommandController::UpdateCommandsForLockedFullscreenMode() {
     if (auto* ttc_service = ttc::TtcKeyedService::Get(profile())) {
       ttc_service->EndSession();
     }
+    if (auto* organizer_panel_controller =
+            OrganizerPanelController::From(browser_)) {
+      organizer_panel_controller->SetOrganizerVisible(false,
+                                                      /*immediate=*/true);
+    }
   } else {
     // Do an init call to re-initialize command state after the
     // DisableAllCommands.
     InitCommandState();
+    if (auto* const toolbar_controller =
+            glic::SelectionToolbarController::From(browser_)) {
+      toolbar_controller->UpdateState();
+    }
   }
 }
 
@@ -1642,14 +1666,6 @@ void BrowserCommandController::UpdateGlicState() {
 
       if (auto* const action = FindAction(kActionSidePanelShowGlic, browser_)) {
         action->SetVisible(glic::GlicEnabling::ShouldShowGlicButton(profile()));
-      }
-      if (auto* const action =
-              FindAction(kActionGlicSmartSelectionToolbar, browser_)) {
-        auto* identity_manager =
-            IdentityManagerFactory::GetForProfileIfExists(profile());
-        action->SetVisible(
-            identity_manager &&
-            identity_manager->HasPrimaryAccount(signin::ConsentLevel::kSignin));
       }
     }
   }
@@ -1841,14 +1857,6 @@ void BrowserCommandController::UpdateCommandsForEnableGlicChanged() {
       if (auto* const action = actions::ActionManager::Get().FindAction(
               kActionSidePanelShowGlic, root_action_item)) {
         action->SetVisible(glic::GlicEnabling::ShouldShowGlicButton(profile()));
-      }
-      if (auto* const action = actions::ActionManager::Get().FindAction(
-              kActionGlicSmartSelectionToolbar, root_action_item)) {
-        auto* identity_manager =
-            IdentityManagerFactory::GetForProfileIfExists(profile());
-        action->SetVisible(
-            identity_manager &&
-            identity_manager->HasPrimaryAccount(signin::ConsentLevel::kSignin));
       }
     }
   }

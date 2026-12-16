@@ -7,7 +7,6 @@ package org.chromium.ui.test.util;
 import static androidx.test.espresso.matcher.ViewMatchers.isDisplayed;
 
 import static org.hamcrest.Matchers.instanceOf;
-import static org.hamcrest.Matchers.is;
 
 import android.content.Context;
 import android.graphics.drawable.ColorDrawable;
@@ -21,78 +20,15 @@ import android.widget.TextView;
 import androidx.test.espresso.NoMatchingViewException;
 import androidx.test.espresso.UiController;
 import androidx.test.espresso.ViewAction;
-import androidx.test.espresso.ViewInteraction;
 import androidx.test.espresso.matcher.BoundedMatcher;
 
 import org.hamcrest.Description;
 import org.hamcrest.Matcher;
 import org.junit.Assert;
 
-import org.chromium.base.test.transit.ViewElement;
-import org.chromium.base.test.transit.ViewFinder;
-import org.chromium.base.test.transit.ViewPresence;
-import org.chromium.base.test.util.Criteria;
-import org.chromium.base.test.util.CriteriaHelper;
-
 /** Collection of utilities helping to clarify expectations on views in tests. */
 public class ViewUtils {
     private ViewUtils() {}
-
-    /**
-     * Waits until a visible view matches the given matcher. Fails if the matcher applies to
-     * multiple views. Times out after {@link CriteriaHelper#DEFAULT_MAX_TIME_TO_POLL} milliseconds.
-     *
-     * <p>By default, also waits for the view to be displayed >= 51% and enabled.
-     *
-     * @param viewMatcher The matcher matching the view that should be waited for.
-     */
-    public static void waitForVisibleView(Matcher<View> viewMatcher) {
-        ViewFinder.waitForView(viewMatcher);
-    }
-
-    /**
-     * Waits until a visible view matches the given matcher. Fails if the matcher applies to
-     * multiple views. Times out after {@link CriteriaHelper#DEFAULT_MAX_TIME_TO_POLL} milliseconds.
-     *
-     * <p>By default, also waits for the view to be displayed >= 51% and enabled.
-     *
-     * @param viewMatcher The matcher matching the view that should be waited for.
-     * @param options The options to override expectations for the View (e.g. displayed %).
-     * @return An interaction on the matching view.
-     */
-    public static ViewInteraction onViewWaiting(
-            Matcher<View> viewMatcher, ViewElement.Options options) {
-        ViewPresence<View> viewPresence = ViewFinder.waitForView(viewMatcher, options);
-        return viewPresence.onView();
-    }
-
-    /**
-     * Waits until a visible view matches the given matcher. Fails if the matcher applies to
-     * multiple views. Times out after {@link CriteriaHelper#DEFAULT_MAX_TIME_TO_POLL} milliseconds.
-     *
-     * <p>By default, also waits for the view to be displayed >= 51% and enabled.
-     *
-     * @param viewMatcher The matcher matching the view that should be waited for.
-     * @return An interaction on the matching view.
-     */
-    public static ViewInteraction onViewWaiting(Matcher<View> viewMatcher) {
-        ViewPresence<View> viewPresence = ViewFinder.waitForView(viewMatcher);
-        return viewPresence.onView();
-    }
-
-    /**
-     * Wait until the specified view has finished layout updates.
-     *
-     * @param view The specified view.
-     */
-    public static void waitForStableView(final View view) {
-        CriteriaHelper.pollUiThread(
-                () -> {
-                    Criteria.checkThat("The view is dirty.", view.isDirty(), is(false));
-                    Criteria.checkThat(
-                            "The view has layout requested.", view.isLayoutRequested(), is(false));
-                });
-    }
 
     public static MotionEvent createMotionEvent(float x, float y) {
         return MotionEvent.obtain(0, 0, 0, x, y, 0);

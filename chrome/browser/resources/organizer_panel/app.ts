@@ -20,6 +20,7 @@ import {ForeignTabsDelegate} from './delegates/foreign_tabs_delegate.js';
 import {OpenTabsDelegate} from './delegates/open_tabs_delegate.js';
 import {RecentTabsDelegate} from './delegates/recent_tabs_delegate.js';
 import {TabGroupsDelegate} from './delegates/tab_groups_delegate.js';
+import {KeyArrowNavigationService} from './keyboard_arrow_navigation_service.js';
 import type {OrganizerListElement} from './organizer_list.js';
 import type {OrganizerListSectionDelegate} from './organizer_list_section_delegate.js';
 import type {BrowserProxy} from './organizer_panel.mojom-webui.js';
@@ -52,6 +53,7 @@ export class OrganizerPanelAppElement extends CrLitElement {
       shortcut_: {type: String},
       sectionDelegates_: {type: Array},
       searchQuery_: {type: String},
+      showEscHint_: {type: Boolean},
       inTrayView: {
         type: Boolean,
         reflect: true,
@@ -66,6 +68,11 @@ export class OrganizerPanelAppElement extends CrLitElement {
       Array<OrganizerListSectionDelegate<unknown>> =
           this.getSectionDelegates_();
 
+  // VoiceOver ignores aria-description on the dialog host when focus jumps to
+  // the search input, so attach the Escape hint to the input until it blurs and
+  // reset it when the panel hides.
+  protected accessor showEscHint_: boolean = true;
+
   private browserProxy_: BrowserProxy = browserProxyFactory.getInstance();
   private inTrayViewChangedListenerId_: number|null = null;
   private hasRecordedSearch_: boolean = false;
@@ -73,6 +80,8 @@ export class OrganizerPanelAppElement extends CrLitElement {
   // Generation identifier used to associate showUI() callbacks with the current
   // show/hide cycle.
   private loadGeneration_: number = 0;
+  private keyArrowNavigationService_: KeyArrowNavigationService =
+      new KeyArrowNavigationService(this, () => this.getNavigableElements_());
   private onKeydown_: (e: KeyboardEvent) => void = (e: KeyboardEvent) => {
     if (e.key === 'Tab') {
       const path = e.composedPath();
@@ -97,8 +106,11 @@ export class OrganizerPanelAppElement extends CrLitElement {
   };
   private onWindowFocused_: () => void = () => {
     // Autofocus only works when the window is initially shown; for subsequent
-    // focus events, focus the search field.
-    this.$.searchField.showAndFocus();
+    // focus events, focus the search field unless an element inside the panel
+    // already received focus (e.g. reverse tab traversal from native Views).
+    if (!this.shadowRoot.activeElement) {
+      this.$.searchField.getSearchInput().focus();
+    }
   };
   private onContextMenu_: (e: MouseEvent) => void = (e: MouseEvent) => {
     e.preventDefault();
@@ -110,7 +122,11 @@ export class OrganizerPanelAppElement extends CrLitElement {
       this.$.searchField.setValue('');
       this.searchQuery_ = '';
       this.hasRecordedSearch_ = false;
+      this.showEscHint_ = true;
       this.$.list.scrollTop = 0;
+      if (this.shadowRoot.activeElement instanceof HTMLElement) {
+        this.shadowRoot.activeElement.blur();
+      }
     } else if (document.visibilityState === 'visible' && this.hasBeenHidden_) {
       this.hasBeenHidden_ = false;
       this.notifyShowUiWhenReady_(() => this.$.list.reloadSections());
@@ -120,6 +136,7 @@ export class OrganizerPanelAppElement extends CrLitElement {
   override connectedCallback() {
     super.connectedCallback();
     ColorChangeUpdater.forDocument().start();
+    this.keyArrowNavigationService_.startListening();
     this.addEventListener('keydown', this.onKeydown_);
     window.addEventListener('focus', this.onWindowFocused_);
     window.addEventListener('contextmenu', this.onContextMenu_);
@@ -133,6 +150,7 @@ export class OrganizerPanelAppElement extends CrLitElement {
 
   override disconnectedCallback() {
     super.disconnectedCallback();
+    this.keyArrowNavigationService_.stopListening();
     this.removeEventListener('keydown', this.onKeydown_);
     window.removeEventListener('focus', this.onWindowFocused_);
     window.removeEventListener('contextmenu', this.onContextMenu_);
@@ -146,6 +164,14 @@ export class OrganizerPanelAppElement extends CrLitElement {
   override firstUpdated(changedProperties: PropertyValues<this>) {
     super.firstUpdated(changedProperties);
     this.notifyShowUiWhenReady_(() => this.$.list.waitForSectionsLoaded());
+  }
+
+  private getNavigableElements_(): HTMLElement[] {
+    const listElements = this.$.list.getNavigableElements();
+    if (listElements.length === 0) {
+      return [];
+    }
+    return [this.$.searchField.getSearchInput(), ...listElements];
   }
 
   private getCloseButton_(): HTMLElement|null {
@@ -206,6 +232,12 @@ export class OrganizerPanelAppElement extends CrLitElement {
 
   protected onSearchFieldClick_() {
     this.$.searchField.getSearchInput().focus();
+  }
+
+  protected onSearchFieldFocusout_() {
+    if (document.visibilityState !== 'hidden') {
+      this.showEscHint_ = false;
+    }
   }
 }
 

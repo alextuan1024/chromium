@@ -17,6 +17,10 @@ class ComponentUpdateService;
 
 namespace on_device_translation {
 
+// Returns true when downloads are blocked by the metered-network killswitch
+// and the current connection is metered.
+bool IsMeteredDownloadBlocked();
+
 // Returns why an on-demand update of the component `component_id` left the
 // component unusable, or nullopt if it did not. Call this when the update
 // finished with `error`. `is_installed` says whether a version of the
@@ -30,6 +34,10 @@ std::optional<InstallError> GetOnDemandUpdateError(
     const std::string& component_id,
     update_client::Error error,
     bool is_installed);
+
+// Returns whether startup component registration should register TranslateKit
+// language pack components for updates. Evaluated once at browser startup.
+bool ShouldRegisterLanguagePackUpdates();
 
 }  // namespace on_device_translation
 

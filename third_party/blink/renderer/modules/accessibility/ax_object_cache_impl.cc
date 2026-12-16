@@ -32,9 +32,11 @@
 #include <iterator>
 #include <numeric>
 #include <optional>
+#include <utility>
 
 #include "base/auto_reset.h"
 #include "base/check.h"
+#include "base/feature_list.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/metrics/histogram_macros.h"
 #include "base/notreached.h"
@@ -50,12 +52,14 @@
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/document_lifecycle.h"
 #include "third_party/blink/renderer/core/dom/dom_node_ids.h"
+#include "third_party/blink/renderer/core/dom/node-inl.h"
 #include "third_party/blink/renderer/core/dom/node_traversal.h"
 #include "third_party/blink/renderer/core/dom/pseudo_element.h"
 #include "third_party/blink/renderer/core/dom/slot_assignment_engine.h"
 #include "third_party/blink/renderer/core/editing/markers/document_marker_controller.h"
 #include "third_party/blink/renderer/core/events/event_util.h"
 #include "third_party/blink/renderer/core/execution_context/agent.h"
+#include "third_party/blink/renderer/core/execution_context/execution_context.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
 #include "third_party/blink/renderer/core/frame/local_frame_client.h"
 #include "third_party/blink/renderer/core/frame/local_frame_view.h"
@@ -92,6 +96,7 @@
 #include "third_party/blink/renderer/core/layout/hit_test_result.h"
 #include "third_party/blink/renderer/core/layout/inline/inline_cursor.h"
 #include "third_party/blink/renderer/core/layout/layout_block_flow.h"
+#include "third_party/blink/renderer/core/layout/layout_box_model_object.h"
 #include "third_party/blink/renderer/core/layout/layout_image.h"
 #include "third_party/blink/renderer/core/layout/layout_inline.h"
 #include "third_party/blink/renderer/core/layout/layout_text.h"
@@ -103,6 +108,7 @@
 #include "third_party/blink/renderer/core/page/focus_controller.h"
 #include "third_party/blink/renderer/core/page/page.h"
 #include "third_party/blink/renderer/core/page/page_animator.h"
+#include "third_party/blink/renderer/core/style/computed_style.h"
 #include "third_party/blink/renderer/core/style/computed_style_constants.h"
 #include "third_party/blink/renderer/core/style/content_data.h"
 #include "third_party/blink/renderer/core/svg/svg_graphics_element.h"
@@ -116,6 +122,7 @@
 #include "third_party/blink/renderer/modules/accessibility/ax_node_object.h"
 #include "third_party/blink/renderer/modules/accessibility/ax_object-inl.h"
 #include "third_party/blink/renderer/modules/accessibility/ax_object.h"
+#include "third_party/blink/renderer/modules/accessibility/ax_post_layout_callback_queue.h"
 #include "third_party/blink/renderer/modules/accessibility/ax_progress_indicator.h"
 #include "third_party/blink/renderer/modules/accessibility/ax_relation_cache.h"
 #include "third_party/blink/renderer/modules/accessibility/ax_slider.h"
@@ -124,6 +131,7 @@
 #include "third_party/blink/renderer/platform/graphics/dom_node_id.h"
 #include "third_party/blink/renderer/platform/instrumentation/tracing/trace_event.h"
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+#include "third_party/blink/renderer/platform/weborigin/security_origin.h"
 #include "third_party/blink/renderer/platform/wtf/functional.h"
 #include "ui/accessibility/accessibility_features.h"
 #include "ui/accessibility/ax_common.h"
@@ -135,6 +143,7 @@
 #include "ui/accessibility/ax_role_properties.h"
 #include "ui/accessibility/mojom/ax_location_and_scroll_updates.mojom-blink.h"
 #include "ui/accessibility/mojom/ax_relative_bounds.mojom-blink.h"
+#include "ui/gfx/geometry/rect.h"
 #if AX_FAIL_FAST_BUILD()
 #include "third_party/blink/renderer/modules/accessibility/ax_debug_utils.h"
 #endif
@@ -164,13 +173,85 @@ constexpr int kMissingAXId = 0;
 // is on.
 constexpr int kNumExtraNodesToSerialize = 1;
 
+bool ShouldTrackCustomAppA11yMechanism() {
+  return base::FeatureList::IsEnabled(::features::kAccessibilityCanvas) ||
+         base::FeatureList::IsEnabled(
+             ::features::kEnableCollectAccessibilityHeuristicInCanvasUkm);
+}
+
+bool AreSameOriginDocuments(const Document& first_document,
+                            const Document& second_document) {
+  const ExecutionContext* first_context = first_document.GetExecutionContext();
+  const ExecutionContext* second_context =
+      second_document.GetExecutionContext();
+  const SecurityOrigin* first_origin =
+      first_context ? first_context->GetSecurityOrigin() : nullptr;
+  const SecurityOrigin* second_origin =
+      second_context ? second_context->GetSecurityOrigin() : nullptr;
+  return first_origin && second_origin &&
+         first_origin->IsSameOriginWith(second_origin);
+}
+
+// Returns true if `layout_object` uses common CSS hiding patterns for
+// screen-reader-only regions or input proxies (invisible or clipped to <= 2px,
+// while remaining exposed in the accessibility tree).
+bool IsLayoutObjectOffscreenOrVisuallyHidden(
+    const LayoutObject* layout_object) {
+  if (!layout_object) {
+    return false;
+  }
+  const ComputedStyle& style = layout_object->Style();
+  if (style.Opacity() == 0.0f) {
+    return true;
+  }
+  // Require a negative origin so an unclipped empty element at (0, 0) with
+  // 0 width or height is not treated as offscreen.
+  gfx::Rect rect = layout_object->AbsoluteBoundingBoxRect();
+  if ((rect.x() < 0 && rect.right() <= 0) ||
+      (rect.y() < 0 && rect.bottom() <= 0)) {
+    return true;
+  }
+  // Treat <= 2px clipped regions as visually hidden to cover common 1px
+  // screen-reader-only CSS patterns plus subpixel or layout rounding, requiring
+  // visual clipping (or an iframe owner, which clips its viewport) so
+  // unclipped empty elements with 0 height are not misclassified.
+  return (rect.width() <= 2 || rect.height() <= 2) &&
+         (!style.HasAutoClip() || style.ClipPath() ||
+          style.OverflowX() == EOverflow::kHidden ||
+          style.OverflowY() == EOverflow::kHidden ||
+          style.OverflowX() == EOverflow::kClip ||
+          style.OverflowY() == EOverflow::kClip ||
+          IsA<HTMLFrameOwnerElement>(layout_object->GetNode()));
+}
+
+bool IsOffscreenOrVisuallyHidden(const AXObject& obj) {
+  const Node* node = obj.GetNode();
+  if (!node) {
+    return false;
+  }
+  if (IsLayoutObjectOffscreenOrVisuallyHidden(obj.GetLayoutObject())) {
+    return true;
+  }
+  // Check enclosing same-origin frame owners so a normal-sized proxy inside
+  // an offscreen or 1px-tall iframe (such as Google Docs' text event target)
+  // is still recognized as offscreen.
+  for (const HTMLFrameOwnerElement* owner = node->GetDocument().LocalOwner();
+       owner; owner = owner->GetDocument().LocalOwner()) {
+    if (IsLayoutObjectOffscreenOrVisuallyHidden(owner->GetLayoutObject())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool IsInitialEmptyDocument(const Document& document) {
   // Do not fire for initial empty top document. This helps avoid thrashing the
   // a11y tree, causing an extra serialization.
   // TODO(accessibility) This is an ugly special case -- find a better way.
   // Note: Document::IsInitialEmptyDocument() did not work -- should it?
-  if (document.body() && document.body()->hasChildren())
+  if (document.body() && document.body()->hasChildren()) {
     return false;
+  }
 
   if (document.head() && document.head()->hasChildren())
     return false;
@@ -428,8 +509,7 @@ bool IsHiddenTextNodeRelevantForAccessibility(const Text& text_node,
     return true;
 
   // If unrendered and in <canvas>, consider even whitespace relevant.
-  if (text_node.ParentOrShadowHostElement() &&
-      text_node.ParentOrShadowHostElement()->IsCanvasOrInCanvasSubtree()) {
+  if (AXObject::IsNodeInCanvasSubtree(&text_node)) {
     return true;
   }
 
@@ -787,6 +867,8 @@ static std::string TreeUpdateReasonAsDebugString(
     DEBUG_STRING_CASE(kAriaExpandedChanged);
     DEBUG_STRING_CASE(kAriaPressedChanged);
     DEBUG_STRING_CASE(kAriaSelectedChanged);
+    DEBUG_STRING_CASE(kAutofillSuggestionAvailabilityChanged);
+    DEBUG_STRING_CASE(kCanvasObjectBoundsChanged);
     DEBUG_STRING_CASE(kChildInserted);
     DEBUG_STRING_CASE(kCSSAnchorChanged);
     DEBUG_STRING_CASE(kDelayEventFromPostNotification);
@@ -895,9 +977,21 @@ void AXObjectCacheImpl::Dispose() {
   // Destroy any pending task to serialize the tree.
   weak_factory_for_serialization_pipeline_.Invalidate();
   weak_factory_for_loc_updates_pipeline_.Invalidate();
+  if (post_layout_callbacks_) {
+    post_layout_callbacks_->Dispose();
+  }
+  canvas_object_bounds_map_.clear();
+  autofill_suggestion_availability_map_.clear();
+  SetPluginTreeSource(ui::AXNodeData::kInvalidAXID, nullptr);
 
   aria_radiogroups_with_changed_membership_.clear();
+  menu_radio_groups_with_changed_membership_.clear();
   dirty_radio_button_peers_.clear();
+  active_live_region_roots_.clear();
+  text_field_objects_.clear();
+  canvas_objects_.clear();
+  is_custom_app_a11y_dirty_ = false;
+  has_custom_app_a11y_mechanism_ = false;
 
   lifecycle_.AdvanceTo(AXObjectCacheLifecycle::kDisposed);
 }
@@ -1050,6 +1144,43 @@ void AXObjectCacheImpl::ApplyXrHitTestOrder(
 
 #endif
 
+bool AXObjectCacheImpl::FlushLifecycleAndCommitAXUpdates(
+    bool update_lifecycles,
+    bool commit_when_in_flight,
+    base::FunctionRef<bool()> can_continue) {
+  Document& document = GetDocument();
+  CHECK(!document.InvalidationDisallowed());
+  if (LocalFrameView* view = document.View()) {
+    CHECK(!view->IsUpdatingLifecycle());
+  }
+  if (Document* popup_document = GetPopupDocumentIfShowing()) {
+    CHECK(!popup_document->InvalidationDisallowed());
+    if (LocalFrameView* popup_view = popup_document->View()) {
+      CHECK(!popup_view->IsUpdatingLifecycle());
+    }
+  }
+  if (update_lifecycles) {
+    UpdateLifecycleIfNeeded(document);
+    if (!can_continue()) {
+      return false;
+    }
+    if (Document* popup_document = GetPopupDocumentIfShowing()) {
+      UpdateLifecycleIfNeeded(*popup_document);
+      if (!can_continue()) {
+        return false;
+      }
+    }
+  }
+  const bool has_pending =
+      commit_when_in_flight
+          ? HasObjectsPendingSerialization()
+          : (!IsSerializationInFlight() && HasUnserializedUpdates());
+  if (IsDirty() || has_pending) {
+    CommitAndSerializeAXUpdates(document, /*force=*/true);
+  }
+  return true;
+}
+
 void AXObjectCacheImpl::UpdateAXForAllDocuments() {
 #if DCHECK_IS_ON()
   DCHECK(!IsFrozen())
@@ -1059,15 +1190,10 @@ void AXObjectCacheImpl::UpdateAXForAllDocuments() {
   base::AutoReset<bool> updating(&updating_layout_and_ax_, true);
 #endif
 
-  // First update the layout for the main and popup document.
-  UpdateLifecycleIfNeeded(GetDocument());
-  if (Document* popup_document = GetPopupDocumentIfShowing())
-    UpdateLifecycleIfNeeded(*popup_document);
-
-  // Next flush all accessibility events and dirty objects, for both the main
-  // and popup document, and update tree if needed.
-  if (IsDirty() || HasObjectsPendingSerialization()) {
-    CommitAndSerializeAXUpdates(GetDocument(), /*force*/ true);
+  FlushLifecycleAndCommitAXUpdates(/*update_lifecycles=*/true,
+                                   /*commit_when_in_flight=*/true);
+  if (post_layout_callbacks_) {
+    post_layout_callbacks_->WakeIfReady();
   }
 }
 
@@ -1092,10 +1218,25 @@ AXObject* AXObjectCacheImpl::FocusedObject() const {
     return Get(document_);
   }
 
-  // The HTML element, for example, is focusable but has an AX object that is
-  // not included in the tree.
-  if (!obj->IsIncludedInTree()) {
-    obj = obj->ParentObjectIncludedInTree();
+  // Unignored objects are always included in the tree, so checking
+  // `IsIgnored()` covers both excluded objects and ignored-but-included
+  // objects (such as a hidden `<video>`).
+  if (obj->IsIgnored()) {
+    if (!obj->CanSetFocusAttribute()) {
+      // If the DOM-focused element is ignored and no longer focusable (for
+      // example, `display: none` or `visibility: hidden` before Blink's async
+      // focus fixup clears DOM focus), fall back to the document root rather
+      // than an arbitrary ancestor container.
+      DLOG(INFO) << "The focus was ignored and unfocusable: " << FocusedNode();
+      return Get(document_);
+    }
+    // Otherwise the element is focusable but has an ignored AX object (for
+    // example, `<html>` or `<body>`). Walk up to the nearest unignored
+    // ancestor, or fall back to the document root if none exists.
+    obj = obj->ParentObjectUnignored();
+    if (!obj) {
+      return Get(document_);
+    }
   }
 
   return obj;
@@ -1106,16 +1247,21 @@ AXObject* AXObjectCacheImpl::EnsureFocusedObject() {
   AXObject* obj = Get(FocusedNode());
 
   if (obj) {
-    if (!obj->IsAriaHidden()) {
+    if (!obj->IsIgnored() && !obj->IsAriaHidden()) {
       return obj;
     }
-    // Repair illegal usage of aria-hidden: it should never contain the focus.
-    // The aria-hidden will be ignored when this occurs.
-    DiscardBadAriaHiddenBecauseOfFocus(*obj);
+    // Only repair `aria-hidden` when the focused target is still focusable.
+    // Avoid discarding `aria-hidden` on an ancestor for an ignored unfocusable
+    // element (for example, `display: none` before Blink's async focus fixup
+    // clears DOM focus, including ignored nodes kept in the tree such as
+    // `<video>`). Ignored nodes fall through to `FocusedObject()` below.
+    if (obj->CanSetFocusAttribute() && obj->IsAriaHidden()) {
+      DiscardBadAriaHiddenBecauseOfFocus(*obj);
+    }
   }
 
-  // Now return the focused object of its included in the tree, otherwise
-  // return an included ancestor of the focus.
+  // Now return the focused object if it's included in the tree, otherwise
+  // return the fallback object (document root or an included ancestor).
   obj = FocusedObject();
   CHECK(obj) << "Object could not be recreated with aria-hidden off.";
   CHECK(!obj->IsAriaHidden())
@@ -1186,7 +1332,7 @@ AXObject* AXObjectCacheImpl::Get(const Node* node) const {
   if (!node)
     return nullptr;
 
-  AXID node_id = static_cast<AXID>(DOMNodeIds::ExistingIdForNode(node));
+  AXID node_id = static_cast<AXID>(node->ExistingDomNodeId());
   if (!node_id) {
     // An ID hasn't yet been generated for this DOM node, but ::CreateAndInit()
     // will ensure a DOMNodeID is generated by using node->GetDomNodeId().
@@ -1604,8 +1750,20 @@ AXObject* AXObjectCacheImpl::CreateAndInit(Node* node,
   // Eagerly fill out new subtrees.
   new_obj->UpdateChildrenIfNecessary();
 
-  if (auto* canvas = DynamicTo<HTMLCanvasElement>(node)) {
+  auto* canvas = DynamicTo<HTMLCanvasElement>(element);
+  if (canvas) {
     canvas->OnAxObjectIgnoredStateChanged(new_obj->IsIgnored());
+  }
+
+  // Track canvases, active live regions, and text fields for custom-app
+  // accessibility detection; mark dirty even when a canvas is added later so
+  // an already-present proxy mechanism is re-evaluated.
+  if (element && ShouldTrackCustomAppA11yMechanism()) {
+    if (canvas) {
+      canvas_objects_.insert(axid);
+      is_custom_app_a11y_dirty_ = true;
+    }
+    UpdateCustomAppA11yTracking(*new_obj);
   }
 
   return new_obj;
@@ -1819,9 +1977,7 @@ void AXObjectCacheImpl::Remove(AXID ax_id, bool notify_parent) {
   obj->Detach();
 
   // Remove the object.
-  // TODO(accessibility) We don't use the return value, can we use .erase()
-  // and it will still make sure that the object is cleaned up?
-  objects_.Take(ax_id);
+  objects_.erase(ax_id);
 
   // Removing an aria-modal dialog can affect the entire tree.
   if (active_aria_modal_dialog_ &&
@@ -1911,6 +2067,15 @@ void AXObjectCacheImpl::Remove(Node* node) {
 
 void AXObjectCacheImpl::Remove(Node* node, bool notify_parent) {
   DCHECK(node);
+  if (!node->isConnected()) {
+    if (!autofill_suggestion_availability_map_.empty()) {
+      autofill_suggestion_availability_map_.erase(node);
+    }
+    if (const auto* element = DynamicTo<Element>(node);
+        element && !canvas_object_bounds_map_.empty()) {
+      canvas_object_bounds_map_.erase(element);
+    }
+  }
   RemoveNodeWithAXID(node, DOMNodeIds::ExistingIdForNode(node), notify_parent);
 }
 
@@ -2284,8 +2449,8 @@ void AXObjectCacheImpl::RemoveReferencesToAXID(AXID obj_id) {
   if (!cached_bounding_boxes_.empty()) {
     cached_bounding_boxes_.erase(obj_id);
   }
-  if (!ax_id_to_explicit_bounds_.empty()) {
-    ax_id_to_explicit_bounds_.erase(obj_id);
+  if (plugin_owner_axid_ == obj_id) {
+    ResetPluginTreeSerializer();
   }
 
   if (IsDOMNodeID(obj_id)) {
@@ -2311,6 +2476,8 @@ void AXObjectCacheImpl::RemoveReferencesToAXID(AXID obj_id) {
       !extra_off_screen_nodes_to_serialize_.empty()) {
     extra_off_screen_nodes_to_serialize_.erase(obj_id);
   }
+
+  RemoveCustomAppA11yTracking(obj_id);
 }
 
 AXObject* AXObjectCacheImpl::NearestExistingAncestor(Node* node) {
@@ -3543,9 +3710,11 @@ bool AXObjectCacheImpl::CommitAXUpdates(Document& document, bool force) {
   // Don't update the tree at an awkward time during page load.
   // Example: when the last node is whitespace, there is not yet enough context
   // to determine the relevance of the whitespace.
+  const bool has_unthrottled_post_layout_callback =
+      post_layout_callbacks_ && post_layout_callbacks_->HasUnthrottled();
   if ((allowed_tree_update_pauses_remaining_ ||
        node_to_parse_before_more_tree_updates_) &&
-      !force) {
+      !force && !has_unthrottled_post_layout_callback) {
     if (IsParsingMainDocument()) {
       return false;
     }
@@ -3591,8 +3760,9 @@ bool AXObjectCacheImpl::CommitAXUpdates(Document& document, bool force) {
 
   if (!force) {
     // Process the current tree changes unless not enough time has passed, or
-    // another serialization is already in flight.
-    if (IsSerializationInFlight()) {
+    // another serialization is already in flight (unless an unthrottled action
+    // callback needs clean AX to execute without waiting on the browser ACK).
+    if (IsSerializationInFlight() && !has_unthrottled_post_layout_callback) {
       // Another serialization is in flight. When it's finished, this method
       // will be called again.
       return false;
@@ -3605,7 +3775,8 @@ bool AXObjectCacheImpl::CommitAXUpdates(Document& document, bool force) {
         now - last_serialization_timestamp_;
     const auto delay_until_next_serialization =
         delay_between_serializations - elapsed_since_last_serialization;
-    if (delay_until_next_serialization.is_positive()) {
+    if (delay_until_next_serialization.is_positive() &&
+        !has_unthrottled_post_layout_callback) {
       // No serialization needed yet, will serialize after a delay.
       // Set a timer to call this method again, if one isn't already set.
       if (!weak_factory_for_serialization_pipeline_.HasWeakCells()) {
@@ -3742,6 +3913,7 @@ bool AXObjectCacheImpl::CommitAXUpdates(Document& document, bool force) {
       CHECK(nodes_with_pending_children_changed_.empty());
       CHECK(queued_children_changed_ancestors_.empty());
       CHECK(aria_radiogroups_with_changed_membership_.empty());
+      CHECK(menu_radio_groups_with_changed_membership_.empty());
       CHECK(dirty_radio_button_peers_.empty());
 
       {
@@ -3754,6 +3926,8 @@ bool AXObjectCacheImpl::CommitAXUpdates(Document& document, bool force) {
 
         // Build out tree, such that each node has computed its children.
         FinalizeTree();
+
+        UpdateCustomAppA11yMechanismIfNeeded();
 
         CHECK(tree_update_callback_queue_main_.empty());
         CHECK(tree_update_callback_queue_popup_.empty());
@@ -3924,9 +4098,15 @@ bool AXObjectCacheImpl::SerializeUpdatesAndEvents() {
   auto* client = GetWebLocalFrameClient();
   CHECK(client);
 
-  // TODO(accessibility): Review why this value is inconsistent with
-  //       ax_mode_.has_mode(ui::AXMode::kWebContents)
+  // `ax_mode_` unions all `AXContext`s on the document (including DevTools and
+  // WebDriver BiDi, which set `ui::AXMode::kWebContents`), whereas
+  // `client->IsAccessibilityEnabled()` reflects only
+  // `RenderAccessibilityManager`. Drop buffered work here so it does not
+  // accumulate while renderer accessibility is off.
   if (!client->IsAccessibilityEnabled()) {
+    ClearPendingSerializationState();
+    ClearTextOperationInNodeIdMap();
+    aria_notifications_.clear();
     return false;
   }
 
@@ -4058,7 +4238,8 @@ bool AXObjectCacheImpl::IsDirty() {
       relation_cache_->IsDirty()) {
     return true;
   }
-  if (Root()->NeedsToUpdateChildren() || Root()->HasDirtyDescendants()) {
+  AXObject* root = Get(document_);
+  if (!root || root->NeedsToUpdateChildren() || root->HasDirtyDescendants()) {
     return true;
   }
   // If tree updates are paused, consider the cache dirty. The next time
@@ -4204,6 +4385,12 @@ void AXObjectCacheImpl::AriaRadioGroupChildrenChanged(AXObject* obj) {
   if (radiogroup) {
     aria_radiogroups_with_changed_membership_.insert(radiogroup->AXObjectID());
   }
+  if (Element* menu_radio_group =
+          AXNodeObject::MenuRadioGroupForChildrenChanged(*obj)) {
+    if (AXObject* ax_group = Get(menu_radio_group)) {
+      menu_radio_groups_with_changed_membership_.insert(ax_group->AXObjectID());
+    }
+  }
 }
 
 void AXObjectCacheImpl::MarkAriaRadioGroupMembersDirty() {
@@ -4211,6 +4398,7 @@ void AXObjectCacheImpl::MarkAriaRadioGroupMembersDirty() {
   // Collecting the radios can update children, which can record more
   // radiogroups, so process until none remain.
   while (!aria_radiogroups_with_changed_membership_.empty() ||
+         !menu_radio_groups_with_changed_membership_.empty() ||
          !dirty_radio_button_peers_.empty()) {
     while (!dirty_radio_button_peers_.empty()) {
       HashSet<AXID> peer_ids;
@@ -4232,6 +4420,18 @@ void AXObjectCacheImpl::MarkAriaRadioGroupMembersDirty() {
       }
       for (AXObject* radio :
            AXNodeObject::CollectAriaRadioButtonsInGroup(radiogroup)) {
+        MarkAXObjectDirtyWithCleanLayout(radio);
+      }
+    }
+    HashSet<AXID> menu_radio_group_ids;
+    menu_radio_group_ids.swap(menu_radio_groups_with_changed_membership_);
+    for (AXID group_id : menu_radio_group_ids) {
+      AXObject* ax_group = ObjectFromAXID(group_id);
+      if (!ax_group || ax_group->IsDetached() || !ax_group->GetElement()) {
+        continue;
+      }
+      for (AXObject* radio : AXNodeObject::CollectMenuRadioButtonsInGroup(
+               *this, *ax_group->GetElement())) {
         MarkAXObjectDirtyWithCleanLayout(radio);
       }
     }
@@ -4331,9 +4531,36 @@ void AXObjectCacheImpl::ScheduleAXUpdate() const {
     return;
 
   if (!frame_view->CanThrottleRendering() &&
+      !((post_layout_callbacks_ && post_layout_callbacks_->IsDraining()) &&
+        !page->IsPageVisible()) &&
       !GetDocument().GetPage()->Animator().IsServicingAnimations()) {
     page->Animator().ScheduleVisualUpdate(GetDocument().GetFrame());
   }
+}
+
+void AXObjectCacheImpl::RunAfterLayoutClean(base::OnceClosure callback,
+                                            bool allow_unthrottle) {
+  CHECK(callback && !for_snapshot_only_);
+  if (!CanProcessPostLayoutCallbacks()) {
+    return;
+  }
+  if (!post_layout_callbacks_) {
+    post_layout_callbacks_ =
+        MakeGarbageCollected<AXPostLayoutCallbackQueue>(*this);
+  }
+  post_layout_callbacks_->Enqueue(std::move(callback), allow_unthrottle);
+}
+
+wtf_size_t AXObjectCacheImpl::PendingPostLayoutCallbacksCountForTesting()
+    const {
+  return post_layout_callbacks_
+             ? post_layout_callbacks_->PendingCountForTesting()
+             : 0;
+}
+
+bool AXObjectCacheImpl::HasPendingPostLayoutDrainForTesting() const {
+  return post_layout_callbacks_ &&
+         post_layout_callbacks_->HasPendingDrainForTesting();
 }
 
 void AXObjectCacheImpl::ScheduleAXUpdateWithCallback(
@@ -4421,7 +4648,27 @@ void AXObjectCacheImpl::FireTreeUpdatedEventForNode(
   Node* node = tree_update->node;
   CHECK(node);
   if (!node->isConnected()) {
+    if (tree_update->update_reason ==
+        TreeUpdateReason::kCanvasObjectBoundsChanged) {
+      if (const auto* element = DynamicTo<Element>(node)) {
+        canvas_object_bounds_map_.erase(element);
+      }
+    } else if (tree_update->update_reason ==
+               TreeUpdateReason::kAutofillSuggestionAvailabilityChanged) {
+      autofill_suggestion_availability_map_.erase(node);
+    }
     return;
+  }
+
+  // Drop stale autofill state if the node has no LayoutObject (e.g.
+  // display:none) before the `!ax_object` early return below, while still
+  // falling through when an AXObject exists so its cached attribute values get
+  // refreshed (and preserving entries for newly inserted nodes that have a
+  // LayoutObject but no AXObject yet).
+  if (tree_update->update_reason ==
+          TreeUpdateReason::kAutofillSuggestionAvailabilityChanged &&
+      !node->GetLayoutObject()) {
+    autofill_suggestion_availability_map_.erase(node);
   }
 
   // kRestoreParentOrPrune does not require an up-to-date AXObject.
@@ -4433,7 +4680,9 @@ void AXObjectCacheImpl::FireTreeUpdatedEventForNode(
   AXObject* ax_object = Get(node);
   if (!ax_object &&
       tree_update->update_reason != TreeUpdateReason::kIdChanged &&
-      tree_update->update_reason != TreeUpdateReason::kReferenceTargetChanged) {
+      tree_update->update_reason != TreeUpdateReason::kReferenceTargetChanged &&
+      tree_update->update_reason !=
+          TreeUpdateReason::kCanvasObjectBoundsChanged) {
     return;
   }
 
@@ -4472,6 +4721,16 @@ void AXObjectCacheImpl::FireTreeUpdatedEventForNode(
       break;
     case TreeUpdateReason::kAriaSelectedChanged:
       HandleAriaSelectedChangedWithCleanLayout(node);
+      break;
+    case TreeUpdateReason::kAutofillSuggestionAvailabilityChanged:
+      if (ax_object->GetLayoutObject()) {
+        MarkAXObjectDirtyWithCleanLayout(ax_object);
+      } else {
+        autofill_suggestion_availability_map_.erase(node);
+      }
+      break;
+    case TreeUpdateReason::kCanvasObjectBoundsChanged:
+      HandleCanvasObjectBoundsChangedWithCleanLayout(node);
       break;
     case TreeUpdateReason::kCSSAnchorChanged:
       CSSAnchorChangedWithCleanLayout(node);
@@ -5062,6 +5321,17 @@ void AXObjectCacheImpl::HandleRoleChangeWithCleanLayout(Node* node) {
 void AXObjectCacheImpl::HandleAttributeChanged(const QualifiedName& attr_name,
                                                Element* element) {
   DCHECK(element);
+  // Keep custom-app tracking sets and dirty state up to date when aria-live
+  // or contenteditable changes (including before an AXObject exists).
+  if ((attr_name == html_names::kAriaLiveAttr ||
+       attr_name == html_names::kContenteditableAttr) &&
+      ShouldTrackCustomAppA11yMechanism()) {
+    if (AXObject* obj = Get(element)) {
+      UpdateCustomAppA11yTracking(*obj);
+    } else {
+      is_custom_app_a11y_dirty_ = true;
+    }
+  }
   if (attr_name.LocalName().starts_with("aria-")) {
     // Perform updates specific to each attribute.
     if (attr_name == html_names::kAriaActivedescendantAttr) {
@@ -5158,6 +5428,14 @@ void AXObjectCacheImpl::HandleAttributeChanged(const QualifiedName& attr_name,
       (RuntimeEnabledFeatures::HTMLSwitchAttributeEnabled() &&
        attr_name == html_names::kSwitchAttr)) {
     DeferTreeUpdate(TreeUpdateReason::kRoleChangeFromRoleOrType, element);
+    if (attr_name == html_names::kRoleAttr && !canvas_objects_.empty()) {
+      CHECK(ShouldTrackCustomAppA11yMechanism());
+      if (has_custom_app_a11y_mechanism_) {
+        // Coalesce multiple role changes in the same frame into a single
+        // per-frame notification at the end of FinalizeTree().
+        is_canvas_heuristics_dirty_ = true;
+      }
+    }
   } else if (attr_name == html_names::kSizeAttr ||
              attr_name == html_names::kMultipleAttr) {
     if (IsA<HTMLSelectElement>(element)) {
@@ -5470,6 +5748,7 @@ void AXObjectCacheImpl::InlineTextBoxesUpdated(LayoutObject* layout_object) {
     // Only update if the accessibility object already exists and it's
     // not already marked as dirty.
     CHECK(!obj->IsDetached());
+    obj->InvalidateCachedBoundingBox();
     if (obj->ShouldLoadInlineTextBoxes()) {
       obj->SetNeedsToUpdateChildren();
       obj->ClearChildren();
@@ -5634,6 +5913,8 @@ bool AXObjectCacheImpl::IsImmediateProcessingRequired(
     case TreeUpdateReason::kValidationMessageVisibilityChanged:
       return true;
 
+    case TreeUpdateReason::kAutofillSuggestionAvailabilityChanged:
+    case TreeUpdateReason::kCanvasObjectBoundsChanged:
     case TreeUpdateReason::kChildInserted:
     case TreeUpdateReason::kCSSAnchorChanged:
     case TreeUpdateReason::kDelayEventFromPostNotification:
@@ -5733,12 +6014,25 @@ void AXObjectCacheImpl::OnSerializationReceived() {
   // dirty. In that case, make sure a visual update is scheduled so that
   // AXReadyCallback() will be called. ScheduleAXUpdate() will only schedule a
   // visual update if the AXObjectCache is dirty.
-  if (serialize_immediately_after_current_serialization_) {
-    serialize_immediately_after_current_serialization_ = false;
+  const bool scheduled_immediate =
+      std::exchange(serialize_immediately_after_current_serialization_, false);
+  if (scheduled_immediate) {
     ScheduleImmediateSerialization();
   } else {
     ScheduleAXUpdate();
   }
+  if (post_layout_callbacks_) {
+    post_layout_callbacks_->OnSerializationReceived(scheduled_immediate);
+  }
+}
+
+bool AXObjectCacheImpl::RequestImmediateActionSerializationIfInFlight() {
+  if (!IsSerializationInFlight() || !HasUnserializedUpdates()) {
+    return false;
+  }
+  serialize_immediately_after_current_serialization_ = true;
+  serialize_immediately_for_action_ = true;
+  return true;
 }
 
 void AXObjectCacheImpl::ScheduleImmediateSerialization() {
@@ -5774,6 +6068,160 @@ Node* AXObjectCacheImpl::GetAccessibilityFocus() const {
   return obj->GetNode();
 }
 
+bool AXObjectCacheImpl::HasReverseAriaRelation(const Element& element) const {
+  return relation_cache_ && relation_cache_->HasReverseAriaRelation(element);
+}
+
+bool AXObjectCacheImpl::ComputeHasCustomAppA11yMechanism() const {
+  LocalFrame* root_frame = GetDocument().GetFrame();
+  if (!root_frame) {
+    return false;
+  }
+
+  bool has_offscreen_live_region = false;
+  bool has_proxy_text_field = false;
+  for (Frame* frame = root_frame; frame;
+       frame = frame->Tree().TraverseNext(root_frame)) {
+    auto* local_frame = DynamicTo<LocalFrame>(frame);
+    Document* frame_doc = local_frame ? local_frame->GetDocument() : nullptr;
+    if (!frame_doc || !AreSameOriginDocuments(GetDocument(), *frame_doc)) {
+      continue;
+    }
+    auto* frame_cache =
+        To<AXObjectCacheImpl>(frame_doc->ExistingAXObjectCache());
+    if (!frame_cache) {
+      continue;
+    }
+    if (!has_offscreen_live_region) {
+      has_offscreen_live_region = std::ranges::any_of(
+          frame_cache->active_live_region_roots_, [&](AXID id) {
+            const AXObject* obj = frame_cache->ObjectFromAXID(id);
+            return obj && !obj->IsDetached() && !obj->IsIgnored() &&
+                   obj->IsActiveLiveRegionRoot() &&
+                   IsOffscreenOrVisuallyHidden(*obj);
+          });
+    }
+    if (!has_proxy_text_field) {
+      has_proxy_text_field =
+          std::ranges::any_of(frame_cache->text_field_objects_, [&](AXID id) {
+            const AXObject* obj = frame_cache->ObjectFromAXID(id);
+            return obj && !obj->IsDetached() && !obj->IsIgnored() &&
+                   obj->IsTextField() &&
+                   (obj->IsFocused() || IsOffscreenOrVisuallyHidden(*obj));
+          });
+    }
+    if (has_offscreen_live_region && has_proxy_text_field) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool AXObjectCacheImpl::HasCustomAppA11yMechanism() const {
+  return has_custom_app_a11y_mechanism_;
+}
+
+void AXObjectCacheImpl::NotifyCanvasHeuristicsChanged() {
+  for (AXID canvas_axid : canvas_objects_) {
+    AXObject* obj = ObjectFromAXID(canvas_axid);
+    if (!obj || obj->IsDetached()) {
+      continue;
+    }
+    if (auto* canvas = DynamicTo<HTMLCanvasElement>(obj->GetNode())) {
+      canvas->GetDocument()
+          .GetTaskRunner(TaskType::kInternalDefault)
+          ->PostTask(
+              FROM_HERE,
+              BindOnce(&HTMLCanvasElement::UpdateAccessibilityHeuristicIfNeeded,
+                       WrapWeakPersistent(canvas)));
+    }
+  }
+}
+
+void AXObjectCacheImpl::UpdateCustomAppA11yTracking(const AXObject& obj) {
+  AXID obj_id = obj.AXObjectID();
+  if (obj.IsActiveLiveRegionRoot()) {
+    active_live_region_roots_.insert(obj_id);
+    is_custom_app_a11y_dirty_ = true;
+  } else if (auto it = active_live_region_roots_.find(obj_id);
+             it != active_live_region_roots_.end()) {
+    active_live_region_roots_.erase(it);
+    is_custom_app_a11y_dirty_ = true;
+  }
+  if (obj.IsTextField()) {
+    text_field_objects_.insert(obj_id);
+    is_custom_app_a11y_dirty_ = true;
+  } else if (auto it = text_field_objects_.find(obj_id);
+             it != text_field_objects_.end()) {
+    text_field_objects_.erase(it);
+    is_custom_app_a11y_dirty_ = true;
+  }
+}
+
+void AXObjectCacheImpl::RemoveCustomAppA11yTracking(AXID obj_id) {
+  if (auto it = active_live_region_roots_.find(obj_id);
+      it != active_live_region_roots_.end()) {
+    active_live_region_roots_.erase(it);
+    is_custom_app_a11y_dirty_ = true;
+  }
+  if (auto it = text_field_objects_.find(obj_id);
+      it != text_field_objects_.end()) {
+    text_field_objects_.erase(it);
+    is_custom_app_a11y_dirty_ = true;
+  }
+  canvas_objects_.erase(obj_id);
+}
+
+// Runs at the end of FinalizeTree() so layout and AX state are clean, and
+// posts updates asynchronously to avoid mid-serialization mutations.
+void AXObjectCacheImpl::UpdateCustomAppA11yMechanismIfNeeded() {
+  if (is_custom_app_a11y_dirty_) {
+    // Propagate dirty state from same-origin child frames up to ancestor caches
+    // that own canvases (e.g. a textbox proxy inside an iframe), even if this
+    // frame also owns canvases.
+    bool did_propagate_to_ancestor = false;
+    for (Document* parent = GetDocument().ParentDocument(); parent;
+         parent = parent->ParentDocument()) {
+      if (!AreSameOriginDocuments(GetDocument(), *parent)) {
+        continue;
+      }
+      if (auto* parent_cache =
+              To<AXObjectCacheImpl>(parent->ExistingAXObjectCache());
+          parent_cache && !parent_cache->canvas_objects_.empty()) {
+        parent_cache->is_custom_app_a11y_dirty_ = true;
+        if (!parent->NeedsLayoutTreeUpdate() && !parent_cache->IsDirty()) {
+          parent_cache->UpdateCustomAppA11yMechanismIfNeeded();
+        } else {
+          parent_cache->ScheduleAXUpdate();
+        }
+        did_propagate_to_ancestor = true;
+      }
+    }
+    if (canvas_objects_.empty()) {
+      // Keep is_custom_app_a11y_dirty_ set when no canvas exists yet and no
+      // ancestor cache owns a canvas, so a canvas added later still triggers
+      // recomputation.
+      if (did_propagate_to_ancestor) {
+        is_custom_app_a11y_dirty_ = false;
+      }
+      is_canvas_heuristics_dirty_ = false;
+      return;
+    }
+    bool has_custom_a11y = ComputeHasCustomAppA11yMechanism();
+    is_custom_app_a11y_dirty_ = false;
+    if (has_custom_a11y != has_custom_app_a11y_mechanism_) {
+      has_custom_app_a11y_mechanism_ = has_custom_a11y;
+      is_canvas_heuristics_dirty_ = true;
+    }
+  }
+  if (is_canvas_heuristics_dirty_) {
+    is_canvas_heuristics_dirty_ = false;
+    if (!canvas_objects_.empty()) {
+      NotifyCanvasHeuristicsChanged();
+    }
+  }
+}
+
 void AXObjectCacheImpl::PostPlatformNotification(
     AXObject* obj,
     ax::mojom::blink::Event event_type,
@@ -5783,8 +6231,9 @@ void AXObjectCacheImpl::PostPlatformNotification(
   CHECK(lifecycle_.StateAllowsQueueingEventsForSerialization()) << *this;
 
   obj = GetSerializationTarget(obj);
-  if (!obj)
+  if (!obj) {
     return;
+  }
 
   ui::AXEvent event;
   event.id = obj->AXObjectID();
@@ -5964,10 +6413,7 @@ void AXObjectCacheImpl::MarkDocumentDirtyWithCleanLayout() {
 
   // Clear anything about to be serialized, because everything will be
   // reserialized anyway.
-  pending_events_to_serialize_.clear();
-  pending_objects_to_serialize_.clear();
-  changed_bounds_ids_.clear();
-  cached_bounding_boxes_.clear();
+  ClearPendingSerializationState();
 
   // Tell the serializer that everything will need to be serialized.
   DCHECK(Root());
@@ -5980,6 +6426,13 @@ void AXObjectCacheImpl::MarkDocumentDirtyWithCleanLayout() {
   }
 }
 
+void AXObjectCacheImpl::ClearPendingSerializationState() {
+  pending_objects_to_serialize_.clear();
+  pending_events_to_serialize_.clear();
+  changed_bounds_ids_.clear();
+  cached_bounding_boxes_.clear();
+}
+
 void AXObjectCacheImpl::ResetSerializer() {
   if (ax_tree_serializer_) {
     ax_tree_serializer_->Reset();
@@ -5990,10 +6443,7 @@ void AXObjectCacheImpl::ResetSerializer() {
 
   // Clear anything about to be serialized, because everything will be
   // reserialized anyway.
-  pending_objects_to_serialize_.clear();
-  pending_events_to_serialize_.clear();
-  changed_bounds_ids_.clear();
-  cached_bounding_boxes_.clear();
+  ClearPendingSerializationState();
 
   // Send the serialization at the next available opportunity.
   ScheduleAXUpdate();
@@ -6088,6 +6538,11 @@ void AXObjectCacheImpl::HandleFocusedUIElementChanged(
   // The focus can be in a different document when a popup is open.
   SCOPED_DISALLOW_LIFECYCLE_TRANSITION();
 #endif  // DCHECK_IS_ON()
+
+  if (!text_field_objects_.empty() || !canvas_objects_.empty()) {
+    CHECK(ShouldTrackCustomAppA11yMechanism());
+    is_custom_app_a11y_dirty_ = true;
+  }
 
   if (validation_message_axid_) {
     DeferTreeUpdate(
@@ -6267,7 +6722,7 @@ AXObjectCacheImpl::TakeLocationChangsForSerialization() {
       obj->PopulateAXRelativeBounds(new_location, &clips_children);
       gfx::Point scroll_offset = obj->GetScrollOffset();
 
-      if (bounds->value.bounds != new_location) {
+      if (!bounds->value.BoundsEquals(new_location)) {
         changes.location_changes.emplace_back(changed_bounds_id, new_location);
       }
 
@@ -6277,10 +6732,7 @@ AXObjectCacheImpl::TakeLocationChangsForSerialization() {
             changed_bounds_id, scroll_offset.x(), scroll_offset.y());
       }
 
-      cached_bounding_boxes_.Set(
-          changed_bounds_id,
-          CachedLocationChange(std::move(new_location), scroll_offset.x(),
-                               scroll_offset.y()));
+      bounds->value.Set(new_location, scroll_offset.x(), scroll_offset.y());
     }
   }
 
@@ -6372,6 +6824,9 @@ void AXObjectCacheImpl::SerializeEntireTreeAndDispose(
   // Create the serializer.
   CHECK(!ax_tree_serializer_) << "Serializer should not exist yet.";
   EnsureSerializer();
+  if (cached_bounding_boxes_.Capacity() < objects_.size()) {
+    cached_bounding_boxes_.ReserveCapacityForSize(objects_.size());
+  }
   {
     blink::ScopedFreezeAXCache freeze(*this);
     // Ensure that an initial tree exists.
@@ -6445,6 +6900,9 @@ void AXObjectCacheImpl::GetUpdatesAndEventsForSerialization(
          "always mark a node dirty.";
 
   EnsureSerializer();
+  if (cached_bounding_boxes_.Capacity() < objects_.size()) {
+    cached_bounding_boxes_.ReserveCapacityForSize(objects_.size());
+  }
 
   if (plugin_tree_source_ && IsDirty()) {
     // If the document is dirty, ensure the plugin serializer is reset.
@@ -6927,6 +7385,7 @@ void AXObjectCacheImpl::HandleScrolledToAnchor(const Node* anchor_node) {
 void AXObjectCacheImpl::InvalidateBoundingBox(
     const LayoutObject* layout_object) {
   if (AXObject* obj = Get(const_cast<LayoutObject*>(layout_object))) {
+    obj->InvalidateCachedBoundingBox();
     InvalidateBoundingBox(obj->AXObjectID());
   }
 }
@@ -6942,8 +7401,8 @@ void AXObjectCacheImpl::SetCachedBoundingBox(AXID id,
   // When a bounding box of a node is serialized, we store the last value for it
   // in cached_bounding_boxes_, to help with comparing if it really changed
   // or not when sending another serialization later.
-  cached_bounding_boxes_.Set(id,
-                             CachedLocationChange(bounds, scroll_x, scroll_y));
+  auto result = cached_bounding_boxes_.insert(id, CachedLocationChange());
+  result.stored_value->value.Set(bounds, scroll_x, scroll_y);
 }
 
 void AXObjectCacheImpl::HandleScrollPositionChanged(
@@ -7044,31 +7503,108 @@ void AXObjectCacheImpl::OnTouchAccessibilityHover(const gfx::Point& location) {
   }
 }
 
+std::optional<std::pair<PhysicalRect, AXID>>
+AXObjectCacheImpl::ResolveCanvasElementBounds(const Element& element) {
+  if (!element.isConnected()) {
+    canvas_object_bounds_map_.erase(&element);
+    return std::nullopt;
+  }
+  auto it = canvas_object_bounds_map_.find(&element);
+  if (it == canvas_object_bounds_map_.end()) {
+    return std::nullopt;
+  }
+  const auto* canvas =
+      DynamicTo<Element>(DOMNodeIds::NodeForId(it->value.canvas_dom_node_id));
+  if (!canvas || !canvas->isConnected() || !element.IsDescendantOf(canvas)) {
+    canvas_object_bounds_map_.erase(it);
+    return std::nullopt;
+  }
+  LayoutBoxModelObject* lbmo = canvas->GetLayoutBoxModelObject();
+  AXObject* ax_canvas = Get(canvas);
+  if (!lbmo || !ax_canvas || ax_canvas->IsDetached()) {
+    return std::nullopt;
+  }
+  PhysicalRect bounds = it->value.rect;
+  bounds.Move((lbmo->BorderOutsets() + lbmo->PaddingOutsets()).Offset());
+  return std::make_pair(bounds, ax_canvas->AXObjectID());
+}
+
+void AXObjectCacheImpl::HandleCanvasObjectBoundsChangedWithCleanLayout(
+    Node* node) {
+  const auto* element = DynamicTo<Element>(node);
+  auto resolved = element ? ResolveCanvasElementBounds(*element) : std::nullopt;
+  if (!resolved) {
+    if (element) {
+      if (auto it = canvas_object_bounds_map_.find(element);
+          it != canvas_object_bounds_map_.end()) {
+        it->value.last_applied.reset();
+      }
+    }
+    return;
+  }
+  auto it = canvas_object_bounds_map_.find(element);
+  if (it != canvas_object_bounds_map_.end()) {
+    if (it->value.last_applied == resolved) {
+      return;
+    }
+    it->value.last_applied = resolved;
+  }
+  const Node* canvas = ObjectFromAXID(resolved->second)->GetNode();
+  for (const Node* curr_node = element; curr_node;
+       curr_node = curr_node->ParentOrShadowHostNode()) {
+    if (AXObject* curr = Get(curr_node); curr && !curr->IsDetached()) {
+      MarkAXObjectDirtyWithCleanLayout(curr);
+    }
+    if (curr_node == canvas) {
+      break;
+    }
+  }
+}
+
 void AXObjectCacheImpl::SetCanvasObjectBounds(HTMLCanvasElement* canvas,
                                               Element* element,
                                               const PhysicalRect& rect) {
-  SCOPED_DISALLOW_LIFECYCLE_TRANSITION();
-
-  AXObject* obj = Get(element);
-  if (!obj)
+  CHECK(canvas && element);
+  auto can_set = [&](bool require_layout) {
+    return CanProcessPostLayoutCallbacks() && canvas->isConnected() &&
+           element->isConnected() && canvas->GetDocument() == GetDocument() &&
+           element->GetDocument() == GetDocument() &&
+           element->IsDescendantOf(canvas) &&
+           (!require_layout || canvas->GetLayoutBoxModelObject());
+  };
+  const bool sync = !::features::IsAccessibilityAsyncActionsEnabled();
+  if (!can_set(sync)) {
     return;
-
-  AXObject* ax_canvas = Get(canvas);
-  if (!ax_canvas)
+  }
+  if (sync) {
+    UpdateAXForAllDocuments();
+    if (!can_set(/*require_layout=*/true)) {
+      return;
+    }
+    AXObject* ax_element = Get(element);
+    AXObject* ax_canvas = Get(canvas);
+    if (!ax_element || ax_element->IsDetached() || !ax_canvas ||
+        ax_canvas->IsDetached()) {
+      return;
+    }
+    canvas_object_bounds_map_.Set(
+        element, CanvasObjectBoundsEntry{rect, canvas->GetDomNodeId()});
     return;
-
-  ax_id_to_explicit_bounds_.Set(obj->AXObjectID(),
-                                std::make_pair(rect, ax_canvas->AXObjectID()));
+  }
+  auto result = canvas_object_bounds_map_.insert(
+      element, CanvasObjectBoundsEntry{rect, canvas->GetDomNodeId()});
+  if (!result.is_new_entry) {
+    result.stored_value->value.rect = rect;
+    result.stored_value->value.canvas_dom_node_id = canvas->GetDomNodeId();
+  }
+  DeferTreeUpdate(TreeUpdateReason::kCanvasObjectBoundsChanged, element);
 }
 
 std::optional<std::pair<PhysicalRect, AXID>>
 AXObjectCacheImpl::GetCanvasElementBounds(AXID ax_id) {
-  auto it = ax_id_to_explicit_bounds_.find(ax_id);
-  if (it == ax_id_to_explicit_bounds_.end()) {
-    return std::nullopt;
-  }
-
-  return it->value;
+  const AXObject* obj = ObjectFromAXID(ax_id);
+  const Element* element = obj ? obj->GetElement() : nullptr;
+  return element ? ResolveCanvasElementBounds(*element) : std::nullopt;
 }
 
 std::optional<ui::AXTreeID> AXObjectCacheImpl::GetAXObjectChildAXTreeID(
@@ -7104,6 +7640,9 @@ void AXObjectCacheImpl::Trace(Visitor* visitor) const {
   visitor->Trace(node_to_parse_before_more_tree_updates_);
   visitor->Trace(weak_factory_for_serialization_pipeline_);
   visitor->Trace(weak_factory_for_loc_updates_pipeline_);
+  visitor->Trace(post_layout_callbacks_);
+  visitor->Trace(autofill_suggestion_availability_map_);
+  visitor->Trace(canvas_object_bounds_map_);
   visitor->Trace(radio_group_name_to_node_ids_);
 
   AXObjectCache::Trace(visitor);
@@ -7124,21 +7663,64 @@ ax::mojom::blink::EventFrom AXObjectCacheImpl::ComputeEventFrom() {
 
 WebAXAutofillSuggestionAvailability
 AXObjectCacheImpl::GetAutofillSuggestionAvailability(AXID id) const {
-  auto iter = autofill_suggestion_availability_map_.find(id);
-  if (iter == autofill_suggestion_availability_map_.end()) {
+  if (autofill_suggestion_availability_map_.empty()) {
     return WebAXAutofillSuggestionAvailability::kNoSuggestions;
   }
-  return iter->value;
+  const AXObject* obj = ObjectFromAXID(id);
+  const Node* node = obj ? obj->GetNode() : nullptr;
+  if (!node || !node->isConnected() || !obj->GetLayoutObject()) {
+    return WebAXAutofillSuggestionAvailability::kNoSuggestions;
+  }
+  auto iter = autofill_suggestion_availability_map_.find(node);
+  return iter != autofill_suggestion_availability_map_.end()
+             ? iter->value
+             : WebAXAutofillSuggestionAvailability::kNoSuggestions;
 }
 
 void AXObjectCacheImpl::SetAutofillSuggestionAvailability(
-    AXID id,
-    WebAXAutofillSuggestionAvailability suggestion_availability) {
-  WebAXAutofillSuggestionAvailability previous_suggestion_availability =
-      GetAutofillSuggestionAvailability(id);
-  if (suggestion_availability != previous_suggestion_availability) {
-    autofill_suggestion_availability_map_.Set(id, suggestion_availability);
-    MarkAXObjectDirty(ObjectFromAXID(id));
+    const Node& node,
+    WebAXAutofillSuggestionAvailability availability) {
+  if (!node.isConnected()) {
+    autofill_suggestion_availability_map_.erase(&node);
+    return;
+  }
+  if (!CanProcessPostLayoutCallbacks()) {
+    return;
+  }
+  AXObject* sync_obj = nullptr;
+  if (!::features::IsAccessibilityAsyncActionsEnabled()) {
+    UpdateAXForAllDocuments();
+    if (!node.isConnected()) {
+      autofill_suggestion_availability_map_.erase(&node);
+      return;
+    }
+    if (!CanProcessPostLayoutCallbacks()) {
+      return;
+    }
+    sync_obj = Get(&node);
+    if (!sync_obj || sync_obj->IsDetached() || !sync_obj->GetLayoutObject()) {
+      autofill_suggestion_availability_map_.erase(&node);
+      return;
+    }
+  }
+  auto iter = autofill_suggestion_availability_map_.find(&node);
+  const WebAXAutofillSuggestionAvailability previous =
+      iter != autofill_suggestion_availability_map_.end()
+          ? iter->value
+          : WebAXAutofillSuggestionAvailability::kNoSuggestions;
+  if (availability == previous) {
+    return;
+  }
+  if (availability == WebAXAutofillSuggestionAvailability::kNoSuggestions) {
+    autofill_suggestion_availability_map_.erase(&node);
+  } else {
+    autofill_suggestion_availability_map_.Set(&node, availability);
+  }
+  if (sync_obj) {
+    MarkAXObjectDirty(sync_obj);
+  } else {
+    DeferTreeUpdate(TreeUpdateReason::kAutofillSuggestionAvailabilityChanged,
+                    const_cast<Node*>(&node));
   }
 }
 
@@ -7159,7 +7741,8 @@ void AXObjectCacheImpl::AddPluginTreeToUpdate(ui::AXTreeUpdate* update) {
   // Search for the Blink accessibility node onto which we want to stitch the
   // plugin tree.
   for (ui::AXNodeData& node : update->nodes) {
-    if (node.role == ax::mojom::Role::kEmbeddedObject) {
+    if (node.role == ax::mojom::Role::kEmbeddedObject &&
+        node.id == plugin_owner_axid_) {
       // The embed node should already exist in the blink tree source's client
       // tree.
       CHECK(ax_tree_serializer_->IsInClientTree(
@@ -7197,15 +7780,30 @@ AXObjectCacheImpl::GetPluginTreeSource() {
 }
 
 void AXObjectCacheImpl::SetPluginTreeSource(
+    AXID owner_axid,
     ui::AXTreeSource<const ui::AXNode*, ui::AXTreeData*, ui::AXNodeData>*
         source) {
-  if (plugin_tree_source_.get() == source) {
+  if (!source && owner_axid != ui::AXNodeData::kInvalidAXID &&
+      plugin_owner_axid_ != owner_axid) {
     return;
   }
-
-  plugin_tree_source_ = source;
+  const AXID next_owner = source ? owner_axid : ui::AXNodeData::kInvalidAXID;
+  CHECK(!source || next_owner != ui::AXNodeData::kInvalidAXID);
+  if (plugin_tree_source_.get() == source && plugin_owner_axid_ == next_owner) {
+    return;
+  }
+  plugin_owner_axid_ = next_owner;
   plugin_serializer_ =
       source ? std::make_unique<PluginAXTreeSerializer>(source) : nullptr;
+  plugin_tree_source_ = source;
+}
+
+void AXObjectCacheImpl::ClearPluginTreeSourceIfMatches(
+    ui::AXTreeSource<const ui::AXNode*, ui::AXTreeData*, ui::AXNodeData>*
+        source) {
+  if (source && plugin_tree_source_.get() == source) {
+    SetPluginTreeSource(ui::AXNodeData::kInvalidAXID, nullptr);
+  }
 }
 
 ui::AXTreeSerializer<const ui::AXNode*,

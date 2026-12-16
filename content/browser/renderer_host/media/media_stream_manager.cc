@@ -29,6 +29,7 @@
 #include "base/task/single_thread_task_runner.h"
 #include "base/threading/thread.h"
 #include "base/time/time.h"
+#include "base/timer/timer.h"
 #include "base/uuid.h"
 #include "build/build_config.h"
 #include "content/browser/gpu/gpu_process_host.h"
@@ -442,7 +443,8 @@ bool ChangeSourceSupported(const MediaStreamDevices& devices) {
   return true;  // getDisplayMedia() now supported by default.
 }
 
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#if BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) && \
+    !BUILDFLAG(IS_IOS)
 MediaStreamManager::CapturedSurfaceControllerFactoryCallback
 MakeDefaultCapturedSurfaceControllerFactory() {
   return base::BindRepeating(
@@ -838,7 +840,8 @@ class MediaStreamManager::DeviceRequest {
       blink::mojom::MediaStreamType type,
       media::mojom::CaptureHandlePtr capture_handle) {}
 
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#if BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) && \
+    !BUILDFLAG(IS_IOS)
   // If capturing a tab, returns the tab's |WebContentsMediaCaptureId|.
   // Otherwise, returns an empty |WebContentsMediaCaptureId|.
   WebContentsMediaCaptureId GetCapturedTabId() const {
@@ -876,7 +879,8 @@ class MediaStreamManager::DeviceRequest {
 
   // If capturing a tab, zoom-level updates are received through this callback.
   virtual void OnZoomLevelChange(const std::string& label, int zoom_level) {}
-#endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#endif  // BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) &&
+        // !BUILDFLAG(IS_IOS)
 
   // Marks that CSC was used at least once during this capture-session.
   void SetCapturedSurfaceControlActive() {
@@ -925,6 +929,13 @@ class MediaStreamManager::DeviceRequest {
   PermissionController::SubscriptionId video_subscription_id;
 
   bool is_allowed_while_screen_locked = false;
+
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+  // Fires the window-of-opportunity focus change after
+  // `conditional_focus_window_` unless a renderer decision arrives first.
+  // Tests can fire this early via FireConditionalFocusTimersForTesting().
+  base::OneShotTimer conditional_focus_timer;
+#endif
 
   virtual base::WeakPtr<DeviceRequest> GetWeakPtr() = 0;
 
@@ -1009,7 +1020,8 @@ class MediaStreamManager::DeviceRequest {
   std::optional<std::string> video_raw_id_;
   GlobalRenderFrameHostId target_render_frame_host_id_;
   std::string label_;
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#if BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) && \
+    !BUILDFLAG(IS_IOS)
   std::unique_ptr<CapturedSurfaceController> captured_surface_controller_;
 #endif
   bool captured_surface_control_active_ = false;
@@ -1233,7 +1245,8 @@ class MediaStreamManager::CreateDeviceRequest
     }
   }
 
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#if BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) && \
+    !BUILDFLAG(IS_IOS)
   void OnZoomLevelChange(const std::string& label, int zoom_level) override {
     CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M158);
 
@@ -1265,7 +1278,8 @@ class MediaStreamManager::CreateDeviceRequest
 
     zoom_level_change_callback_.Run(label, *device, zoom_level);
   }
-#endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#endif  // BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) &&
+        // !BUILDFLAG(IS_IOS)
 
  private:
   DeviceChangedCallback device_changed_callback_;
@@ -1503,7 +1517,8 @@ MediaStreamManager::MediaStreamManager(
     media::AudioSystem* audio_system,
     std::unique_ptr<VideoCaptureProvider> video_capture_provider)
     :
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#if BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) && \
+    !BUILDFLAG(IS_IOS)
       captured_surface_controller_factory_(
           MakeDefaultCapturedSurfaceControllerFactory()),
 #endif
@@ -1797,17 +1812,11 @@ void MediaStreamManager::CancelRequest(
     GlobalRenderFrameHostId render_frame_host_id,
     int requester_id,
     int page_request_id) {
-  CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M158);
-  for (auto request_it = requests_.begin(); request_it != requests_.end();
-       ++request_it) {
-    const DeviceRequest* const request = request_it->second.get();
-    if (request->requesting_render_frame_host_id == render_frame_host_id &&
-        request->requester_id == requester_id &&
-        request->page_request_id == page_request_id) {
-      CancelRequest(request_it);
-      return;
-    }
-  }
+  CancelRequestsIf([&](const DeviceRequest& request) {
+    return request.requesting_render_frame_host_id == render_frame_host_id &&
+           request.requester_id == requester_id &&
+           request.page_request_id == page_request_id;
+  });
 }
 
 void MediaStreamManager::CancelRequest(const std::string& label) {
@@ -1827,13 +1836,77 @@ void MediaStreamManager::CancelRequest(const std::string& label) {
 void MediaStreamManager::CancelAllRequests(
     GlobalRenderFrameHostId render_frame_host_id,
     int requester_id) {
+  CancelRequestsIf([&](const DeviceRequest& request) {
+    return request.requesting_render_frame_host_id == render_frame_host_id &&
+           request.requester_id == requester_id;
+  });
+}
+
+void MediaStreamManager::CancelAllRequestsForDocument(
+    const blink::DocumentToken& document_token) {
+  CHECK_CURRENTLY_ON(BrowserThread::IO);
+
+  // Collect the callbacks before running any of them. A callback calls back
+  // into this class, and the context pointers from `GetAllContexts()` are only
+  // valid while `dispatcher_hosts_` is unchanged.
+  std::vector<base::RepeatingClosure> cancel_callbacks;
+  for (const auto& [receiver_id, context] :
+       dispatcher_hosts_.GetAllContexts()) {
+    if (context && context->document_token == document_token &&
+        context->cancel_requests_callback) {
+      cancel_callbacks.push_back(context->cancel_requests_callback);
+    }
+  }
+  for (auto& callback : cancel_callbacks) {
+    callback.Run();
+  }
+
+  CancelRequestsForDocumentToken(document_token);
+}
+
+void MediaStreamManager::CloseHostsAndRequestsForDocument(
+    const blink::DocumentToken& document_token) {
+  CHECK_CURRENTLY_ON(BrowserThread::IO);
+
+  std::vector<mojo::ReceiverId> dispatcher_ids_to_remove;
+  for (const auto& [receiver_id, context] :
+       dispatcher_hosts_.GetAllContexts()) {
+    if (context && context->document_token == document_token) {
+      dispatcher_ids_to_remove.push_back(receiver_id);
+    }
+  }
+  for (mojo::ReceiverId id : dispatcher_ids_to_remove) {
+    dispatcher_hosts_.Remove(id);
+  }
+
+  std::vector<mojo::ReceiverId> video_capture_ids_to_remove;
+  for (const auto& [receiver_id, context] :
+       video_capture_hosts_.GetAllContexts()) {
+    if (context && *context == document_token) {
+      video_capture_ids_to_remove.push_back(receiver_id);
+    }
+  }
+  for (mojo::ReceiverId id : video_capture_ids_to_remove) {
+    video_capture_hosts_.Remove(id);
+  }
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+  if (!video_capture_ids_to_remove.empty() &&
+      base::FeatureList::IsEnabled(kReleaseVideoSourceProviderIfNotInUse)) {
+    media_devices_manager_->UpdateVideoCaptureHostsEmptyState(
+        video_capture_hosts_.empty());
+  }
+#endif
+
+  CancelRequestsForDocumentToken(document_token);
+}
+
+void MediaStreamManager::CancelRequestsIf(
+    base::FunctionRef<bool(const DeviceRequest&)> predicate) {
   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M158);
 
   DeviceRequests::const_iterator request_it = requests_.begin();
   while (request_it != requests_.end()) {
-    if (request_it->second->requesting_render_frame_host_id !=
-            render_frame_host_id ||
-        request_it->second->requester_id != requester_id) {
+    if (!predicate(*request_it->second)) {
       ++request_it;
       continue;
     }
@@ -1842,6 +1915,13 @@ void MediaStreamManager::CancelAllRequests(
     CancelRequest(request_it);
     request_it = next;
   }
+}
+
+void MediaStreamManager::CancelRequestsForDocumentToken(
+    const blink::DocumentToken& document_token) {
+  CancelRequestsIf([&](const DeviceRequest& request) {
+    return request.salt_and_origin.document_token() == document_token;
+  });
 }
 
 void MediaStreamManager::StopStreamDevice(
@@ -2330,7 +2410,8 @@ bool MediaStreamManager::ValidateVideoSession(
   return ValidateSession(session_id, render_frame_host_id, SessionType::kVideo);
 }
 
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#if BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) && \
+    !BUILDFLAG(IS_IOS)
 
 CapturedSurfaceController* MediaStreamManager::GetCapturedSurfaceController(
     GlobalRenderFrameHostId capturer_rfh_id,
@@ -3051,7 +3132,8 @@ void MediaStreamManager::FinalizeGenerateStreams(const std::string& label,
     return;
   }
 
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#if BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) && \
+    !BUILDFLAG(IS_IOS)
   CHECK(!request->captured_surface_controller());
   const WebContentsMediaCaptureId captured_tab_id = request->GetCapturedTabId();
   if (!captured_tab_id.is_null()) {
@@ -3061,7 +3143,8 @@ void MediaStreamManager::FinalizeGenerateStreams(const std::string& label,
             base::BindRepeating(&DeviceRequest::OnZoomLevelChange,
                                 request->GetWeakPtr(), label)));
   }
-#endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#endif  // BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) &&
+        // !BUILDFLAG(IS_IOS)
 
   // TODO(crbug.com/40216442): Generalize to multiple streams.
   CHECK_EQ(1u, request->stream_devices_set.stream_devices.size(),
@@ -3142,24 +3225,25 @@ void MediaStreamManager::PanTiltZoomPermissionChecked(
     return;
   }
 
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#if BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) && \
+    !BUILDFLAG(IS_IOS)
   // 1. Only the first call to SetCapturedDisplaySurfaceFocus() has an
   //    effect, so a direct call to SetCapturedDisplaySurfaceFocus()
-  //    before the scheduled task is executed would render the scheduled
-  //    task ineffectual (by design).
+  //    before this timer fires would render the timer callback
+  //    ineffectual (by design).
   //    If conditional-focus is enabled in Blink, the application might
   //    suppress this focus-change by calling focus(false). Otherwise,
-  //    either this following task changes focus in 1s, or the microtask
-  //    that Blink schedules does so even sooner.
-  // 2. Using base::Unretained is safe since MediaStreamManager is deleted on
-  //    the UI thread, after the IO thread has been stopped.
-  GetIOThreadTaskRunner({})->PostDelayedTask(
-      FROM_HERE,
+  //    either this timer changes focus after `conditional_focus_window_`,
+  //    or the microtask that Blink schedules does so even sooner.
+  // 2. Using base::Unretained is safe since the timer is cancelled when
+  //    the DeviceRequest is destroyed, which always happens before
+  //    MediaStreamManager is destroyed.
+  request->conditional_focus_timer.Start(
+      FROM_HERE, conditional_focus_window_,
       base::BindOnce(&MediaStreamManager::SetCapturedDisplaySurfaceFocus,
                      base::Unretained(this), label, /*focus=*/true,
                      /*is_from_microtask=*/false,
-                     /*is_from_timer=*/true),
-      conditional_focus_window_);
+                     /*is_from_timer=*/true));
 #endif
 
   // We only start tracking once stream generation is truly complete.
@@ -3769,7 +3853,8 @@ void MediaStreamManager::HandleChangeSourceRequestResponse(
                             ? request->stream_controls().audio.stream_type
                             : MediaStreamType::NO_SERVICE);
 
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#if BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) && \
+    !BUILDFLAG(IS_IOS)
   if (CapturedSurfaceController* const captured_surface_controller =
           request->captured_surface_controller()) {
     // Either inform the controller that it's now controlling a new tab,
@@ -3777,7 +3862,8 @@ void MediaStreamManager::HandleChangeSourceRequestResponse(
     captured_surface_controller->UpdateCaptureTarget(
         request->GetCapturedTabId());
   }
-#endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#endif  // BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) &&
+        // !BUILDFLAG(IS_IOS)
 }
 
 void MediaStreamManager::StopMediaStreamFromBrowser(const std::string& label) {
@@ -4124,6 +4210,25 @@ void MediaStreamManager::SetConditionalFocusWindowForTesting(
   conditional_focus_window_ = window;
 }
 
+void MediaStreamManager::SetRendererFocusDecisionCallbackForTesting(
+    base::OnceClosure callback) {
+  CHECK_CURRENTLY_ON(BrowserThread::IO);
+  CHECK(callback.is_null() || !renderer_focus_decision_callback_for_testing_);
+  renderer_focus_decision_callback_for_testing_ = std::move(callback);
+}
+
+void MediaStreamManager::FireConditionalFocusTimersForTesting() {
+  CHECK_CURRENTLY_ON(BrowserThread::IO);
+  bool fired = false;
+  for (const auto& [label, request] : requests_) {
+    if (request->conditional_focus_timer.IsRunning()) {
+      request->conditional_focus_timer.FireNow();
+      fired = true;
+    }
+  }
+  CHECK(fired);
+}
+
 void MediaStreamManager::SetCapturedSurfaceControllerFactoryForTesting(
     CapturedSurfaceControllerFactoryCallback factory) {
   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M158);
@@ -4377,10 +4482,16 @@ void MediaStreamManager::SetCapturedDisplaySurfaceFocus(
 
   request->ui_proxy->SetFocus(media_id, focus, is_from_microtask,
                               is_from_timer);
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+  if (!is_from_timer && renderer_focus_decision_callback_for_testing_) {
+    std::move(renderer_focus_decision_callback_for_testing_).Run();
+  }
+#endif
 }
 #endif  // BUILDFLAG(ENABLE_SCREEN_CAPTURE)
 
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#if BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) && \
+    !BUILDFLAG(IS_IOS)
 void MediaStreamManager::SendWheel(
     GlobalRenderFrameHostId capturer_rfh_id,
     const base::UnguessableToken& session_id,
@@ -4450,20 +4561,29 @@ void MediaStreamManager::RequestCapturedSurfaceControlPermission(
   controller->RequestPermission(std::move(callback));
 }
 
-#endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+#endif  // BUILDFLAG(ENABLE_SCREEN_CAPTURE) && !BUILDFLAG(IS_ANDROID) &&
+        // !BUILDFLAG(IS_IOS)
 
 void MediaStreamManager::RegisterDispatcherHost(
     std::unique_ptr<blink::mojom::MediaStreamDispatcherHost> host,
-    mojo::PendingReceiver<blink::mojom::MediaStreamDispatcherHost> receiver) {
+    mojo::PendingReceiver<blink::mojom::MediaStreamDispatcherHost> receiver,
+    std::optional<blink::DocumentToken> document_token,
+    base::RepeatingClosure cancel_requests_callback) {
   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M158);
-  dispatcher_hosts_.Add(std::move(host), std::move(receiver));
+  dispatcher_hosts_.Add(
+      std::move(host), std::move(receiver),
+      DispatcherHostContext{
+          .document_token = std::move(document_token),
+          .cancel_requests_callback = std::move(cancel_requests_callback)});
 }
 
 void MediaStreamManager::RegisterVideoCaptureHost(
     std::unique_ptr<media::mojom::VideoCaptureHost> host,
-    mojo::PendingReceiver<media::mojom::VideoCaptureHost> receiver) {
+    mojo::PendingReceiver<media::mojom::VideoCaptureHost> receiver,
+    std::optional<blink::DocumentToken> document_token) {
   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M158);
-  video_capture_hosts_.Add(std::move(host), std::move(receiver));
+  video_capture_hosts_.Add(std::move(host), std::move(receiver),
+                           std::move(document_token));
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   if (base::FeatureList::IsEnabled(kReleaseVideoSourceProviderIfNotInUse)) {
     media_devices_manager_->UpdateVideoCaptureHostsEmptyState(
@@ -4509,8 +4629,7 @@ void MediaStreamManager::SubscribeToPermissionController(
       base::BindOnce(
           &MediaStreamManager::SubscribeToPermissionControllerOnUIThread,
           base::Unretained(this), label,
-          request->requesting_render_frame_host_id, request->requester_id,
-          request->page_request_id,
+          request->requesting_render_frame_host_id,
           blink::IsAudioInputMediaType(request->audio_type()),
           blink::IsVideoInputMediaType(request->video_type()),
           request->salt_and_origin.origin().GetURL()));
@@ -4519,8 +4638,6 @@ void MediaStreamManager::SubscribeToPermissionController(
 void MediaStreamManager::SubscribeToPermissionControllerOnUIThread(
     const std::string& label,
     GlobalRenderFrameHostId requesting_render_frame_host_id,
-    int requester_id,
-    int page_request_id,
     bool is_audio_request,
     bool is_video_request,
     const GURL& origin) {
@@ -4557,8 +4674,7 @@ void MediaStreamManager::SubscribeToPermissionControllerOnUIThread(
                     /*should_include_device_status=*/false,
                     base::BindRepeating(
                         &MediaStreamManager::PermissionChangedCallback,
-                        base::Unretained(this), requesting_render_frame_host_id,
-                        requester_id, page_request_id))
+                        base::Unretained(this), label))
                 .get())
             ->Release();
   }
@@ -4579,8 +4695,7 @@ void MediaStreamManager::SubscribeToPermissionControllerOnUIThread(
                     /*should_include_device_status=*/false,
                     base::BindRepeating(
                         &MediaStreamManager::PermissionChangedCallback,
-                        base::Unretained(this), requesting_render_frame_host_id,
-                        requester_id, page_request_id))
+                        base::Unretained(this), label))
                 .get())
             ->Release();
   }
@@ -4640,9 +4755,7 @@ void MediaStreamManager::UnsubscribeFromPermissionControllerOnUIThread(
 }
 
 void MediaStreamManager::PermissionChangedCallback(
-    GlobalRenderFrameHostId requesting_render_frame_host_id,
-    int requester_id,
-    int page_request_id,
+    const std::string& label,
     PermissionResult permission_result) {
   if (permission_result.status == blink::mojom::PermissionStatus::GRANTED) {
     return;
@@ -4654,13 +4767,15 @@ void MediaStreamManager::PermissionChangedCallback(
     GetIOThreadTaskRunner({})->PostTask(
         FROM_HERE,
         base::BindOnce(&MediaStreamManager::PermissionChangedCallback,
-                       base::Unretained(this), requesting_render_frame_host_id,
-                       requester_id, page_request_id, permission_result));
+                       base::Unretained(this), label, permission_result));
 
     return;
   }
 
-  CancelRequest(requesting_render_frame_host_id, requester_id, page_request_id);
+  const DeviceRequests::const_iterator request_it = FindRequestIterator(label);
+  if (request_it != requests_.end()) {
+    CancelRequest(request_it);
+  }
 }
 
 void MediaStreamManager::MaybeStartTrackingCaptureHandleConfig(

@@ -145,6 +145,7 @@ public class BaseCustomTabRootUiCoordinator extends RootUiCoordinator {
     private final Supplier<@Nullable CustomTabMinimizeDelegate> mMinimizeDelegateSupplier;
 
     private @MonotonicNonNull CustomTabHeightStrategy mCustomTabHeightStrategy;
+    private @Nullable PartialCustomTabTabObserver mPartialCustomTabTabObserver;
 
     private @Nullable BrandingController mBrandingController;
 
@@ -362,8 +363,8 @@ public class BaseCustomTabRootUiCoordinator extends RootUiCoordinator {
     @Nullable MismatchNotificationChecker createMismatchNotificationChecker(
             @Nullable String appId) {
         CustomTabsConnection connection = CustomTabsConnection.getInstance();
-        Intent intent = mIntentDataProvider.get().getIntent();
-        if (!connection.isAppForAccountMismatchNotification(intent)) return null;
+        BrowserServicesIntentDataProvider intentDataProvider = mIntentDataProvider.get();
+        if (!connection.isAppForAccountMismatchNotification(intentDataProvider)) return null;
         if (appId == null) return null;
 
         // Note: Signin 'Add Account' results may be lost if suppression state flips after restart.
@@ -405,10 +406,13 @@ public class BaseCustomTabRootUiCoordinator extends RootUiCoordinator {
                             mimData != null ? mimData : new MismatchNotificationData();
                     boolean show =
                             connection.shouldShowAccountMismatchNotification(
-                                    intent, profile, accountId, lastShownTime, nonNullMimData);
+                                    intentDataProvider,
+                                    profile,
+                                    accountId,
+                                    lastShownTime,
+                                    nonNullMimData);
                     if (show) {
-                        assert intent != null;
-                        var accountName = connection.getAppAccountName(intent);
+                        var accountName = connection.getAppAccountName(intentDataProvider);
                         assert accountName != null;
                         MismatchNotificationController.get(
                                         mWindowAndroid, profile, accountName, signinDelegate)
@@ -470,7 +474,8 @@ public class BaseCustomTabRootUiCoordinator extends RootUiCoordinator {
                     ((PartialCustomTabDisplayManager) mCustomTabHeightStrategy)::onShowSoftInput;
 
             var tabController = mTabController.get();
-            tabController.registerTabObserver(new PartialCustomTabTabObserver(softInputCallback));
+            mPartialCustomTabTabObserver = new PartialCustomTabTabObserver(softInputCallback);
+            tabController.registerActivityTabObserver(mPartialCustomTabTabObserver);
             var csManager = mContextualSearchManagerSupplier.get();
             if (csManager != null) {
                 tabController.registerTabObserver(
@@ -538,14 +543,6 @@ public class BaseCustomTabRootUiCoordinator extends RootUiCoordinator {
             googleBottomBarCoordinator.initDefaultSearchEngine(
                     currentlySelectedProfile.getOriginalProfile());
         }
-
-        BrowserServicesIntentDataProvider intentDataProvider =
-                assumeNonNull(mIntentDataProvider.get());
-        CustomTabsConnection.getInstance()
-                .updateAppAccountForAccountPreview(
-                        currentlySelectedProfile,
-                        assumeNonNull(intentDataProvider.getIntent()),
-                        intentDataProvider.getClientPackageName());
     }
 
     public @Nullable CustomTabHistoryIphController getHistoryIphController() {
@@ -1026,6 +1023,11 @@ public class BaseCustomTabRootUiCoordinator extends RootUiCoordinator {
             mReadAloudIphController = null;
         }
 
+        if (mPartialCustomTabTabObserver != null) {
+            mTabController.get().unregisterActivityTabObserver(mPartialCustomTabTabObserver);
+            mPartialCustomTabTabObserver = null;
+        }
+
         mCustomTabHeightStrategy.destroy();
 
         if (mCustomTabHistoryIphController != null) {
@@ -1067,6 +1069,9 @@ public class BaseCustomTabRootUiCoordinator extends RootUiCoordinator {
      * @param finishRunnable Runnable finishing the activity after the animation.
      */
     void handleCloseAnimation(Runnable finishRunnable) {
+        if (mBrandingController != null) {
+            mBrandingController.suppressToast();
+        }
         assumeNonNull(mCustomTabHeightStrategy);
         mCustomTabHeightStrategy.handleCloseAnimation(finishRunnable);
     }
@@ -1112,6 +1117,11 @@ public class BaseCustomTabRootUiCoordinator extends RootUiCoordinator {
                                                 mAppMenuCoordinator.getAppMenuHandler(),
                                                 /* isBrowserApp= */ false);
                             }
+
+                            BrowserServicesIntentDataProvider intentDataProvider =
+                                    assumeNonNull(mIntentDataProvider.get());
+                            CustomTabsConnection.getInstance()
+                                    .updateAppAccountForAccountPreview(profile, intentDataProvider);
                         }));
     }
 
@@ -1126,6 +1136,12 @@ public class BaseCustomTabRootUiCoordinator extends RootUiCoordinator {
     @VisibleForTesting
     public @Nullable WebAppHeaderLayoutCoordinator getWebAppHeaderLayoutCoordinator() {
         return mWebAppHeaderLayoutCoordinator;
+    }
+
+    /** Returns whether the Tab Switcher button is currently visible on the toolbar. */
+    public boolean isTabSwitcherToolbarButtonVisible() {
+        return mToolbarButtonsCoordinator != null
+                && mToolbarButtonsCoordinator.isTabSwitcherButtonVisible();
     }
 
     @Override

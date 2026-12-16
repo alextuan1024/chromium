@@ -9,41 +9,32 @@
 #include <string_view>
 
 #include "base/containers/flat_set.h"
+#include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
-#include "base/logging.h"
-#include "base/strings/string_split.h"
+#include "base/location.h"
 #include "base/strings/string_util.h"
 #include "base/task/sequenced_task_runner.h"
+#include "base/types/pass_key.h"
 #include "build/build_config.h"
 #include "chrome/browser/glic/browser_ui/glic_selection_widget_controller.h"
-#include "chrome/browser/glic/common/local_hotkey_manager.h"
-#include "chrome/browser/glic/glic_zero_state_suggestions_manager.h"
+#include "chrome/browser/glic/common/glic_locked_fullscreen.h"
 #include "chrome/browser/glic/host/context/glic_sharing_utils.h"
-#include "chrome/browser/glic/host/glic.mojom.h"
 #include "chrome/browser/glic/public/features.h"
 #include "chrome/browser/glic/public/glic_enabling.h"
-#include "chrome/browser/glic/public/glic_instance.h"
-#include "chrome/browser/glic/public/glic_invoke_options.h"
 #include "chrome/browser/glic/public/glic_keyed_service.h"
 #include "chrome/browser/glic/public/glic_side_panel_coordinator.h"
 #include "chrome/browser/glic/public/service/glic_instance_coordinator.h"
 #include "chrome/browser/glic/selection/quick_answers_tool.h"
 #include "chrome/browser/glic/selection/selection_context.h"
+#include "chrome/browser/glic/selection/selection_context_sender.h"
 #include "chrome/browser/glic/selection/shake_trigger.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/signin/identity_manager_factory.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
-#include "chrome/browser/ui/tabs/page_context_eligibility_helper.h"
-#include "chrome/common/webui_url_constants.h"
-#include "components/optimization_guide/content/browser/page_context_eligibility.h"
-#include "components/optimization_guide/content/browser/page_context_eligibility_observer.h"
-#include "components/signin/public/identity_manager/account_info.h"
 #include "components/signin/public/identity_manager/identity_manager.h"
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/render_frame_host.h"
-#include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
-#include "content/public/common/url_utils.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
 #include "third_party/blink/public/common/input/web_keyboard_event.h"
 #include "third_party/blink/public/common/input/web_mouse_event.h"
@@ -107,51 +98,44 @@ GlicSelectionObserver* GlicSelectionObserver::From(tabs::TabInterface* tab) {
   return tab ? Get(tab->GetUnownedUserDataHost()) : nullptr;
 }
 
-GlicSelectionObserver::GlicSelectionObserver(content::WebContents* web_contents)
-    : content::WebContentsObserver(web_contents) {
+GlicSelectionObserver::GlicSelectionObserver(tabs::TabInterface& tab)
+    : tab_(tab),
+      selection_context_sender_(
+          SelectionContextSender::From(base::PassKey<GlicSelectionObserver>(),
+                                       &tab)),
+      scoped_unowned_user_data_(tab.GetUnownedUserDataHost(), *this) {
+  content::WebContents* contents = tab_->GetContents();
+  CHECK(contents);
+  EnsureSidePanelStateSubscription();
+
+  if (auto* service = GlicKeyedService::Get(
+          Profile::FromBrowserContext(contents->GetBrowserContext()))) {
+    // Safe because `panel_state_subscription_` unsubscribes on destruction.
+    panel_state_subscription_ =
+        service->instance_coordinator().AddGlobalShowHideCallback(
+            base::BindRepeating(&GlicSelectionObserver::OnGlobalPanelShowHide,
+                                base::Unretained(this)));
+  }
+
+  // Safe because `discard_contents_subscription_` unsubscribes on destruction.
+  discard_contents_subscription_ =
+      tab_->RegisterWillDiscardContents(base::BindRepeating(
+          &GlicSelectionObserver::WillDiscardContents, base::Unretained(this)));
+
+  BindToWebContents(contents);
+}
+
+GlicSelectionObserver::~GlicSelectionObserver() {
+  widget_controller_.reset();
+  DetachInputEventObservers();
+}
+
+void GlicSelectionObserver::BindToWebContents(
+    content::WebContents* web_contents) {
   CHECK(web_contents);
+  Observe(web_contents);
   last_web_contents_size_ = web_contents->GetSize();
   shake_trigger_ = std::make_unique<ShakeTrigger>(web_contents, *this);
-  Profile* profile =
-      Profile::FromBrowserContext(web_contents->GetBrowserContext());
-  glic_keyed_service_ = GlicKeyedService::Get(profile);
-
-  if (glic_keyed_service_) {
-    panel_state_subscription_ =
-        glic_keyed_service_->instance_coordinator().AddGlobalShowHideCallback(
-            base::BindRepeating(&GlicSelectionObserver::OnGlobalPanelShowHide,
-                                weak_ptr_factory_.GetWeakPtr()));
-  }
-
-  std::string account;
-  if (profile) {
-    auto* identity_manager = IdentityManagerFactory::GetForProfile(profile);
-    if (identity_manager) {
-      account =
-          identity_manager->GetPrimaryAccountInfo(signin::ConsentLevel::kSignin)
-              .email;
-    }
-  }
-
-  auto* tab_interface = tabs::TabInterface::MaybeGetFromContents(web_contents);
-  if (tab_interface) {
-    scoped_unowned_user_data_ =
-        std::make_unique<ui::ScopedUnownedUserData<GlicSelectionObserver>>(
-            tab_interface->GetUnownedUserDataHost(), *this);
-    EnsureSidePanelStateSubscription();
-  }
-  auto* helper = tab_interface
-                     ? tabs::PageContextEligibilityHelper::From(tab_interface)
-                     : nullptr;
-  if (helper) {
-    page_context_eligibility_subscription_ =
-        helper->RegisterEligibilityChangeCallback(base::BindRepeating(
-            &GlicSelectionObserver::OnPageContextEligibilityChanged,
-            weak_ptr_factory_.GetWeakPtr()));
-  } else {
-    CreatePageContextEligibilityAPI(std::move(account));
-  }
-
   widget_controller_ =
       std::make_unique<GlicSelectionWidgetController>(web_contents, *this);
 
@@ -161,9 +145,7 @@ GlicSelectionObserver::GlicSelectionObserver(content::WebContents* web_contents)
       });
 }
 
-GlicSelectionObserver::~GlicSelectionObserver() {
-  widget_controller_.reset();
-
+void GlicSelectionObserver::DetachInputEventObservers() {
   base::flat_set<content::RenderWidgetHost*> unique_rwhs;
   for (const auto& frame_token : observed_frames_) {
     content::RenderFrameHost* rfh =
@@ -178,10 +160,28 @@ GlicSelectionObserver::~GlicSelectionObserver() {
   observed_frames_.clear();
 }
 
+void GlicSelectionObserver::WillDiscardContents(
+    tabs::TabInterface* tab,
+    content::WebContents* old_contents,
+    content::WebContents* new_contents) {
+  weak_ptr_factory_.InvalidateWeakPtrs();
+  widget_controller_.reset();
+  shake_trigger_.reset();
+  DetachInputEventObservers();
+  last_selected_text_.clear();
+  ResetPendingSelection();
+  last_selection_frame_token_.reset();
+  is_key_selection_ = false;
+  bounds_retry_count_ = 0;
+  is_selecting_ = false;
+  ResetFollowUpSelection();
+  BindToWebContents(new_contents);
+}
+
 void GlicSelectionObserver::OnTextSelectionChanged(
     content::RenderFrameHost* render_frame_host,
     std::u16string_view selected_text) {
-  if (!IsTextSelectionSharingEnabled() && !has_sent_selection_context_) {
+  if (!IsTextSelectionSharingEnabled() && !has_sent_selection_context()) {
     return;
   }
 
@@ -189,7 +189,7 @@ void GlicSelectionObserver::OnTextSelectionChanged(
   // is disabled. However, if context was explicitly sent (e.g. via the context
   // menu), any deselection must clear that context from the panel.
   if (!IsTabValidForSharing(web_contents())) {
-    if (has_sent_selection_context_) {
+    if (has_sent_selection_context()) {
       UpdateSelectionState(std::u16string(), /*is_pending_selection=*/false,
                            SelectionSource::kAutomatic);
     }
@@ -257,19 +257,42 @@ const std::u16string& GlicSelectionObserver::GetSelectedText() const {
 }
 
 void GlicSelectionObserver::UpdateSelectionStateFromContextMenu(
-    const std::u16string& selected_text) {
-  UpdateSelectionState(selected_text, /*is_pending_selection=*/false,
-                       SelectionSource::kContextMenu);
-}
-
-void GlicSelectionObserver::UpdateSelectionStateFromSmartSuggestionContextMenu(
-    const std::u16string& selected_text) {
+    content::RenderFrameHost* render_frame_host,
+    const std::u16string& selected_text,
+    SelectionSource source) {
+  bounds_retry_count_ = 0;
   ResetPendingSelection();
-  if (last_selected_text_ == selected_text && has_sent_selection_context_) {
+  if (render_frame_host && !selected_text.empty()) {
+    last_selection_frame_token_ = render_frame_host->GetGlobalFrameToken();
+  } else {
+    last_selection_frame_token_.reset();
+  }
+  if (source == SelectionSource::kAutomatic &&
+      last_selected_text_ == selected_text && has_sent_selection_context()) {
     return;
   }
-  UpdateSelectionState(selected_text, /*is_pending_selection=*/false,
-                       SelectionSource::kAutomatic);
+  UpdateSelectionState(selected_text, /*is_pending_selection=*/false, source);
+}
+
+bool GlicSelectionObserver::has_sent_selection_context() const {
+  auto* sender = GetSelectionContextSender();
+  return sender && sender->has_sent_selection_context();
+}
+
+SelectionContextSender* GlicSelectionObserver::GetSelectionContextSender()
+    const {
+  if (selection_context_sender_) {
+    return selection_context_sender_;
+  }
+  return SelectionContextSender::From(base::PassKey<GlicSelectionObserver>(),
+                                      &*tab_);
+}
+
+void GlicSelectionObserver::OnGlobalPanelShowHide() {
+  auto* sender = GetSelectionContextSender();
+  if (sender && sender->IsPanelShowing()) {
+    CloseSelectionAffordance();
+  }
 }
 
 void GlicSelectionObserver::DismissUI(DismissReason reason) {
@@ -294,9 +317,7 @@ bool GlicSelectionObserver::IsTextSelectionSharingEnabled() const {
 }
 
 bool GlicSelectionObserver::IsSidePanelOpen() const {
-  auto* tab_interface =
-      tabs::TabInterface::MaybeGetFromContents(web_contents());
-  return tab_interface && GlicSidePanelCoordinator::IsShowing(tab_interface);
+  return GlicSidePanelCoordinator::IsShowing(&*tab_);
 }
 
 void GlicSelectionObserver::RenderFrameCreated(
@@ -394,7 +415,7 @@ void GlicSelectionObserver::OnInputEvent(
   // "Ask Gemini" context menu), we must still process input events even on
   // unshareable pages (such as chrome:// URLs) so that clicking away can clear
   // the selection chip from the panel.
-  if (!IsTabValidForSharing(web_contents()) && !has_sent_selection_context_) {
+  if (!IsTabValidForSharing(web_contents()) && !has_sent_selection_context()) {
     return;
   }
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
@@ -407,56 +428,49 @@ void GlicSelectionObserver::UpdateSelectionState(
     bool is_pending_selection,
     SelectionSource source) {
   last_selected_text_ = selected_text;
-  auto* tab_interface =
-      tabs::TabInterface::MaybeGetFromContents(web_contents());
-  if (!tab_interface) {
-    return;
-  }
 
+  auto* sender = GetSelectionContextSender();
   if (source == SelectionSource::kContextMenu) {
-    has_sent_selection_context_ = !selected_text.empty();
+    if (sender) {
+      sender->MarkTextSent(selected_text, SelectionTextLength::kFull);
+    }
     return;
   }
-
-  BrowserWindowInterface* bwi = tab_interface->GetBrowserWindowInterface();
 
   if (selected_text.empty()) {
-    widget_controller_->Close();
-
-    if (has_sent_selection_context_) {
-      SendAdditionalContextToPanel(tab_interface, u"");
-      has_sent_selection_context_ = false;
+    CloseSelectionAffordance();
+    if (sender) {
+      sender->SetText(u"");
     }
-
     last_selection_frame_token_.reset();
     return;
   }
 
+  BrowserWindowInterface* bwi = tab_->GetBrowserWindowInterface();
   if (!bwi) {
+    if (sender) {
+      sender->SetText(selected_text);
+    }
     return;
   }
 
-  bool panel_showing = IsPanelShowing(tab_interface, bwi);
+  bool panel_showing = sender && sender->IsPanelShowing();
   bool show_widget =
       is_pending_selection && IsInlineCueEnabled() &&
-      IsQuickAnswersEligible() &&
+      (base::FeatureList::IsEnabled(features::kSmartSelectionInlineCue) ||
+       IsQuickAnswersEligible()) &&
       // Only normal browser windows show the widget, not popups or app windows.
-      bwi->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL;
+      bwi->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL &&
+      !IsAnyBrowserLockedFullscreen();
 
-  if (panel_showing) {
-    if (show_widget) {
-      ShowSelectionAffordance(selected_text);
-    } else {
-      widget_controller_->Close();
-    }
+  if (show_widget) {
+    ShowSelectionAffordance(selected_text);
+  } else if (panel_showing) {
+    CloseSelectionAffordance();
+  }
 
-    SendAdditionalContextToPanel(tab_interface, selected_text);
-    has_sent_selection_context_ = true;
-  } else {
-    if (show_widget) {
-      ShowSelectionAffordance(selected_text);
-    }
-    has_sent_selection_context_ = false;
+  if (sender) {
+    sender->SetText(selected_text);
   }
 }
 
@@ -466,73 +480,6 @@ bool GlicSelectionObserver::IsInlineCueEnabled() const {
   }
   return GlicEnabling::IsInlineCueEnabledForProfile(
       Profile::FromBrowserContext(web_contents()->GetBrowserContext()));
-}
-
-bool GlicSelectionObserver::IsPanelShowing(tabs::TabInterface* tab_interface,
-                                           BrowserWindowInterface* bwi) {
-  if (glic_keyed_service_ &&
-      glic_keyed_service_->GetInstanceForTab(tab_interface)) {
-    return glic_keyed_service_->IsPanelShowingForBrowser(*bwi);
-  }
-  return false;
-}
-
-void GlicSelectionObserver::SendAdditionalContextToPanel(
-    tabs::TabInterface* tab_interface,
-    const std::u16string& selected_text) {
-  if (!glic_keyed_service_) {
-    return;
-  }
-
-  // If the page is not eligible, do not send the additional context.
-  if (!IsPageContextEligible() && !selected_text.empty()) {
-    return;
-  }
-
-  mojom::AdditionalContextPtr context = CreateTextSelectionContext(
-      web_contents(), selected_text, SelectionTextLength::kElided);
-
-  // Common case: the tab's instance already exists and is showing. This is a
-  // background update of the panel's selection context, not a user asking to
-  // invoke Gemini, so hand it straight to the instance. Going through Invoke()
-  // here would start a full invocation that (a) is rejected with
-  // kInvokeInProgress whenever any client invocation is already in flight on
-  // the instance, including the previous selection update, and (b) records an
-  // InvokeStarted/InvokeTerminated pair for something that is not a journey.
-  // SendAdditionalContext() has neither problem and coalesces to the latest
-  // value per source while the client is still connecting.
-  if (GlicInstance* instance =
-          glic_keyed_service_->GetInstanceForTab(tab_interface)) {
-    if (instance->IsShowing()) {
-      // The selected text flow has no live mode UI: mirror
-      // `LiveModeBehavior::kFail` and leave a live conversation alone.
-      if (instance->IsLiveMode()) {
-        return;
-      }
-      instance->SendAdditionalContext(std::move(context));
-      return;
-    }
-  }
-
-  // Clearing a previous selection only matters while the panel is open to
-  // display it; never start an invocation just to send an empty selection.
-  if (selected_text.empty()) {
-    return;
-  }
-
-  // Otherwise fall back to an invocation so the surface is resolved and shown
-  // the same way as before.
-  GlicInvokeOptions options(glic::Target(*tab_interface),
-                            mojom::InvocationSource::kTextSelectionWidget);
-  // Delivering the selection shouldn't relocate the conversation: leave it on
-  // the surface it's already showing on, and if that surface is a live mode
-  // floaty, don't invoke at all (see `InvokeGlicFromSelectionAffordance`).
-  options.preserve_active_surface = true;
-  options.target.live_mode_behavior = LiveModeBehavior::kFail;
-  options.additional_context = AdditionalTabContext(
-      std::move(context), content::GlobalRenderFrameHostId(),
-      PolicyCheck::kNone);
-  glic_keyed_service_->Invoke(std::move(options));
 }
 
 void GlicSelectionObserver::ShowSelectionAffordance(
@@ -553,50 +500,8 @@ void GlicSelectionObserver::ShowSelectionAffordance(
   }
 }
 
-void GlicSelectionObserver::OnPageContextEligibilityChanged(
-    optimization_guide::PageContextEligibilityStatus status) {
-  // If the page context transitions into a liminal state (kUnknown) or becomes
-  // ineligible (kNotEligible), and we've already sent selection context, we
-  // should clear it.
-  if (status != optimization_guide::PageContextEligibilityStatus::kEligible &&
-      has_sent_selection_context_) {
-    auto* tab_interface =
-        tabs::TabInterface::MaybeGetFromContents(web_contents());
-    if (tab_interface) {
-      SendAdditionalContextToPanel(tab_interface, std::u16string());
-      has_sent_selection_context_ = false;
-    }
-  } else if (status ==
-                 optimization_guide::PageContextEligibilityStatus::kEligible &&
-             !last_selected_text_.empty()) {
-    auto* tab_interface =
-        tabs::TabInterface::MaybeGetFromContents(web_contents());
-    if (!tab_interface) {
-      return;
-    }
-    BrowserWindowInterface* bwi = tab_interface->GetBrowserWindowInterface();
-    if (bwi && IsPanelShowing(tab_interface, bwi)) {
-      SendAdditionalContextToPanel(tab_interface, last_selected_text_);
-      has_sent_selection_context_ = true;
-    }
-  }
-}
-
-bool GlicSelectionObserver::IsPageContextEligible() const {
-  auto* tab_interface =
-      tabs::TabInterface::MaybeGetFromContents(web_contents());
-  if (tab_interface) {
-    auto* helper = tabs::PageContextEligibilityHelper::From(tab_interface);
-    if (helper) {
-      return helper->IsPageContextEligible() ==
-             optimization_guide::PageContextEligibilityStatus::kEligible;
-    }
-  }
-  if (page_context_tracker_) {
-    return page_context_tracker_->IsPageContextEligible() ==
-           optimization_guide::PageContextEligibilityStatus::kEligible;
-  }
-  return false;
+void GlicSelectionObserver::CloseSelectionAffordance() {
+  widget_controller_->Close();
 }
 
 void GlicSelectionObserver::ProcessPendingSelection() {
@@ -630,7 +535,7 @@ void GlicSelectionObserver::ResetFollowUpSelection() {
 
 void GlicSelectionObserver::ProcessInputEvent(
     std::unique_ptr<blink::WebInputEvent> event) {
-  if (!IsTextSelectionSharingEnabled() && !has_sent_selection_context_) {
+  if (!IsTextSelectionSharingEnabled() && !has_sent_selection_context()) {
     return;
   }
 
@@ -667,7 +572,7 @@ void GlicSelectionObserver::ProcessInputEvent(
         is_selecting_ = true;
         ResetPendingSelection();
         ResetFollowUpSelection();
-        if (has_sent_selection_context_) {
+        if (has_sent_selection_context()) {
           UpdateSelectionState(std::u16string(),
                                /*is_pending_selection=*/false,
                                SelectionSource::kAutomatic);
@@ -742,29 +647,18 @@ void GlicSelectionObserver::ProcessInputEvent(
   }
 }
 
-void GlicSelectionObserver::OnGlobalPanelShowHide() {
-  if (last_selected_text_.empty()) {
-    return;
-  }
-
-  UpdateSelectionState(last_selected_text_, /*is_pending_selection=*/false,
-                       SelectionSource::kAutomatic);
-}
-
 void GlicSelectionObserver::EnsureSidePanelStateSubscription() {
-  if (side_panel_state_subscription_ || !shake_trigger_->IsCounting()) {
+  if (side_panel_state_subscription_) {
     return;
   }
-  auto* tab_interface =
-      tabs::TabInterface::MaybeGetFromContents(web_contents());
-  auto* coordinator = tab_interface
-                          ? GlicSidePanelCoordinator::GetForTab(tab_interface)
-                          : nullptr;
+  auto* coordinator = GlicSidePanelCoordinator::GetForTab(&*tab_);
   if (coordinator) {
     last_side_panel_state_ = coordinator->state();
+    // Safe because `side_panel_state_subscription_` unsubscribes on
+    // destruction.
     side_panel_state_subscription_ = coordinator->AddStateCallback(
         base::BindRepeating(&GlicSelectionObserver::OnSidePanelStateChanged,
-                            weak_ptr_factory_.GetWeakPtr()));
+                            base::Unretained(this)));
   }
 }
 
@@ -772,38 +666,17 @@ void GlicSelectionObserver::OnSidePanelStateChanged(
     GlicSidePanelCoordinator::State state) {
   GlicSidePanelCoordinator::State previous_state = last_side_panel_state_;
   last_side_panel_state_ = state;
+  if (state != GlicSidePanelCoordinator::State::kShown) {
+    return;
+  }
+  // The global show/hide hook fires before this tab's side panel is shown.
+  CloseSelectionAffordance();
   // TODO(b:583899691): Also count region capture while the panel is open.
-  if (state == GlicSidePanelCoordinator::State::kShown &&
+  if (shake_trigger_->IsCounting() &&
       previous_state != GlicSidePanelCoordinator::State::kShown &&
       previous_state != GlicSidePanelCoordinator::State::kBackgrounded) {
     shake_trigger_->OnFollowUpAction();
   }
-}
-
-void GlicSelectionObserver::CreatePageContextEligibilityAPI(
-    std::string account) {
-  optimization_guide::PageContextEligibility::GetAsync(
-      base::BindOnce(&GlicSelectionObserver::OnPageContextEligibilityAPILoaded,
-                     weak_ptr_factory_.GetWeakPtr(), std::move(account)));
-}
-
-void GlicSelectionObserver::OnPageContextEligibilityAPILoaded(
-    std::string account,
-    optimization_guide::PageContextEligibility* page_context_eligibility) {
-  if (!page_context_eligibility) {
-    return;
-  }
-  page_context_tracker_ =
-      optimization_guide::PageContextEligibilityObserver::Create(
-          web_contents(), std::move(account),
-          base::BindRepeating(
-              [](base::WeakPtr<GlicSelectionObserver> observer,
-                 optimization_guide::PageContextEligibilityStatus status) {
-                if (observer) {
-                  observer->OnPageContextEligibilityChanged(status);
-                }
-              },
-              weak_ptr_factory_.GetWeakPtr()));
 }
 
 void GlicSelectionObserver::ResetSelectionState() {
@@ -821,7 +694,7 @@ bool GlicSelectionObserver::IsQuickAnswersEligible() const {
           features::kQuickAnswersSelectionSuggestions)) {
     return true;
   }
-  auto* tool = QuickAnswersTool::FromTabWebContents(web_contents());
+  auto* tool = QuickAnswersTool::From(&*tab_);
   return tool && tool->IsEligible();
 }
 

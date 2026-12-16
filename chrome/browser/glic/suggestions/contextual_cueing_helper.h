@@ -90,6 +90,7 @@ class ContextualCueingHelper : public content::WebContentsObserver {
       const optimization_guide::OptimizationMetadata& metadata);
 
   void OnCueingDecision(
+      base::WeakPtr<content::Page> page,
       std::unique_ptr<ScopedNudgeDecisionRecorder> decision_recorder,
       base::TimeTicks document_available_time,
       base::expected<CueingResult, NudgeDecision> decision_result);
@@ -103,8 +104,7 @@ class ContextualCueingHelper : public content::WebContentsObserver {
 
   AutoOpenResult AutoOpenGlicSidePanel(
       const CueingResult& decision_result,
-      ScopedNudgeDecisionRecorder* decision_recorder,
-      bool is_pdf_candidate);
+      ScopedNudgeDecisionRecorder* decision_recorder);
 
   bool IsBrowserBlockingNudges(ScopedNudgeDecisionRecorder* recorder);
 

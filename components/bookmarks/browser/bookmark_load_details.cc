@@ -4,6 +4,8 @@
 
 #include "components/bookmarks/browser/bookmark_load_details.h"
 
+#include "base/check.h"
+#include "base/check_op.h"
 #include "base/uuid.h"
 #include "components/bookmarks/browser/bookmark_uuids.h"
 #include "components/bookmarks/browser/titled_url_index.h"
@@ -33,7 +35,7 @@ void UpdateUserFolderStatsRecursively(const BookmarkNode& node,
     stats.total_top_level_folders++;
   }
 
-  for (auto& child : node.children()) {
+  for (const BookmarkNode* child : node.children()) {
     UpdateUserFolderStatsRecursively(*child, /*top_level=*/false, stats);
   }
 }
@@ -140,11 +142,14 @@ void BookmarkLoadDetails::AddManagedNode(
 void BookmarkLoadDetails::CreateIndices() {
   static_assert(kNumDefaultTopLevelPermanentFolders == 3u,
                 "The code below assumes three permanent nodes");
+  DUMP_WILL_BE_CHECK_NE(bb_node_->id(), 0);
+  DUMP_WILL_BE_CHECK_NE(other_folder_node_->id(), 0);
+  DUMP_WILL_BE_CHECK_NE(mobile_folder_node_->id(), 0);
 
   size_t local_or_syncable_node_count = 1;
   size_t account_node_count = 0;
-  for (const auto& child : root_node_->children()) {
-    if (IsAccountPermanentNode(child.get())) {
+  for (const BookmarkNode* child : root_node_->children()) {
+    if (IsAccountPermanentNode(child)) {
       account_node_count += child->GetTotalNodeCount();
     } else {
       local_or_syncable_node_count += child->GetTotalNodeCount();
@@ -152,14 +157,17 @@ void BookmarkLoadDetails::CreateIndices() {
   }
   local_or_syncable_uuid_index_.reserve(local_or_syncable_node_count);
   account_uuid_index_.reserve(account_node_count);
+  id_index_.reserve(local_or_syncable_node_count + account_node_count);
 
   local_or_syncable_uuid_index_.insert(root_node_.get());
-  for (const auto& child : root_node_->children()) {
-    if (IsAccountPermanentNode(child.get())) {
+  bool root_id_is_unique = id_index_.insert(root_node_.get()).second;
+  DUMP_WILL_BE_CHECK(root_id_is_unique);
+  for (const BookmarkNode* child : root_node_->children()) {
+    if (IsAccountPermanentNode(child)) {
       // Use a dedicated index for account folders and desdendants.
-      AddNodeToIndexRecursive(child.get(), account_uuid_index_);
+      AddNodeToIndexRecursive(child, account_uuid_index_);
     } else {
-      AddNodeToIndexRecursive(child.get(), local_or_syncable_uuid_index_);
+      AddNodeToIndexRecursive(child, local_or_syncable_uuid_index_);
     }
   }
 
@@ -189,7 +197,7 @@ UserFolderLoadStats BookmarkLoadDetails::ComputeUserFolderStats() const {
   UserFolderLoadStats stats;
   const BookmarkNode* root = GetRootNode();
 
-  for (const auto& root_child : root->children()) {
+  for (const BookmarkNode* root_child : root->children()) {
     // Look for user-generated folders under permanent nodes.
     if (!root_child->is_permanent_node()) {
       continue;
@@ -202,7 +210,7 @@ UserFolderLoadStats BookmarkLoadDetails::ComputeUserFolderStats() const {
       stats.bookmark_bar_top_level_items = root_child->children().size();
     }
 
-    for (const auto& child : root_child->children()) {
+    for (const BookmarkNode* child : root_child->children()) {
       UpdateUserFolderStatsRecursively(*child, /*top_level=*/true, stats);
     }
   }
@@ -210,17 +218,20 @@ UserFolderLoadStats BookmarkLoadDetails::ComputeUserFolderStats() const {
   return stats;
 }
 
-void BookmarkLoadDetails::AddNodeToIndexRecursive(BookmarkNode* node,
+void BookmarkLoadDetails::AddNodeToIndexRecursive(const BookmarkNode* node,
                                                   UuidIndex& uuid_index) {
   uuid_index.insert(node);
+  DUMP_WILL_BE_CHECK_NE(node->id(), kRootNodeId);
+  bool id_is_unique = id_index_.insert(node).second;
+  DUMP_WILL_BE_CHECK(id_is_unique);
   if (node->is_url()) {
     if (node->url().is_valid()) {
       titled_url_index_->Add(node);
     }
   } else {
     titled_url_index_->AddPath(node);
-    for (const auto& child : node->children()) {
-      AddNodeToIndexRecursive(child.get(), uuid_index);
+    for (const BookmarkNode* child : node->children()) {
+      AddNodeToIndexRecursive(child, uuid_index);
     }
   }
 }

@@ -10,15 +10,19 @@
 #include <optional>
 #include <sstream>
 #include <utility>
+#include <variant>
+#include <vector>
 
 #include "base/check.h"
 #include "base/check_op.h"
 #include "base/command_line.h"
+#include "base/containers/span.h"
 #include "base/functional/bind.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
 #include "base/memory/ptr_util.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/notreached.h"
 #include "base/observer_list.h"
 #include "base/trace_event/trace_event.h"
@@ -27,6 +31,7 @@
 #include "cc/paint/filter_operations.h"
 #include "cc/trees/layer_tree_settings.h"
 #include "components/viz/common/frame_sinks/copy_output_request.h"
+#include "third_party/abseil-cpp/absl/functional/overload.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/compositor/compositor.h"
 #include "ui/compositor/compositor_switches.h"
@@ -238,6 +243,13 @@ Layer::~Layer() {
 }
 
 void Layer::Destroy() {
+  CHECK_EQ(delete_block_count_, 0u);
+  // TODO(crbug.com/522418908): Upgrade callers using kDumpWithoutCrashing to
+  // kCheck once crash reports confirm no legitimate deletion occurs.
+  DUMP_WILL_BE_CHECK_EQ(dump_on_delete_count_, 0u);
+  // Ban re-entrant deletion from LayerDestroyed or animation observers.
+  ScopedDeleteBlocker self_blocker(this);
+
   observer_list_.Notify(&LayerObserver::LayerDestroyed, this);
 
   // Destroying the animator may cause observers to use the layer. Destroy the
@@ -373,8 +385,14 @@ void Layer::RemoveObserver(LayerObserver* observer) {
 
 void Layer::Add(Layer* child) {
   CHECK(!child->compositor_, base::NotFatalUntil::M163);
-  if (child->parent_)
+  // Ban deleting `this` or `child` from Remove()'s animation observers or
+  // `child->OnDeviceScaleFactorChanged()`.
+  ScopedDeleteBlocker this_blocker(this);
+  ScopedDeleteBlocker child_blocker(child);
+  if (child->parent_) {
     child->parent_->Remove(child);
+    CHECK(!child->parent_);
+  }
   child->parent_ = this;
   children_.push_back(child);
   cc_layer_->AddChild(child->cc_layer_.get());
@@ -385,6 +403,12 @@ void Layer::Add(Layer* child) {
 }
 
 void Layer::Remove(Layer* child) {
+  // Detect deletion of `this` or `child` from BOUNDS animation observers.
+  // TODO(crbug.com/522418908): Upgrade to kCheck and remove WeakPtr checks.
+  ScopedDeleteBlocker this_blocker(
+      this, ScopedDeleteBlocker::Behavior::kDumpWithoutCrashing);
+  ScopedDeleteBlocker child_blocker(
+      child, ScopedDeleteBlocker::Behavior::kDumpWithoutCrashing);
   base::WeakPtr<Layer> weak_this = weak_ptr_factory_.GetWeakPtr();
   base::WeakPtr<Layer> weak_child = child->weak_ptr_factory_.GetWeakPtr();
 
@@ -941,6 +965,10 @@ bool Layer::FinishAnimationsBeforeSwitchToLayer() {
   // could cause animation observers to be notified and those observers could
   // destroy `this` Layer.
   if (animator_) {
+    // Detect deletion of `this` from TRANSFORM/OPACITY animation observers.
+    // TODO(crbug.com/522418908): Upgrade to kCheck and remove WeakPtr checks.
+    ScopedDeleteBlocker this_blocker(
+        this, ScopedDeleteBlocker::Behavior::kDumpWithoutCrashing);
     base::WeakPtr<Layer> weak_this = weak_ptr_factory_.GetWeakPtr();
 
     animator_->StopAnimatingProperty(LayerAnimationElement::TRANSFORM);
@@ -955,6 +983,9 @@ bool Layer::FinishAnimationsBeforeSwitchToLayer() {
 }
 
 void Layer::SwitchToLayer(scoped_refptr<cc::Layer> new_layer) {
+  // Ban deleting `this` mid-switch (e.g., from Reset()'s release callback).
+  ScopedDeleteBlocker this_blocker(this);
+
   if (animator_) {
     // Call `FinishAnimationsBeforeSwitchToLayer` before switching the layer.
     CHECK(!animator_->IsAnimatingProperty(LayerAnimationElement::TRANSFORM) &&
@@ -1146,6 +1177,11 @@ void Layer::OnDeviceScaleFactorChanged(float device_scale_factor) {
   if (device_scale_factor_ == device_scale_factor)
     return;
 
+  // Detect deletion of `this` from root TRANSFORM animation observers,
+  // `delegate_`, or child OnDeviceScaleFactorChanged() callbacks.
+  // TODO(crbug.com/522418908): Upgrade to kCheck and remove `weak_this` checks.
+  ScopedDeleteBlocker this_blocker(
+      this, ScopedDeleteBlocker::Behavior::kDumpWithoutCrashing);
   base::WeakPtr<Layer> weak_this = weak_ptr_factory_.GetWeakPtr();
 
   // Some animation observers may mutate the tree (e.g. destroy the layer,
@@ -1180,10 +1216,14 @@ void Layer::OnDeviceScaleFactorChanged(float device_scale_factor) {
   if (delegate_) {
     delegate_->OnDeviceScaleFactorChanged(old_device_scale_factor,
                                           device_scale_factor);
+    if (!weak_this) {
+      return;
+    }
   }
 
   // We may add or remove children during child->OnDeviceScaleFactorChanged().
-  std::vector<base::WeakPtr<Layer>> weak_children(children_.size());
+  std::vector<base::WeakPtr<Layer>> weak_children;
+  weak_children.reserve(children_.size());
   for (ui::Layer* child : children_) {
     weak_children.push_back(child->weak_ptr_factory_.GetWeakPtr());
   }
@@ -1649,6 +1689,97 @@ bool Layer::GetTransformRelativeToImpl(const Layer* ancestor,
     transform->PostConcat(translation);
   }
   return p == ancestor;
+}
+
+Layer::ScopedDeleteBlocker::ScopedDeleteBlocker(Layer* layer,
+                                                Behavior behavior) {
+  CHECK(layer);
+  if (behavior == Behavior::kCheck) {
+    blocked_ = layer;
+    layer->delete_block_count_++;
+  } else {
+    blocked_ = layer->weak_ptr_factory_.GetWeakPtr();
+    layer->dump_on_delete_count_++;
+  }
+}
+
+Layer::ScopedDeleteBlocker::ScopedDeleteBlocker(base::span<Layer* const> layers,
+                                                Behavior behavior) {
+  if (layers.empty()) {
+    return;
+  }
+  if (behavior == Behavior::kCheck) {
+    auto& blocked = blocked_.emplace<std::vector<Layer*>>();
+    blocked.reserve(layers.size());
+    for (Layer* layer : layers) {
+      CHECK(layer);
+      layer->delete_block_count_++;
+      blocked.push_back(layer);
+    }
+  } else {
+    auto& blocked = blocked_.emplace<std::vector<base::WeakPtr<Layer>>>();
+    blocked.reserve(layers.size());
+    for (Layer* layer : layers) {
+      CHECK(layer);
+      layer->dump_on_delete_count_++;
+      blocked.push_back(layer->weak_ptr_factory_.GetWeakPtr());
+    }
+  }
+}
+
+Layer::ScopedDeleteBlocker::ScopedDeleteBlocker(const Children& layers,
+                                                Behavior behavior) {
+  if (layers.empty()) {
+    return;
+  }
+  if (behavior == Behavior::kCheck) {
+    auto& blocked = blocked_.emplace<std::vector<Layer*>>();
+    blocked.reserve(layers.size());
+    for (Layer* layer : layers) {
+      CHECK(layer);
+      layer->delete_block_count_++;
+      blocked.push_back(layer);
+    }
+  } else {
+    auto& blocked = blocked_.emplace<std::vector<base::WeakPtr<Layer>>>();
+    blocked.reserve(layers.size());
+    for (Layer* layer : layers) {
+      CHECK(layer);
+      layer->dump_on_delete_count_++;
+      blocked.push_back(layer->weak_ptr_factory_.GetWeakPtr());
+    }
+  }
+}
+
+Layer::ScopedDeleteBlocker::~ScopedDeleteBlocker() {
+  std::visit(absl::Overload{
+                 [](std::monostate) {},
+                 [](Layer* layer) {
+                   CHECK_GT(layer->delete_block_count_, 0u);
+                   --layer->delete_block_count_;
+                 },
+                 [](const base::WeakPtr<Layer>& weak_layer) {
+                   if (weak_layer) {
+                     CHECK_GT(weak_layer->dump_on_delete_count_, 0u);
+                     --weak_layer->dump_on_delete_count_;
+                   }
+                 },
+                 [](const std::vector<Layer*>& layers) {
+                   for (Layer* layer : layers) {
+                     CHECK_GT(layer->delete_block_count_, 0u);
+                     --layer->delete_block_count_;
+                   }
+                 },
+                 [](const std::vector<base::WeakPtr<Layer>>& weak_layers) {
+                   for (const base::WeakPtr<Layer>& weak_layer : weak_layers) {
+                     if (weak_layer) {
+                       CHECK_GT(weak_layer->dump_on_delete_count_, 0u);
+                       --weak_layer->dump_on_delete_count_;
+                     }
+                   }
+                 },
+             },
+             blocked_);
 }
 
 }  // namespace ui

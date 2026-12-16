@@ -13,16 +13,16 @@ import {SemanticEvent, UserAction} from 'chrome-untrusted://lens-overlay/lens.mo
 import {ContextMenuOption} from 'chrome-untrusted://lens-overlay/metrics_utils.js';
 import type {OverlayObject} from 'chrome-untrusted://lens-overlay/overlay_object.mojom-webui.js';
 import {ScreenshotBitmapBrowserProxyImpl} from 'chrome-untrusted://lens-overlay/screenshot_bitmap_browser_proxy.js';
-import type {SelectedRegionContextMenuData, SelectionOverlayElement} from 'chrome-untrusted://lens-overlay/selection_overlay.js';
+import type {SelectionOverlayElement} from 'chrome-untrusted://lens-overlay/selection_overlay.js';
 import {loadTimeData} from 'chrome-untrusted://resources/js/load_time_data.js';
 import {assertDeepEquals, assertEquals, assertFalse, assertNotEquals, assertStringContains, assertTrue} from 'chrome-untrusted://webui-test/chai_assert.js';
 import type {MetricsTracker} from 'chrome-untrusted://webui-test/metrics_test_support.js';
 import {fakeMetricsPrivate} from 'chrome-untrusted://webui-test/metrics_test_support.js';
-import {flushTasks, waitAfterNextRender} from 'chrome-untrusted://webui-test/polymer_test_util.js';
-import {eventToPromise} from 'chrome-untrusted://webui-test/test_util.js';
+import {eventToPromise, microtasksFinished} from 'chrome-untrusted://webui-test/test_util.js';
 
 import {fakeScreenshotBitmap, waitForScreenshotRendered} from '../utils/image_utils.js';
 import {assertBoxesWithinThreshold, createObject} from '../utils/object_utils.js';
+import {waitAfterNextRender} from '../utils/render_utils.js';
 import {getImageBoundingRect, normalizeBoxInElement, simulateClick, simulateDrag} from '../utils/selection_utils.js';
 import {addEmptyTextToPage, addGenericRegionWordsToPage, addGenericWordsToPage, createLine, createParagraph, createText, createWord} from '../utils/text_utils.js';
 
@@ -65,8 +65,8 @@ suite('SelectionOverlay', function() {
 
     // The first frame triggers our resize handler. Wait another frame for us
     // the changes made by our resize handler to take effect.
-    await waitAfterNextRender(selectionOverlayElement);
-    return waitAfterNextRender(selectionOverlayElement);
+    await waitAfterNextRender();
+    return waitAfterNextRender();
   });
 
   // Normalizes the given values to the size of selection overlay.
@@ -77,7 +77,7 @@ suite('SelectionOverlay', function() {
   async function addEmptyText() {
     const text = createText([]);
     callbackRouterRemote.textReceived(text);
-    await waitAfterNextRender(selectionOverlayElement);
+    await waitAfterNextRender();
   }
 
   async function addWords() {
@@ -98,21 +98,20 @@ suite('SelectionOverlay', function() {
       ]),
     ]);
     callbackRouterRemote.textReceived(text);
-    await flushTasks();
-    await waitAfterNextRender(selectionOverlayElement);
+    await microtasksFinished();
+    await waitAfterNextRender();
   }
 
   async function addObjects() {
-    objects =
-        [
-          {x: 80, y: 20, width: 25, height: 10},
-          {x: 70, y: 35, width: 20, height: 10},
-        ]
-            .map(
-                (rect, i) => createObject(
-                    i.toString(), normalizedBox(rect), /*isMaskClick=*/ false));
+    objects = [
+      {x: 80, y: 20, width: 25, height: 10},
+      {x: 70, y: 35, width: 20, height: 10},
+    ].map((rect, i) => {
+      return createObject(
+          i.toString(), normalizedBox(rect), /*isMaskClick=*/ false);
+    });
     callbackRouterRemote.objectsReceived(objects);
-    return flushTasks();
+    return microtasksFinished();
   }
 
   async function verifyRegionRequest(
@@ -129,8 +128,8 @@ suite('SelectionOverlay', function() {
   async function waitForScreenshotResize(): Promise<void> {
     // The first render triggers the ResizeObserver. The second runs the
     // requestAnimationFrame callback queued by the ResizeObserver.
-    await waitAfterNextRender(selectionOverlayElement);
-    await waitAfterNextRender(selectionOverlayElement);
+    await waitAfterNextRender();
+    await waitAfterNextRender();
   }
 
   async function dispatchUpdateSelectedRegionContextMenuEvent() {
@@ -139,19 +138,13 @@ suite('SelectionOverlay', function() {
       rotation: 0,
       coordinateType: CenterRotatedBox_CoordinateType.kNormalized,
     };
-    selectionOverlayElement.dispatchEvent(
-        new CustomEvent<SelectedRegionContextMenuData>(
-            'update-selected-region-context-menu', {
-              bubbles: true,
-              composed: true,
-              detail: {
-                box: centerRotatedBox,
-                selectionStartIndex: 0,
-                selectionEndIndex: 1,
-                text: 'text',
-              },
-            }));
-    await flushTasks();
+    selectionOverlayElement.fire('update-selected-region-context-menu', {
+      box: centerRotatedBox,
+      selectionStartIndex: 0,
+      selectionEndIndex: 1,
+      text: 'text',
+    });
+    await microtasksFinished();
   }
 
   suite('WithoutWordsOrObjects', function() {
@@ -161,8 +154,8 @@ suite('SelectionOverlay', function() {
           selectionOverlayElement.style.display = 'block';
           selectionOverlayElement.style.width = '50px';
           selectionOverlayElement.style.height = '50px';
-          // Resize observer does not trigger with flushTasks(), so we need to
-          // use waitAfterNextRender() instead.
+          // Resize observer does not trigger with microtasksFinished(), so we
+          // need to use waitAfterNextRender() instead.
           await waitForScreenshotResize();
           assertEquals(
               50,
@@ -192,8 +185,8 @@ suite('SelectionOverlay', function() {
           selectionOverlayElement.style.display = 'block';
           selectionOverlayElement.style.width = '50px';
           selectionOverlayElement.style.height = '50px';
-          // Resize observer does not trigger with flushTasks(), so we need to
-          // use waitAfterNextRender() instead.
+          // Resize observer does not trigger with microtasksFinished(), so we
+          // need to use waitAfterNextRender() instead.
           await waitForScreenshotResize();
           assertEquals(
               50,
@@ -251,7 +244,7 @@ suite('SelectionOverlay', function() {
 
       await simulateDrag(
           selectionOverlayElement, {x: 50, y: 25}, {x: 300, y: 200});
-      await waitAfterNextRender(selectionOverlayElement);
+      await waitAfterNextRender();
 
       assertTrue(
           selectionOverlayElement.getShowSelectedRegionContextMenuForTesting());
@@ -372,7 +365,7 @@ suite('SelectionOverlay', function() {
 
       await simulateDrag(
           selectionOverlayElement, {x: 50, y: 100}, {x: 30, y: 2000});
-      await waitAfterNextRender(selectionOverlayElement);
+      await waitAfterNextRender();
       assertTrue(
           selectionOverlayElement.getShowSelectedRegionContextMenuForTesting());
 
@@ -395,7 +388,7 @@ suite('SelectionOverlay', function() {
 
       await simulateDrag(
           selectionOverlayElement, {x: 50, y: 100}, {x: 30, y: 2000});
-      await waitAfterNextRender(selectionOverlayElement);
+      await waitAfterNextRender();
       assertTrue(
           selectionOverlayElement.getShowSelectedRegionContextMenuForTesting());
 
@@ -419,7 +412,7 @@ suite('SelectionOverlay', function() {
 
           await simulateDrag(
               selectionOverlayElement, {x: 50, y: 100}, {x: 30, y: 2000});
-          await waitAfterNextRender(selectionOverlayElement);
+          await waitAfterNextRender();
           assertTrue(selectionOverlayElement
                          .getShowSelectedRegionContextMenuForTesting());
 
@@ -442,7 +435,7 @@ suite('SelectionOverlay', function() {
 
       await simulateDrag(
           selectionOverlayElement, {x: 50, y: 100}, {x: 30, y: 300});
-      await waitAfterNextRender(selectionOverlayElement);
+      await waitAfterNextRender();
       assertTrue(
           selectionOverlayElement.getShowSelectedRegionContextMenuForTesting());
 
@@ -465,7 +458,7 @@ suite('SelectionOverlay', function() {
 
       await simulateDrag(
           selectionOverlayElement, {x: 50, y: 500}, {x: 30, y: 2000});
-      await waitAfterNextRender(selectionOverlayElement);
+      await waitAfterNextRender();
       assertTrue(
           selectionOverlayElement.getShowSelectedRegionContextMenuForTesting());
 
@@ -488,7 +481,7 @@ suite('SelectionOverlay', function() {
 
       await simulateDrag(
           selectionOverlayElement, {x: 50, y: 10}, {x: 30, y: 2000});
-      await waitAfterNextRender(selectionOverlayElement);
+      await waitAfterNextRender();
       assertTrue(
           selectionOverlayElement.getShowSelectedRegionContextMenuForTesting());
 
@@ -843,18 +836,16 @@ suite('SelectionOverlay', function() {
       document.body.appendChild(selectionOverlayElement);
       selectionOverlayElement.$.selectionOverlay.style.width = '100%';
       selectionOverlayElement.$.selectionOverlay.style.height = '100%';
-      await waitAfterNextRender(selectionOverlayElement);
-      return waitAfterNextRender(selectionOverlayElement);
+      await waitAfterNextRender();
+      return waitAfterNextRender();
     });
 
     test('UpdateRegionContextMenuEventShows', async () => {
       // Default state of selection overlay.
       assertFalse(
           selectionOverlayElement.getShowSelectedRegionContextMenuForTesting());
-      assertEquals(
-          undefined,
-          selectionOverlayElement
-              .getShowDetectedTextContextMenuOptionsForTesting());
+      assertFalse(selectionOverlayElement
+                      .getShowDetectedTextContextMenuOptionsForTesting());
 
       await dispatchUpdateSelectedRegionContextMenuEvent();
 
@@ -880,7 +871,7 @@ suite('SelectionOverlay', function() {
             bubbles: true,
             composed: true,
           }));
-      await flushTasks();
+      await microtasksFinished();
       assertFalse(
           selectionOverlayElement.getShowSelectedRegionContextMenuForTesting());
 
@@ -893,7 +884,7 @@ suite('SelectionOverlay', function() {
     test('SelectedRegionContextMenuAppearsWithNoText', async () => {
       await simulateDrag(
           selectionOverlayElement, {x: 50, y: 25}, {x: 300, y: 200});
-      await waitAfterNextRender(selectionOverlayElement);
+      await waitAfterNextRender();
       await addEmptyText();
 
       assertTrue(
@@ -924,7 +915,7 @@ suite('SelectionOverlay', function() {
     test('SelectedRegionContextMenuAppearsWithEmptyText', async () => {
       await simulateDrag(
           selectionOverlayElement, {x: 50, y: 25}, {x: 300, y: 200});
-      await waitAfterNextRender(selectionOverlayElement);
+      await waitAfterNextRender();
       await addEmptyText();
 
       assertTrue(
@@ -956,7 +947,7 @@ suite('SelectionOverlay', function() {
       await addGenericWordsToPage(
           callbackRouterRemote, selectionOverlayElement);
       await simulateDrag(selectionOverlayElement, {x: 0, y: 0}, {x: 50, y: 20});
-      await waitAfterNextRender(selectionOverlayElement);
+      await waitAfterNextRender();
 
       assertTrue(
           selectionOverlayElement.getShowSelectedRegionContextMenuForTesting());
@@ -1010,7 +1001,7 @@ suite('SelectionOverlay', function() {
               callbackRouterRemote, selectionOverlayElement);
           await simulateDrag(
               selectionOverlayElement, {x: 5, y: 15}, {x: 75, y: 25});
-          await waitAfterNextRender(selectionOverlayElement);
+          await waitAfterNextRender();
 
           assertTrue(selectionOverlayElement
                          .getShowSelectedRegionContextMenuForTesting());
@@ -1024,7 +1015,7 @@ suite('SelectionOverlay', function() {
           assertDeepEquals('hello there\r\ntest', textQuery);
 
           // Verify context menu hides when an option is selected.
-          await waitAfterNextRender(selectionOverlayElement);
+          await waitAfterNextRender();
           assertFalse(selectionOverlayElement
                           .getShowSelectedTextContextMenuForTesting());
         });
@@ -1037,7 +1028,7 @@ suite('SelectionOverlay', function() {
               selectionOverlayElement, {x: 5, y: 15}, {x: 75, y: 25});
           await addGenericWordsToPage(
               callbackRouterRemote, selectionOverlayElement);
-          await waitAfterNextRender(selectionOverlayElement);
+          await waitAfterNextRender();
 
           assertTrue(selectionOverlayElement
                          .getShowSelectedRegionContextMenuForTesting());
@@ -1051,7 +1042,7 @@ suite('SelectionOverlay', function() {
           assertDeepEquals('hello there\r\ntest', textQuery);
 
           // Verify context menu hides when an option is selected.
-          await waitAfterNextRender(selectionOverlayElement);
+          await waitAfterNextRender();
           assertFalse(selectionOverlayElement
                           .getShowSelectedTextContextMenuForTesting());
         });
@@ -1061,7 +1052,7 @@ suite('SelectionOverlay', function() {
           callbackRouterRemote, selectionOverlayElement);
       await simulateDrag(
           selectionOverlayElement, {x: 5, y: 15}, {x: 75, y: 25});
-      await waitAfterNextRender(selectionOverlayElement);
+      await waitAfterNextRender();
 
       assertTrue(
           selectionOverlayElement.getShowSelectedRegionContextMenuForTesting());
@@ -1070,7 +1061,7 @@ suite('SelectionOverlay', function() {
 
       await simulateDrag(
           selectionOverlayElement, {x: 50, y: 25}, {x: 300, y: 200});
-      await waitAfterNextRender(selectionOverlayElement);
+      await waitAfterNextRender();
       await addEmptyText();
 
       assertTrue(
@@ -1085,14 +1076,14 @@ suite('SelectionOverlay', function() {
           selectionOverlayElement, {x: 5, y: 15}, {x: 75, y: 25});
       await addGenericWordsToPage(
           callbackRouterRemote, selectionOverlayElement);
-      await waitAfterNextRender(selectionOverlayElement);
+      await waitAfterNextRender();
 
       loadTimeData.overrideValues({
         shouldCopyAsImage: false,
       });
 
       callbackRouterRemote.onCopyCommand();
-      await flushTasks();
+      await microtasksFinished();
 
       const copiedWords = await testBrowserProxy.handler.whenCalled('copyText');
       assertFalse(
@@ -1116,7 +1107,7 @@ suite('SelectionOverlay', function() {
           eventToPromise('text-found-in-region', document.body);
       await simulateDrag(selectionOverlayElement, {x: 0, y: 0}, {x: 50, y: 20});
       await textDetectedInRegionEvent;
-      await waitAfterNextRender(selectionOverlayElement);
+      await waitAfterNextRender();
 
       assertTrue(
           selectionOverlayElement.getShowSelectedRegionContextMenuForTesting());
@@ -1138,8 +1129,8 @@ suite('SelectionOverlay', function() {
       document.body.appendChild(selectionOverlayElement);
       selectionOverlayElement.$.selectionOverlay.style.width = '100%';
       selectionOverlayElement.$.selectionOverlay.style.height = '100%';
-      await waitAfterNextRender(selectionOverlayElement);
-      return waitAfterNextRender(selectionOverlayElement);
+      await waitAfterNextRender();
+      return waitAfterNextRender();
     });
 
     test('verify that copy as image is initially suppressed', async () => {
@@ -1170,8 +1161,8 @@ suite('SelectionOverlay', function() {
       document.body.appendChild(selectionOverlayElement);
       selectionOverlayElement.$.selectionOverlay.style.width = '100%';
       selectionOverlayElement.$.selectionOverlay.style.height = '100%';
-      await waitAfterNextRender(selectionOverlayElement);
-      return waitAfterNextRender(selectionOverlayElement);
+      await waitAfterNextRender();
+      return waitAfterNextRender();
     });
 
     test('PressingZTogglesLineSelectionEnabled', () => {
@@ -1232,7 +1223,7 @@ suite('SelectionOverlay', function() {
       document.body.appendChild(selectionOverlayElement);
       selectionOverlayElement.$.selectionOverlay.style.width = '100%';
       selectionOverlayElement.$.selectionOverlay.style.height = '100%';
-      await waitAfterNextRender(selectionOverlayElement);
+      await waitAfterNextRender();
 
       const regionSelection = selectionOverlayElement.$.regionSelectionLayer;
       const initialValue = regionSelection.lineSelectionEnabled;

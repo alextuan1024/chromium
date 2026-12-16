@@ -8,8 +8,10 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "base/memory/scoped_refptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/rand_util.h"
 #include "base/strings/escape.h"
 #include "components/password_manager/core/browser/password_manager_metrics_util.h"
@@ -106,6 +108,11 @@ void PasswordProtectionService::MaybeStartProtectedPasswordEntryRequest(
       GetPasswordProtectionReusedPasswordAccountType(password_type, username);
   bool can_show_interstitial =
       CanShowInterstitial(reused_password_account_type, main_frame_url);
+  base::WeakPtr<PasswordProtectionService> weak_this =
+      can_show_interstitial ? weak_ptr_factory_.GetWeakPtr() : nullptr;
+  base::WeakPtr<WebContents> weak_web_contents =
+      (can_show_interstitial && web_contents) ? web_contents->GetWeakPtr()
+                                              : nullptr;
   if (IsSupportedPasswordTypeForPinging(password_type)) {
     if (CanSendPing(LoginReputationClientRequest::PASSWORD_REUSE_EVENT,
                     main_frame_url, reused_password_account_type)) {
@@ -134,13 +141,16 @@ void PasswordProtectionService::MaybeStartProtectedPasswordEntryRequest(
     }
   }
 
-  if (can_show_interstitial) {
+  // StartRequest() may synchronously finish from cache and destroy
+  // `web_contents` (and `this` in an off-the-record profile) while exiting
+  // fullscreen.
+  if (can_show_interstitial && weak_this && weak_web_contents) {
     LogPasswordAlertModeOutcome(RequestOutcome::SUCCEEDED,
                                 reused_password_account_type);
     username_for_last_shown_warning_ = username;
     reused_password_account_type_for_last_shown_warning_ =
         reused_password_account_type;
-    ShowInterstitial(web_contents, reused_password_account_type);
+    ShowInterstitial(weak_web_contents.get(), reused_password_account_type);
   }
 }
 
@@ -148,20 +158,21 @@ void PasswordProtectionService::MaybeStartOtpPhishingRequest(
     content::WebContents* web_contents,
     const GURL& main_frame_url,
     PasswordProtectionRequest::OtpPhishingVerdictCallback callback) {
-  if (!database_manager()->IsDatabaseReady()) {
-    std::move(callback).Run(false);
+  if (!web_contents || web_contents->IsBeingDestroyed() ||
+      !database_manager()->IsDatabaseReady()) {
+    std::move(callback).Run(OtpPhishingVerdict::kCheckFailed);
     return;
   }
   database_manager()->CheckUrlForHighConfidenceAllowlist(
       main_frame_url,
       base::BindOnce(&PasswordProtectionService::
                          OnOtpHighConfidenceAllowlistCheckCompleted,
-                     weak_ptr_factory_.GetWeakPtr(), web_contents,
+                     weak_ptr_factory_.GetWeakPtr(), web_contents->GetWeakPtr(),
                      main_frame_url, std::move(callback)));
 }
 
 void PasswordProtectionService::OnOtpHighConfidenceAllowlistCheckCompleted(
-    content::WebContents* web_contents,
+    base::WeakPtr<content::WebContents> web_contents,
     const GURL& main_frame_url,
     PasswordProtectionRequest::OtpPhishingVerdictCallback callback,
     bool did_match_allowlist,
@@ -169,7 +180,11 @@ void PasswordProtectionService::OnOtpHighConfidenceAllowlistCheckCompleted(
         SafeBrowsingDatabaseManager::HighConfidenceAllowlistCheckLoggingDetails>
         logging_details) {
   if (did_match_allowlist) {
-    std::move(callback).Run(false);
+    std::move(callback).Run(OtpPhishingVerdict::kNotPhishing);
+    return;
+  }
+  if (!web_contents || web_contents->IsBeingDestroyed()) {
+    std::move(callback).Run(OtpPhishingVerdict::kCheckFailed);
     return;
   }
 
@@ -188,14 +203,14 @@ void PasswordProtectionService::OnOtpHighConfidenceAllowlistCheckCompleted(
             main_frame_url, reused_password_account_type),
         reused_password_account_type);
     // If ping is not sent, we should run the callback immediately.
-    std::move(callback).Run(false);
+    std::move(callback).Run(OtpPhishingVerdict::kNotPhishing);
     return;
   }
 
   // OTP detection is not tied to a specific password field.
   scoped_refptr<PasswordProtectionRequest> request(
       base::MakeRefCounted<PasswordProtectionRequestContent>(
-          web_contents, main_frame_url, /*password_form_action=*/GURL(),
+          web_contents.get(), main_frame_url, /*password_form_action=*/GURL(),
           /*password_form_frame_url=*/GURL(),
           web_contents->GetContentsMimeType(), /*username=*/"",
           PasswordType::PASSWORD_TYPE_UNKNOWN,
@@ -257,8 +272,8 @@ void PasswordProtectionService::StartRequestForTesting(
 void PasswordProtectionService::StartRequestInternal(
     scoped_refptr<PasswordProtectionRequest> request) {
   DCHECK(content::BrowserThread::CurrentlyOn(content::BrowserThread::UI));
+  pending_requests_.insert(request);
   request->Start();
-  pending_requests_.insert(std::move(request));
 }
 
 std::unique_ptr<PasswordProtectionCommitDeferringCondition>
@@ -277,7 +292,21 @@ PasswordProtectionService::MaybeCreateCommitDeferringCondition(
     return nullptr;
 
   content::WebContents* web_contents = navigation_handle.GetWebContents();
-  for (scoped_refptr<PasswordProtectionRequest> request : pending_requests_) {
+  if (!web_contents) {
+    return nullptr;
+  }
+  for (const scoped_refptr<PasswordProtectionRequest>& request :
+       warning_requests_) {
+    PasswordProtectionRequestContent* request_content =
+        static_cast<PasswordProtectionRequestContent*>(request.get());
+    if (request_content->web_contents() == web_contents) {
+      return std::make_unique<PasswordProtectionCommitDeferringCondition>(
+          navigation_handle, *request_content);
+    }
+  }
+
+  for (const scoped_refptr<PasswordProtectionRequest>& request :
+       pending_requests_) {
     PasswordProtectionRequestContent* request_content =
         static_cast<PasswordProtectionRequestContent*>(request.get());
     if (request_content->web_contents() == web_contents &&
@@ -290,34 +319,37 @@ PasswordProtectionService::MaybeCreateCommitDeferringCondition(
           navigation_handle, *request_content);
     }
   }
-
-  for (scoped_refptr<PasswordProtectionRequest> request : warning_requests_) {
-    PasswordProtectionRequestContent* request_content =
-        static_cast<PasswordProtectionRequestContent*>(request.get());
-    if (request_content->web_contents() == web_contents) {
-      return std::make_unique<PasswordProtectionCommitDeferringCondition>(
-          navigation_handle, *request_content);
-    }
-  }
   return nullptr;
 }
 
 void PasswordProtectionService::RemoveWarningRequestsByWebContents(
     content::WebContents* web_contents) {
+  if (!web_contents) {
+    return;
+  }
+  std::vector<scoped_refptr<PasswordProtectionRequestContent>>
+      requests_to_resume;
   for (auto it = warning_requests_.begin(); it != warning_requests_.end();) {
     PasswordProtectionRequestContent* request_content =
         static_cast<PasswordProtectionRequestContent*>(it->get());
     if (request_content->web_contents() == web_contents) {
-      request_content->ResumeDeferredNavigations();
+      request_content->set_is_modal_warning_showing(false);
+      requests_to_resume.emplace_back(request_content);
       it = warning_requests_.erase(it);
     } else {
       ++it;
     }
   }
+  for (const auto& request_content : requests_to_resume) {
+    request_content->ResumeDeferredNavigations();
+  }
 }
 
 bool PasswordProtectionService::IsModalWarningShowingInWebContents(
     content::WebContents* web_contents) {
+  if (!web_contents) {
+    return false;
+  }
   for (const auto& request : warning_requests_) {
     PasswordProtectionRequestContent* request_content =
         static_cast<PasswordProtectionRequestContent*>(request.get());

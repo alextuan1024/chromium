@@ -65,8 +65,11 @@ source_set("passkey_model") {
     "passkey_model_utils.cc",
     "passkey_model_utils.h",
   ]
-  public_deps =
-      [ "//components/webauthn/core/browser/device_authorization:types" ]
+  public_deps = [
+    "//components/trusted_vault:trusted_vault_key_and_version",
+    "//components/webauthn/core/browser/device_authorization:types",
+    "//device/fido/public",
+  ]
   deps = [
     "//base",
     "//components/cbor",
@@ -128,6 +131,15 @@ source_set("common_utils") {
   }
 }
 
+source_set("metrics") {
+  sources = [
+    "webauthn_metrics_util.cc",
+    "webauthn_metrics_util.h",
+    "webauthn_request_outcome_enums.h",
+  ]
+  deps = [ "//base" ]
+}
+
 source_set("unit_tests") {
   testonly = true
   sources = [
@@ -158,18 +170,17 @@ source_set("unit_tests") {
         "passkey_change_quota_tracker_unittest.cc",
         "rate_limiter_slide_window_unittest.cc",
       ]
-      deps += [
-        "//base/test:test_support",
-        "//device/fido",
-      ]
+      deps += [ "//base/test:test_support" ]
     }
     deps += [
       ":passkey_model",
       ":signal_api_utils",
       ":test_support",
       "//components/sync/protocol",
+      "//components/trusted_vault:trusted_vault_key_and_version",
       "//components/webauthn/core/browser/device_authorization:features",
       "//crypto",
+      "//device/fido",
       "//device/fido/public",
       "//testing/gmock",
       "//testing/gtest",

@@ -6,6 +6,7 @@
 
 #include <utility>
 
+#include "base/command_line.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "build/build_config.h"
@@ -14,7 +15,6 @@
 #include "chrome/browser/accessibility/accessibility_labels_service_factory.h"
 #include "chrome/browser/actor/actor_script_tool_receiver.h"
 #include "chrome/browser/buildflags.h"
-#include "chrome/browser/glic/host/glic_page_handler.h"
 #include "chrome/browser/glic/host/guest_util.h"
 #include "chrome/browser/glic/public/features.h"
 #include "chrome/browser/navigation_predictor/navigation_predictor.h"
@@ -36,6 +36,7 @@
 #include "chrome/browser/translate/translate_frame_binder.h"
 #include "chrome/browser/ui/search_engines/search_engine_tab_helper.h"
 #include "chrome/common/buildflags.h"
+#include "chrome/common/open_search_description_document_handler.mojom.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/services/speech/buildflags/buildflags.h"
 #include "components/autofill/content/browser/content_autofill_client.h"
@@ -65,17 +66,21 @@
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/common/content_features.h"
+#include "content/public/common/content_switches.h"
 #include "content/public/common/url_constants.h"
+#include "extensions/buildflags/buildflags.h"
 #include "mojo/public/cpp/bindings/binder_map.h"
 #include "mojo/public/cpp/bindings/message.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
 #include "mojo/public/cpp/bindings/self_owned_receiver.h"
 #include "pdf/buildflags.h"
 #include "services/image_annotation/public/mojom/image_annotation.mojom.h"
+#include "services/screen_ai/buildflags/buildflags.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/features_generated.h"
 #include "third_party/blink/public/mojom/credentialmanagement/credential_manager.mojom.h"
 #include "third_party/blink/public/mojom/facilitated_payments/payment_link_handler.mojom.h"
+#include "third_party/blink/public/mojom/frame/frame.mojom.h"
 #include "third_party/blink/public/mojom/lcp_critical_path_predictor/lcp_critical_path_predictor.mojom.h"
 #include "third_party/blink/public/mojom/loader/navigation_predictor.mojom.h"
 #include "third_party/blink/public/mojom/payments/payment_request.mojom.h"
@@ -89,6 +94,10 @@
 #include "url/origin.h"
 #include "url/url_constants.h"
 
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+#include "chrome/browser/extensions/tab_helper.h"
+#endif
+
 #if BUILDFLAG(ENABLE_UNHANDLED_TAP)
 #include "chrome/browser/android/contextualsearch/unhandled_tap_notifier_impl.h"  // nogncheck crbug.com/40147906
 #include "chrome/browser/android/contextualsearch/unhandled_tap_web_contents_observer.h"  // nogncheck crbug.com/40147906
@@ -97,18 +106,23 @@
 
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
     BUILDFLAG(IS_CHROMEOS)
-#include "chrome/browser/screen_ai/screen_ai_service_router.h"
-#include "chrome/browser/screen_ai/screen_ai_service_router_factory.h"
-#include "chrome/browser/text_detection/text_detection_impl.h"
 #include "chrome/browser/web_applications/sub_apps/sub_apps_service_impl.h"
-#include "services/shape_detection/public/mojom/textdetection.mojom.h"
 #endif
 
+#if BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
+#include "chrome/browser/text_detection/text_detection_impl.h"
+#include "components/accessibility/main_content_extraction/main_content_extraction_service_handler.h"
+#include "components/accessibility/main_content_extraction/main_content_extraction_service_handler_factory.h"
+#include "components/accessibility/ocr/ocr_service_handler.h"
+#include "components/accessibility/ocr/ocr_service_handler_factory.h"
+#include "services/shape_detection/public/mojom/textdetection.mojom.h"
+#endif  // BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
+
 #if BUILDFLAG(IS_ANDROID)
-#include "chrome/browser/android/reader_mode/reader_mode_ui_handle_android.h"
 #include "chrome/browser/facilitated_payments/payment_link_handler_binder.h"
 #include "chrome/browser/offline_pages/android/offline_page_auto_fetcher.h"
 #include "chrome/common/offline_page_auto_fetcher.mojom.h"
+#include "components/web_distiller/core/web_distiller_features.h"
 #include "services/service_manager/public/cpp/interface_provider.h"
 #include "third_party/blink/public/mojom/digital_goods/digital_goods.mojom.h"
 #include "third_party/blink/public/mojom/installedapp/installed_app_provider.mojom.h"
@@ -152,7 +166,7 @@
 #include "content/public/browser/security_principal.h"
 #include "content/public/browser/site_instance.h"
 #include "media/mojo/mojom/media_foundation_preferences.mojom.h"
-#include "media/mojo/services/media_foundation_preferences.h"
+#include "media/mojo/services/win/media_foundation_preferences.h"
 #endif  // BUILDFLAG(IS_WIN)
 
 #if BUILDFLAG(ENABLE_BROWSER_SPEECH_SERVICE)
@@ -232,6 +246,13 @@ void BindDistillabilityService(
     content::RenderFrameHost* const frame_host,
     mojo::PendingReceiver<web_distiller::mojom::DistillabilityService>
         receiver) {
+#if BUILDFLAG(IS_ANDROID)
+  if (base::FeatureList::IsEnabled(
+          web_distiller::kReaderModeEligibilityDecider) &&
+      !web_distiller::ShouldStartDistillabilityService()) {
+    return;
+  }
+#endif
   auto* web_contents = content::WebContents::FromRenderFrameHost(frame_host);
   if (!web_contents) {
     return;
@@ -289,11 +310,6 @@ void BindDistillerJavaScriptService(
   if (!web_distiller_service) {
     return;
   }
-#if BUILDFLAG(IS_ANDROID)
-  static_cast<reader_mode::android::ReaderModeUIHandleAndroid*>(
-      web_distiller_service->GetDistillerUIHandle())
-      ->set_render_frame_host(frame_host);
-#endif
   CreateDistillerJavaScriptService(
       *frame_host, web_distiller_service->GetWeakPtr(), std::move(receiver));
 }
@@ -411,9 +427,9 @@ void BindSpeechRecognitionRecognizerClientHandler(
 }
 
 #if BUILDFLAG(IS_WIN)
-void BindMediaFoundationRendererNotifierHandler(
+void BindExternalAudioRendererNotifierHandler(
     content::RenderFrameHost* frame_host,
-    mojo::PendingReceiver<media::mojom::MediaFoundationRendererNotifier>
+    mojo::PendingReceiver<media::mojom::ExternalAudioRendererNotifier>
         receiver) {
   if (captions::IsLiveCaptionFeatureSupported()) {
     captions::LiveCaptionUnavailabilityNotifier::Create(frame_host,
@@ -445,33 +461,44 @@ void BindMediaFoundationPreferences(
 }
 #endif  // BUILDFLAG(IS_WIN)
 
-#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || \
-    BUILDFLAG(IS_WIN)
+#if BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
 void BindScreenAIAnnotator(
     content::RenderFrameHost* frame_host,
     mojo::PendingReceiver<screen_ai::mojom::ScreenAIAnnotator> receiver) {
   content::BrowserContext* browser_context =
       frame_host->GetProcess()->GetBrowserContext();
 
-  screen_ai::ScreenAIServiceRouterFactory::GetForBrowserContext(browser_context)
-      ->BindScreenAIAnnotator(std::move(receiver));
+  // Some profiles have no handler, like the System profile.
+  if (auto* handler = screen_ai::OcrServiceHandlerFactory::GetForBrowserContext(
+          browser_context)) {
+    handler->BindService(std::move(receiver));
+  }
 }
 
 void BindScreen2xMainContentExtractor(
     content::RenderFrameHost* frame_host,
     mojo::PendingReceiver<screen_ai::mojom::Screen2xMainContentExtractor>
         receiver) {
-  screen_ai::ScreenAIServiceRouterFactory::GetForBrowserContext(
-      frame_host->GetProcess()->GetBrowserContext())
-      ->BindMainContentExtractor(std::move(receiver));
+  // Some profiles have no handler, like the System profile.
+  if (auto* handler = screen_ai::MainContentExtractionServiceHandlerFactory::
+          GetForBrowserContext(frame_host->GetProcess()->GetBrowserContext())) {
+    handler->BindService(std::move(receiver));
+  }
 }
 
 void BindTextDetection(
     content::RenderFrameHost* frame_host,
     mojo::PendingReceiver<shape_detection::mojom::TextDetection> receiver) {
+  // `TextDetector` is an experimental web platform feature. Drop the receiver
+  // when it is disabled instead of trusting the renderer-side check.
+  if (!base::FeatureList::IsEnabled(blink::features::kTextDetector) &&
+      !base::CommandLine::ForCurrentProcess()->HasSwitch(
+          switches::kEnableExperimentalWebPlatformFeatures)) {
+    return;
+  }
   text_detection::TextDetectionImpl::Create(frame_host, std::move(receiver));
 }
-#endif
+#endif  // BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
 
 void BindModelBroker(
     content::RenderFrameHost* frame_host,
@@ -627,8 +654,8 @@ void PopulateChromeFrameBinders(
   map->Add<media::mojom::SpeechRecognitionRecognizerClient>(
       &BindSpeechRecognitionRecognizerClientHandler);
 #if BUILDFLAG(IS_WIN)
-  map->Add<media::mojom::MediaFoundationRendererNotifier>(
-      &BindMediaFoundationRendererNotifierHandler);
+  map->Add<media::mojom::ExternalAudioRendererNotifier>(
+      &BindExternalAudioRendererNotifierHandler);
 #endif
 #endif  // BUILDFLAG(ENABLE_SPEECH_SERVICE)
 
@@ -642,14 +669,16 @@ void PopulateChromeFrameBinders(
     map->Add<blink::mojom::SubAppsService>(
         &web_app::SubAppsServiceImpl::CreateIfAllowed);
   }
+#endif
 
+#if BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
   map->Add<screen_ai::mojom::ScreenAIAnnotator>(&BindScreenAIAnnotator);
 
   map->Add<screen_ai::mojom::Screen2xMainContentExtractor>(
       &BindScreen2xMainContentExtractor);
 
   map->Add<shape_detection::mojom::TextDetection>(&BindTextDetection);
-#endif
+#endif  // BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
 
 #if BUILDFLAG(IS_WIN)
   map->Add<media::mojom::MediaFoundationPreferences>(
@@ -670,6 +699,14 @@ void PopulateChromeFrameBinders(
   if (base::FeatureList::IsEnabled(blink::features::kPaymentLinkDetection)) {
     map->Add<payments::facilitated::mojom::PaymentLinkHandler>(
         &BindPaymentLinkHandler);
+  }
+#endif
+
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  if (base::FeatureList::IsEnabled(
+          blink::features::kExtensionDynamicScriptMonitoring)) {
+    map->Add<blink::mojom::InjectedScriptHost>(
+        &extensions::TabHelper::BindInjectedScriptHost);
   }
 #endif
 

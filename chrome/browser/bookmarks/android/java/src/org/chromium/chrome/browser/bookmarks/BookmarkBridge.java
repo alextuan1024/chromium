@@ -4,7 +4,6 @@
 
 package org.chromium.chrome.browser.bookmarks;
 
-import android.content.SharedPreferences.Editor;
 import android.text.TextUtils;
 
 import androidx.annotation.VisibleForTesting;
@@ -15,8 +14,10 @@ import org.jni_zero.CalledByNative;
 import org.jni_zero.JniType;
 import org.jni_zero.NativeMethods;
 
+import org.chromium.base.Callback;
 import org.chromium.base.ContextUtils;
 import org.chromium.base.ObserverList;
+import org.chromium.base.ResettersForTesting;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.metrics.RecordUserAction;
 import org.chromium.base.supplier.OneshotSupplierImpl;
@@ -24,8 +25,6 @@ import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.partnerbookmarks.PartnerBookmark.BookmarkIterator;
 import org.chromium.chrome.browser.partnerbookmarks.PartnerBookmarksShim;
-import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
-import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.components.bookmarks.BookmarkId;
 import org.chromium.components.bookmarks.BookmarkItem;
@@ -43,7 +42,7 @@ import java.util.List;
  */
 @NullMarked
 class BookmarkBridge {
-    private static final OneshotSupplierImpl<BookmarkModel.PartnerBookmarkIteratorProvider>
+    private static OneshotSupplierImpl<BookmarkModel.PartnerBookmarkIteratorProvider>
             sPartnerBookmarkIteratorSupplier = new OneshotSupplierImpl<>();
 
     private final ObserverList<BookmarkModelObserver> mObservers = new ObserverList<>();
@@ -65,6 +64,7 @@ class BookmarkBridge {
     /** Returns whether account bookmark folders are currently active. */
     public boolean areAccountBookmarkFoldersActive() {
         ThreadUtils.assertOnUiThread();
+        if (mNativeBookmarkBridge == 0) return false;
         return BookmarkBridgeJni.get().areAccountBookmarkFoldersActive(mNativeBookmarkBridge);
     }
 
@@ -113,24 +113,6 @@ class BookmarkBridge {
         assert mIsNativeBookmarkModelLoaded;
         return BookmarkBridgeJni.get()
                 .getMostRecentlyAddedUserBookmarkIdForUrl(mNativeBookmarkBridge, url);
-    }
-
-    /**
-     * Load an empty partner bookmark shim for testing. The root node for bookmark will be an empty
-     * node.
-     */
-    public void loadEmptyPartnerBookmarkShimForTesting() {
-        BookmarkBridgeJni.get()
-                .loadEmptyPartnerBookmarkShimForTesting(mNativeBookmarkBridge); // IN-TEST
-    }
-
-    /**
-     * Load a fake partner bookmark shim for testing. To see (or edit) the titles and URLs of the
-     * partner bookmarks, go to bookmark_bridge.cc.
-     */
-    public void loadFakePartnerBookmarkShimForTesting() {
-        BookmarkBridgeJni.get()
-                .loadFakePartnerBookmarkShimForTesting(mNativeBookmarkBridge); // IN-TEST
     }
 
     /**
@@ -196,11 +178,14 @@ class BookmarkBridge {
                     if (mNativeBookmarkBridge == 0) return;
 
                     provider.getIterator(
-                            (BookmarkIterator iterator) ->
-                                    PartnerBookmarksShim.kickOffReading(
-                                            ContextUtils.getApplicationContext(),
-                                            mProfile,
-                                            iterator));
+                            (BookmarkIterator iterator) -> {
+                                if (mNativeBookmarkBridge == 0) {
+                                    if (iterator != null) iterator.close();
+                                    return;
+                                }
+                                PartnerBookmarksShim.kickOffReading(
+                                        ContextUtils.getApplicationContext(), mProfile, iterator);
+                            });
                 });
     }
 
@@ -296,13 +281,13 @@ class BookmarkBridge {
     }
 
     /**
-     * Populates folderList with BookmarkIds of folders users can move bookmarks to and all folders
-     * have corresponding depth value in depthList. Folders having depths of 0 will be shown as
-     * top-layered folders. These include "Desktop Folder" itself as well as all children of
-     * "mobile" and "other". Children of 0-depth folders have depth of 1, and so on.
+     * Populates {@code folderList} with {@link BookmarkId}s of folders users can move bookmarks to,
+     * with corresponding depth values in {@code depthList}. The Mobile, Desktop (Bookmarks bar),
+     * and Other folders are included at depth 0 in fixed order; their direct child folders have
+     * depth 1, and so on.
      *
-     * <p>The result list will be sorted alphabetically by title. "mobile", "other", root node,
-     * managed folder, partner folder are NOT included as results.
+     * <p>Child folders within each parent are sorted alphabetically by title. The root node,
+     * managed folders, and partner folders are excluded.
      */
     @VisibleForTesting
     public void getAllFoldersWithDepths(List<BookmarkId> folderList, List<Integer> depthList) {
@@ -429,23 +414,6 @@ class BookmarkBridge {
         return BookmarkBridgeJni.get().getAccountDesktopFolderId(mNativeBookmarkBridge);
     }
 
-    /**
-     * Gets Bookmark GUID which is immutable and differs from the BookmarkId in that it is
-     * consistent across different clients and stable throughout the lifetime of the bookmark, with
-     * the exception of nodes added to the Managed Bookmarks folder, whose GUIDs are re-assigned at
-     * start-up every time.
-     *
-     * @param id The {@link BookmarkId} of the node to look up.
-     * @return Bookmark GUID of the given node.
-     */
-    public @Nullable String getBookmarkGuidByIdForTesting(BookmarkId id) {
-        ThreadUtils.assertOnUiThread();
-        if (mNativeBookmarkBridge == 0) return null;
-        assert mIsNativeBookmarkModelLoaded;
-        return BookmarkBridgeJni.get()
-                .getBookmarkGuidByIdForTesting(mNativeBookmarkBridge, id.getId(), id.getType());
-    }
-
     /** Returns the number of children that the given node has. */
     public int getChildCount(BookmarkId id) {
         ThreadUtils.assertOnUiThread();
@@ -543,10 +511,10 @@ class BookmarkBridge {
     }
 
     /**
-     * Synchronously gets a list of bookmarks of the given type
+     * Synchronously gets a list of bookmarks of the given type.
      *
-     * @param powerBookmarkType The type of power bookmark type to search for (or null for all).
-     * @return List of bookmark IDs that are related to the given query.
+     * @param powerBookmarkType The {@link PowerBookmarkType} to match.
+     * @return List of bookmark IDs matching {@code powerBookmarkType}.
      */
     public List<BookmarkId> getBookmarksOfType(PowerBookmarkType powerBookmarkType) {
         ThreadUtils.assertOnUiThread();
@@ -673,6 +641,59 @@ class BookmarkBridge {
         ThreadUtils.assertOnUiThread();
         if (mNativeBookmarkBridge == 0) return;
         BookmarkBridgeJni.get().deleteBookmark(mNativeBookmarkBridge, bookmarkId);
+    }
+
+    /**
+     * Copies the specified bookmark or folder to the clipboard.
+     *
+     * @param bookmarkId The ID of the bookmark or folder to copy.
+     * @param isOffTheRecord Whether the copy was initiated from an incognito profile.
+     */
+    public void copyToClipboard(BookmarkId bookmarkId, boolean isOffTheRecord) {
+        ThreadUtils.assertOnUiThread();
+        if (mNativeBookmarkBridge == 0 || !mIsNativeBookmarkModelLoaded) return;
+        BookmarkBridgeJni.get().copyToClipboard(mNativeBookmarkBridge, bookmarkId, isOffTheRecord);
+    }
+
+    /**
+     * Copies the specified bookmark or folder to the clipboard and removes it from the model.
+     *
+     * @param bookmarkId The ID of the bookmark or folder to cut.
+     * @param isOffTheRecord Whether the cut was initiated from an incognito profile.
+     */
+    public void cutToClipboard(BookmarkId bookmarkId, boolean isOffTheRecord) {
+        ThreadUtils.assertOnUiThread();
+        if (mNativeBookmarkBridge == 0 || !mIsNativeBookmarkModelLoaded) return;
+        BookmarkBridgeJni.get().cutToClipboard(mNativeBookmarkBridge, bookmarkId, isOffTheRecord);
+    }
+
+    /**
+     * Checks whether the clipboard contains bookmarks or URLs that can be pasted into the given
+     * parent folder.
+     *
+     * @param parentId The ID of the target parent folder.
+     * @param callback Invoked with {@code true} if pasting into {@code parentId} is possible.
+     */
+    public void canPasteFromClipboard(BookmarkId parentId, Callback<Boolean> callback) {
+        ThreadUtils.assertOnUiThread();
+        if (mNativeBookmarkBridge == 0 || !mIsNativeBookmarkModelLoaded) {
+            callback.onResult(false);
+            return;
+        }
+        BookmarkBridgeJni.get().canPasteFromClipboard(mNativeBookmarkBridge, parentId, callback);
+    }
+
+    /**
+     * Pastes bookmarks or URLs from the clipboard into the given parent folder at {@code index}.
+     * Passing a negative index appends at the end of {@code parentId}.
+     *
+     * @param parentId The ID of the target parent folder.
+     * @param index The insertion index within {@code parentId}, or negative to append at the end.
+     */
+    public void pasteFromClipboard(BookmarkId parentId, int index) {
+        ThreadUtils.assertOnUiThread();
+        if (mNativeBookmarkBridge == 0 || !mIsNativeBookmarkModelLoaded) return;
+        BookmarkBridgeJni.get().pasteFromClipboard(mNativeBookmarkBridge, parentId, index);
     }
 
     /**
@@ -1066,13 +1087,54 @@ class BookmarkBridge {
         depthList.add(depth);
     }
 
-    @CalledByNative
-    @VisibleForTesting
-    public static void clearLastUsedParent() {
-        Editor editor = ChromeSharedPreferences.getInstance().getEditor();
-        editor.remove(ChromePreferenceKeys.BOOKMARKS_LAST_USED_PARENT);
-        editor.remove(ChromePreferenceKeys.BOOKMARKS_LAST_USED_URL);
-        editor.apply();
+    /** Returns the profile this bookmark model was created for. */
+    Profile getProfile() {
+        return mProfile;
+    }
+
+    static void setPartnerBookmarkIteratorProviderForTesting(
+            BookmarkModel.PartnerBookmarkIteratorProvider provider) {
+        OneshotSupplierImpl<BookmarkModel.PartnerBookmarkIteratorProvider> oldSupplier =
+                sPartnerBookmarkIteratorSupplier;
+        sPartnerBookmarkIteratorSupplier = new OneshotSupplierImpl<>();
+        sPartnerBookmarkIteratorSupplier.set(provider);
+        ResettersForTesting.register(() -> sPartnerBookmarkIteratorSupplier = oldSupplier);
+    }
+
+    /**
+     * Load an empty partner bookmark shim for testing. The root node for bookmark will be an empty
+     * node.
+     */
+    public void loadEmptyPartnerBookmarkShimForTesting() {
+        BookmarkBridgeJni.get()
+                .loadEmptyPartnerBookmarkShimForTesting(mNativeBookmarkBridge); // IN-TEST
+    }
+
+    /**
+     * Load a fake partner bookmark shim for testing. To see (or edit) the titles and URLs of the
+     * partner bookmarks, go to bookmark_bridge.cc.
+     */
+    public void loadFakePartnerBookmarkShimForTesting() {
+        BookmarkBridgeJni.get()
+                .loadFakePartnerBookmarkShimForTesting(mNativeBookmarkBridge); // IN-TEST
+    }
+
+    /**
+     * Gets Bookmark GUID which is immutable and differs from the BookmarkId in that it is
+     * consistent across different clients and stable throughout the lifetime of the bookmark, with
+     * the exception of nodes added to the Managed Bookmarks folder, whose GUIDs are re-assigned at
+     * start-up every time.
+     *
+     * @param id The {@link BookmarkId} of the node to look up.
+     * @return Bookmark GUID of the given node.
+     */
+    public @Nullable String getBookmarkGuidByIdForTesting(BookmarkId id) {
+        ThreadUtils.assertOnUiThread();
+        if (mNativeBookmarkBridge == 0) return null;
+        assert mIsNativeBookmarkModelLoaded;
+        return BookmarkBridgeJni.get()
+                .getBookmarkGuidByIdForTesting( // IN-TEST
+                        mNativeBookmarkBridge, id.getId(), id.getType());
     }
 
     @VisibleForTesting(otherwise = VisibleForTesting.PACKAGE_PRIVATE)
@@ -1159,6 +1221,19 @@ class BookmarkBridge {
                 @JniType("std::u16string") String title);
 
         void deleteBookmark(long nativeBookmarkBridge, BookmarkId bookmarkId);
+
+        void copyToClipboard(
+                long nativeBookmarkBridge, BookmarkId bookmarkId, boolean isOffTheRecord);
+
+        void cutToClipboard(
+                long nativeBookmarkBridge, BookmarkId bookmarkId, boolean isOffTheRecord);
+
+        void canPasteFromClipboard(
+                long nativeBookmarkBridge,
+                BookmarkId parentId,
+                @JniType("base::OnceCallback<void(bool)>") Callback<Boolean> callback);
+
+        void pasteFromClipboard(long nativeBookmarkBridge, BookmarkId parentId, int index);
 
         void removeAllUserBookmarks(long nativeBookmarkBridge);
 

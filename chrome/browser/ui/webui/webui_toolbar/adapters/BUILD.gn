@@ -14,6 +14,7 @@ source_set("adapters") {
     "//components/browser_apis/browser_controls:mojom_data_model",
     "//components/browser_apis/ui_controllers/toolbar:mojom_data_model",
     "//ui/base:types",
+    "//ui/base/mojom",
   ]
 }
 
@@ -27,6 +28,7 @@ source_set("impl") {
   deps = [
     ":adapters",
     "//chrome/app:command_ids",
+    "//chrome/browser:chained_back_navigation_tracker",
     "//chrome/browser:primitives",
     "//chrome/browser/preloading",
     "//chrome/browser/ui:browser_commands",

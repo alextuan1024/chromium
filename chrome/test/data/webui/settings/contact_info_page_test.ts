@@ -10,6 +10,7 @@ import type {
   CrInputElement,
   CrTextareaElement,
   SettingsContactInfoPageElement,
+  SettingsEmailIssuerIconElement,
   SettingsGmailOtpDisclaimerDialogElement,
   SettingsSimpleConfirmationDialogElement,
 } from 'chrome://settings/lazy_load.js';
@@ -33,7 +34,6 @@ import {fakeMetricsPrivate} from 'chrome://webui-test/metrics_test_support.js';
 import type {SettingsToggleButtonElement} from 'chrome://settings/settings.js';
 import {loadTimeData, OpenWindowProxyImpl, PrefService} from 'chrome://settings/settings.js';
 import {eventToPromise, whenAttributeIs, isVisible, microtasksFinished} from 'chrome://webui-test/test_util.js';
-import {flushTasks} from 'chrome://webui-test/polymer_test_util.js';
 import {TestOpenWindowProxy} from 'chrome://webui-test/test_open_window_proxy.js';
 
 import {AutofillManagerExpectations, createAddressEntry, createEmptyAddressEntry, STUB_USER_ACCOUNT_INFO, TestAutofillManager} from './autofill_fake_data.js';
@@ -181,7 +181,7 @@ suite('ContactInfoPageUiTest', function() {
     // Initializing with fake prefs
     const page = document.createElement('settings-contact-info-page');
     document.body.appendChild(page);
-    await flushTasks();
+    await microtasksFinished();
 
     assertFalse(!!page.shadowRoot.querySelector('#autofillExtensionIndicator'));
     prefsBrowserProxy.fakeApi.sendPrefChanges([
@@ -382,8 +382,17 @@ suite('ContactInfoPageUiTest', function() {
     loadTimeData.overrideValues({emailVerificationProtocolEnabled: true});
 
     const emailState = {
-      'test1@example.com': {allowed: true, issuer_site: 'https://google.com'},
+      'test1@example.com': {
+        allowed: true,
+        issuer_site: 'https://google.com',
+        issuer_logo_url: 'https://google.com/logo\'(1).png',
+      },
       'test2@example.com': {allowed: false, issuer_site: 'https://yahoo.com'},
+      'test3@example.com': {
+        allowed: true,
+        issuer_site: 'http://localhost',
+        issuer_logo_url: 'http://localhost/logo.png',
+      },
     };
 
     const page = await createContactInfoPage([], {
@@ -395,41 +404,97 @@ suite('ContactInfoPageUiTest', function() {
       },
     });
 
+    const emailList = page.shadowRoot.querySelector('#emailList');
+    assertTrue(!!emailList);
+    assertEquals('list', emailList.getAttribute('role'));
+
     const menuButtons =
         page.shadowRoot.querySelectorAll<HTMLElement>('.email-menu');
-    assertEquals(2, menuButtons.length);
+    assertEquals(3, menuButtons.length);
 
     const button0 = menuButtons[0]!;
     const button1 = menuButtons[1]!;
+    const button2 = menuButtons[2]!;
+    assertEquals(
+        loadTimeData.getStringF('moreActionsFor', 'test1@example.com'),
+        button0.title);
 
     const item0 = button0.parentElement;
     const item1 = button1.parentElement;
+    const item2 = button2.parentElement;
     assertTrue(!!item0);
     assertTrue(!!item1);
+    assertTrue(!!item2);
+    assertEquals('listitem', item0.getAttribute('role'));
 
     const start0 = item0.querySelector('.start');
     assertTrue(!!start0);
     assertEquals('test1@example.com', start0.textContent.trim());
-    const favicon0 = item0.querySelector('site-favicon');
+    const icon0 = item0.querySelector<SettingsEmailIssuerIconElement>(
+        'settings-email-issuer-icon');
+    assertTrue(!!icon0);
+    const img0 = icon0.$.logo;
+    const favicon0 = icon0.shadowRoot.querySelector('site-favicon');
     assertTrue(!!favicon0);
     assertEquals('https://google.com', favicon0.url);
+    assertEquals('https://google.com/logo\'(1).png', img0.autoSrc);
+    assertEquals(
+        'chrome://image/?url=https%3A%2F%2Fgoogle.com%2Flogo%27(1).png' +
+            '&staticEncode=true',
+        img0.src);
+    // Until the issuer logo finishes loading, the fallback favicon stays shown.
+    assertFalse(isVisible(img0));
+    assertTrue(isVisible(favicon0));
+
+    img0.dispatchEvent(new Event('load'));
+    await icon0.updateComplete;
+    assertTrue(isVisible(img0));
+    assertFalse(isVisible(favicon0));
+
+    // A failed logo fetch falls back to showing the issuer site's favicon.
+    img0.dispatchEvent(new Event('error'));
+    await icon0.updateComplete;
+    assertFalse(isVisible(img0));
+    assertTrue(isVisible(favicon0));
 
     const start1 = item1.querySelector('.start');
     assertTrue(!!start1);
     assertEquals('test2@example.com', start1.textContent.trim());
-    const favicon1 = item1.querySelector('site-favicon');
+    const icon1 = item1.querySelector<SettingsEmailIssuerIconElement>(
+        'settings-email-issuer-icon');
+    assertTrue(!!icon1);
+    const img1 = icon1.$.logo;
+    const favicon1 = icon1.shadowRoot.querySelector('site-favicon');
     assertTrue(!!favicon1);
+    assertEquals('', img1.getAttribute('src') || '');
     assertEquals('https://yahoo.com', favicon1.url);
+    assertFalse(isVisible(img1));
+    assertTrue(isVisible(favicon1));
+
+    // Non-HTTPS URLs (such as http://localhost) are skipped so chrome://image
+    // is not requested and the site favicon is shown instead.
+    const start2 = item2.querySelector('.start');
+    assertTrue(!!start2);
+    assertEquals('test3@example.com', start2.textContent.trim());
+    const icon2 = item2.querySelector<SettingsEmailIssuerIconElement>(
+        'settings-email-issuer-icon');
+    assertTrue(!!icon2);
+    const img2 = icon2.$.logo;
+    const favicon2 = icon2.shadowRoot.querySelector('site-favicon');
+    assertTrue(!!favicon2);
+    assertEquals('', img2.getAttribute('src') || '');
+    assertFalse(isVisible(img2));
+    assertTrue(isVisible(favicon2));
 
     // Click menu on first item.
     button0.click();
-    await flushTasks();
+    await microtasksFinished();
 
     assertTrue(page.$.emailSharedMenu.open);
 
     // Click remove.
     page.$.menuRemoveEmail.click();
-    await flushTasks();
+    await microtasksFinished();
 
     const dialog =
         page.shadowRoot.querySelector<SettingsSimpleConfirmationDialogElement>(
@@ -438,7 +503,7 @@ suite('ContactInfoPageUiTest', function() {
     dialog.$.confirm.click();
 
     await eventToPromise('close', dialog.$.dialog);
-    await flushTasks();
+    await microtasksFinished();
 
     // Verify pref was updated.
     const updatedPrefs = prefService
@@ -450,13 +515,83 @@ suite('ContactInfoPageUiTest', function() {
 
     // Verify UI updated.
     const newMenuButtons = page.shadowRoot.querySelectorAll('.email-menu');
-    assertEquals(1, newMenuButtons.length);
+    assertEquals(2, newMenuButtons.length);
     const newButton0 = newMenuButtons[0]!;
     const newItem0 = newButton0.parentElement!;
     assertTrue(!!newItem0);
     const newStart0 = newItem0.querySelector('.start');
     assertTrue(!!newStart0);
     assertEquals('test2@example.com', newStart0.textContent.trim());
+  });
+
+  test('EmailMenuTitleEscapesHtml', async function() {
+    loadTimeData.overrideValues({emailVerificationProtocolEnabled: true});
+
+    const email = 'a&copy<tag>@example.com';
+    const page = await createContactInfoPage([], {
+      profile_enabled: {value: true},
+      email_verification_enabled: {value: true},
+      email_verification_state: {
+        type: chrome.settingsPrivate.PrefType.DICTIONARY,
+        value: {
+          [email]: {allowed: true, issuer_site: 'https://example.com'},
+        },
+      },
+    });
+
+    const menuButton =
+        page.shadowRoot.querySelector<HTMLElement>('.email-menu');
+    assertTrue(!!menuButton);
+    assertEquals(
+        loadTimeData.getStringF('moreActionsFor', email), menuButton.title);
+  });
+
+  test('EmailIssuerIconLogoChange', async function() {
+    const icon = document.createElement('settings-email-issuer-icon');
+    icon.issuerSite = 'https://google.com';
+    icon.logoUrl = 'https://google.com/logo1.png';
+    document.body.appendChild(icon);
+    await icon.updateComplete;
+
+    const img = icon.$.logo;
+    const favicon = icon.shadowRoot.querySelector('site-favicon');
+    assertTrue(!!favicon);
+    assertFalse(isVisible(img));
+    assertTrue(isVisible(favicon));
+
+    img.dispatchEvent(new Event('load'));
+    await icon.updateComplete;
+    assertTrue(isVisible(img));
+    assertFalse(isVisible(favicon));
+
+    // Changing to a new HTTPS logo URL strips any fragment and falls back to
+    // the favicon until the new logo finishes loading.
+    icon.logoUrl = 'https://google.com/logo2.png#frag';
+    await icon.updateComplete;
+    assertEquals('https://google.com/logo2.png', img.autoSrc);
+    assertFalse(isVisible(img));
+    assertTrue(isVisible(favicon));
+
+    img.dispatchEvent(new Event('load'));
+    await icon.updateComplete;
+    assertTrue(isVisible(img));
+    assertFalse(isVisible(favicon));
+
+    // URLs containing userinfo are rejected and fall back to the favicon.
+    icon.logoUrl = 'https://user:pass@google.com/logo3.png';
+    await icon.updateComplete;
+    assertEquals('', img.getAttribute('src') || '');
+    assertFalse(isVisible(img));
+    assertTrue(isVisible(favicon));
+
+    // Clearing the logo URL clears the image src and shows the favicon again.
+    icon.logoUrl = '';
+    await icon.updateComplete;
+    assertEquals('', img.getAttribute('src') || '');
+    assertFalse(isVisible(img));
+    assertTrue(isVisible(favicon));
+
+    icon.remove();
   });
 
   test('verifyAddressDeleteRecordTypeNotice', async () => {
@@ -477,7 +612,7 @@ suite('ContactInfoPageUiTest', function() {
     document.body.appendChild(page);
     await autofillManager.whenCalled('getAddressList');
 
-    await flushTasks();
+    await microtasksFinished();
 
     {
       const dialog = await initiateRemoving(page, 0);
@@ -491,7 +626,7 @@ suite('ContactInfoPageUiTest', function() {
       await eventToPromise('close', dialog.$.dialog);
     }
 
-    await flushTasks();
+    await microtasksFinished();
 
     const changeListener =
         autofillManager.lastCallback.setPersonalDataManagerListener;
@@ -516,7 +651,7 @@ suite('ContactInfoPageUiTest', function() {
       await eventToPromise('close', dialog.$.dialog);
     }
 
-    await flushTasks();
+    await microtasksFinished();
 
     // Imitate disabling sync.
     changeListener(autofillManager.data.addresses, [], [], [], undefined);
@@ -533,7 +668,7 @@ suite('ContactInfoPageUiTest', function() {
       await eventToPromise('close', dialog.$.dialog);
     }
 
-    await flushTasks();
+    await microtasksFinished();
 
     changeListener(autofillManager.data.addresses, [], [], [], {
       ...STUB_USER_ACCOUNT_INFO,
@@ -569,7 +704,7 @@ suite('ContactInfoPageUiTest', function() {
     const page = document.createElement('settings-contact-info-page');
     document.body.appendChild(page);
     await autofillManager.whenCalled('getAddressList');
-    await flushTasks();
+    await microtasksFinished();
 
     {
       const dialog = await initiateRemoving(page, 0);
@@ -602,7 +737,7 @@ suite('ContactInfoPageUiTest', function() {
     const page = document.createElement('settings-contact-info-page');
     document.body.appendChild(page);
     await autofillManager.whenCalled('getAddressList');
-    await flushTasks();
+    await microtasksFinished();
 
     {
       const dialog = await initiateRemoving(page, 0);
@@ -635,7 +770,7 @@ suite('ContactInfoPageUiTest', function() {
     const page = document.createElement('settings-contact-info-page');
     document.body.appendChild(page);
     await autofillManager.whenCalled('getAddressList');
-    await flushTasks();
+    await microtasksFinished();
 
     {
       const dialog = await initiateRemoving(page, 0);
@@ -687,7 +822,7 @@ suite('ContactInfoPageUiTest', function() {
       await eventToPromise('close', dialog.$.dialog);
     }
 
-    await flushTasks();
+    await microtasksFinished();
 
     {
       const dialog = await initiateEditing(page, 1);
@@ -747,7 +882,7 @@ suite('ContactInfoPageUiTest', function() {
         loadTimeData.getBoolean('autofillGmailOtpFillingEnabled')) {
       await manager.whenCalled('fetchUserDataProcessingConsent');
     }
-    await flushTasks();
+    await microtasksFinished();
     const toggle = page.$.autofillOtpFillingToggle;
     return {page, toggle, autofillManager: manager};
   }
@@ -833,7 +968,7 @@ suite('ContactInfoPageUiTest', function() {
       {key: AUTOFILL_GMAIL_OTP_FILLING_ENABLED_PREF, value: true},
     ]);
     await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-    await flushTasks();
+    await microtasksFinished();
 
     assertTrue(toggle.checked);
     assertEquals(
@@ -846,7 +981,7 @@ suite('ContactInfoPageUiTest', function() {
     prefsBrowserProxy.fakeApi.sendPrefChanges([
       {key: AUTOFILL_GMAIL_OTP_FILLING_ENABLED_PREF, value: true},
     ]);
-    await flushTasks();
+    await microtasksFinished();
     assertEquals(
         1, autofillManager.getCallCount('fetchUserDataProcessingConsent'),
         'fetchUserDataProcessingConsent should not be called again when ' +
@@ -875,7 +1010,7 @@ suite('ContactInfoPageUiTest', function() {
           {key: AUTOFILL_GMAIL_OTP_FILLING_ENABLED_PREF, value: true},
         ]);
         await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-        await flushTasks();
+        await microtasksFinished();
 
         assertFalse(toggle.checked);
         assertEquals(
@@ -905,7 +1040,7 @@ suite('ContactInfoPageUiTest', function() {
           {key: AUTOFILL_GMAIL_OTP_FILLING_ENABLED_PREF, value: true},
         ]);
         await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-        await flushTasks();
+        await microtasksFinished();
 
         // On RPC error, fallback enables the toggle to match the pref value.
         assertTrue(toggle.checked);
@@ -935,7 +1070,7 @@ suite('ContactInfoPageUiTest', function() {
         prefsBrowserProxy.fakeApi.sendPrefChanges([
           {key: AUTOFILL_GMAIL_OTP_FILLING_ENABLED_PREF, value: false},
         ]);
-        await flushTasks();
+        await microtasksFinished();
         assertFalse(toggle.checked);
         assertEquals(
             1, autofillManager.getCallCount('fetchUserDataProcessingConsent'));
@@ -946,7 +1081,7 @@ suite('ContactInfoPageUiTest', function() {
           {key: AUTOFILL_GMAIL_OTP_FILLING_ENABLED_PREF, value: true},
         ]);
         await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-        await flushTasks();
+        await microtasksFinished();
 
         assertTrue(toggle.checked);
         assertEquals(
@@ -986,14 +1121,14 @@ suite('ContactInfoPageUiTest', function() {
         prefsBrowserProxy.fakeApi.sendPrefChanges([
           {key: AUTOFILL_GMAIL_OTP_FILLING_ENABLED_PREF, value: false},
         ]);
-        await flushTasks();
+        await microtasksFinished();
 
         // Stale fetch now resolves with ENABLED consent.
         consentResolver.resolve({
           commsApps: ConsentState.ENABLED,
           googleApps: ConsentState.ENABLED,
         });
-        await flushTasks();
+        await microtasksFinished();
 
         // The stale response must NOT re-enable the toggle.
         assertFalse(toggle.checked);
@@ -1031,11 +1166,11 @@ suite('ContactInfoPageUiTest', function() {
         prefsBrowserProxy.fakeApi.sendPrefChanges([
           {key: AUTOFILL_GMAIL_OTP_FILLING_ENABLED_PREF, value: false},
         ]);
-        await flushTasks();
+        await microtasksFinished();
 
         // Stale fetch rejects.
         consentResolver.reject(new Error('Network failure'));
-        await flushTasks();
+        await microtasksFinished();
 
         // The stale error must NOT re-enable the toggle.
         assertFalse(toggle.checked);
@@ -1053,7 +1188,7 @@ suite('ContactInfoPageUiTest', function() {
     assertTrue(toggle.checked);
 
     toggle.click();
-    await flushTasks();
+    await microtasksFinished();
 
     assertFalse(toggle.checked);
     assertFalse(
@@ -1093,7 +1228,7 @@ suite('ContactInfoPageUiTest', function() {
 
     toggle.click();
     await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-    await flushTasks();
+    await microtasksFinished();
 
     assertTrue(toggle.checked);
     assertTrue(
@@ -1118,7 +1253,7 @@ suite('ContactInfoPageUiTest', function() {
 
     // Turn OFF again
     toggle.click();
-    await flushTasks();
+    await microtasksFinished();
 
     assertFalse(toggle.checked);
     assertFalse(
@@ -1142,7 +1277,7 @@ suite('ContactInfoPageUiTest', function() {
     autofillManager.resetResolver('fetchUserDataProcessingConsent');
     toggle.click();
     await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-    await flushTasks();
+    await microtasksFinished();
 
     assertTrue(toggle.checked);
     assertTrue(
@@ -1265,7 +1400,7 @@ suite('ContactInfoPageUiTest', function() {
 
     // After 250ms, spinner finishes and toggle reappears.
     await new Promise(resolve => setTimeout(resolve, 250));
-    await flushTasks();
+    await microtasksFinished();
 
     assertFalse(
         isVisible(page.$.otpFillingLoadingSpinner),
@@ -1353,8 +1488,11 @@ suite('ContactInfoPageUiTest', function() {
   test('FetchConsentSlowFailureReturnsImmediately', async function() {
     loadTimeData.overrideValues({autofillGmailOtpFillingEnabled: true});
     const autofillManager = new TestAutofillManager();
-    autofillManager.fetchUserDataProcessingConsent = () => new Promise(
-        (_, reject) => setTimeout(() => reject(new Error('Slow error')), 200));
+    autofillManager.fetchUserDataProcessingConsent = () => {
+      return new Promise((_, reject) => {
+        setTimeout(() => reject(new Error('Slow error')), 200);
+      });
+    };
 
     const {page} = await createContactInfoPageForGmailOtpFilling({
       gmailOtpFilling: false,
@@ -1396,7 +1534,7 @@ suite('ContactInfoPageUiTest', function() {
 
     // Wait for the in-flight fetch and min duration to settle.
     await new Promise(resolve => setTimeout(resolve, 250));
-    await flushTasks();
+    await microtasksFinished();
 
     // Verify toggle remains hidden while disconnected.
     const toggle = page.$.autofillOtpFillingToggle;
@@ -1427,7 +1565,7 @@ suite('ContactInfoPageUiTest', function() {
     assertFalse(page.isConnected);
 
     await new Promise(resolve => setTimeout(resolve, 250));
-    await flushTasks();
+    await microtasksFinished();
 
     // Preference should remain unchanged (false).
     assertFalse(
@@ -1453,7 +1591,7 @@ suite('ContactInfoPageUiTest', function() {
 
     toggle.click();
     await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-    await flushTasks();
+    await microtasksFinished();
 
     assertTrue(toggle.checked);
     assertTrue(
@@ -1479,7 +1617,7 @@ suite('ContactInfoPageUiTest', function() {
 
     toggle.click();
     await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-    await flushTasks();
+    await microtasksFinished();
 
     assertTrue(toggle.checked);
     assertTrue(
@@ -1606,7 +1744,7 @@ suite('ContactInfoPageUiTest', function() {
 
     toggle.click();
     await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-    await flushTasks();
+    await microtasksFinished();
 
     // Toggle is switched on in UI, but pref is not saved.
     assertTrue(toggle.checked);
@@ -1671,7 +1809,7 @@ suite('ContactInfoPageUiTest', function() {
 
           toggle.click();
           await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-          await flushTasks();
+          await microtasksFinished();
 
           // Toggle UI element is turned off after loading indicator.
           assertFalse(toggle.checked);
@@ -1686,7 +1824,7 @@ suite('ContactInfoPageUiTest', function() {
           // Confirming the dialog does not enable the feature.
           dialog.$.confirmButton.click();
           await eventToPromise('close', dialog.$.dialog);
-          await flushTasks();
+          await microtasksFinished();
 
           assertFalse(
               !!page.shadowRoot.querySelector(
@@ -1723,7 +1861,7 @@ suite('ContactInfoPageUiTest', function() {
 
     toggle.click();
     await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-    await flushTasks();
+    await microtasksFinished();
 
     const dialog =
         page.shadowRoot.querySelector<SettingsGmailOtpDisclaimerDialogElement>(
@@ -1733,7 +1871,7 @@ suite('ContactInfoPageUiTest', function() {
     // Cancel dialog.
     dialog.$.dialog.cancel();
     await eventToPromise('close', dialog.$.dialog);
-    await flushTasks();
+    await microtasksFinished();
 
     assertFalse(
         !!page.shadowRoot.querySelector('settings-gmail-otp-disclaimer-dialog'),
@@ -1769,7 +1907,7 @@ suite('ContactInfoPageUiTest', function() {
     // First attempt: dismiss/cancel dialog.
     toggle.click();
     await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-    await flushTasks();
+    await microtasksFinished();
 
     let dialog =
         page.shadowRoot.querySelector<SettingsGmailOtpDisclaimerDialogElement>(
@@ -1777,7 +1915,7 @@ suite('ContactInfoPageUiTest', function() {
     assertTrue(!!dialog);
     dialog.$.dialog.cancel();
     await eventToPromise('close', dialog.$.dialog);
-    await flushTasks();
+    await microtasksFinished();
 
     assertFalse(toggle.checked);
     assertFalse(
@@ -1795,7 +1933,7 @@ suite('ContactInfoPageUiTest', function() {
     // Second attempt: confirm dialog (still disabled).
     toggle.click();
     await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-    await flushTasks();
+    await microtasksFinished();
 
     dialog =
         page.shadowRoot.querySelector<SettingsGmailOtpDisclaimerDialogElement>(
@@ -1803,7 +1941,7 @@ suite('ContactInfoPageUiTest', function() {
     assertTrue(!!dialog);
     dialog.$.confirmButton.click();
     await eventToPromise('close', dialog.$.dialog);
-    await flushTasks();
+    await microtasksFinished();
 
     assertFalse(toggle.checked);
     assertFalse(
@@ -1824,7 +1962,7 @@ suite('ContactInfoPageUiTest', function() {
 
     toggle.click();
     await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-    await flushTasks();
+    await microtasksFinished();
 
     assertFalse(!!page.shadowRoot.querySelector(
         'settings-gmail-otp-disclaimer-dialog'));
@@ -1868,7 +2006,7 @@ suite('ContactInfoPageUiTest', function() {
 
     toggle.click();
     await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-    await flushTasks();
+    await microtasksFinished();
 
     assertTrue(
         isVisible(page.$.otpFillingLoadingRow),
@@ -1892,7 +2030,7 @@ suite('ContactInfoPageUiTest', function() {
       commsApps: ConsentState.ENABLED,
       googleApps: ConsentState.ENABLED,
     });
-    await flushTasks();
+    await microtasksFinished();
   });
 
   test('OtpFillingLoadingSpinnerShownDuringInitialLoad', async function() {
@@ -1920,7 +2058,7 @@ suite('ContactInfoPageUiTest', function() {
 
     // Wait for spinner duration to finish.
     await new Promise(resolve => setTimeout(resolve, 250));
-    await flushTasks();
+    await microtasksFinished();
 
     assertFalse(
         isVisible(page.$.otpFillingLoadingSpinner),
@@ -1952,7 +2090,7 @@ suite('ContactInfoPageUiTest', function() {
 
     toggle.click();
     await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-    await flushTasks();
+    await microtasksFinished();
 
     const dialog =
         page.shadowRoot.querySelector<SettingsGmailOtpDisclaimerDialogElement>(
@@ -1962,7 +2100,7 @@ suite('ContactInfoPageUiTest', function() {
     // Cancel dialog and verify focus.
     dialog.$.dialog.cancel();
     await eventToPromise('close', dialog.$.dialog);
-    await flushTasks();
+    await microtasksFinished();
 
     assertEquals(
         toggle, page.shadowRoot.activeElement,
@@ -2006,7 +2144,7 @@ suite('ContactInfoPageUiTest', function() {
     // Sign in: toggle visible and consent re-checked.
     changeListener([], [], [], [], STUB_USER_ACCOUNT_INFO);
     await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-    await flushTasks();
+    await microtasksFinished();
 
     assertTrue(isVisible(toggle));
     assertTrue(toggle.checked);
@@ -2057,7 +2195,7 @@ suite('ContactInfoPageUiTest', function() {
             autofillManager.lastCallback.setPersonalDataManagerListener!;
         changeListener([], [], [], [], accountB);
         await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-        await flushTasks();
+        await microtasksFinished();
 
         assertTrue(isVisible(toggle));
         assertFalse(toggle.checked, 'toggle should be off for secondary user');
@@ -2078,7 +2216,7 @@ suite('ContactInfoPageUiTest', function() {
 
         changeListener([], [], [], [], accountA);
         await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-        await flushTasks();
+        await microtasksFinished();
 
         assertTrue(isVisible(toggle));
         assertTrue(
@@ -2093,7 +2231,7 @@ suite('ContactInfoPageUiTest', function() {
           isSyncEnabledForAutofillProfiles: false,
           isEligibleForAddressAccountStorage: true,
         });
-        await flushTasks();
+        await microtasksFinished();
 
         assertEquals(
             1, autofillManager.getCallCount('fetchUserDataProcessingConsent'),
@@ -2135,7 +2273,7 @@ suite('ContactInfoPageUiTest', function() {
         const changeListener =
             autofillManager.lastCallback.setPersonalDataManagerListener!;
         changeListener([], [], [], [], accountB);
-        await flushTasks();
+        await microtasksFinished();
 
         assertEquals(
             0, autofillManager.getCallCount('fetchUserDataProcessingConsent'),
@@ -2145,7 +2283,7 @@ suite('ContactInfoPageUiTest', function() {
         // Account B.
         toggle.click();
         await autofillManager.whenCalled('fetchUserDataProcessingConsent');
-        await flushTasks();
+        await microtasksFinished();
 
         assertEquals(
             1, autofillManager.getCallCount('fetchUserDataProcessingConsent'),
@@ -2205,7 +2343,7 @@ suite('ContactInfoPageUiTest', function() {
           commsApps: ConsentState.ENABLED,
           googleApps: ConsentState.ENABLED,
         });
-        await flushTasks();
+        await microtasksFinished();
 
         // Toggle should NOT be enabled by Account A's stale response.
         // Since Account B's fetch is still in flight, the loading row is still
@@ -2225,7 +2363,7 @@ suite('ContactInfoPageUiTest', function() {
           commsApps: ConsentState.DISABLED,
           googleApps: ConsentState.DISABLED,
         });
-        await flushTasks();
+        await microtasksFinished();
 
         const toggle = page.$.autofillOtpFillingToggle;
         assertTrue(isVisible(toggle));
@@ -2281,7 +2419,7 @@ suite('ContactInfoPageUiTest', function() {
 
         // Account A rejects with an error (stale error).
         accountAResolvers.reject(new Error('Network failure'));
-        await flushTasks();
+        await microtasksFinished();
 
         // Toggle should NOT fall back to enabled by Account A's stale error,
         // and loading state should remain active while Account B's fetch is in
@@ -2301,7 +2439,7 @@ suite('ContactInfoPageUiTest', function() {
           commsApps: ConsentState.DISABLED,
           googleApps: ConsentState.DISABLED,
         });
-        await flushTasks();
+        await microtasksFinished();
 
         const toggle = page.$.autofillOtpFillingToggle;
         assertTrue(isVisible(toggle));
@@ -2437,11 +2575,13 @@ suite('ContactInfoPageAddressTests', function() {
     const page = document.createElement('settings-contact-info-page');
     document.body.appendChild(page);
     await autofillManager.whenCalled('getAddressList');
-    await flushTasks();
+    await microtasksFinished();
 
     const addressList = page.$.addressList;
-    const getIcon = () => addressList.children[0]!.querySelector<HTMLElement>(
-        '#address-row-icon');
+    const getIcon = () => {
+      return addressList.children[0]!.querySelector<HTMLElement>(
+          '#address-row-icon');
+    };
 
     const iconName1 = getIcon()!.getAttribute('icon');
     assertFalse(
@@ -2482,11 +2622,13 @@ suite('ContactInfoPageAddressTests', function() {
     const page = document.createElement('settings-contact-info-page');
     document.body.appendChild(page);
     await autofillManager.whenCalled('getAddressList');
-    await flushTasks();
+    await microtasksFinished();
 
     const addressList = page.$.addressList;
-    const getIcon = () => addressList.children[0]!.querySelector<HTMLElement>(
-        '#address-row-icon');
+    const getIcon = () => {
+      return addressList.children[0]!.querySelector<HTMLElement>(
+          '#address-row-icon');
+    };
     const iconName = getIcon()!.getAttribute('icon');
     assertFalse(
         !!iconName && iconName.includes('cloud-off'),
@@ -2826,7 +2968,7 @@ suite('ContactInfoPageAddressTests', function() {
 
     phoneInput.value = '';
     emailInput.value = '';
-    await flushTasks();
+    await microtasksFinished();
 
     await expectEvent(dialog, 'save-address', function() {
       dialog.$.saveButton.click();

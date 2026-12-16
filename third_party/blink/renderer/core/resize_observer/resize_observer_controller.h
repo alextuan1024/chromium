@@ -42,6 +42,7 @@ class CORE_EXPORT ResizeObserverController final
   // Returns true if gatherObservations has skipped observations
   // because they were too shallow.
   bool SkippedObservations();
+  bool HasPendingScriptObservations() const;
   void DeliverObservations();
   void ClearObservations();
 
@@ -53,6 +54,8 @@ class CORE_EXPORT ResizeObserverController final
   void SetLoopLimitErrorDispatched(bool is_dispatched) {
     loop_limit_error_dispatched = is_dispatched;
   }
+
+  bool IsGatheringObservations() const { return gathering_observations_; }
 
   void Trace(Visitor*) const override;
 
@@ -69,6 +72,8 @@ class CORE_EXPORT ResizeObserverController final
   // Used to prevent loop limit errors from being dispatched twice for the
   // same lifecycle update
   bool loop_limit_error_dispatched = false;
+  // True while we are gathering active observations; used to detect reentry.
+  bool gathering_observations_ = false;
 };
 
 }  // namespace blink

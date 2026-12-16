@@ -16,6 +16,7 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "io_timeout": 1800,
           "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com"
@@ -44,10 +45,10 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "io_timeout": 1800,
-          "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com",
-          "shards": 2
+          "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com"
         },
         "test": "gl_tests",
         "test_id_prefix": "ninja://gpu:gl_tests/"
@@ -66,7 +67,9 @@
         "precommit_args": [
           "--gerrit-issue=${patch_issue}",
           "--gerrit-patchset=${patch_set}",
-          "--buildbucket-id=${buildbucket_build_id}"
+          "--buildbucket-id=${buildbucket_build_id}",
+          "--code-review-system=${patch_host}",
+          "--continuous-integration-system=${ci_system}"
         ],
         "swarming": {
           "containment_type": "AUTO",
@@ -76,6 +79,7 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "io_timeout": 1800,
           "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com"
@@ -98,6 +102,7 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "io_timeout": 1800,
           "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com"
@@ -124,6 +129,7 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "io_timeout": 1800,
           "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com"
@@ -150,6 +156,7 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "io_timeout": 1800,
           "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com"
@@ -162,6 +169,7 @@
           "--ignore-runtime-requirements=*",
           "--gtest_filter=-WebXrVrOpenXrBrowserTest.TestNoStalledFrameLoop"
         ],
+        "ci_only": true,
         "merge": {
           "script": "//testing/merge_scripts/standard_gtest_merge.py"
         },
@@ -176,6 +184,7 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "io_timeout": 1800,
           "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com"
@@ -216,6 +225,7 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "idempotent": false,
           "io_timeout": 1800,
@@ -250,7 +260,9 @@
         "precommit_args": [
           "--gerrit-issue=${patch_issue}",
           "--gerrit-patchset=${patch_set}",
-          "--buildbucket-id=${buildbucket_build_id}"
+          "--buildbucket-id=${buildbucket_build_id}",
+          "--code-review-system=${patch_host}",
+          "--continuous-integration-system=${ci_system}"
         ],
         "resultdb": {
           "enable": true,
@@ -264,6 +276,7 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "idempotent": false,
           "io_timeout": 1800,
@@ -303,6 +316,7 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "idempotent": false,
           "io_timeout": 1800,
@@ -342,6 +356,7 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "idempotent": false,
           "io_timeout": 1800,
@@ -384,6 +399,7 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "idempotent": false,
           "io_timeout": 1800,
@@ -418,7 +434,9 @@
         "precommit_args": [
           "--gerrit-issue=${patch_issue}",
           "--gerrit-patchset=${patch_set}",
-          "--buildbucket-id=${buildbucket_build_id}"
+          "--buildbucket-id=${buildbucket_build_id}",
+          "--code-review-system=${patch_host}",
+          "--continuous-integration-system=${ci_system}"
         ],
         "resultdb": {
           "enable": true,
@@ -432,6 +450,7 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "idempotent": false,
           "io_timeout": 1800,
@@ -472,6 +491,7 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "idempotent": false,
           "io_timeout": 1800,
@@ -511,6 +531,7 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "idempotent": false,
           "io_timeout": 1800,
@@ -549,6 +570,7 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "idempotent": false,
           "io_timeout": 1800,
@@ -590,11 +612,12 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "idempotent": false,
           "io_timeout": 1800,
           "service_account": "chromium-tester@chops-service-accounts.iam.gserviceaccount.com",
-          "shards": 20
+          "shards": 7
         },
         "test": "telemetry_gpu_integration_test",
         "test_id_prefix": "ninja://chrome/test:telemetry_gpu_integration_test/"
@@ -630,6 +653,7 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "idempotent": false,
           "io_timeout": 1800,
@@ -669,6 +693,7 @@
             "os": "Windows-10",
             "pool": "chromium.tests.gpu"
           },
+          "expiration": 21600,
           "hard_timeout": 1800,
           "idempotent": false,
           "io_timeout": 1800,

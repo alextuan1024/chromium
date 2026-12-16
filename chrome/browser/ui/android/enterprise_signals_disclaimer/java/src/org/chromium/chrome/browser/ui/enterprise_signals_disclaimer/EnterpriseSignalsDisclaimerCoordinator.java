@@ -10,8 +10,8 @@ import android.view.View;
 import androidx.annotation.IntDef;
 
 import org.chromium.build.annotations.NullMarked;
-import org.chromium.components.signin.base.CoreAccountInfo;
 import org.chromium.components.signin.identitymanager.IdentityManager;
+import org.chromium.google_apis.gaia.CoreAccountId;
 import org.chromium.ui.modelutil.PropertyModelChangeProcessor;
 
 import java.lang.annotation.ElementType;
@@ -64,14 +64,14 @@ public class EnterpriseSignalsDisclaimerCoordinator implements View.OnAttachStat
      *
      * @param context The Android {@link Context}.
      * @param identityManager The {@link IdentityManager} used to fetch the account information.
-     * @param account The account the disclaimer is shown for.
+     * @param accountId The id of the account the disclaimer is shown for.
      * @param presentationMode How the embedder is going to present the disclaimer.
      * @param delegate The {@link Delegate} for embedder interactions.
      */
     public EnterpriseSignalsDisclaimerCoordinator(
             Context context,
             IdentityManager identityManager,
-            CoreAccountInfo account,
+            CoreAccountId accountId,
             @PresentationMode int presentationMode,
             Delegate delegate) {
         mDelegate = delegate;
@@ -81,7 +81,7 @@ public class EnterpriseSignalsDisclaimerCoordinator implements View.OnAttachStat
 
         mMediator =
                 new EnterpriseSignalsDisclaimerMediator(
-                        context, identityManager, account, presentationMode, delegate);
+                        context, identityManager, accountId, presentationMode, delegate);
         mModelChangeProcessor =
                 PropertyModelChangeProcessor.create(
                         mMediator.getModel(), mView, EnterpriseSignalsDisclaimerViewBinder::bind);
@@ -103,6 +103,19 @@ public class EnterpriseSignalsDisclaimerCoordinator implements View.OnAttachStat
     /** Returns the vertical scroll offset of the disclaimer content. */
     public int getVerticalScrollOffset() {
         return mView.getScrollViewScrollY();
+    }
+
+    /**
+     * Puts the disclaimer in the loading state: both buttons are disabled and the accept button
+     * shows a spinner in place of its text. Embedders can use it, e.g., while processing the user's
+     * decision. The loading state is final and can't be exited; embedders that need to show the
+     * disclaimer again should create a new coordinator.
+     */
+    public void showLoading() {
+        if (mIsDestroyed) {
+            return;
+        }
+        mMediator.showLoading();
     }
 
     /** Destroys the coordinator, cleaning up resources. Does not affect the hosting UI. */

@@ -300,6 +300,9 @@ ci.builder(
             target_bits = 32,
             target_platform = builder_config.target_platform.WIN,
         ),
+        # Also enables the check on try/win_chromium_compile_dbg_ng, which
+        # mirrors this builder.
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -350,6 +353,9 @@ ci.builder(
             target_bits = 64,
             target_platform = builder_config.target_platform.WIN,
         ),
+        # Also enables the check on win-rel, which mirrors this builder.
+        # "ci/GPU Win x64 Builder" sets the same value for mirroring.
+        gn_check_generated = True,
     ),
     gn_args = gn_args.config(
         configs = [
@@ -412,6 +418,8 @@ ci.builder(
             "chromium_win10_gtests",
             "chromium_win_rel_isolated_scripts_once",
             "gtests_once",
+            "webdriver_bidi_e2e_tests",
+            "webdriver_bidi_unittests",
         ],
         mixins = [
             "x86-64",
@@ -435,18 +443,13 @@ ci.builder(
             ),
             "blink_wpt_tests": targets.mixin(
                 enable_rts_filtering = True,
+                swarming = targets.swarming(
+                    shards = 3,
+                ),
             ),
             "browser_tests": targets.mixin(
                 enable_rts_filtering = True,
                 swarming = targets.swarming(
-                    # Move to faster machine types to reduce capacity impact.
-                    # TODO(crbug.com/541675870): Can remove this if/when
-                    # everything's been migrated.
-                    optional_dimensions = {
-                        30: {
-                            "cpu": "x86-64-e4",
-                        },
-                    },
                     # This is for slow test execution that often becomes a
                     # critical path of swarming jobs. crbug.com/868114
                     shards = 55,
@@ -487,14 +490,6 @@ ci.builder(
             "interactive_ui_tests": targets.mixin(
                 enable_rts_filtering = True,
                 swarming = targets.swarming(
-                    # Move to faster machine types to reduce capacity impact.
-                    # TODO(crbug.com/541675870): Can remove this if/when
-                    # everything's been migrated.
-                    optional_dimensions = {
-                        30: {
-                            "cpu": "x86-64-e4",
-                        },
-                    },
                     shards = 9,
                 ),
             ),
@@ -516,6 +511,19 @@ ci.builder(
                 reason = "Some test cases fail on win-rel (crbug/40622135).",
             ),
             "telemetry_desktop_minidump_unittests": "no_ssd",
+            "webdriver_bidi_e2e_tests": [
+                targets.mixin(
+                    location_filters = ci_constants.BIDI_TEST_LOCATION_FILTERS,
+                    swarming = targets.swarming(
+                        shards = 8,
+                    ),
+                ),
+                # TODO(crbug.com/579036421): Remove once e4 failures are fixed.
+                "e2-standard-8",
+            ],
+            "webdriver_bidi_unittests": targets.mixin(
+                location_filters = ci_constants.BIDI_UNITTEST_LOCATION_FILTERS,
+            ),
             "webui_resources_tools_python_unittests": "no_ssd",
         },
     ),
@@ -1080,8 +1088,14 @@ ci.builder(
             "x86-64",
         ],
         per_test_modifications = {
-            "blink_web_tests": targets.remove(
-                reason = "TODO: crbug.com/346921029 - fix broken tests.",
+            "blink_web_tests": targets.mixin(
+                swarming = targets.swarming(
+                    # Shadow Win10 Tests x64; Blink baselines depend on the CPU.
+                    dimensions = {
+                        "cpu": "x86-64-Sapphire_Rapids_GCE",
+                    },
+                    shards = 12,
+                ),
             ),
             "grit_python_unittests": targets.remove(
                 reason = "TODO: crbug.com/346921029 - fix broken tests.",
@@ -1142,39 +1156,4 @@ ci.builder(
     ),
     contact_team_email = "chrome-build-team@google.com",
     execution_timeout = 4 * time.hour,
-)
-
-ci.builder(
-    name = "win-webdriver-bidi-rel",
-    description_html = "Builder for WebDriver BiDi implementation",
-    builder_spec = builder_config.copy_from("ci/Win x64 Builder"),
-    gn_args = "ci/Win x64 Builder",
-    targets = targets.bundle(
-        targets = [
-            "webdriver_bidi_e2e_tests",
-            "webdriver_bidi_unittests",
-        ],
-        mixins = [
-            "x86-64",
-            "win10",
-        ],
-        per_test_modifications = {
-            "webdriver_bidi_e2e_tests": [
-                targets.mixin(
-                    swarming = targets.swarming(
-                        shards = 8,
-                    ),
-                ),
-                # TODO(crbug.com/579036421): Remove once e4 failures are fixed.
-                "e2-standard-8",
-            ],
-        },
-    ),
-    ssd = None,
-    tree_closing = False,
-    console_view_entry = consoles.console_view_entry(
-        category = "webdriver",
-        short_name = "bidi",
-    ),
-    contact_team_email = "chrome-devtools@google.com",
 )

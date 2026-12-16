@@ -80,7 +80,16 @@ void FrameView::UpdateViewportIntersection(
 
   LayoutEmbeddedContent* owner_layout_object =
       owner_element->GetLayoutEmbeddedContent();
-  bool owner_is_display_locked = owner_element->IsDisplayLocked();
+  // Avoid flat-tree traversal or geometry computation when the owner frame was
+  // throttled and skipped the last lifecycle update. Preserve this frame's
+  // cached display-lock throttling state (and inherit any display-lock
+  // throttling just set on the parent).
+  const bool parent_was_throttled =
+      owner_document.View()->WasThrottledDuringLastLifecycle();
+  const bool owner_is_display_locked =
+      parent_was_throttled ? (IsDisplayLockThrottled() ||
+                              owner_document.View()->IsDisplayLockThrottled())
+                           : owner_element->IsDisplayLocked();
   if (!owner_layout_object ||
       owner_layout_object->PhysicalContentBoxRect().IsEmpty() ||
       flags.Has(IntersectionObservation::kAncestorFrameIsDetachedFromLayout) ||
@@ -90,7 +99,8 @@ void FrameView::UpdateViewportIntersection(
     // viewport_intersection empty, and signal the frame as occluded if
     // necessary.
     occlusion_state = mojom::blink::FrameOcclusionState::kPossiblyOccluded;
-  } else if (parent_lifecycle_state >= DocumentLifecycle::kLayoutClean &&
+  } else if (!parent_was_throttled &&
+             parent_lifecycle_state >= DocumentLifecycle::kLayoutClean &&
              !owner_document.View()->NeedsLayout()) {
     IntersectionGeometry::Flags geometry_flags = {
         IntersectionGeometry::kForFrameViewportIntersection};
@@ -170,10 +180,10 @@ void FrameView::UpdateViewportIntersection(
     // First transform to box coordinates of the iframe element...
     owner_layout_object->MapAncestorToLocal(
         nullptr, parent_frame_to_iframe_content_transform, map_flags);
-    // ... then apply content_box_offset to translate to the coordinate of the
-    // child frame.
+    // ... then apply the replaced content offset to translate to the
+    // coordinate of the child frame.
     parent_frame_to_iframe_content_transform.Move(
-        owner_layout_object->PhysicalContentBoxRect().offset);
+        owner_layout_object->ReplacedContentRect().offset);
     gfx::Transform matrix =
         parent_frame_to_iframe_content_transform.AccumulatedTransform()
             .InverseOrIdentity();
@@ -197,7 +207,7 @@ void FrameView::UpdateViewportIntersection(
       // content rect.
       // TODO(crbug.com/1266676): This should be
       //   viewport_intersection.Intersect(gfx::Rect(gfx::Point(),
-      //       owner_layout_object->PhysicalContentBoxRect().size));
+      //       owner_layout_object->ReplacedContentRect().size));
       // but it exposes a bug of incorrect origin of viewport_intersection in
       // multicol.
       gfx::Point origin = viewport_intersection.origin();
@@ -205,7 +215,7 @@ void FrameView::UpdateViewportIntersection(
       viewport_intersection.set_origin(origin);
       gfx::Size size = viewport_intersection.size();
       size.SetToMin(
-          ToRoundedSize(owner_layout_object->PhysicalContentBoxRect().size));
+          ToRoundedSize(owner_layout_object->ReplacedContentRect().size));
       viewport_intersection.set_size(size);
     }
 
@@ -223,7 +233,7 @@ void FrameView::UpdateViewportIntersection(
       }
       // TODO(crbug.com/1266676): This should be
       //   mainframe_intersection.Intersect(gfx::Rect(gfx::Point(),
-      //       owner_layout_object->PhysicalContentBoxRect().size));
+      //       owner_layout_object->ReplacedContentRect().size));
       // but it exposes a bug of incorrect origin of mainframe_intersection in
       // multicol.
       gfx::Point origin = mainframe_intersection.origin();
@@ -231,7 +241,7 @@ void FrameView::UpdateViewportIntersection(
       mainframe_intersection.set_origin(origin);
       gfx::Size size = mainframe_intersection.size();
       size.SetToMin(
-          ToRoundedSize(owner_layout_object->PhysicalContentBoxRect().size));
+          ToRoundedSize(owner_layout_object->ReplacedContentRect().size));
       mainframe_intersection.set_size(size);
     }
 
@@ -247,7 +257,7 @@ void FrameView::UpdateViewportIntersection(
     owner_layout_object->MapAncestorToLocal(nullptr, child_frame_to_root_frame,
                                             map_flags);
     child_frame_to_root_frame.Move(
-        owner_layout_object->PhysicalContentBoxRect().offset);
+        owner_layout_object->ReplacedContentRect().offset);
     main_frame_transform_matrix =
         child_frame_to_root_frame.AccumulatedTransform();
   }

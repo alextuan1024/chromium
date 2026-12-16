@@ -5,17 +5,26 @@
 // crypto::keypair tests
 #include "crypto/keypair.h"
 
+#include <stdint.h>
+
+#include <array>
 #include <list>
+#include <optional>
+#include <vector>
 
 #include "base/compiler_specific.h"
+#include "crypto/subtle_passkey.h"
 #include "crypto/test_support.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/boringssl/src/include/openssl/evp.h"
 
 namespace {
 
 using crypto::keypair::PrivateKey;
 using crypto::keypair::PublicKey;
 
+using crypto::test::FixedEcP384PrivateKeyForTesting;
+using crypto::test::FixedEcP384PublicKeyForTesting;
 using crypto::test::FixedRsa2048PrivateKeyForTesting;
 using crypto::test::FixedRsa4096PrivateKeyForTesting;
 
@@ -33,6 +42,8 @@ TEST(Keypair, GenerateAndRoundtripPrivateKey) {
     EXPECT_EQ(key.ToPrivateKeyInfo(), k->ToPrivateKeyInfo());
     EXPECT_EQ(key.IsRsa(), k->IsRsa());
     EXPECT_EQ(key.IsEc(), k->IsEc());
+    EXPECT_EQ(key.IsEcP256(), k->IsEcP256());
+    EXPECT_EQ(key.IsEcP384(), k->IsEcP384());
     EXPECT_EQ(key.IsEd25519(), k->IsEd25519());
     EXPECT_EQ(key.IsX25519(), k->IsX25519());
     EXPECT_EQ(key.IsMldsa44(), k->IsMldsa44());
@@ -148,6 +159,8 @@ TEST(Keypair, ExportPublicKey) {
                 FixedRsa2048PublicKeyForTesting());
   expect_export(FixedRsa4096PrivateKeyForTesting(),
                 FixedRsa4096PublicKeyForTesting());
+  expect_export(FixedEcP384PrivateKeyForTesting(),
+                FixedEcP384PublicKeyForTesting());
 }
 
 TEST(Keypair, ImportWithTrailingJunkFails) {
@@ -229,6 +242,25 @@ TEST(Keypair, ImportUncompressed) {
     EXPECT_EQ(p384_pub.ToSubjectPublicKeyInfo(),
               p384_import->ToSubjectPublicKeyInfo());
   }
+
+  {
+    bssl::UniquePtr<EVP_PKEY> raw_p521(
+        EVP_PKEY_generate_from_alg(EVP_pkey_ec_p521()));
+    ASSERT_TRUE(raw_p521);
+    PrivateKey p521_priv(std::move(raw_p521),
+                         crypto::SubtlePassKey::ForTesting());
+    EXPECT_TRUE(p521_priv.IsEc() && p521_priv.IsEcP521());
+    auto p521_pub = PublicKey::FromPrivateKey(p521_priv);
+    auto uncompressed = p521_priv.ToUncompressedX962Point();
+    EXPECT_EQ(uncompressed.size(), 66u * 2 + 1);
+    auto p521_import = PublicKey::FromEcP521Point(uncompressed);
+    ASSERT_TRUE(p521_import);
+    EXPECT_TRUE(p521_import->IsEc() && p521_import->IsEcP521());
+    EXPECT_EQ(p521_pub.ToSubjectPublicKeyInfo(),
+              p521_import->ToSubjectPublicKeyInfo());
+    EXPECT_FALSE(PublicKey::FromEcP521Point(
+        PrivateKey::GenerateEcP256().ToUncompressedX962Point()));
+  }
 }
 
 TEST(Keypair, RsaPublicComponents) {
@@ -240,6 +272,44 @@ TEST(Keypair, RsaPublicComponents) {
   const auto new_key = PublicKey::FromRsaPublicKeyComponents(n, e);
   ASSERT_TRUE(new_key.has_value());
   EXPECT_EQ(key.ToSubjectPublicKeyInfo(), new_key->ToSubjectPublicKeyInfo());
+}
+
+TEST(Keypair, IsRsa2048OrGreater) {
+  EXPECT_TRUE(FixedRsa2048PrivateKeyForTesting().IsRsa2048OrGreater());
+  EXPECT_TRUE(FixedRsa4096PrivateKeyForTesting().IsRsa2048OrGreater());
+  EXPECT_FALSE(PrivateKey::GenerateEcP256().IsRsa2048OrGreater());
+  EXPECT_FALSE(PrivateKey::GenerateEd25519().IsRsa2048OrGreater());
+  EXPECT_FALSE(PrivateKey::GenerateMldsa44().IsRsa2048OrGreater());
+
+  EXPECT_TRUE(FixedRsa2048PublicKeyForTesting().IsRsa2048OrGreater());
+  EXPECT_TRUE(FixedRsa4096PublicKeyForTesting().IsRsa2048OrGreater());
+  EXPECT_FALSE(
+      crypto::test::FixedEcP256PublicKeyForTesting().IsRsa2048OrGreater());
+  EXPECT_FALSE(
+      crypto::test::FixedEd25519PublicKeyForTesting().IsRsa2048OrGreater());
+  EXPECT_FALSE(
+      crypto::test::FixedMldsa44PublicKeyForTesting().IsRsa2048OrGreater());
+
+  constexpr std::array<uint8_t, 3> kExponent = {0x01, 0x00, 0x01};
+  std::vector<uint8_t> modulus_2048(256, 0x81);
+  modulus_2048[0] = 0x80;
+  std::optional<PublicKey> key_2048 =
+      PublicKey::FromRsaPublicKeyComponents(modulus_2048, kExponent);
+  ASSERT_TRUE(key_2048);
+  EXPECT_TRUE(key_2048->IsRsa2048OrGreater());
+
+  std::vector<uint8_t> modulus_2047(256, 0x81);
+  modulus_2047[0] = 0x7f;
+  std::optional<PublicKey> key_2047 =
+      PublicKey::FromRsaPublicKeyComponents(modulus_2047, kExponent);
+  ASSERT_TRUE(key_2047);
+  EXPECT_FALSE(key_2047->IsRsa2048OrGreater());
+
+  std::vector<uint8_t> modulus_1024(128, 0x81);
+  std::optional<PublicKey> key_1024 =
+      PublicKey::FromRsaPublicKeyComponents(modulus_1024, kExponent);
+  ASSERT_TRUE(key_1024);
+  EXPECT_FALSE(key_1024->IsRsa2048OrGreater());
 }
 
 TEST(Keypair, RoundtripRSAPrivateKey) {

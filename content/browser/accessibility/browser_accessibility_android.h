@@ -352,6 +352,15 @@ class CONTENT_EXPORT BrowserAccessibilityAndroid
   friend class BrowserAccessibility;  // Needs access to our constructor.
 
  private:
+  // Text diff from `A + X' + B` to `A + X + B` for Android text-change events.
+  struct TextChange {
+    int from_index = 0;     // `len(A)`.
+    int added_count = 0;    // `len(X)`.
+    int removed_count = 0;  // `len(X')`.
+  };
+
+  std::optional<TextChange> TryGetImeCommittedTextChange() const;
+
   static size_t CommonPrefixLength(const std::u16string& a,
                                    const std::u16string& b);
   static size_t CommonSuffixLength(const std::u16string& a,
@@ -397,6 +406,11 @@ class CONTENT_EXPORT BrowserAccessibilityAndroid
   void AppendSubtreeTextRecursive(std::u16string* accumulated_text,
                                   std::optional<size_t> min_length,
                                   AXStyleData* style_data) const;
+
+  // Helper function that accumulates the text of a MathML root node by
+  // recursively appending text from MathML nodes in its subtree.
+  void AppendSubtreeMathMlTextRecursive(
+      std::vector<std::u16string>& accumulated_text_parts) const;
 
   // This method determines if a node should expose its editable value.
   bool ShouldExposeEditableValue() const;

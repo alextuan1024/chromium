@@ -337,7 +337,67 @@ chromium-metrics-reviews@google.com.
   <int value="3" label="OS_CHOOSER"/>
 </enum>
 
-<!-- LINT.ThenChange(//chrome/android/java/src/org/chromium/chrome/browser/download/DownloadMetrics.java:DownloadOpenTarget) -->
+<!-- LINT.ThenChange(//chrome/browser/download/android/java/src/org/chromium/chrome/browser/download/DownloadMetrics.java:DownloadOpenTarget) -->
+
+<!-- LINT.IfChange(AndroidDownloadToolbarButtonState) -->
+
+<enum name="AndroidDownloadToolbarButtonState">
+  <int value="0" label="InProgress"/>
+  <int value="1" label="CompleteActive"/>
+  <int value="2" label="CompleteInactive"/>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/browser/download/android/java/src/org/chromium/chrome/browser/download/DownloadToolbarButtonMetrics.java:ButtonState) -->
+
+<!-- LINT.IfChange(AndroidDownloadTrayAction) -->
+
+<enum name="AndroidDownloadTrayAction">
+  <int value="0" label="Open"/>
+  <int value="1" label="Pause"/>
+  <int value="2" label="Resume"/>
+  <int value="3" label="Retry"/>
+  <int value="4" label="Cancel"/>
+  <int value="5" label="FullHistory"/>
+  <int value="6" label="Close"/>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/browser/download/android/java/src/org/chromium/chrome/browser/download/tray/DownloadTrayMetrics.java:Action) -->
+
+<!-- LINT.IfChange(AndroidDownloadTrayCompletionPopupCloseReason) -->
+
+<enum name="AndroidDownloadTrayCompletionPopupCloseReason">
+  <int value="0" label="AutoDismissed"/>
+  <int value="1" label="ItemOpened"/>
+  <int value="2" label="DismissedOutside"/>
+  <int value="3" label="ReplacedByFullTray"/>
+  <int value="4" label="AnchorHidden"/>
+  <int value="5" label="Other"/>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/browser/download/android/java/src/org/chromium/chrome/browser/download/tray/DownloadTrayMetrics.java:CompletionPopupCloseReason) -->
+
+<!-- LINT.IfChange(AndroidDownloadTrayCompletionPopupNotShownReason) -->
+
+<enum name="AndroidDownloadTrayCompletionPopupNotShownReason">
+  <int value="0" label="AlreadyShowing"/>
+  <int value="1" label="WindowUnfocused"/>
+  <int value="2" label="TooSoon"/>
+  <int value="3" label="WindowNotVisible"/>
+  <int value="4" label="AnchorHidden"/>
+  <int value="5" label="NothingNew"/>
+  <int value="6" label="ShowFailed"/>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/browser/download/android/java/src/org/chromium/chrome/browser/download/tray/DownloadTrayMetrics.java:CompletionPopupNotShownReason) -->
+
+<!-- LINT.IfChange(AndroidDownloadTraySurface) -->
+
+<enum name="AndroidDownloadTraySurface">
+  <int value="0" label="CompletionPopup"/>
+  <int value="1" label="FullTray"/>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/browser/download/android/java/src/org/chromium/chrome/browser/download/tray/DownloadTrayMetrics.java:Surface) -->
 
 <!-- LINT.IfChange(AndroidDragTargetType) -->
 
@@ -469,7 +529,7 @@ chromium-metrics-reviews@google.com.
 <enum name="AndroidPdfHyperlinkClickResult">
   <int value="0" label="Success: Load initiated"/>
   <int value="1" label="Blocked: Invalid scheme"/>
-  <int value="2" label="Ignored: V2 disabled"/>
+  <int value="2" label="(Obsolete) Ignored: V2 disabled"/>
 </enum>
 
 <!-- LINT.ThenChange(//chrome/browser/ui/android/pdf/java/src/org/chromium/chrome/browser/pdf/PdfUtils.java:PdfHyperlinkClickResult) -->
@@ -1156,7 +1216,7 @@ chromium-metrics-reviews@google.com.
   <int value="242" label="Profile.configureIsolatedSites"/>
   <int value="243" label="Profile.canConfigureIsolatedSites"/>
   <int value="244" label="WebSettingsCompat.setWebGraphicsEnabled"/>
-  <int value="245" label="WebSettingsCompat.getWebGraphicsEnabled"/>
+  <int value="245" label="WebSettingsCompat.isWebGraphicsEnabled"/>
   <int value="246" label="WebGPU.getWGPUProcGetProcAddress"/>
   <int value="247" label="WebViewCompat.serializeState"/>
   <int value="248" label="WebViewCompat.restoreState"/>
@@ -1168,6 +1228,15 @@ chromium-metrics-reviews@google.com.
   <int value="254" label="WebDownload.getSuggestedFilename"/>
   <int value="255" label="WebDownload.saveTo"/>
   <int value="256" label="WebDownload.cancel"/>
+  <int value="257" label="WebDownload.isExplicitDownload"/>
+  <int value="258" label="WebDownload.isForMainFrame"/>
+  <int value="259" label="WebDownload.hasGesture"/>
+  <int value="260" label="Page.getCanonicalUrl"/>
+  <int value="261" label="WebStorageCompat.deleteBrowsingDataWithOptions"/>
+  <int value="262" label="WebStorageCompat.getBrowsingDataSites"/>
+  <int value="263" label="WebViewCompat.setInset"/>
+  <int value="264" label="WebSettingsCompat.setWebSearchHandledByApp"/>
+  <int value="265" label="WebSettingsCompat.isWebSearchHandledByApp"/>
 <!-- LINT.ThenChange(/android_webview/support_library/java/src/org/chromium/support_lib_glue/SupportLibWebViewChromiumFactory.java:ApiCall) -->
 
 </enum>
@@ -1201,7 +1270,7 @@ chromium-metrics-reviews@google.com.
   <int value="12" label="WebAPK update task"/>
   <int value="13" label="Download resumption task"/>
   <int value="14" label="Feed refresh task"/>
-  <int value="15" label="Component update task"/>
+  <int value="15" label="Deprecated component update task"/>
   <int value="16" label="Deprecated Explore Sites refresh task"/>
   <int value="17" label="Explore Sites refresh task"/>
   <int value="18" label="Download auto-resumption task"/>
@@ -1222,10 +1291,11 @@ chromium-metrics-reviews@google.com.
   <int value="34" label="Chrome signals reporting task"/>
   <int value="35" label="UMA upload task"/>
   <int value="36" label="UKM upload task"/>
-  <int value="37" label="DWA upload task"/>
-  <int value="38" label="PUMA upload task"/>
+  <int value="37" label="DWA upload task (deprecated)"/>
+  <int value="38" label="PUMA upload task (deprecated)"/>
   <int value="39" label="Structured Metrics upload task"/>
   <int value="40" label="In-app update restart task"/>
+  <int value="41" label="Glic network warmup task"/>
 </enum>
 
 <enum name="BackPressConsumer">
@@ -1443,7 +1513,7 @@ chromium-metrics-reviews@google.com.
   <int value="7" label="Open image"/>
   <int value="8" label="Open image in new tab"/>
   <int value="9" label="Search by image"/>
-  <int value="10" label="Load original image"/>
+  <int value="10" label="(Obsolete) Load original image"/>
   <int value="11" label="Save video"/>
   <int value="12" label="Share image"/>
   <int value="13" label="Open in new/other window"/>
@@ -1464,7 +1534,7 @@ chromium-metrics-reviews@google.com.
   <int value="28" label="Search Image with Google Lens"/>
   <int value="29" label="Copy image"/>
   <int value="30" label="Shop Similar Products"/>
-  <int value="31" label="Shop image with Google Lens"/>
+  <int value="31" label="(Obsolete) Shop image with Google Lens"/>
   <int value="32" label="Search Similar Products"/>
   <int value="33" label="Read later"/>
   <int value="34" label="Shop with Google Lens Chip"/>
@@ -1496,6 +1566,8 @@ chromium-metrics-reviews@google.com.
   <int value="60" label="Ask Gemini (Image)"/>
   <int value="61" label="Ask Google about this page"/>
   <int value="62" label="Ask Google about this image"/>
+  <int value="63" label="Search tab with Google Lens"/>
+  <int value="64" label="Open link in split view"/>
 </enum>
 
 <!-- LINT.ThenChange(//chrome/android/java/src/org/chromium/chrome/browser/contextmenu/ChromeContextMenuPopulator.java:ContextMenuUma.Action) -->
@@ -1528,6 +1600,37 @@ chromium-metrics-reviews@google.com.
 </enum>
 
 <!-- LINT.ThenChange(//components/viz/service/input/input_manager.cc:CreateAndroidInputReceiverResult) -->
+
+<!-- LINT.IfChange(DeadlineDerivedIntervalResult) -->
+
+<enum name="DeadlineDerivedIntervalResult">
+  <int value="0" label="Not calculated: unsupported Android version (&lt; 16)"/>
+  <int value="1" label="Not calculated: timelines not supported"/>
+  <int value="2" label="Not calculated: only one timeline"/>
+  <int value="3" label="Not calculated: feature disabled"/>
+  <int value="4" label="Not calculated: interval too short (&lt; 1 ms)"/>
+  <int value="5" label="Calculated (unsnapped): zero snap tolerance"/>
+  <int value="6" label="Calculated (unsnapped): no snap candidates"/>
+  <int value="7" label="Calculated (unsnapped): outside snap tolerance"/>
+  <int value="8"
+      label="Calculated (snapped to closest supported): OS-provided disabled
+             or outside snap tolerance"/>
+  <int value="9"
+      label="Calculated (snapped to OS-provided): no supported intervals"/>
+  <int value="10"
+      label="Calculated (snapped to OS-provided): closest supported outside
+             snap tolerance"/>
+  <int value="11"
+      label="Calculated (snapped): equal closest supported and OS-provided"/>
+  <int value="12"
+      label="Calculated (snapped to closest supported): closer than
+             OS-provided"/>
+  <int value="13"
+      label="Calculated (snapped to OS-provided): closer than or tied with
+             closest supported"/>
+</enum>
+
+<!-- LINT.ThenChange(//components/viz/service/frame_sinks/external_begin_frame_source_android.h:DeadlineDerivedIntervalResult,//base/tracing/protos/chrome_track_event.proto:DeadlineDerivedIntervalResult) -->
 
 <enum name="DebuggingEnabled">
   <int value="0" label="Debugging not enabled."/>
@@ -1701,6 +1804,17 @@ chromium-metrics-reviews@google.com.
 
 <!-- LINT.ThenChange(//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/GroupWindowState.java:GroupWindowState) -->
 
+<!-- LINT.IfChange(HandoffFormExtractionOutcome) -->
+
+<enum name="HandoffFormExtractionOutcome">
+  <int value="0" label="Populatable"/>
+  <int value="1" label="Empty form data"/>
+  <int value="2" label="URL mismatch"/>
+  <int value="3" label="Exceeds max payload size"/>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/browser/android/handoff/handoff_bridge.h:HandoffFormExtractionOutcome) -->
+
 <!-- LINT.IfChange(HandoffScrollAttachmentStatus) -->
 
 <enum name="HandoffScrollAttachmentStatus">
@@ -1710,7 +1824,7 @@ chromium-metrics-reviews@google.com.
   <int value="3" label="No text"/>
 </enum>
 
-<!-- LINT.ThenChange(//chrome/android/java/src/org/chromium/chrome/browser/handoff/HandoffController.java:HandoffScrollAttachmentStatus) -->
+<!-- LINT.ThenChange(//chrome/android/java/src/org/chromium/chrome/browser/handoff/HandoffScrollDelegate.java:HandoffScrollAttachmentStatus) -->
 
 <enum name="HasSeenNonZeroNavBarState">
   <int value="0" label="GestureNav First NavBar Missing"/>
@@ -1759,9 +1873,35 @@ chromium-metrics-reviews@google.com.
   <int value="3" label="Incognito loupe"/>
   <int value="4" label="Tab groups searchbox"/>
   <int value="5" label="Tab groups loupe"/>
+  <int value="6" label="Regular keyboard shortcut"/>
+  <int value="7" label="Incognito keyboard shortcut"/>
+  <int value="8" label="Tab groups keyboard shortcut"/>
 </enum>
 
 <!-- LINT.ThenChange(//chrome/browser/hub/internal/android/java/src/org/chromium/chrome/browser/hub/HubToolbarMediator.java:HubSearchEntrypoint) -->
+
+<!-- LINT.IfChange(HubShowReason) -->
+
+<enum name="HubShowReason">
+  <int value="0" label="ToolbarButton"/>
+  <int value="1" label="BottomBarButton"/>
+  <int value="2" label="ToolbarSwipe"/>
+  <int value="3" label="TabClosed"/>
+  <int value="4" label="TabsAllClosing"/>
+  <int value="5" label="EmptyTabModelSwitch"/>
+  <int value="6" label="IncognitoReauth"/>
+  <int value="7" label="QuickDelete"/>
+  <int value="8" label="EducationalTip"/>
+  <int value="9" label="TipsNotification"/>
+  <int value="10" label="HubSearchTabGroup"/>
+  <int value="11" label="DataSharing"/>
+  <int value="12" label="SendTabToSelf"/>
+  <int value="13" label="ActivityRecreation"/>
+  <int value="14" label="OmniboxUrl"/>
+  <int value="15" label="Intent"/>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/browser/tab_ui/android/java/src/org/chromium/chrome/browser/tab_ui/TabSwitcherUtils.java:HubShowReason) -->
 
 <!-- LINT.IfChange(ImmersiveModeEntryMethod) -->
 
@@ -1771,6 +1911,28 @@ chromium-metrics-reviews@google.com.
 </enum>
 
 <!-- LINT.ThenChange(//chrome/android/java/src/org/chromium/chrome/browser/fullscreen/ImmersiveModeMetrics.java:ImmersiveModeEntryMethod) -->
+
+<!-- LINT.IfChange(ImmersiveModeExitReason) -->
+
+<enum name="ImmersiveModeExitReason">
+  <int value="0" label="BackPress"/>
+  <int value="1" label="PressAndHoldEscape"/>
+  <int value="2" label="KeyboardShortcut"/>
+  <int value="3" label="DesktopWindowingModeChanged"/>
+  <int value="4" label="ActivityHiddenOrDestroyed"/>
+  <int value="5" label="Other"/>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/android/java/src/org/chromium/chrome/browser/fullscreen/ImmersiveModeMetrics.java:ImmersiveModeExitReason) -->
+
+<!-- LINT.IfChange(ImmersiveModeExitSnackbarShown) -->
+
+<enum name="ImmersiveModeExitSnackbarShown">
+  <int value="0" label="InitialEntry"/>
+  <int value="1" label="Retriggered"/>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/android/java/src/org/chromium/chrome/browser/fullscreen/ImmersiveModeMetrics.java:ImmersiveModeExitSnackbarShown) -->
 
 <!-- LINT.IfChange(InAppUpdateAppMenuAction) -->
 
@@ -1795,12 +1957,33 @@ chromium-metrics-reviews@google.com.
   <int value="5" label="Skipped: Not downloaded"/>
   <int value="6" label="Complete update called"/>
   <int value="7" label="Complete update failed"/>
-  <int value="8" label="GetAppUpdateInfo failed"/>
+  <int value="8"
+      label="(Obsolete) GetAppUpdateInfo failed. Removed in 2026/11."/>
   <int value="9" label="Skipped: Foreground service active"/>
   <int value="10" label="Retry scheduled"/>
+  <int value="11" label="Complete update: Download not present"/>
 </enum>
 
 <!-- LINT.ThenChange(//chrome/browser/omaha/android/java/src/org/chromium/chrome/browser/omaha/inline/InAppUpdateBackgroundRestartEvent.java:InAppUpdateBackgroundRestartEvent) -->
+
+<!-- LINT.IfChange(InAppUpdateDiscoveryEvent) -->
+
+<enum name="InAppUpdateDiscoveryEvent">
+  <int value="0" label="Prompted"/>
+  <int value="1" label="Skipped: Staleness unknown"/>
+  <int value="2" label="Skipped: Below staleness threshold"/>
+  <int value="3" label="Skipped: Backoff active"/>
+  <int value="4" label="Skipped: Startup promo shown"/>
+  <int value="5" label="Skipped: External intent launch"/>
+  <int value="6" label="Skipped: Activity not in foreground"/>
+  <int value="7" label="Skipped: Incognito tab selected"/>
+  <int value="8" label="Skipped: Omnibox focused"/>
+  <int value="9" label="Skipped: Non-browsing layout"/>
+  <int value="10" label="Skipped: Competing Chrome UI visible"/>
+  <int value="11" label="Start flow failed"/>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/browser/omaha/android/java/src/org/chromium/chrome/browser/omaha/inline/InAppUpdateDiscoveryEvent.java:InAppUpdateDiscoveryEvent) -->
 
 <!-- LINT.IfChange(InAppUpdateDownloadResult) -->
 
@@ -2013,9 +2196,11 @@ chromium-metrics-reviews@google.com.
   <int value="78" label="IntranetRedirect"/>
   <int value="79" label="PasswordSavedConfirmation"/>
   <int value="80" label="EmailVerified"/>
-  <int value="81" label="ResurrectChurnedUsers"/>
+  <int value="81" label="DEPRECATED: ResurrectChurnedUsers"/>
   <int value="82" label="EmailVerificationError"/>
   <int value="83" label="EmailVerificationLoading"/>
+  <int value="84" label="InAppUpdate"/>
+  <int value="85" label="ActorNotificationOptIn"/>
 </enum>
 
 <!-- LINT.ThenChange(//components/messages/android/message_enums.h:MessageIdentifier) -->
@@ -2056,22 +2241,25 @@ chromium-metrics-reviews@google.com.
   <int value="13" label="SCROLL"/>
 </enum>
 
+<!-- LINT.IfChange(MoveToWindowResult) -->
+
+<enum name="MoveToWindowResult">
+  <int value="0" label="New window"/>
+  <int value="1" label="Existing active window"/>
+  <int value="2" label="Existing inactive window"/>
+  <int value="3" label="Target selector canceled"/>
+  <int value="4" label="Max instances exceeded"/>
+  <int value="5" label="Pre-API 31"/>
+  <int value="6" label="Destination unavailable"/>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/browser/ui/android/multiwindow/java/src/org/chromium/chrome/browser/multiwindow/MultiWindowMetricsUtils.java:MoveToWindowResult) -->
+
 <enum name="MultipleUserProfilesState">
   <int value="0" label="Unknown"/>
   <int value="1" label="Single user profile"/>
   <int value="2" label="Multiple user profiles"/>
 </enum>
-
-<!-- LINT.IfChange(NavigationDirection) -->
-
-<enum name="NavigationDirection">
-  <summary>The direction of the navigation.</summary>
-  <int value="0" label="ForwardNavigation"/>
-  <int value="1" label="BackwardNavigation"/>
-  <int value="2" label="Neither"/>
-</enum>
-
-<!-- LINT.ThenChange(//chrome/browser/back_press/android/java/src/org/chromium/chrome/browser/back_press/BackPressMetrics.java:NavigationDirection) -->
 
 <enum name="NavigationInterceptResult">
   <int value="0" label="Created external intent"/>
@@ -2150,9 +2338,41 @@ chromium-metrics-reviews@google.com.
   <int value="20" label="NTP plus button."/>
   <int value="21" label="Keyboard navigation focus."/>
   <int value="22" label="NTP gallery chip clicked."/>
+  <int value="23"
+      label="Fusebox guided tour from the NTP Magic Stack Chrome tip."/>
 </enum>
 
 <!-- LINT.ThenChange(//components/omnibox/browser/android/java/src/org/chromium/components/omnibox/OmniboxFocusReason.java:OmniboxFocusReason) -->
+
+<!-- LINT.IfChange(OmniboxImeActionKeyDownResult) -->
+
+<enum name="OmniboxImeActionKeyDownResult">
+  <int value="0" label="Prefetch started"/>
+  <int value="1"
+      label="Prefetch not started (e.g. not a search, prefetch not allowed,
+             or already prefetched)"/>
+  <int value="2" label="Dropped: UrlBar not selected"/>
+  <int value="3" label="Dropped: no omnibox input session"/>
+  <int value="4" label="Dropped: zero-prefix input"/>
+  <int value="5" label="Dropped: suggestions not for the current text"/>
+  <int value="6" label="Dropped: per-session prefetch limit reached"/>
+  <int value="7" label="Dropped: non-conventional request type"/>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/OmniboxMetrics.java:ImeActionKeyDownResult) -->
+
+<!-- LINT.IfChange(OmniboxImeActionKeyDownTimestampStatus) -->
+
+<enum name="OmniboxImeActionKeyDownTimestampStatus">
+  <int value="0" label="Valid timestamp sent as long via valid Bundle"/>
+  <int value="1" label="Missing or malformed Bundle"/>
+  <int value="2" label="Missing timestamp key"/>
+  <int value="3" label="Timestamp is not a long"/>
+  <int value="4" label="Non-positive timestamp (zero or negative)"/>
+  <int value="5" label="Timestamp in the future"/>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/browser/ui/android/omnibox/java/src/org/chromium/chrome/browser/omnibox/OmniboxMetrics.java:ImeActionKeyDownTimestampStatus) -->
 
 <!-- LINT.IfChange(OmniboxSuggestionUiType) -->
 
@@ -2281,6 +2501,41 @@ chromium-metrics-reviews@google.com.
   <int value="2" label="Promo was dismissed via backpress"/>
   <int value="3" label="Promo was dismissed via swipe down"/>
 </enum>
+
+<!-- LINT.IfChange(SameOriginMinimizationNavigationType) -->
+
+<enum name="SameOriginMinimizationNavigationType">
+  <summary>
+    How a committed main-frame navigation relates to the Omnibox state at its
+    start, for the Clank Omnibox Minimization experiment. Recorded in every
+    experiment arm.
+  </summary>
+  <int value="0" label="Cross-origin at commit">
+    The navigation committed cross-origin. Includes a same-origin start that
+    redirected to another origin before commit.
+  </int>
+  <int value="1" label="Same-origin from visible toolbar">
+    Same-origin navigation that would be a candidate, but the toolbar was at
+    least partly visible when it started. Includes a navigation that started
+    while the load lock of an earlier navigation held the toolbar visible.
+  </int>
+  <int value="2" label="Same-origin from hidden toolbar">
+    Same-origin navigation that started while the toolbar was scrolled off
+    screen. Control shows the Omnibox. With arm=hide_on_same_origin_nav it stays
+    hidden, unless the tab was hidden during the load or the committed page no
+    longer qualifies (for example a scroll-up during the load or a detached
+    activity).
+  </int>
+  <int value="3" label="Same-origin, slow-load fallback showed toolbar"/>
+  <int value="4" label="Same-origin, not a candidate">
+    Same-origin navigation that the experiment does not cover, whatever the
+    toolbar position (for example a reload, a typed URL, a session restore, a
+    toolbar that is locked for a reason other than the load lock, or a
+    navigation in a background tab).
+  </int>
+</enum>
+
+<!-- LINT.ThenChange(//chrome/android/java/src/org/chromium/chrome/browser/tab/TabStateBrowserControlsVisibilityDelegate.java:SameOriginMinimizationNavigationType) -->
 
 <enum name="ScreenshotContentProviderEvent">
   <int value="0" label="REQUEST_STARTED">
@@ -2496,6 +2751,29 @@ chromium-metrics-reviews@google.com.
   <int value="0" label="Mobile"/>
   <int value="1" label="Desktop"/>
 </enum>
+
+<!-- LINT.IfChange(SpareChildConnectionLifecycleEvent) -->
+
+<enum name="SpareChildConnectionLifecycleEvent">
+  <int value="0" label="Created"/>
+  <int value="1" label="Consumed"/>
+  <int value="2" label="Unused, died"/>
+  <int value="3" label="Consumed, died while launching"/>
+  <int value="4" label="Priority lowered"/>
+</enum>
+
+<!-- LINT.ThenChange(//content/public/android/java/src/org/chromium/content/browser/SpareChildConnection.java:SpareChildConnectionLifecycleEvent) -->
+
+<!-- LINT.IfChange(SpareChildConnectionLoweredStatus) -->
+
+<enum name="SpareChildConnectionLoweredStatus">
+  <int value="0" label="Consumed before lowered"/>
+  <int value="1" label="Consumed after lowered"/>
+  <int value="2" label="Unused, died before lowered"/>
+  <int value="3" label="Unused, died after lowered"/>
+</enum>
+
+<!-- LINT.ThenChange(//content/public/android/java/src/org/chromium/content/browser/SpareChildConnection.java:SpareChildConnectionLoweredStatus) -->
 
 <enum name="SpareTabFinalStatus">
   <int value="0" label="Tab Created Not Used"/>
@@ -2787,6 +3065,7 @@ chromium-metrics-reviews@google.com.
   <int value="16" label="PositiveEventAndDownTimeDelta"/>
   <int value="17" label="XrIsActive"/>
   <int value="18" label="HasActiveTouchInterceptors"/>
+  <int value="19" label="UnboundedSurfaceActive"/>
 </enum>
 
 <!-- LINT.ThenChange(//content/public/browser/android/transfer_input_to_viz_result.h:TransferInputToVizResult)-->
@@ -2880,7 +3159,7 @@ chromium-metrics-reviews@google.com.
   <int value="0" label="Success"/>
   <int value="1" label="Failed: AwContents destroyed"/>
   <int value="2" label="Failed: Old container view attached"/>
-  <int value="3" label="Failed: New container view attached"/>
+  <int value="3" label="(Obsolete) Failed: New container view attached"/>
 </enum>
 
 <enum name="WebPageContentProviderEvent">
@@ -3194,6 +3473,8 @@ chromium-metrics-reviews@google.com.
   <int value="235" label="WebViewChromium constructor"/>
   <int value="236" label="WebViewChromium init"/>
   <int value="237" label="WebViewChromium initForReal"/>
+  <int value="238" label="WebSettings.setWebGraphicsEnabled"/>
+  <int value="239" label="WebSettings.isWebGraphicsEnabled"/>
 <!-- LINT.ThenChange(/android_webview/glue/java/src/com/android/webview/chromium/ApiCallLogger.java:ApiCall) -->
 
 </enum>

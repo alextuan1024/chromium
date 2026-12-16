@@ -8,6 +8,9 @@
 
 AccessCodeCastDialogBrowserTest.*
 AccountSettingsPagePixelBrowserTest.*
+AccountSwitchingBubbleUIPixelTest.*
+AccountSwitchingConfirmationBubbleUIPixelTest.*
+AccountSwitchingSwitchBackConfirmationDialogUIPixelTest.*
 ActorUiDomNodeGeometryBrowserTest.*
 ActorUiHandoffButtonControllerPixelTest.*
 *AutofillAiLocalSaveNotificationViewBrowsertest.*
@@ -37,6 +40,7 @@ ChromeSignoutConfirmationPromptWithExtensionsPixelTest.*
 ConfirmBubbleTest.*
 ComposeboxDriveSignInPromoViewPixelTest.*
 ContentAnalysysDialogUiTest.*
+ContentAnalysisDialogCustomMessagePixelTest.*
 ContentSettingBubbleDialogTest.*
 CookieClearOnExitMigrationNoticePixelTest.*
 CookieControlsBubbleViewPixelTest.*
@@ -64,6 +68,7 @@ EditAddressProfileDialogControllerImplTest.InvokeUi_*
 *EmbeddedPermissionPromptUiTest.InvokeUi_*
 MahiMenuPixelBrowserTest.*
 ManagedUserProfileNoticeUIModalPixelTest.*
+ManagedUserProfileNoticeUIStatePixelTest.*
 ManagedUserProfileNoticeUIWindowPixelTest.*
 ExtensionInstallDialogViewInteractiveBrowserTest.*
 ExtensionUninstallDialogViewInteractiveBrowserTest.*
@@ -155,6 +160,7 @@ QuietPromptInteractiveUITest.*
 RecentActivityBubbleDialogViewInteractiveUiTest.*
 RelaunchRecommendedBubbleViewDialogTest.*
 RelaunchRequiredDialogViewDialogTest.*
+RemoteActorManualEntryDialogBrowserTest.InvokeUi_*
 ReopenTabPromoControllerDialogBrowserTest.*
 ReportUnsafeSiteDialogInteractiveUiTest.ExcludeScreenshotPixelTest
 SafetyTipPageInfoBubbleViewDialogTest.*
@@ -206,3 +212,7 @@ ZoomBubbleDialogTest.*
 # TODO(crbug.com/359386795): Failing on Win10 Tests x64, linux-win-cross-rel
 -AppMenuBrowserTest.InvokeUi_main
 -AppMenuBrowserTestRefreshOnly.InvokeUi_main*
+
+# TODO(crbug.com/595873325): Flaky on Win10 Tests x64 and win-rel due to stuck hover
+# state in legacy AccountChooserDialogView.
+-All/PasswordDialogViewTest.InvokeUi_PopupAccountChooserWithMultipleCredentialClickSignIn/0

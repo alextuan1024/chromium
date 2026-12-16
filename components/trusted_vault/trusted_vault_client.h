@@ -5,6 +5,7 @@
 #ifndef COMPONENTS_TRUSTED_VAULT_TRUSTED_VAULT_CLIENT_H_
 #define COMPONENTS_TRUSTED_VAULT_TRUSTED_VAULT_CLIENT_H_
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -17,6 +18,8 @@ struct CoreAccountInfo;
 class GaiaId;
 
 namespace trusted_vault {
+
+struct TrustedVaultKeyAndVersion;
 
 // Represents the UI elements which contain trusted vault error button. These
 // values are persisted to logs. Entries should not be renumbered and numeric
@@ -39,7 +42,7 @@ enum class TrustedVaultUserActionTriggerForUMA {
   // when there is an error preventing passwords from being fetched from
   // an account (e.g. need to retrieve trusted vault key for passwords).
   kPasswordManagerErrorMessage = 4,
-  // Used on iOS only, from the account menu.
+  // Used on iOS and Android, from the account menu.
   kAccountMenu = 5,
   // From the Password Manager Settings (used on iOS and Desktop).
   kPasswordManagerSettings = 6,
@@ -53,7 +56,11 @@ enum class TrustedVaultUserActionTriggerForUMA {
   kPasswordSavePrompt = 10,
   // From the passkey unlock promo card in Password Manager (Desktop).
   kGpmSettingsPasskeyPromoCard = 11,
-  kMaxValue = kGpmSettingsPasskeyPromoCard
+  // From the passkey unlock error UI in the app menu (Desktop).
+  kPasskeyUnlockAppMenu = 12,
+  // From the password autofill dropdown unlock suggestion (Desktop).
+  kPasswordAutofillDropdown = 13,
+  kMaxValue = kPasswordAutofillDropdown
 };
 // LINT.ThenChange(/tools/metrics/histograms/metadata/sync/enums.xml:TrustedVaultUserActionTrigger)
 
@@ -91,23 +98,41 @@ class TrustedVaultClient {
   virtual void AddObserver(Observer* observer) = 0;
   virtual void RemoveObserver(Observer* observer) = 0;
 
-  // Attempts to fetch decryption keys, required by sync to resume.
-  // Implementations are expected to NOT prompt the user for actions. |cb| is
-  // called on completion with known keys or an empty list if none known.
+  // Asynchronously fetches the encryption keys for `account_info` without
+  // prompting the user.
+  //
+  // `cb` is invoked with the known keys ordered by ascending version (oldest to
+  // newest; the last element is the most recent), or an empty list if none are
+  // available.
+  //
+  // Caching and rate limits:
+  // - Locally cached keys are returned directly unless they were marked stale.
+  // - If no usable keys are cached or keys were marked stale, the
+  //   implementation may contact the server to recover newer keys. Responses
+  //   confirming no newer keys exist are not throttled, so callers must not
+  //   poll `FetchKeys()` when it returns empty; wait for
+  //   `Observer::OnTrustedVaultKeysChanged()` instead.
   virtual void FetchKeys(
       const CoreAccountInfo& account_info,
-      base::OnceCallback<void(const std::vector<std::vector<uint8_t>>&)>
+      base::OnceCallback<void(const std::vector<TrustedVaultKeyAndVersion>&)>
           cb) = 0;
 
-  // Invoked when the result of FetchKeys() contains keys that cannot decrypt
-  // the pending cryptographer (Nigori) keys, which should only be possible if
-  // the provided keys are not up-to-date. |cb| is run upon completion and
-  // returns false if the call did not make any difference (e.g. the operation
-  // is unsupported) or true if some change may have occurred (which indicates a
-  // second FetchKeys() attempt is worth). During the execution, before |cb| is
-  // invoked, the behavior is unspecified if FetchKeys() is invoked, that is,
-  // FetchKeys() may or may not treat existing keys as stale (only guaranteed
-  // upon completion of MarkLocalKeysAsStale()).
+  // Marks locally cached keys for `account_info` as potentially out of date so
+  // the next `FetchKeys()` contacts the server to verify them or fetch newer
+  // keys.
+  //
+  // `cb` is invoked with `true` if local state may have changed (meaning a
+  // follow-up `FetchKeys()` is worthwhile), or `false` if the call had no
+  // effect (e.g. keys were already stale, absent, or the operation is
+  // unsupported).
+  //
+  // Usage rules:
+  // - Wait for `cb` before calling `FetchKeys()`; calling `FetchKeys()` while
+  //   `MarkLocalKeysAsStale()` is in flight has unspecified ordering.
+  // - Do not run `MarkLocalKeysAsStale()` + `FetchKeys()` in a retry loop.
+  //   Server checks that confirm keys are up to date are not throttled, so
+  //   limit this flow to decryption failures, explicit reset signals, or
+  //   user-initiated encryption flows, and cap retries (typically to one).
   virtual void MarkLocalKeysAsStale(const CoreAccountInfo& account_info,
                                     base::OnceCallback<void(bool)> cb) = 0;
 
@@ -170,8 +195,10 @@ class TrustedVaultClient {
       const CoreAccountInfo& account_info,
       base::OnceCallback<void(const std::vector<uint8_t>&, int)> cb) = 0;
 
-  // Clears all data associated with |account_info|. Doesn't remove account from
-  // storage.
+  // Clears local data associated with `account_info` for this client's
+  // security domain, preserving data for other security domains and shared
+  // local recovery factor key material (such as physical device key pairs).
+  // Doesn't remove `account_info` from storage.
   virtual void ClearLocalDataForAccount(
       const CoreAccountInfo& account_info) = 0;
 };

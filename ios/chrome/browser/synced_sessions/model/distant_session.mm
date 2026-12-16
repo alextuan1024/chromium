@@ -56,12 +56,10 @@ DistantSession::DistantSession(sync_sessions::SessionSyncService* sync_service,
       sync_service->GetOpenTabsUIDelegate();
 
   if (open_tabs) {
-    std::vector<raw_ptr<const sync_sessions::SyncedSession, DanglingUntriaged>>
-        sessions;
-    open_tabs->GetAllForeignSessions(
-        &sessions,
-        sync_sessions::OpenTabsUIDelegate::ForeignSessionFilter::kPresentable);
-    for (const sync_sessions::SyncedSession* session : sessions) {
+    for (const sync_sessions::SyncedSession* session :
+         open_tabs->GetAllForeignSessions(
+             sync_sessions::OpenTabsUIDelegate::ForeignSessionFilter::
+                 kPresentable)) {
       if (tag == session->GetSessionTag()) {
         this->InitWithSyncedSession(session, open_tabs);
       }
@@ -79,9 +77,8 @@ void DistantSession::InitWithSyncedSession(
   modified_time = synced_session->GetModifiedTime();
   form_factor = synced_session->GetDeviceFormFactor();
 
-  std::vector<const sessions::SessionTab*> open_tabs;
-  open_tabs_delegate->GetForeignSessionTabs(tag, &open_tabs);
-  for (const sessions::SessionTab* session_tab : open_tabs) {
+  for (const sessions::SessionTab* session_tab :
+       open_tabs_delegate->GetForeignSessionTabs(tag)) {
     AddTabToDistantSession(*session_tab, tag, this);
   }
 }

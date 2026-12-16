@@ -37,9 +37,11 @@
 #include "components/policy/core/common/mock_configuration_policy_provider.h"
 #include "components/policy/policy_constants.h"
 #include "components/policy/proto/device_management_backend.pb.h"
+#include "components/prefs/pref_service.h"
 #if !BUILDFLAG(IS_CHROMEOS)
 #include "components/enterprise/browser/controller/fake_browser_dm_token_storage.h"
 #endif
+#include "components/safe_browsing/buildflags.h"
 #include "components/safe_browsing/core/common/safe_browsing_prefs.h"
 #include "components/supervised_user/core/common/features.h"
 #include "components/supervised_user/core/common/pref_names.h"
@@ -81,7 +83,6 @@
 #endif  // BUILDFLAG(IS_ANDROID)
 
 #if !BUILDFLAG(IS_ANDROID)
-#include "chrome/browser/browser_process.h"
 #include "chrome/browser/supervised_user/supervised_user_extensions_delegate_impl.h"
 #include "chrome/browser/supervised_user/supervised_user_test_util.h"  // nogncheck
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
@@ -1245,12 +1246,16 @@ class ExtensionWebstorePrivateGetReferrerChainApiTest
   base::test::ScopedFeatureList feature_list_;
 };
 
-// Tests that the GetReferrerChain API returns the redirect information.
+// Tests that the GetReferrerChain API returns the redirect information. The
+// referrer chain comes from Safe Browsing; without it the API always returns an
+// empty one.
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 IN_PROC_BROWSER_TEST_F(ExtensionWebstorePrivateGetReferrerChainApiTest,
                        GetReferrerChain) {
   GURL page_url = GetTestServerURLWithReferrers("referrer_chain.html");
   ASSERT_TRUE(OpenTestURL(page_url));
 }
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 // Tests that the GetReferrerChain API returns an empty string for profiles
 // opted out of SafeBrowsing.
@@ -1396,7 +1401,7 @@ IN_PROC_BROWSER_TEST_F(WebstorePrivateEnterprisePromotionApiTest,
       browser()->GetProfile()->GetCloudPolicyManager();
   auto client = std::make_unique<policy::MockCloudPolicyClient>();
   client->SetDMToken("fake-dm-token");
-  manager->Connect(g_browser_process->local_state(), std::move(client));
+  manager->Connect(browser()->GetProfile()->GetPrefs(), std::move(client));
 #endif  // !BUILDFLAG(IS_CHROMEOS)
   PrefService* prefs = browser()->GetProfile()->GetPrefs();
   prefs->SetBoolean(pref_names::kHasDismissedEnterprisePromotion, true);

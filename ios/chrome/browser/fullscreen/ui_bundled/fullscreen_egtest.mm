@@ -71,6 +71,15 @@ constexpr CGFloat kHalfwayScrollDragAmount = 18.0;
 // exit, avoiding the top boundary.
 constexpr CGFloat kPreExitScrollDragAmount = 60.0;
 
+// Scroll distance (in points) used before scrollbar scrubbing so
+// `contentOffset.y` starts strictly past the top boundary even on iPad with
+// larger top insets.
+constexpr CGFloat kScrollbarPreScrubScrollAmount = 200.0;
+
+// Minimum vertical `contentOffset.y` delta (in points) required to confirm a
+// scrollbar scrub moved the page.
+constexpr CGFloat kMinScrollbarScrubOffsetDelta = 500.0;
+
 // Hides the toolbar by scrolling down.
 void HideToolbarUsingUI() {
   [[EarlGrey selectElementWithMatcher:WebStateScrollViewMatcher()]
@@ -118,6 +127,9 @@ int GetWidth(const base::Value& value) {
 }
 
 // Helper function to return the HTML string for the fixed bottom element test.
+// Uses a viewport-relative height (`500vh`) so scrolling into fullscreen on any
+// viewport size does not hit the bottom of the document and scroll into
+// `adjustedContentInset.bottom` on iOS 18.5 (`WebViewResizingType::kFrame`).
 std::string GetFixedBottomHtml() {
   return "<!DOCTYPE html>\n"
          "<html>\n"
@@ -125,7 +137,7 @@ std::string GetFixedBottomHtml() {
          "  <meta name='viewport' content='width=device-width, "
          "initial-scale=1.0'>\n"
          "  <style>\n"
-         "    body { margin: 0; height: 2000px; }\n"
+         "    body { margin: 0; height: 500vh; }\n"
          "    #fixed { \n"
          "      position: fixed; \n"
          "      bottom: 0; \n"
@@ -169,9 +181,6 @@ std::unique_ptr<net::test_server::HttpResponse> NotFoundResponse() {
 - (AppLaunchConfiguration)appConfigurationForTestCase {
   AppLaunchConfiguration config;
   config.features_disabled.push_back(web::features::kSmoothScrollingDefault);
-  config.features_disabled.push_back(kFullscreenRefactoring);
-  // TODO(crbug.com/511992708): Fix these tests when Chrome Next is enabled.
-  config.features_disabled.push_back(kChromeNextIa);
   config.features_enabled.push_back(kHideToolbar);
   return config;
 }
@@ -221,7 +230,9 @@ std::unique_ptr<net::test_server::HttpResponse> NotFoundResponse() {
 
 // Verifies that the content offset of the web view is set up at the correct
 // initial value when initially displaying a PDF.
-- (void)testLongPDFInitialState {
+// TODO(crbug.com/499969010): Re-enable once PDFs display properly with the
+// `FullscreenBrowserAgent` implementation.
+- (void)DISABLED_testLongPDFInitialState {
   GURL URL = self.testServer->GetURL("/two_pages.pdf");
   [ChromeEarlGrey loadURL:URL];
   WaitforPDFExtensionView();
@@ -261,7 +272,9 @@ std::unique_ptr<net::test_server::HttpResponse> NotFoundResponse() {
 
 // Verifies that the toolbar properly appears/disappears when scrolling up/down
 // on a PDF that is long in length and wide in width.
-- (void)testLongPDFScroll {
+// TODO(crbug.com/499969010): Re-enable once PDFs display properly with the
+// `FullscreenBrowserAgent` implementation.
+- (void)DISABLED_testLongPDFScroll {
   GURL URL = self.testServer->GetURL("/two_pages.pdf");
   [ChromeEarlGrey loadURL:URL];
   WaitforPDFExtensionView();
@@ -474,6 +487,12 @@ std::unique_ptr<net::test_server::HttpResponse> NotFoundResponse() {
       forHistogram:@"IOS.Fullscreen.TransitionTrigger.Enter"];
   GREYAssertNil(enterError, @"Histogram error for Enter: %@", enterError);
 
+  NSError* enterSnapProgressError = [MetricsAppInterface
+      expectTotalCount:1
+          forHistogram:@(kFullscreenSnapProgressEnterHistogram)];
+  GREYAssertNil(enterSnapProgressError, @"Histogram error: %@",
+                enterSnapProgressError);
+
   // Scroll down further into the document so that the subsequent downward drag
   // does not hit the top boundary of the page (y <= 0), which would immediately
   // expand toolbars via user scroll rather than animating via code.
@@ -501,11 +520,18 @@ std::unique_ptr<net::test_server::HttpResponse> NotFoundResponse() {
       forHistogram:@"IOS.Fullscreen.TransitionTrigger.Exit"];
   GREYAssertNil(exitError, @"Histogram error for Exit: %@", exitError);
 
+  NSError* exitSnapProgressError = [MetricsAppInterface
+      expectTotalCount:1
+          forHistogram:@(kFullscreenSnapProgressExitHistogram)];
+  GREYAssertNil(exitSnapProgressError, @"Histogram error: %@",
+                exitSnapProgressError);
+
   GREYAssertNil([MetricsAppInterface releaseHistogramTester],
                 @"Failed to release histogram tester.");
 }
 
-// Tests that scrolling to the bottom of the page twice triggers kBottomReached.
+// Tests that scrolling to the bottom of the page twice triggers
+// `kBottomReached` and keeps the bottom of the page above the expanded App Bar.
 - (void)testExitFullscreenOnBottomReached {
   _responses["/tallpage"] =
       base::StringPrintf("<p style='height:%dem'>a</p><p>b</p>", kPageHeightEM);
@@ -565,6 +591,9 @@ std::unique_ptr<net::test_server::HttpResponse> NotFoundResponse() {
 
   GREYAssertNil([MetricsAppInterface releaseHistogramTester],
                 @"Failed to release histogram tester.");
+
+  GREYAssertTrue([FullscreenAppInterface isScrolledToBottom],
+                 @"Bottom of page should remain above the expanded App Bar.");
 }
 
 // Tests that reloading of a page shows the header even if it was not shown
@@ -605,9 +634,9 @@ std::unique_ptr<net::test_server::HttpResponse> NotFoundResponse() {
                 @"Failed to release histogram tester.");
 }
 
-// Tests that opening Find in Page forces fullscreen and records kForcedByCode.
-// TODO(crbug.com/500414020): Implement force fullscreen in refactored code.
-- (void)testEnterForcedByCodeFindInPage {
+// Tests that opening and closing Find in Page forces fullscreen and records
+// kForcedByFindInPage on enter and exit.
+- (void)testEnterForcedByFindInPage {
   _responses["/tallpage"] =
       base::StringPrintf("<p style='height:%dem'>a</p><p>b</p>", kPageHeightEM);
 
@@ -637,16 +666,18 @@ std::unique_ptr<net::test_server::HttpResponse> NotFoundResponse() {
       onElementWithMatcher:tableViewMatcher] performAction:grey_tap()];
 
   [ChromeEarlGrey
-      waitForUIElementToAppearWithMatcher:grey_accessibilityID(
-                                              @(kFindInPageDoneButtonID))
+      waitForUIElementToAppearWithMatcher:grey_allOf(
+                                              grey_accessibilityID(
+                                                  @(kFindInPageDoneButtonID)),
+                                              grey_sufficientlyVisible(), nil)
                                   timeout:kWaitForPageLoadTimeout];
   [ChromeEarlGreyUI waitForAppToIdle];
 
-  // Entering Find in Page forces fullscreen, logging kForcedByCode.
+  // Entering Find in Page forces fullscreen, logging kForcedByFindInPage.
   NSError* enterError = [MetricsAppInterface
        expectCount:1
          forBucket:static_cast<int>(
-                       FullscreenModeTransitionTrigger::kForcedByCode)
+                       FullscreenModeTransitionTrigger::kForcedByFindInPage)
       forHistogram:@"IOS.Fullscreen.TransitionTrigger.Enter"];
   GREYAssertNil(enterError, @"Histogram error: %@", enterError);
 
@@ -659,6 +690,14 @@ std::unique_ptr<net::test_server::HttpResponse> NotFoundResponse() {
                                                  @(kFindInPageDoneButtonID))];
   [ChromeEarlGrey waitForKeyboardToDisappear];
   [ChromeEarlGreyUI waitForToolbarVisible:YES];
+
+  // Closing Find in Page exits forced fullscreen, logging kForcedByFindInPage.
+  NSError* exitError = [MetricsAppInterface
+       expectCount:1
+         forBucket:static_cast<int>(
+                       FullscreenModeTransitionTrigger::kForcedByFindInPage)
+      forHistogram:@"IOS.Fullscreen.TransitionTrigger.Exit"];
+  GREYAssertNil(exitError, @"Histogram error: %@", exitError);
 
   GREYAssertNil([MetricsAppInterface releaseHistogramTester],
                 @"Failed to release histogram tester.");
@@ -890,11 +929,11 @@ std::unique_ptr<net::test_server::HttpResponse> NotFoundResponse() {
                     forUserAction:@"Mobile.OmniboxContextMenu.HideToolbar"],
                 @"Mobile.OmniboxContextMenu.HideToolbar was not recorded");
 
-  // Verify kForcedByUser was recorded for Enter.
+  // Verify kForcedByHideToolbars was recorded for Enter.
   NSError* enterError = [MetricsAppInterface
        expectCount:1
          forBucket:static_cast<int>(
-                       FullscreenModeTransitionTrigger::kForcedByUser)
+                       FullscreenModeTransitionTrigger::kForcedByHideToolbars)
       forHistogram:@"IOS.Fullscreen.TransitionTrigger.Enter"];
   GREYAssertNil(enterError, @"Histogram error for Enter: %@", enterError);
 
@@ -907,23 +946,70 @@ std::unique_ptr<net::test_server::HttpResponse> NotFoundResponse() {
       performAction:grey_scrollInDirection(kGREYDirectionUp, 250)];
   [ChromeEarlGreyUI waitForToolbarVisible:NO];
 
-  // Tap on the primary toolbar (which is collapsed).
-  [[EarlGrey selectElementWithMatcher:chrome_test_util::PrimaryToolbar()]
+  // Tap on the collapsed toolbar hosting the omnibox.
+  BOOL isBottomOmnibox =
+      [ChromeEarlGrey isSplitToolbarMode] &&
+      [ChromeEarlGrey
+          localStateBooleanPref:omnibox::kIsOmniboxInBottomPosition];
+  id<GREYMatcher> collapsedToolbarMatcher =
+      isBottomOmnibox ? chrome_test_util::SecondaryToolbar()
+                      : chrome_test_util::PrimaryToolbar();
+  [[EarlGrey selectElementWithMatcher:collapsedToolbarMatcher]
       performAction:grey_tap()];
 
   // Verify that it exits force fullscreen mode and the toolbar is visible.
   [ChromeEarlGreyUI waitForToolbarVisible:YES];
 
-  // Verify kForcedByUser was recorded for Exit.
+  // Verify `kUserTappedCollapsedToolbar` was recorded for Exit.
   NSError* exitError = [MetricsAppInterface
        expectCount:1
-         forBucket:static_cast<int>(
-                       FullscreenModeTransitionTrigger::kForcedByUser)
+         forBucket:static_cast<int>(FullscreenModeTransitionTrigger::
+                                        kUserTappedCollapsedToolbar)
       forHistogram:@"IOS.Fullscreen.TransitionTrigger.Exit"];
   GREYAssertNil(exitError, @"Histogram error for Exit: %@", exitError);
 
   GREYAssertNil([MetricsAppInterface releaseUserActionTester],
                 @"Failed to release user action tester.");
+  GREYAssertNil([MetricsAppInterface releaseHistogramTester],
+                @"Failed to release histogram tester.");
+}
+
+// Tests that tapping the status bar while in fullscreen expands the toolbars
+// (`kUserTappedStatusBar`) and suppresses scrolling to the top on the first
+// tap.
+- (void)testStatusBarTapExitsFullscreen {
+  _responses["/tallpage"] =
+      base::StringPrintf("<p style='height:%dem'>a</p><p>b</p>", kPageHeightEM);
+
+  GURL URL = self.testServer->GetURL("/tallpage");
+  [ChromeEarlGrey loadURL:URL withTimeout:kWaitForPageLoadTimeout];
+  [ChromeEarlGreyUI waitForToolbarVisible:YES];
+  [ChromeEarlGrey waitForPageToFinishLoading];
+
+  HideToolbarUsingUI();
+  [ChromeEarlGreyUI waitForToolbarVisible:NO];
+
+  GREYAssertNil([MetricsAppInterface setupHistogramTester],
+                @"Failed to set up histogram tester.");
+
+  // First status bar tap while toolbars are collapsed should return NO and
+  // expand the toolbars with `kUserTappedStatusBar`.
+  GREYAssertFalse([FullscreenAppInterface shouldScrollToTopOnStatusBarTap],
+                  @"Scroll to top should be suppressed while in fullscreen.");
+  [ChromeEarlGreyUI waitForToolbarVisible:YES];
+
+  NSError* exitError = [MetricsAppInterface
+       expectCount:1
+         forBucket:static_cast<int>(
+                       FullscreenModeTransitionTrigger::kUserTappedStatusBar)
+      forHistogram:@"IOS.Fullscreen.TransitionTrigger.Exit"];
+  GREYAssertNil(exitError, @"Histogram error for Exit: %@", exitError);
+
+  // Second status bar tap once toolbars are expanded should allow scrolling to
+  // top.
+  GREYAssertTrue([FullscreenAppInterface shouldScrollToTopOnStatusBarTap],
+                 @"Scroll to top should be allowed when toolbars are visible.");
+
   GREYAssertNil([MetricsAppInterface releaseHistogramTester],
                 @"Failed to release histogram tester.");
 }
@@ -936,7 +1022,9 @@ std::unique_ptr<net::test_server::HttpResponse> NotFoundResponse() {
 // 2. Tapping the button adds viewport-fit=cover to the viewport meta tag.
 // 3. The content should then expand into the safe area, making the gutters
 //    lime green.
-- (void)testViewportFitCover {
+// TODO(crbug.com/425651125): Re-enable once viewport-fit=cover is supported
+// with the `FullscreenBrowserAgent` implementation.
+- (void)DISABLED_testViewportFitCover {
   if ([ChromeEarlGrey isFullscreenSmoothScrollingSupported]) {
     EARL_GREY_TEST_SKIPPED(@"Smooth scrolling not supported.");
   }
@@ -1041,45 +1129,101 @@ std::unique_ptr<net::test_server::HttpResponse> NotFoundResponse() {
 }
 
 - (void)testFixedElementBottom {
-  // TODO(crbug.com/514648248): Re-enable this test on iPad.
-  if ([ChromeEarlGrey isIPadIdiom]) {
-    EARL_GREY_TEST_SKIPPED(@"Disabled for iPad (crbug.com/514648248).");
-  }
-
   _responses["/fixed-bottom"] = GetFixedBottomHtml();
 
   GURL URL = self.testServer->GetURL("/fixed-bottom");
   [ChromeEarlGrey loadURL:URL];
   [ChromeEarlGrey waitForWebStateContainingText:"Fixed"];
 
-  int elementBottom = GetWidth([ChromeEarlGrey
-      evaluateJavaScript:
-          @"document.getElementById('fixed').getBoundingClientRect().bottom"]);
-  int screenHeight =
-      [ChromeEarlGrey screenPositionOfScreenWithNumber:0].size.height;
-  UIEdgeInsets insets = [FullscreenAppInterface currentViewportInsets];
-  UIEdgeInsets safeArea = [FullscreenAppInterface currentWindowSafeArea];
+  [self verifyFixedElementBottomAlignment:@"initially"];
+}
 
-  int screenBottom = insets.top + elementBottom;
-  int expectedScreenBottom =
-      screenHeight - ([FullscreenAppInterface isFullscreenRefactoringEnabled]
-                          ? insets.bottom
-                          : MAX(insets.bottom, safeArea.bottom));
+// Waits for `#fixed` element's screen bottom to align with the bottom toolbar
+// or safe area, allowing 1pt for `@3x` subpixel rounding.
+- (void)verifyFixedElementBottomAlignment:(NSString*)failureContext {
+  __block CGFloat lastScreenBottom = 0.0;
+  __block CGFloat lastExpectedScreenBottom = 0.0;
+  __block CGFloat lastWindowHeight = 0.0;
+  __block UIEdgeInsets lastInsets = UIEdgeInsetsZero;
+  ConditionBlock aligned = ^{
+    CGFloat windowHeight = [FullscreenAppInterface currentWindowHeight];
+    if (windowHeight <= 0.0) {
+      return NO;
+    }
+    lastWindowHeight = windowHeight;
+    std::optional<double> elementBottom =
+        [ChromeEarlGrey
+            evaluateJavaScript:
+                @"document.getElementById('fixed').getBoundingClientRect()."
+                @"bottom"]
+            .GetIfDouble();
+    if (!elementBottom.has_value()) {
+      return NO;
+    }
+    UIEdgeInsets insets = [FullscreenAppInterface currentViewportInsets];
 
-  GREYAssertEqual(screenBottom, expectedScreenBottom,
-                  @"Fixed element bottom should be on top of the bottom "
-                  @"toolbar or safe area.");
+    lastInsets = insets;
+    lastScreenBottom = insets.top + *elementBottom;
+    lastExpectedScreenBottom = windowHeight - insets.bottom;
+    return std::abs(lastScreenBottom - lastExpectedScreenBottom) <= 1.0;
+  };
+  GREYAssert(WaitUntilConditionOrTimeout(kWaitForJSCompletionTimeout, aligned),
+             @"Fixed element bottom (%.1f) should align with expected "
+             @"position (%.1f) %@ (windowHeight=%.1f, insets=%@).",
+             lastScreenBottom, lastExpectedScreenBottom, failureContext,
+             lastWindowHeight, NSStringFromUIEdgeInsets(lastInsets));
+}
+
+// Tests that a bottom-fixed element stays aligned with the bottom toolbar
+// or safe area before and after scrolling into fullscreen.
+- (void)testFixedElementBottomAfterScroll {
+  _responses["/fixed-bottom"] = GetFixedBottomHtml();
+
+  GURL URL = self.testServer->GetURL("/fixed-bottom");
+  [ChromeEarlGrey loadURL:URL];
+  [ChromeEarlGrey waitForWebStateContainingText:"Fixed"];
+
+  [self verifyFixedElementBottomAlignment:@"initially"];
+
+  // Hide the toolbar by scrolling.
+  HideToolbarUsingUI();
+  [ChromeEarlGreyUI waitForToolbarVisible:NO];
+
+  [self verifyFixedElementBottomAlignment:@"after scroll"];
+}
+
+// Tests that a bottom-fixed element stays aligned with the bottom toolbar
+// or safe area before and after device rotation.
+- (void)testFixedElementBottomAfterRotation {
+  _responses["/fixed-bottom"] = GetFixedBottomHtml();
+
+  GURL URL = self.testServer->GetURL("/fixed-bottom");
+  [ChromeEarlGrey loadURL:URL];
+  [ChromeEarlGrey waitForWebStateContainingText:"Fixed"];
+
+  [self verifyFixedElementBottomAlignment:@"in portrait"];
+
+  [EarlGrey rotateInterfaceToOrientation:UIInterfaceOrientationLandscapeLeft
+                                   error:nil];
+  GREYAssertTrue(
+      UIInterfaceOrientationIsLandscape([ChromeEarlGrey interfaceOrientation]),
+      @"Interface should be in landscape.");
+
+  [self verifyFixedElementBottomAlignment:@"in landscape"];
+
+  [EarlGrey rotateInterfaceToOrientation:UIInterfaceOrientationPortrait
+                                   error:nil];
+  GREYAssertTrue(
+      UIInterfaceOrientationIsPortrait([ChromeEarlGrey interfaceOrientation]),
+      @"Interface should be back in portrait.");
+
+  [self verifyFixedElementBottomAlignment:@"after rotating back to portrait"];
 }
 
 // Tests that focusing an input does not cause a fixed bottom bar to obscure the
 // input or cause the layout viewport (window.innerHeight) to shrink by the
 // keyboard height (regression test for crbug.com/573722083).
 - (void)testFixedBottomElementWithFocusedInput {
-  // TODO(crbug.com/514648248): Re-enable this test on iPad.
-  if ([ChromeEarlGrey isIPadIdiom]) {
-    EARL_GREY_TEST_SKIPPED(@"Disabled for iPad (crbug.com/514648248).");
-  }
-
   _responses["/focus-repro"] =
       "<!DOCTYPE html>"
       "<html>"
@@ -1268,8 +1412,7 @@ std::unique_ptr<net::test_server::HttpResponse> NotFoundResponse() {
   CGFloat expectedYOffset = 0;
   BOOL usesContentInset = [ChromeEarlGrey isFullscreenSmoothScrollingSupported];
   if (@available(iOS 26, *)) {
-    usesContentInset = usesContentInset ||
-                       [FullscreenAppInterface isFullscreenRefactoringEnabled];
+    usesContentInset = YES;
   }
   if (usesContentInset) {
     expectedYOffset = -[FullscreenAppInterface currentViewportInsets].top;
@@ -1300,184 +1443,68 @@ std::unique_ptr<net::test_server::HttpResponse> NotFoundResponse() {
                             CGPointMake(0, expectedYOffset))];
 }
 
-@end
+// Tests that pressing and dragging the native vertical scrollbar indicator
+// scrubs the page both down and back up (regression test for
+// crbug.com/589779563).
+- (void)testNativeScrollbarScrubbing {
+  _responses["/scrollbar"] =
+      "<!DOCTYPE html>"
+      "<html>"
+      "<head>"
+      "  <meta name='viewport' content='width=device-width, "
+      "initial-scale=1.0'>"
+      "  <style>body { margin: 0; height: 3500px; }</style>"
+      "</head>"
+      "<body>Top</body>"
+      "</html>";
 
-#pragma mark - Smooth scrolling enabled Tests
-
-// Fullscreens tests for Chrome.
-@interface FullscreenSmoothScrollingTestCase : ZZZFullscreenTestCase
-@end
-
-@implementation FullscreenSmoothScrollingTestCase
-
-- (AppLaunchConfiguration)appConfigurationForTestCase {
-  AppLaunchConfiguration config;
-  config.features_enabled.push_back(web::features::kSmoothScrollingDefault);
-  config.features_enabled.push_back(kHideToolbar);
-  config.features_disabled.push_back(
-      web::features::kSmoothScrollingUseDelegate);
-  config.features_disabled.push_back(kFullscreenRefactoring);
-  // TODO(crbug.com/511992708): Fix these tests when Chrome Next is enabled.
-  config.features_disabled.push_back(kChromeNextIa);
-  return config;
-}
-
-// This is currently needed to prevent this test case from being ignored.
-- (void)testEmpty {
-}
-
-// Override this tests as when smooth scrolling is enabled, PDF resizing
-// strategy is using content inset so the offset initial values are different.
-- (void)testLongPDFInitialState {
-  if (![ChromeEarlGrey isFullscreenSmoothScrollingSupported]) {
-    EARL_GREY_TEST_SKIPPED(@"Smooth scrolling not supported.");
-  }
-  GURL URL = self.testServer->GetURL("/two_pages.pdf");
-  [ChromeEarlGrey loadURL:URL];
-  WaitforPDFExtensionView();
+  GURL URL = self.testServer->GetURL("/scrollbar");
+  [ChromeEarlGrey loadURL:URL withTimeout:kWaitForPageLoadTimeout];
+  [ChromeEarlGrey waitForWebStateContainingText:"Top"];
+  [ChromeEarlGrey waitForWebStateZoomScale:1.0];
   [ChromeEarlGreyUI waitForToolbarVisible:YES];
 
-  // Initial y scroll positions are set to make room for the toolbar.
-  CGFloat expectedYOffset = -[FullscreenAppInterface currentViewportInsets].top;
-  DCHECK_LT(expectedYOffset, 0);
+  GREYAssertTrue(WaitUntilConditionOrTimeout(
+                     kWaitForPageLoadTimeout,
+                     ^bool {
+                       return ![FullscreenAppInterface isScrolledToBottom];
+                     }),
+                 @"Page content height was not initialized.");
+
+  // Scroll slightly past the top boundary so `contentOffset.y` is strictly
+  // inside the scrollable bounds before scrubbing.
   [[EarlGrey selectElementWithMatcher:WebStateScrollViewMatcher()]
-      assertWithMatcher:grey_scrollViewContentOffset(
-                            CGPointMake(0, expectedYOffset))];
-}
+      performAction:
+          [FullscreenAppInterface
+              dragWithoutDecelerationInDirection:kGREYDirectionUp
+                                          amount:
+                                              kScrollbarPreScrubScrollAmount]];
 
-// Smooth scrolling cannot be tested in EarlGrey for halfway scroll snaps due
-// to a KVO loopback during the snap animation:
-// - `DragWithoutDeceleration` stops at an intermediate progress without
-//   momentum and initiates a code snap via `AnimateWithStyle`.
-// - In smooth scrolling, `FullscreenWebViewResizer` observes `WKWebView.frame`
-//   via KVO. When the frame animates, it updates `scrollView.contentOffset`
-//   to compensate for the frame inset.
-// - That `contentOffset` change is picked up by `ChromeBroadcaster` via KVO,
-//   which forwards the offset update to `FullscreenModel::SetProgress(0.0)`.
-// - `FullscreenModel` interprets this as a user scroll to 0.0 and logs
-//   `kUserControlled`.
-// The code-snap transition trigger for smooth scrolling is verified via unit
-// tests (`FullscreenMetricsTest.RecordsEnterUserInitiatedFinishedByCode`).
-- (void)testHalfwayScrollFinishedByCode {
-  EARL_GREY_TEST_SKIPPED(
-      @"Smooth scrolling is not supported for halfway scroll test.");
-}
-
-// `kBottomReached` is not recorded when smooth scrolling is enabled because
-// `LegacyFullscreenMediator::FullscreenModelScrollEventEnded` returns early
-// before checking `is_scrolled_to_bottom()`.
-- (void)testExitFullscreenOnBottomReached {
-  EARL_GREY_TEST_SKIPPED(
-      @"kBottomReached is only supported when smooth scrolling is disabled.");
-}
-
-@end
-
-#pragma mark - Bottom omnibox Tests
-
-// Fullscreens tests for Chrome with bottom omnibox enabled by default.
-@interface FullscreenBottomOmniboxTestCase : ZZZFullscreenTestCase
-@end
-
-@implementation FullscreenBottomOmniboxTestCase
-
-- (void)setUp {
-  [super setUp];
-  [ChromeEarlGrey setBoolValue:YES
-             forLocalStatePref:omnibox::kIsOmniboxInBottomPosition];
-}
-
-// This is currently needed to prevent this test case from being ignored.
-- (void)testEmpty {
-}
-
-- (void)testLongPDFScroll {
-  [super testLongPDFScroll];
-}
-
-@end
-
-#pragma mark - No broadcaster tests
-
-// Fullscreens tests for Smooth scrolling implementation listenning to
-// UIScrollViewDelegate instead of using broadcaster.
-@interface FullscreenNoBroadcasterTestCase : ZZZFullscreenTestCase
-@end
-
-@implementation FullscreenNoBroadcasterTestCase
-
-- (AppLaunchConfiguration)appConfigurationForTestCase {
-  AppLaunchConfiguration config;
-  config.features_enabled.push_back(web::features::kSmoothScrollingDefault);
-  config.features_enabled.push_back(web::features::kSmoothScrollingUseDelegate);
-  config.features_enabled.push_back(kHideToolbar);
-  config.features_disabled.push_back(kFullscreenRefactoring);
-  // TODO(crbug.com/511992708): Fix these tests when Chrome Next is enabled.
-  config.features_disabled.push_back(kChromeNextIa);
-  return config;
-}
-
-// This is currently needed to prevent this test case from being ignored.
-- (void)testEmpty {
-}
-
-// Override this tests as when smooth scrolling is enabled, PDF resizing
-// strategy is using content inset so the offset initial values are different.
-- (void)testLongPDFInitialState {
-  if (![ChromeEarlGrey isFullscreenSmoothScrollingSupported]) {
-    EARL_GREY_TEST_SKIPPED(@"Smooth scrolling not supported.");
-  }
-  GURL URL = self.testServer->GetURL("/two_pages.pdf");
-  [ChromeEarlGrey loadURL:URL];
-  WaitforPDFExtensionView();
-  [ChromeEarlGreyUI waitForToolbarVisible:YES];
-
-  // Initial y scroll positions are set to make room for the toolbar.
-  CGFloat expectedYOffset = -[FullscreenAppInterface currentViewportInsets].top;
-  DCHECK_LT(expectedYOffset, 0);
+  // Scrubbing the scrollbar down must scroll the page downward (increasing
+  // `contentOffset.y`), unlike a normal downward drag on page content.
+  CGFloat offsetBeforeScrubDown =
+      [FullscreenAppInterface webViewContentOffsetY];
   [[EarlGrey selectElementWithMatcher:WebStateScrollViewMatcher()]
-      assertWithMatcher:grey_scrollViewContentOffset(
-                            CGPointMake(0, expectedYOffset))];
-}
+      performAction:[FullscreenAppInterface scrubVerticalScrollbarDown:YES]];
 
-// Smooth scrolling cannot be tested in EarlGrey for halfway scroll snaps due
-// to a KVO loopback on `WKWebView.frame` during the snap animation, which
-// updates `scrollView.contentOffset` and triggers the scroll view delegate to
-// set `FullscreenModel::SetProgress(0.0)` (`kUserControlled`).
-- (void)testHalfwayScrollFinishedByCode {
-  EARL_GREY_TEST_SKIPPED(
-      @"Smooth scrolling is not supported for halfway scroll test.");
-}
+  CGFloat offsetAfterScrubDown = [FullscreenAppInterface webViewContentOffsetY];
+  GREYAssertTrue(offsetAfterScrubDown >
+                     offsetBeforeScrubDown + kMinScrollbarScrubOffsetDelta,
+                 @"Scrubbing scrollbar down should increase contentOffset.y "
+                 @"(before: %.1f, after: %.1f).",
+                 offsetBeforeScrubDown, offsetAfterScrubDown);
 
-// `kBottomReached` is not recorded when smooth scrolling is enabled because
-// `LegacyFullscreenMediator::FullscreenModelScrollEventEnded` returns early
-// before checking `is_scrolled_to_bottom()`.
-- (void)testExitFullscreenOnBottomReached {
-  EARL_GREY_TEST_SKIPPED(
-      @"kBottomReached is only supported when smooth scrolling is disabled.");
-}
+  // Scrubbing the scrollbar back up must scroll the page upward (decreasing
+  // `contentOffset.y`).
+  [[EarlGrey selectElementWithMatcher:WebStateScrollViewMatcher()]
+      performAction:[FullscreenAppInterface scrubVerticalScrollbarDown:NO]];
 
-@end
-
-#pragma mark - FullscreenRefactoring tests
-
-// Fullscreens tests for FullscreenRefactoring implementation.
-@interface FullscreenRefactoringTestCase : ZZZFullscreenTestCase
-@end
-
-@implementation FullscreenRefactoringTestCase
-
-- (AppLaunchConfiguration)appConfigurationForTestCase {
-  AppLaunchConfiguration config;
-  config.features_enabled.push_back(kFullscreenRefactoring);
-  config.features_enabled.push_back(kHideToolbar);
-  config.features_disabled.push_back(web::features::kSmoothScrollingDefault);
-  config.features_enabled.push_back(kChromeNextIa);
-  return config;
-}
-
-// This is currently needed to prevent this test case from being ignored.
-- (void)testEmpty {
+  CGFloat offsetAfterScrubUp = [FullscreenAppInterface webViewContentOffsetY];
+  GREYAssertTrue(
+      offsetAfterScrubUp < offsetAfterScrubDown - kMinScrollbarScrubOffsetDelta,
+      @"Scrubbing scrollbar up should decrease contentOffset.y "
+      @"(before: %.1f, after: %.1f).",
+      offsetAfterScrubDown, offsetAfterScrubUp);
 }
 
 // Tests that starting the app in landscape mode does not cause a crash.
@@ -1503,31 +1530,35 @@ std::unique_ptr<net::test_server::HttpResponse> NotFoundResponse() {
   [ChromeEarlGrey waitForWebStateVisible];
 }
 
-// TODO(crbug.com/499969010): Ensure PDFs display properly with new Fullscreen
-// implementation.
-- (void)testLongPDFInitialState {
-  EARL_GREY_TEST_SKIPPED(@"Skipped for FullscreenRefactoringTestCase.");
+@end
+
+#pragma mark - Bottom omnibox Tests
+
+// Fullscreen tests for Chrome with bottom omnibox enabled by default.
+@interface FullscreenBottomOmniboxTestCase : ZZZFullscreenTestCase
+@end
+
+@implementation FullscreenBottomOmniboxTestCase
+
+- (void)setUp {
+  [super setUp];
+  [ChromeEarlGrey setBoolValue:YES
+             forLocalStatePref:omnibox::kIsOmniboxInBottomPosition];
 }
 
-// TODO(crbug.com/499969010): Ensure PDFs display properly with new Fullscreen
-// implementation.
-- (void)testLongPDFScroll {
-  EARL_GREY_TEST_SKIPPED(@"Skipped for FullscreenRefactoringTestCase.");
+// This is currently needed to prevent this test case from being ignored.
+- (void)testEmpty {
 }
 
-// TODO(crbug.com/500414020): Implement force fullscreen in refactored code.
-- (void)testEnterForcedByCodeFindInPage {
-  EARL_GREY_TEST_SKIPPED(@"Skipped for FullscreenRefactoringTestCase.");
-}
-
-// TODO(crbug.com/500414020): Implement force fullscreen in refactored code.
-- (void)testTapOnCollapsedToolbarExitsForceFullscreenMode {
-  EARL_GREY_TEST_SKIPPED(@"Skipped for FullscreenRefactoringTestCase.");
-}
-
-// Viewport-fit=cover is not supported for FullscreenRefactoring.
-- (void)testViewportFitCover {
-  EARL_GREY_TEST_SKIPPED(@"Skipped for FullscreenRefactoringTestCase.");
+// TODO(crbug.com/596811798): Re-enable once `ForceFullscreenFeature::kKeyboard`
+// preserves `obscuredContentInsets` when the bottom toolbar collapses above the
+// keyboard.
+- (void)testFixedBottomElementWithFocusedInput {
+  if ([ChromeEarlGrey isSplitToolbarMode]) {
+    EARL_GREY_TEST_SKIPPED(
+        @"Skipped on iPhone with bottom omnibox due to crbug.com/596811798.");
+  }
+  [super testFixedBottomElementWithFocusedInput];
 }
 
 @end

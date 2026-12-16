@@ -8,7 +8,6 @@
 #include <memory>
 
 #include "android_webview/browser/gfx/aw_gl_surface.h"
-#include "android_webview/common/gfx/aw_gr_context_options_provider.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
 #include "components/viz/common/display/renderer_settings.h"
@@ -49,6 +48,9 @@ class OutputSurfaceProviderWebView {
     return &debug_settings_;
   }
   scoped_refptr<AwGLSurface> gl_surface() const { return gl_surface_; }
+  AwVulkanContextProvider* vulkan_context_provider() const {
+    return vulkan_context_provider_;
+  }
   scoped_refptr<gpu::SharedContextState> shared_context_state() const {
     return shared_context_state_;
   }
@@ -57,8 +59,6 @@ class OutputSurfaceProviderWebView {
   void InitializeContext();
 
   const raw_ptr<AwVulkanContextProvider> vulkan_context_provider_;
-  const std::unique_ptr<AwGrContextOptionsProvider>
-      aw_gr_context_options_provider_;
   // The member variables are effectively const after constructor, so it's safe
   // to call accessors on different threads.
   viz::RendererSettings renderer_settings_;

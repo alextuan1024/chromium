@@ -7,10 +7,15 @@
 #include <stddef.h>
 
 #include <memory>
+#include <string>
+#include <utility>
 
 #include "base/callback_list.h"
 #include "base/command_line.h"
+#include "base/functional/callback.h"
+#include "base/memory/raw_ptr.h"
 #include "base/run_loop.h"
+#include "base/scoped_observation.h"
 #include "base/strings/stringprintf.h"
 #include "base/strings/utf_ostream_operators.h"
 #include "base/strings/utf_string_conversions.h"
@@ -19,18 +24,23 @@
 #include "base/test/scoped_command_line.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
+#include "base/time/time.h"
 #include "components/regional_capabilities/regional_capabilities_switches.h"
 #include "components/search_engines/choice_made_location.h"
 #include "components/search_engines/default_search_manager.h"
+#include "components/search_engines/keyword_web_data_service.h"
 #include "components/search_engines/search_engine_choice/search_engine_choice_service.h"
 #include "components/search_engines/search_engine_choice/search_engine_choice_utils.h"
 #include "components/search_engines/search_engine_type.h"
 #include "components/search_engines/search_engines_pref_names.h"
 #include "components/search_engines/search_engines_switches.h"
 #include "components/search_engines/search_engines_test_environment.h"
+#include "components/search_engines/search_engines_test_util.h"
+#include "components/search_engines/search_terms_data.h"
 #include "components/search_engines/template_url.h"
 #include "components/search_engines/template_url_data.h"
 #include "components/search_engines/template_url_data_util.h"
+#include "components/search_engines/template_url_id.h"
 #include "components/search_engines/template_url_prepopulate_data.h"
 #include "components/search_engines/template_url_service.h"
 #include "components/search_engines/template_url_service_client.h"
@@ -40,6 +50,7 @@
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/search_engines_data/resources/definitions/prepopulated_engines.h"
+#include "url/gurl.h"
 #include "url/origin.h"
 
 class TemplateURLServiceUnitTest : public TemplateURLServiceUnitTestBase {};
@@ -327,7 +338,8 @@ TEST_F(TemplateURLServiceUnitTest,
   TemplateURL* ext_turl =
       template_url_service().Add(std::make_unique<TemplateURL>(
           ext_data, TemplateURL::NORMAL_CONTROLLED_BY_EXTENSION, "ext_id",
-          base::Time::FromTimeT(200), /*wants_to_be_default_engine=*/true));
+          base::Time::FromTimeT(200), /*wants_to_be_default_engine=*/true,
+          /*is_agent_extension=*/false));
   ASSERT_TRUE(ext_turl);
   template_url_service().ApplyDefaultSearchChangeForTesting(
       &ext_turl->data(), DefaultSearchManager::FROM_EXTENSION);
@@ -1223,9 +1235,10 @@ class TemplateURLServiceSetDseByPrepopulateIdTest : public testing::Test {
   // Returns the ID of a regional engine that is not the current DSE.
   int GetNonDefaultRegionalEngineId() {
     const TemplateURL* dse = service().GetDefaultSearchProvider();
-    for (const auto& data : resolver().GetPrepopulatedEngines()) {
-      if (!dse || data->prepopulate_id != dse->prepopulate_id()) {
-        return data->prepopulate_id;
+    for (const TemplateURLPrepopulateData::PrepopulatedEngine* engine :
+         resolver().GetPrepopulatedEngines()) {
+      if (!dse || engine->id != dse->prepopulate_id()) {
+        return engine->id;
       }
     }
     NOTREACHED();
@@ -1485,4 +1498,252 @@ TEST_F(TemplateURLServiceSetDseByPrepopulateIdShadowVariantsTest,
   EXPECT_EQ(service().GetTemplateURLForKeyword(
                 TemplateURLPrepopulateData::yahoo_jp.keyword),
             next);
+}
+
+// -- RemoveUserAddedTemplateURLs ----------------------------------------------
+
+// Reuses the regional setup and helpers from the fixture above. Prepopulated
+// engines from other regions are added to the model when the user selects them
+// as default, e.g. from the "More search engines" dialog in settings.
+using TemplateURLServiceRemoveUserAddedTest =
+    TemplateURLServiceSetDseByPrepopulateIdTest;
+
+TEST_F(TemplateURLServiceRemoveUserAddedTest,
+       RemovesEditedEnginesFromOtherRegions) {
+  Load();
+  ASSERT_TRUE(service().GetDefaultSearchProvider());
+  const int regional_dse_id =
+      service().GetDefaultSearchProvider()->prepopulate_id();
+  ASSERT_NE(regional_dse_id, 0);
+
+  // Edited regional engines are kept.
+  TemplateURL* regional = AddRegionalEngine(GetNonDefaultRegionalEngineId());
+  ASSERT_TRUE(regional);
+  const int regional_id = regional->prepopulate_id();
+  service().ResetTemplateURL(regional, u"Edited regional", u"edited_regional",
+                             regional->url());
+
+  // Edited engines from other regions are removed, even though
+  // `RepairPrepopulatedSearchEngines()` keeps them.
+  const int other_region_id = TemplateURLPrepopulateData::naver.id;
+  ASSERT_FALSE(resolver().GetPrepopulatedEngine(other_region_id));
+  SetDse(other_region_id);
+  TemplateURL* other_region = service().GetTemplateURLForKeyword(
+      TemplateURLPrepopulateData::naver.keyword);
+  ASSERT_TRUE(other_region);
+  service().ResetTemplateURL(other_region, u"Edited", u"edited",
+                             other_region->url());
+  ASSERT_FALSE(other_region->safe_for_autoreplace());
+  SetDse(regional_dse_id);
+
+  service().RemoveUserAddedTemplateURLs();
+
+  EXPECT_THAT(GetEnginesWithPrepopulateId(other_region_id), testing::IsEmpty());
+  EXPECT_THAT(GetEnginesWithPrepopulateId(regional_id),
+              testing::ElementsAre(regional));
+  EXPECT_EQ(service().GetDefaultSearchProvider()->prepopulate_id(),
+            regional_dse_id);
+}
+
+// Covers engines whose `prepopulate_id` matches no known prepopulated engine,
+// e.g. because it was tampered with in the database.
+TEST_F(TemplateURLServiceRemoveUserAddedTest,
+       RemovesEnginesWithUnknownPrepopulateId) {
+  Load();
+  TemplateURLData data;
+  data.SetShortName(u"Unknown");
+  data.SetKeyword(u"unknown");
+  data.SetURL("https://unknown.com/search?q={searchTerms}");
+  data.prepopulate_id = 999999;
+  data.safe_for_autoreplace = false;
+  ASSERT_FALSE(resolver().GetEngineFromFullList(data.prepopulate_id));
+  ASSERT_TRUE(service().Add(std::make_unique<TemplateURL>(data)));
+
+  service().RemoveUserAddedTemplateURLs();
+
+  EXPECT_FALSE(service().GetTemplateURLForKeyword(u"unknown"));
+}
+
+// The default search engine is never removed, even if it is from another
+// region. During a profile reset, `RepairPrepopulatedSearchEngines()` makes a
+// regional engine the default beforehand.
+TEST_F(TemplateURLServiceRemoveUserAddedTest, KeepsDefaultFromOtherRegion) {
+  Load();
+  const int other_region_id = TemplateURLPrepopulateData::naver.id;
+  SetDse(other_region_id);
+  const TemplateURL* dse = service().GetDefaultSearchProvider();
+  ASSERT_TRUE(dse);
+  ASSERT_EQ(dse->prepopulate_id(), other_region_id);
+
+  service().RemoveUserAddedTemplateURLs();
+
+  EXPECT_EQ(service().GetDefaultSearchProvider(), dse);
+  EXPECT_THAT(GetEnginesWithPrepopulateId(other_region_id),
+              testing::ElementsAre(dse));
+}
+
+namespace {
+
+class MockTemplateURLServiceObserver : public TemplateURLServiceObserver {
+ public:
+  MOCK_METHOD(void, OnTemplateURLServiceChanged, (), (override));
+};
+
+class MockTemplateURLServiceClient : public TemplateURLServiceClient {
+ public:
+  void Shutdown() override {}
+  void SetOwner(TemplateURLService* owner) override {}
+  void DeleteAllSearchTermsForKeyword(TemplateURLID id) override {}
+  MOCK_METHOD(void,
+              SetKeywordSearchTermsForURL,
+              (const GURL&, TemplateURLID, const std::u16string&),
+              (override));
+  void AddKeywordGeneratedVisit(const GURL& url) override {}
+};
+
+class TemplateURLServiceSkipVisitTimeTest
+    : public TemplateURLServiceUnitTestBase {
+ public:
+  void SetUp() override {
+    TemplateURLServiceUnitTestBase::SetUp();
+    template_url_service().Load();
+    TemplateURLServiceLoadWaiter().WaitForLoadComplete(template_url_service());
+  }
+
+  void TearDown() override {
+    client_ = nullptr;
+    TemplateURLServiceUnitTestBase::TearDown();
+  }
+
+ protected:
+  std::unique_ptr<TemplateURLService> CreateService() override {
+    auto client = std::make_unique<MockTemplateURLServiceClient>();
+    client_ = client.get();
+    return std::make_unique<TemplateURLService>(
+        pref_service(), search_engine_choice_service(),
+        prepopulate_data_resolver(), regional_capabilities_service(),
+        profile_metrics_service(), std::make_unique<SearchTermsData>(),
+        /*web_data_service=*/nullptr, std::move(client),
+        base::RepeatingClosure());
+  }
+
+  MockTemplateURLServiceClient& client() { return *client_; }
+
+ private:
+  raw_ptr<MockTemplateURLServiceClient> client_ = nullptr;
+};
+
+class TemplateURLServiceSkipVisitTimeParamTest
+    : public TemplateURLServiceSkipVisitTimeTest,
+      public testing::WithParamInterface<bool> {};
+
+constexpr base::Time kOldTime = base::Time::FromTimeT(100);
+
+}  // namespace
+
+TEST_P(TemplateURLServiceSkipVisitTimeParamTest,
+       UpdatesVisitTimeOnlyWhenNotSkipped) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatureState(
+      switches::kSkipPrepopulatedTemplateURLVisitTimeUpdate, GetParam());
+
+  const TemplateURL* dse = template_url_service().GetDefaultSearchProvider();
+  const base::Time initial_dse_last_visited = dse->last_visited();
+  const GURL dse_search_url(
+      template_url_service().GenerateSearchURLForDefaultSearchProvider(
+          u"cats"));
+
+  testing::StrictMock<MockTemplateURLServiceObserver> observer;
+  base::ScopedObservation<TemplateURLService, TemplateURLServiceObserver>
+      observation(&observer);
+  observation.Observe(&template_url_service());
+
+  EXPECT_CALL(client(), SetKeywordSearchTermsForURL(dse_search_url, dse->id(),
+                                                    std::u16string(u"cats")));
+  EXPECT_CALL(observer, OnTemplateURLServiceChanged())
+      .Times(GetParam() ? 0 : 1);
+  template_url_service().OnHistoryURLVisited(
+      {dse_search_url, /*is_keyword_transition=*/false});
+  testing::Mock::VerifyAndClearExpectations(&client());
+  testing::Mock::VerifyAndClearExpectations(&observer);
+  EXPECT_EQ(dse->last_visited() == initial_dse_last_visited, GetParam());
+
+  observation.Reset();
+  std::unique_ptr<TemplateURLData> custom_data =
+      GenerateDummyTemplateURLData("custom");
+  custom_data->last_visited = kOldTime;
+  const TemplateURL* custom =
+      template_url_service().Add(std::make_unique<TemplateURL>(*custom_data));
+  observation.Observe(&template_url_service());
+
+  const GURL custom_search_url("http://customfoo/dogs");
+  EXPECT_CALL(client(),
+              SetKeywordSearchTermsForURL(custom_search_url, custom->id(),
+                                          std::u16string(u"dogs")));
+  EXPECT_CALL(observer, OnTemplateURLServiceChanged());
+  template_url_service().OnHistoryURLVisited(
+      {custom_search_url, /*is_keyword_transition=*/false});
+  testing::Mock::VerifyAndClearExpectations(&client());
+  testing::Mock::VerifyAndClearExpectations(&observer);
+  EXPECT_NE(custom->last_visited(), kOldTime);
+
+  observation.Reset();
+  std::unique_ptr<TemplateURLData> custom_dse_data =
+      GenerateDummyTemplateURLData("customdse");
+  custom_dse_data->last_visited = kOldTime;
+  TemplateURL* custom_dse = template_url_service().Add(
+      std::make_unique<TemplateURL>(*custom_dse_data));
+  template_url_service().SetUserSelectedDefaultSearchProvider(
+      custom_dse, search_engines::ChoiceMadeLocation::kOther);
+  observation.Observe(&template_url_service());
+
+  const GURL custom_dse_search_url("http://customdsefoo/birds");
+  EXPECT_CALL(client(), SetKeywordSearchTermsForURL(custom_dse_search_url,
+                                                    custom_dse->id(),
+                                                    std::u16string(u"birds")));
+  EXPECT_CALL(observer, OnTemplateURLServiceChanged());
+  template_url_service().OnHistoryURLVisited(
+      {custom_dse_search_url, /*is_keyword_transition=*/false});
+  EXPECT_NE(custom_dse->last_visited(), kOldTime);
+}
+
+INSTANTIATE_TEST_SUITE_P(,
+                         TemplateURLServiceSkipVisitTimeParamTest,
+                         testing::Bool());
+
+TEST_F(TemplateURLServiceSkipVisitTimeTest,
+       CoMatchingCustomEngineStillUpdated) {
+  base::test::ScopedFeatureList feature_list(
+      switches::kSkipPrepopulatedTemplateURLVisitTimeUpdate);
+  std::unique_ptr<TemplateURLData> prepopulated_data =
+      GenerateDummyTemplateURLData("shared");
+  prepopulated_data->prepopulate_id = 999999;
+  prepopulated_data->last_visited = kOldTime;
+  const TemplateURL* prepopulated = template_url_service().Add(
+      std::make_unique<TemplateURL>(*prepopulated_data));
+
+  std::unique_ptr<TemplateURLData> custom_data =
+      GenerateDummyTemplateURLData("shared");
+  custom_data->SetShortName(u"shared_custom");
+  custom_data->SetKeyword(u"shared_custom");
+  custom_data->last_visited = kOldTime;
+  const TemplateURL* custom =
+      template_url_service().Add(std::make_unique<TemplateURL>(*custom_data));
+
+  testing::StrictMock<MockTemplateURLServiceObserver> observer;
+  base::ScopedObservation<TemplateURLService, TemplateURLServiceObserver>
+      observation(&observer);
+  observation.Observe(&template_url_service());
+
+  const GURL search_url("http://sharedfoo/cats");
+  EXPECT_CALL(client(), SetKeywordSearchTermsForURL(
+                            search_url, prepopulated->id(), testing::_));
+  EXPECT_CALL(client(), SetKeywordSearchTermsForURL(search_url, custom->id(),
+                                                    testing::_));
+  EXPECT_CALL(observer, OnTemplateURLServiceChanged());
+  template_url_service().OnHistoryURLVisited(
+      {search_url, /*is_keyword_transition=*/false});
+
+  EXPECT_EQ(prepopulated->last_visited(), kOldTime);
+  EXPECT_NE(custom->last_visited(), kOldTime);
 }

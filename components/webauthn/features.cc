@@ -36,14 +36,28 @@ BASE_FEATURE(kWebAuthnRegisterForCloudMessages,
 // Not yet enabled by default.
 BASE_FEATURE(kDeleteOldHiddenPasskeys, base::FEATURE_DISABLED_BY_DEFAULT);
 
+// Kill switch, enabled by default in M160. Remove in or after M163.
+BASE_FEATURE(kWebAuthnDisableInControlledFrame,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
 #endif  // !BUILDFLAG(IS_ANDROID)
 
 // Enabled by default in M152. Remove in or after M155.
 BASE_FEATURE(kRejectRpIdsInsideCallersPublicSuffix,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
+// Not yet enabled by default.
+BASE_FEATURE(kWebAuthnRejectNonCanonicalRpIds,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
 // Enabled by default in M157. Remove in or after M160.
 BASE_FEATURE(kWebAuthnGpmPasskeyRecencyTolerance,
              base::FEATURE_ENABLED_BY_DEFAULT);
+
+#if BUILDFLAG(IS_CHROMEOS)
+// Kill switch, enabled by default in M160. Remove in or after M163.
+BASE_FEATURE(kWebAuthnRemoteDesktopClientOverrideForKiosk,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+#endif  // BUILDFLAG(IS_CHROMEOS)
 
 }  // namespace webauthn::features

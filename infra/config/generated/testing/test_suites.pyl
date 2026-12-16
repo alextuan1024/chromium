@@ -2180,26 +2180,6 @@
       },
     },
 
-    'gpu_webgl2_conformance_d3d11_passthrough_telemetry_tests': {
-      'webgl2_conformance_d3d11_passthrough_tests': {
-        'test_common': {
-          'mixins': [
-            'has_native_resultdb_integration',
-            'gpu_force_command_decoder_passthrough',
-            'gpu_force_angle_d3d11',
-            'gpu_force_high_performance_gpu',
-            'gpu_integration_test_webgl2_args',
-            'gpu_integration_test_common_args',
-          ],
-          'module_scheme': 'flat',
-        },
-        'telemetry_test_name': 'webgl2_conformance',
-        'swarming': {
-          'shards': 20,
-        },
-      },
-    },
-
     'gpu_webgl2_conformance_metal_passthrough_graphite_telemetry_tests': {
       'webgl2_conformance_metal_passthrough_graphite_tests': {
         'test_common': {
@@ -2218,26 +2198,6 @@
         'telemetry_test_name': 'webgl2_conformance',
         'swarming': {
           'shards': 20,
-        },
-      },
-    },
-
-    'gpu_webgl_conformance_d3d11_passthrough_telemetry_tests': {
-      'webgl_conformance_d3d11_passthrough_tests': {
-        'test_common': {
-          'mixins': [
-            'has_native_resultdb_integration',
-            'gpu_force_command_decoder_passthrough',
-            'gpu_force_angle_d3d11',
-            'gpu_force_high_performance_gpu',
-            'gpu_integration_test_webgl1_args',
-            'gpu_integration_test_common_args',
-          ],
-          'module_scheme': 'flat',
-        },
-        'telemetry_test_name': 'webgl1_conformance',
-        'swarming': {
-          'shards': 2,
         },
       },
     },
@@ -2529,6 +2489,24 @@
       },
     },
 
+    'legacy_webgl_conformance_d3d11_passthrough_tests': {
+      'webgl_conformance_d3d11_passthrough_tests': {
+        'test_common': {
+          'mixins': [
+            'has_native_resultdb_integration',
+            'gpu_force_command_decoder_passthrough',
+            'gpu_force_angle_d3d11',
+            'gpu_force_high_performance_gpu',
+            'gpu_integration_test_webgl1_args',
+            'gpu_integration_test_common_args',
+            'legacy_gpu_webgl_conformance_shards',
+          ],
+          'module_scheme': 'flat',
+        },
+        'telemetry_test_name': 'webgl1_conformance',
+      },
+    },
+
     'legacy_webgl_conformance_gles_passthrough_tests': {
       'webgl_conformance_gles_passthrough_tests': {
         'test_common': {
@@ -2742,6 +2720,36 @@
       },
     },
 
+    'litert_conversation_e2e_tests_cpu_suite': {
+      'litert_conversation_e2e_tests_cpu': {
+        'test_common': {
+          'mixins': [
+            'has_native_resultdb_integration',
+          ],
+          'args': [
+            '--benchmark_binary_dir=./',
+            '--backends=cpu',
+          ],
+        },
+        'test': 'litert_conversation_e2e_tests',
+      },
+    },
+
+    'litert_conversation_e2e_tests_gpu_suite': {
+      'litert_conversation_e2e_tests_gpu': {
+        'test_common': {
+          'mixins': [
+            'has_native_resultdb_integration',
+          ],
+          'args': [
+            '--benchmark_binary_dir=./',
+            '--backends=gpu',
+          ],
+        },
+        'test': 'litert_conversation_e2e_tests',
+      },
+    },
+
     'litert_e2e_tests_cpu_suite': {
       'litert_e2e_tests_cpu': {
         'test_common': {
@@ -2949,20 +2957,6 @@
           '--no-xvfb',
         ],
       },
-    },
-
-    'openscreen_chromium_gtests': {
-      'cast_unittests': {},
-      'components_unittests': {
-        'swarming': {
-          'shards': 2,
-        },
-      },
-      'media_unittests': {},
-      'openscreen_unittests': {},
-    },
-
-    'optimization_guide_android_gtests': {
     },
 
     'optimization_guide_cros_gtests': {
@@ -3203,8 +3197,6 @@
 
     'gpu_v8_win_release_telemetry_tests': [
       'gpu_passthrough_telemetry_tests',
-      'gpu_webgl2_conformance_d3d11_passthrough_telemetry_tests',
-      'gpu_webgl_conformance_d3d11_passthrough_telemetry_tests',
       'legacy_context_lost_passthrough_graphite_tests',
       'legacy_expected_color_pixel_passthrough_graphite_test',
       'legacy_info_collection_tests',
@@ -3212,6 +3204,7 @@
       'legacy_screenshot_sync_passthrough_graphite_tests',
       'legacy_trace_test',
       'legacy_webcodecs_tests',
+      'legacy_webgl_conformance_d3d11_passthrough_tests',
       'legacy_webrtc_tests',
     ],
 
@@ -4027,8 +4020,7 @@
           'chrome-intelligence-swarming-pool',
           'non-gce',
           'x64_ai_wpt_shards',
-          'linux_gpu_high_tier_gemma4_ai_wpt_dimensions',
-          'ci_only',
+          'linux_gpu_high_tier_ai_wpt_dimensions',
         ],
       },
       'chrome_ai_wpt_tests_manifest_gpu_high_tier_gemma4_suite': {
@@ -4036,7 +4028,7 @@
           'chrome-intelligence-swarming-pool',
           'non-gce',
           'x64_ai_wpt_shards',
-          'linux_gpu_high_tier_gemma4_ai_wpt_dimensions',
+          'linux_gpu_high_tier_ai_wpt_dimensions',
         ],
       },
       'chrome_ai_wpt_tests_manifest_gpu_high_tier_suite': {
@@ -4060,8 +4052,6 @@
           'chrome-intelligence-swarming-pool',
           'non-gce',
           'x64_ai_wpt_shards',
-          'linux_gpu_high_tier_gemma4_ai_wpt_dimensions',
-          'ci_only',
         ],
       },
       'chrome_ai_wpt_tests_manifest_gpu_low_tier_gemma4_suite': {
@@ -4069,7 +4059,6 @@
           'chrome-intelligence-swarming-pool',
           'non-gce',
           'x64_ai_wpt_shards',
-          'linux_gpu_high_tier_gemma4_ai_wpt_dimensions',
         ],
       },
       'chrome_ai_wpt_tests_manifest_gpu_low_tier_suite': {
@@ -4077,6 +4066,18 @@
           'chrome-intelligence-swarming-pool',
           'non-gce',
           'x64_ai_wpt_shards',
+        ],
+      },
+      'litert_conversation_e2e_tests_cpu_suite': {
+        'mixins': [
+          'chrome-intelligence-swarming-pool',
+          'non-gce',
+        ],
+      },
+      'litert_conversation_e2e_tests_gpu_suite': {
+        'mixins': [
+          'chrome-intelligence-swarming-pool',
+          'non-gce',
         ],
       },
       'litert_e2e_tests_cpu_suite': {
@@ -4131,13 +4132,15 @@
           'ci_only',
         ],
       },
-      'chrome_ai_wpt_tests_manifest_gemma4_conversation_suite': {
+      'chrome_ai_wpt_tests_manifest_gemma4_conversation_suite': {},
+      'chrome_ai_wpt_tests_manifest_gemma4_suite': {
         'mixins': [
           'ci_only',
         ],
       },
-      'chrome_ai_wpt_tests_manifest_gemma4_suite': {},
       'chrome_ai_wpt_tests_manifest_suite': {},
+      'litert_conversation_e2e_tests_cpu_suite': {},
+      'litert_conversation_e2e_tests_gpu_suite': {},
       'litert_e2e_tests_cpu_suite': {},
       'litert_e2e_tests_gpu_suite': {},
       'litert_lm_advanced_main_legacy_tests_cpu_suite': {},
@@ -4146,27 +4149,6 @@
       'model_validation_tests_suite': {},
       'ondevice_api_scrape_tests_suite': {},
       'ondevice_stability_tests_suite': {},
-    },
-
-    'optimization_guide_win32_script_tests': {
-      'model_validation_tests_light_suite': {
-        'mixins': [
-          'gce',
-          'win10',
-        ],
-      },
-      'model_validation_tests_suite': {
-        'mixins': [
-          'gce',
-          'win10',
-        ],
-      },
-      'ondevice_stability_tests_suite': {
-        'variants': [
-          'WIN_HIGH_PERF_AMD',
-          'WIN_HIGH_PERF_NVIDIA',
-        ],
-      },
     },
 
     'optimization_guide_win64_script_tests': {
@@ -4183,7 +4165,6 @@
           'chrome-intelligence-swarming-pool',
           'x64_ai_wpt_shards',
           'win_cpu_ai_wpt_dimensions',
-          'ci_only',
         ],
       },
       'chrome_ai_wpt_tests_manifest_cpu_gemma4_suite': {
@@ -4191,6 +4172,7 @@
           'chrome-intelligence-swarming-pool',
           'x64_ai_wpt_shards',
           'win_cpu_ai_wpt_dimensions',
+          'ci_only',
         ],
       },
       'chrome_ai_wpt_tests_manifest_cpu_suite': {
@@ -4214,8 +4196,7 @@
           'chrome-intelligence-swarming-pool',
           'non-gce',
           'x64_ai_wpt_shards',
-          'win_gpu_gemma4_ai_wpt_dimensions',
-          'ci_only',
+          'win_gpu_ai_wpt_dimensions',
         ],
       },
       'chrome_ai_wpt_tests_manifest_gpu_high_tier_gemma4_suite': {
@@ -4223,7 +4204,8 @@
           'chrome-intelligence-swarming-pool',
           'non-gce',
           'x64_ai_wpt_shards',
-          'win_gpu_gemma4_ai_wpt_dimensions',
+          'win_gpu_ai_wpt_dimensions',
+          'ci_only',
         ],
       },
       'chrome_ai_wpt_tests_manifest_gpu_high_tier_suite': {
@@ -4248,8 +4230,7 @@
           'chrome-intelligence-swarming-pool',
           'non-gce',
           'x64_ai_wpt_shards',
-          'win_gpu_gemma4_ai_wpt_dimensions',
-          'ci_only',
+          'win_gpu_ai_wpt_dimensions',
         ],
       },
       'chrome_ai_wpt_tests_manifest_gpu_low_tier_gemma4_suite': {
@@ -4257,7 +4238,8 @@
           'chrome-intelligence-swarming-pool',
           'non-gce',
           'x64_ai_wpt_shards',
-          'win_gpu_gemma4_ai_wpt_dimensions',
+          'win_gpu_ai_wpt_dimensions',
+          'ci_only',
         ],
       },
       'chrome_ai_wpt_tests_manifest_gpu_low_tier_suite': {
@@ -4268,32 +4250,52 @@
           'win_gpu_ai_wpt_dimensions',
         ],
       },
+      'litert_conversation_e2e_tests_cpu_suite': {
+        'mixins': [
+          'chrome-intelligence-swarming-pool',
+          'non-gce',
+          'win-any',
+          'x86-64',
+        ],
+      },
+      'litert_conversation_e2e_tests_gpu_suite': {
+        'mixins': [
+          'chrome-intelligence-swarming-pool',
+          'non-gce',
+          'win-any',
+          'x86-64',
+        ],
+      },
       'litert_e2e_tests_cpu_suite': {
         'mixins': [
           'chrome-intelligence-swarming-pool',
           'non-gce',
-          'win10',
+          'win-any',
+          'x86-64',
         ],
       },
       'litert_e2e_tests_gpu_suite': {
         'mixins': [
           'chrome-intelligence-swarming-pool',
           'non-gce',
-          'win10',
+          'win-any',
+          'x86-64',
         ],
       },
       'litert_lm_advanced_main_legacy_tests_cpu_suite': {
         'mixins': [
           'chrome-intelligence-swarming-pool',
           'non-gce',
-          'win10',
+          'win-any',
+          'x86-64',
         ],
       },
       'litert_lm_advanced_main_legacy_tests_gpu_suite': {
         'mixins': [
           'chrome-intelligence-swarming-pool',
           'non-gce',
-          'win10',
+          'win-any',
+          'x86-64',
         ],
       },
       'model_validation_tests_light_suite': {
@@ -4330,12 +4332,12 @@
           'ci_only',
         ],
       },
-      'chrome_ai_wpt_tests_manifest_gemma4_conversation_suite': {
+      'chrome_ai_wpt_tests_manifest_gemma4_conversation_suite': {},
+      'chrome_ai_wpt_tests_manifest_gemma4_suite': {
         'mixins': [
           'ci_only',
         ],
       },
-      'chrome_ai_wpt_tests_manifest_gemma4_suite': {},
       'chrome_ai_wpt_tests_manifest_suite': {},
       'model_validation_tests_light_suite': {},
       'model_validation_tests_suite': {},

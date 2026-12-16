@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_set>
@@ -16,8 +17,10 @@
 
 #include "base/containers/circular_deque.h"
 #include "base/gtest_prod_util.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/timer/timer.h"
+#include "base/values.h"
 #include "content/browser/devtools/protocol/devtools_domain_handler.h"
 #include "content/browser/devtools/protocol/tracing.h"
 #include "content/common/content_export.h"
@@ -28,6 +31,7 @@
 #include "mojo/public/cpp/bindings/remote.h"
 #include "services/resource_coordinator/public/mojom/memory_instrumentation/memory_instrumentation.mojom-forward.h"
 #include "services/tracing/public/cpp/perfetto/perfetto_config.h"
+#include "services/tracing/public/cpp/trace_json_event_parser.h"
 #include "third_party/perfetto/include/perfetto/tracing/tracing.h"
 #include "ui/gfx/geometry/size.h"
 
@@ -49,6 +53,7 @@ class FrameTreeNode;
 class DevToolsAgentHostImpl;
 class DevToolsVideoConsumer;
 class DevToolsIOContext;
+class DevToolsStreamFile;
 class DevToolsSession;
 class NavigationRequest;
 class TracingProcessSetMonitor;
@@ -83,12 +88,13 @@ class TracingHandler : public DevToolsDomainHandler,
   // DevToolsDomainHandler implementation.
   void WillInitiatePrerender(FrameTreeNode* ftn);
 
-  void Wire(UberDispatcher* dispatcher) override;
+  CONTENT_EXPORT void Wire(UberDispatcher* dispatcher) override;
   Response Disable() override;
 
-  void OnTraceDataCollected(std::unique_ptr<std::string> trace_fragment);
+  CONTENT_EXPORT void OnTraceDataCollected(
+      std::unique_ptr<std::string> trace_fragment);
   void OnTraceComplete();
-  void OnTraceToStreamComplete(const std::string& stream_handle);
+  CONTENT_EXPORT void OnTraceToStreamComplete(std::string stream_handle);
 
   // Protocol methods.
   void Start(std::optional<std::string> categories,
@@ -104,6 +110,8 @@ class TracingHandler : public DevToolsDomainHandler,
              std::optional<int> screenshot_max_count,
              std::unique_ptr<StartCallback> callback) override;
   Response End() override;
+  void Clone(std::unique_ptr<CloneCallback> callback) override;
+  void Flush(std::unique_ptr<FlushCallback> callback) override;
   void GetCategories(std::unique_ptr<GetCategoriesCallback> callback) override;
   void GetTrackEventDescriptor(
       std::unique_ptr<GetTrackEventDescriptorCallback> callback) override;
@@ -122,16 +130,6 @@ class TracingHandler : public DevToolsDomainHandler,
 
   class PerfettoTracingSession;
 
-  struct TraceDataBufferState {
-   public:
-    std::string data;
-    size_t pos = 0;
-    int open_braces = 0;
-    bool in_string = false;
-    bool slashed = false;
-    size_t offset = 0;
-  };
-
   void OnRecordingEnabled(std::unique_ptr<StartCallback> callback,
                           const std::string& error_msg);
   void OnBufferUsage(bool success,
@@ -143,6 +141,11 @@ class TracingHandler : public DevToolsDomainHandler,
       std::unique_ptr<RequestMemoryDumpCallback> callback,
       memory_instrumentation::mojom::RequestOutcome outcome,
       uint64_t dump_id);
+  // Returns an error unless a tracing session is recording.
+  Response CheckIsRecording() const;
+  void OnTraceCloned(std::unique_ptr<CloneCallback> callback,
+                     scoped_refptr<DevToolsStreamFile> stream,
+                     std::optional<std::string> error);
   void OnFrameFromVideoConsumer(scoped_refptr<media::VideoFrame> frame);
   struct PendingFrameMetadata {
     base::TimeDelta timestamp;
@@ -162,12 +165,8 @@ class TracingHandler : public DevToolsDomainHandler,
 
   bool EncodeVideoScreenshot(scoped_refptr<media::VideoFrame> frame);
   void ResetVideoEncodingService();
-  // Assuming that the input is a potentially incomplete string representation
-  // of a comma separated list of JSON objects, return the longest prefix that
-  // is a valid list and store the rest to be used in subsequent calls.
-  CONTENT_EXPORT std::string UpdateTraceDataBuffer(
-      const std::string& trace_fragment);
 
+  void EmitTraceEvents(std::vector<base::DictValue> parsed_events);
   void SetupTimer(double usage_reporting_interval);
   void UpdateBufferUsage();
   void StopTracing(
@@ -219,7 +218,7 @@ class TracingHandler : public DevToolsDomainHandler,
   bool gzip_compression_;
   bool proto_format_;
   double buffer_usage_reporting_interval_;
-  TraceDataBufferState trace_data_buffer_state_;
+  tracing::TraceJsonEventParser trace_event_parser_;
   std::unique_ptr<DevToolsVideoConsumer> video_consumer_;
   int number_of_screenshots_from_video_consumer_ = 0;
   // Resolved per-session screenshot capture settings. Populated from the

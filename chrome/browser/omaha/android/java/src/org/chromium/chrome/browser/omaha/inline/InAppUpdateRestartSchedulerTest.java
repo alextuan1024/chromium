@@ -88,7 +88,7 @@ public class InAppUpdateRestartSchedulerTest {
 
         PowerManager powerManager = (PowerManager) mContext.getSystemService(Context.POWER_SERVICE);
         mShadowPowerManager = Shadows.shadowOf(powerManager);
-        mShadowPowerManager.setIsInteractive(true);
+        mShadowPowerManager.turnScreenOn(true);
 
         mScheduler = new InAppUpdateRestartScheduler();
         InAppUpdateRestartScheduler.setInstanceForTesting(mScheduler);
@@ -287,7 +287,7 @@ public class InAppUpdateRestartSchedulerTest {
 
     @Test
     public void testSkip_whenScreenNotInteractive() {
-        mShadowPowerManager.setIsInteractive(false);
+        mShadowPowerManager.turnScreenOn(false);
         var watcher = expectEvents(InAppUpdateBackgroundRestartEvent.SKIPPED_SCREEN_LOCKED);
 
         stop();
@@ -299,7 +299,7 @@ public class InAppUpdateRestartSchedulerTest {
     @Test
     public void testSkip_whenIncognitoTabsOpen() {
         IncognitoTabHost host = mock(IncognitoTabHost.class);
-        when(host.hasIncognitoTabs()).thenReturn(true);
+        when(host.hasIncognitoTabs(/* otrProfile= */ null)).thenReturn(true);
         IncognitoTabHostRegistry.getInstance().register(host);
         var watcher = expectEvents(InAppUpdateBackgroundRestartEvent.SKIPPED_INCOGNITO);
 
@@ -468,7 +468,7 @@ public class InAppUpdateRestartSchedulerTest {
         InAppUpdatePolicy.setUpdateDownloaded(true);
 
         IncognitoTabHost host = mock(IncognitoTabHost.class);
-        when(host.hasIncognitoTabs()).thenReturn(true);
+        when(host.hasIncognitoTabs(/* otrProfile= */ null)).thenReturn(true);
         IncognitoTabHostRegistry.getInstance().register(host);
         InAppUpdateRestartScheduler.scheduleForegroundServiceRetry(0);
         assertNothingScheduled();

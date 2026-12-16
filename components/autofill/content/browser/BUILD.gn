@@ -49,6 +49,7 @@ static_library("browser") {
   ]
   deps = [
     "//base:i18n",
+    "//base/i18n:language_tag",
     "//components/autofill/core/browser/integrators/password_manager",
     "//components/credential_management:browser",
     "//components/page_load_metrics/browser",
@@ -95,6 +96,8 @@ source_set("test_support") {
     "content_autofill_driver_test_api.h",
     "integrators/custom_form_controls/mock_custom_form_control_agent.cc",
     "integrators/custom_form_controls/mock_custom_form_control_agent.h",
+    "mock_autofill_agent.cc",
+    "mock_autofill_agent.h",
     "test_autofill_client_injector.cc",
     "test_autofill_client_injector.h",
     "test_autofill_driver_injector.cc",
@@ -123,6 +126,7 @@ source_set("test_support") {
 
   deps = [
     "//base",
+    "//base/test:test_support",
     "//components/keyed_service/content",
   ]
 }
@@ -145,6 +149,7 @@ source_set("unit_tests") {
     ":browser",
     ":test_support",
     "//base",
+    "//base/i18n:language_tag",
     "//components/autofill/content/common/mojom",
     "//components/autofill/core/browser",
     "//components/autofill/core/browser:test_support",
@@ -178,6 +183,7 @@ source_set("browser_tests") {
   deps = [
     ":test_support",
     "//base",
+    "//base/i18n:language_tag",
     "//content/public/browser",
     "//content/test:browsertest_support",
     "//content/test:test_support",

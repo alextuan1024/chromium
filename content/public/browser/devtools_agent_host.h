@@ -38,6 +38,7 @@ class RenderFrameHost;
 class WebContents;
 class RenderProcessHost;
 class ServiceWorkerContext;
+class StoragePartition;
 
 // Describes interface for managing devtools agents from browser process.
 class CONTENT_EXPORT DevToolsAgentHost
@@ -50,8 +51,9 @@ class CONTENT_EXPORT DevToolsAgentHost
     // --remote-debugging-port.
     // The server does not require explicit user approval for debugging.
     kDefault,
-    // Each debugging connection will be rejected until the user explicitly
-    // approves it.
+    // Each debugging connection is rejected unless the user explicitly
+    // approves it or the client presents a valid auth token issued after a
+    // prior approval.
     kWithApprovalOnly,
   };
 
@@ -257,6 +259,9 @@ class CONTENT_EXPORT DevToolsAgentHost
   static void DetachAllClients();
 
   virtual RenderProcessHost* GetProcessHost() = 0;
+
+  // Returns the `StoragePartition` associated with this host, if any.
+  virtual StoragePartition* GetStoragePartition() = 0;
 
  protected:
   friend class base::RefCounted<DevToolsAgentHost>;

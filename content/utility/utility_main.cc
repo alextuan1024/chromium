@@ -10,7 +10,6 @@
 #include "base/debug/alias.h"
 #include "base/debug/debugger.h"
 #include "base/debug/leak_annotations.h"
-#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/immediate_crash.h"
 #include "base/message_loop/message_pump_type.h"
@@ -24,7 +23,6 @@
 #include "base/timer/hi_res_timer_manager.h"
 #include "build/build_config.h"
 #include "components/on_device_translation/buildflags/buildflags.h"
-#include "components/webrtc/features.h"
 #include "content/child/child_process.h"
 #include "content/common/content_switches_internal.h"
 #include "content/common/features.h"
@@ -352,7 +350,10 @@ int UtilityMain(MainFunctionParams parameters) {
       break;
     case sandbox::mojom::Sandbox::kOnDeviceModelExecution:
       on_device_model::AddSandboxLinuxOptions(sandbox_options);
-      pre_sandbox_hook = base::BindOnce(&on_device_model::PreSandboxHook);
+      pre_sandbox_hook = base::BindOnce(
+          &on_device_model::PreSandboxHook,
+          /*run_pre_sandbox_init=*/utility_sub_type ==
+              on_device_model::mojom::OnDeviceModelService::Name_);
       break;
     case sandbox::mojom::Sandbox::kSpeechRecognition:
       pre_sandbox_hook =
@@ -512,9 +513,7 @@ int UtilityMain(MainFunctionParams parameters) {
   base::ThreadType io_thread_type = base::ThreadType::kDefault;
   // The video capture service's IO thread carries time-sensitive video frame
   // deliveries over mojo channels.
-  if (utility_sub_type == video_capture::mojom::VideoCaptureService::Name_ &&
-      base::FeatureList::IsEnabled(
-          webrtc::features::kWebRTCBoostMediaIOThreads)) {
+  if (utility_sub_type == video_capture::mojom::VideoCaptureService::Name_) {
     io_thread_type = base::ThreadType::kPresentation;
   }
   ChildProcess utility_process(io_thread_type);

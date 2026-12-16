@@ -18,10 +18,12 @@ import static org.mockito.Mockito.when;
 import android.content.Context;
 import android.graphics.Color;
 
+import org.jni_zero.JniRawPtr;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
@@ -36,7 +38,6 @@ import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
-import org.chromium.chrome.R;
 import org.chromium.chrome.browser.browser_controls.BrowserControlsVisibilityManager;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.layouts.CompositorModelChangeProcessor;
@@ -45,7 +46,9 @@ import org.chromium.chrome.browser.layouts.LayoutType;
 import org.chromium.chrome.browser.layouts.scene_layer.SceneLayer;
 import org.chromium.chrome.browser.layouts.scene_layer.SceneLayerJni;
 import org.chromium.chrome.browser.tab.Tab;
+import org.chromium.chrome.browser.tab.TabObserver;
 import org.chromium.chrome.browser.theme.ToolbarThemeColorProvider;
+import org.chromium.chrome.browser.toolbar.R;
 import org.chromium.chrome.browser.toolbar.ToolbarProgressBar;
 import org.chromium.ui.modelutil.PropertyKey;
 import org.chromium.ui.modelutil.PropertyModel;
@@ -96,7 +99,7 @@ public class TopToolbarSceneLayerTest {
                         invocation -> {
                             mSceneLayer = invocation.getArgument(0);
                             mSceneLayer.setNativePtr(1L);
-                            return 1L;
+                            return JniRawPtr.createForTesting(1L);
                         });
         doAnswer(
                         invocation -> {
@@ -127,14 +130,17 @@ public class TopToolbarSceneLayerTest {
                                     model, view, binder, mFrameRequestSupplier, () -> {}, true);
                         });
         mTabSupplier.set(mTab);
-        mProgressBar = new ToolbarProgressBar(mContext, Robolectric.buildAttributeSet().build());
+        mProgressBar =
+                new ToolbarProgressBar(
+                        mContext, Robolectric.getAttributeSetFromXml(R.xml.empty_attribute_set));
     }
 
     @Test
     @EnableFeatures(ChromeFeatureList.TOP_TOOLBAR_SCENE_LAYER_SKIP_UPDATE_ON_PROGRESS)
     public void testProgressBarUpdateSkipsUpdateToolbarLayer() {
         AtomicReference<@Nullable ResourceManager> resourceManagerRef = new AtomicReference<>();
-        TopToolbarOverlayCoordinator coordinator = createCoordinator(resourceManagerRef::get);
+        TopToolbarOverlayCoordinator coordinator =
+                createCoordinator(resourceManagerRef::get, mProgressBar);
 
         // Frame 1 with null ResourceManager skips JNI pushes and preserves dirty state.
         mFrameRequestSupplier.set(1L);
@@ -145,7 +151,7 @@ public class TopToolbarSceneLayerTest {
         // Trigger a toolbar-only property change; both layers push because mProgressBarDirty
         // was preserved from frame 1.
         resourceManagerRef.set(mResourceManager);
-        coordinator.setYOffset(6.0f);
+        coordinator.setXOffset(6.0f);
         mFrameRequestSupplier.set(2L);
         verifyUpdateToolbarLayerCount(1);
         verifyUpdateProgressBarCount(1);
@@ -159,7 +165,7 @@ public class TopToolbarSceneLayerTest {
 
         // Frame 4 updating only a toolbar-layer property pushes only updateToolbarLayer.
         clearInvocations(mTopToolbarSceneLayerNatives);
-        mCaptureResourceIdSupplier.set(42L);
+        coordinator.setXOffset(12.0f);
         mFrameRequestSupplier.set(4L);
         verifyUpdateToolbarLayerCount(1);
         verifyUpdateProgressBarCount(0);
@@ -167,7 +173,7 @@ public class TopToolbarSceneLayerTest {
         // Frame 5 updating both pushes both.
         clearInvocations(mTopToolbarSceneLayerNatives);
         mProgressBar.setAlpha(0.0f);
-        coordinator.setYOffset(12.0f);
+        coordinator.setXOffset(18.0f);
         mFrameRequestSupplier.set(5L);
         verifyUpdateToolbarLayerCount(1);
         verifyUpdateProgressBarCount(1);
@@ -178,7 +184,8 @@ public class TopToolbarSceneLayerTest {
     @Test
     @DisableFeatures(ChromeFeatureList.TOP_TOOLBAR_SCENE_LAYER_SKIP_UPDATE_ON_PROGRESS)
     public void testFlagDisabledPushesBothOnProgressBarUpdate() {
-        TopToolbarOverlayCoordinator coordinator = createCoordinator(() -> mResourceManager);
+        TopToolbarOverlayCoordinator coordinator =
+                createCoordinator(() -> mResourceManager, mProgressBar);
 
         mFrameRequestSupplier.set(1L);
         verifyUpdateToolbarLayerCount(1);
@@ -193,8 +200,30 @@ public class TopToolbarSceneLayerTest {
         coordinator.destroy();
     }
 
+    @Test
+    @EnableFeatures(ChromeFeatureList.TOP_TOOLBAR_SCENE_LAYER_SKIP_UPDATE_ON_PROGRESS)
+    public void testProgressBarNullAlwaysPushesToolbarLayer() {
+        TopToolbarOverlayCoordinator coordinator =
+                createCoordinator(() -> mResourceManager, /* progressBar= */ null);
+        ArgumentCaptor<TabObserver> tabObserverCaptor = ArgumentCaptor.forClass(TabObserver.class);
+        verify(mTab).addObserver(tabObserverCaptor.capture());
+
+        mFrameRequestSupplier.set(1L);
+        verifyUpdateToolbarLayerCount(1);
+        verifyUpdateProgressBarCount(1);
+
+        clearInvocations(mTopToolbarSceneLayerNatives);
+        tabObserverCaptor.getValue().onLoadProgressChanged(mTab, 0.5f);
+        mFrameRequestSupplier.set(2L);
+        verifyUpdateToolbarLayerCount(1);
+        verifyUpdateProgressBarCount(1);
+
+        coordinator.destroy();
+    }
+
     private TopToolbarOverlayCoordinator createCoordinator(
-            Supplier<? extends @Nullable ResourceManager> resourceManagerSupplier) {
+            Supplier<? extends @Nullable ResourceManager> resourceManagerSupplier,
+            @Nullable ToolbarProgressBar progressBar) {
         return new TopToolbarOverlayCoordinator(
                 mContext,
                 mLayoutManager,
@@ -208,13 +237,13 @@ public class TopToolbarSceneLayerTest {
                 LayoutType.BROWSING,
                 false,
                 mCaptureResourceIdSupplier,
-                mProgressBar);
+                progressBar);
     }
 
     private void verifyUpdateToolbarLayerCount(int expectedCount) {
         verify(mTopToolbarSceneLayerNatives, times(expectedCount))
                 .updateToolbarLayer(
-                        anyLong(),
+                        any(),
                         any(),
                         anyInt(),
                         anyInt(),
@@ -232,7 +261,7 @@ public class TopToolbarSceneLayerTest {
     private void verifyUpdateProgressBarCount(int expectedCount) {
         verify(mTopToolbarSceneLayerNatives, times(expectedCount))
                 .updateProgressBar(
-                        anyLong(),
+                        any(),
                         anyInt(),
                         anyInt(),
                         anyInt(),

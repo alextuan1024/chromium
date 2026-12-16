@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/observer_list.h"
 #include "build/build_config.h"
@@ -25,12 +26,12 @@
 #include "components/signin/public/identity_manager/diagnostics_provider.h"
 #include "components/signin/public/identity_manager/primary_account_mutator.h"
 #include "google_apis/gaia/gaia_auth_util.h"
+#include "google_apis/gaia/gaia_id.h"
 #include "google_apis/gaia/google_service_auth_error.h"
 #include "services/network/public/cpp/shared_url_loader_factory.h"
 
 #if BUILDFLAG(IS_ANDROID)
 #include "base/android/jni_string.h"
-#include "base/feature_list.h"
 #include "base/metrics/histogram_functions.h"
 #include "components/signin/internal/identity_manager/profile_oauth2_token_service_delegate.h"
 #include "components/signin/public/android/jni_headers/IdentityManagerImpl_jni.h"
@@ -339,13 +340,6 @@ AccountInfo IdentityManager::FindExtendedAccountInfo(
 
 AccountInfo IdentityManager::FindExtendedAccountInfoByAccountId(
     const CoreAccountId& account_id) const {
-  // Skip the the token check if the switch is enabled, for consistency with the
-  // behavior of FindExtendedAccountInfoByEmailAddress
-  if (!HasAccountWithRefreshToken(account_id) &&
-      !base::FeatureList::IsEnabled(
-          switches::kSkipRefreshTokenCheckInIdentityManager)) {
-    return AccountInfo();
-  }
   // AccountTrackerService returns an empty AccountInfo if the account is not
   // found.
   return account_tracker_service_->GetAccountInfo(account_id);
@@ -353,40 +347,16 @@ AccountInfo IdentityManager::FindExtendedAccountInfoByAccountId(
 
 AccountInfo IdentityManager::FindExtendedAccountInfoByEmailAddress(
     std::string_view email_address) const {
-  AccountInfo account_info =
-      account_tracker_service_->FindAccountInfoByEmail(email_address);
-  // Skip the the token check if the switch is enabled.
-  // This prevents a crash that occurs when the account info is retrieved before
-  // the account's refresh token is available, causing the check to fail.
-  // See https://crbug.com/366252188 and https://crbug.com/40183609
-  if (base::FeatureList::IsEnabled(
-          switches::kSkipRefreshTokenCheckInIdentityManager)) {
-    return account_info;
-  }
-  // AccountTrackerService always returns an AccountInfo, even on failure. In
-  // case of failure, the AccountInfo will be unpopulated, thus we should not
-  // be able to find a valid refresh token.
-  return HasAccountWithRefreshToken(account_info.GetAccountId())
-             ? account_info
-             : AccountInfo();
+  // AccountTrackerService returns an empty AccountInfo if the account is not
+  // found.
+  return account_tracker_service_->FindAccountInfoByEmail(email_address);
 }
 
 AccountInfo IdentityManager::FindExtendedAccountInfoByGaiaId(
     const GaiaId& gaia_id) const {
-  AccountInfo account_info =
-      account_tracker_service_->FindAccountInfoByGaiaId(gaia_id);
-  // Skip the the token check if the switch is enabled, for consistency with the
-  // behavior of FindExtendedAccountInfoByEmailAddress
-  if (base::FeatureList::IsEnabled(
-          switches::kSkipRefreshTokenCheckInIdentityManager)) {
-    return account_info;
-  }
-  // AccountTrackerService always returns an AccountInfo, even on failure. In
-  // case of failure, the AccountInfo will be unpopulated, thus we should not
-  // be able to find a valid refresh token.
-  return HasAccountWithRefreshToken(account_info.GetAccountId())
-             ? account_info
-             : AccountInfo();
+  // AccountTrackerService returns an empty AccountInfo if the account is not
+  // found.
+  return account_tracker_service_->FindAccountInfoByGaiaId(gaia_id);
 }
 
 AccountsInCookieJarInfo IdentityManager::GetAccountsInCookieJar() const {
@@ -441,6 +411,16 @@ DeviceAccountsSynchronizer* IdentityManager::GetDeviceAccountsSynchronizer() {
 #if BUILDFLAG(IS_IOS)
 std::vector<AccountInfo> IdentityManager::GetAccountsOnDevice() const {
   return token_service_->GetAccountsOnDevice();
+}
+
+std::optional<AccountInfo> IdentityManager::FindAccountInfoOnDeviceByGaiaId(
+    const GaiaId& gaia_id) const {
+  for (const AccountInfo& account_info : GetAccountsOnDevice()) {
+    if (account_info.GetGaiaId() == gaia_id) {
+      return account_info;
+    }
+  }
+  return std::nullopt;
 }
 #endif
 
@@ -699,6 +679,12 @@ void IdentityManager::OnEndBatchChanges() {
   for (auto& observer : observer_list_) {
     observer.OnEndBatchOfRefreshTokenStateChanges();
   }
+#if BUILDFLAG(IS_ANDROID)
+  if (java_identity_manager_) {
+    Java_IdentityManagerImpl_onEndBatchOfRefreshTokenStateChanges(
+        base::android::AttachCurrentThread(), java_identity_manager_);
+  }
+#endif
 }
 
 void IdentityManager::OnAuthErrorChanged(

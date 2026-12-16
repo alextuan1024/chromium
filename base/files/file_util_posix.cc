@@ -68,7 +68,6 @@
 #if BUILDFLAG(IS_ANDROID)
 #include "base/android/content_uri_utils.h"
 #include "base/android/virtual_document_path.h"
-#include "base/os_compat_android.h"
 #endif
 
 #if !BUILDFLAG(IS_IOS)
@@ -551,22 +550,27 @@ bool DoCopyDirectory(const FilePath& from_path,
 // descriptor `at_fd`. If `path` is relative and `at_fd` has the special value
 // AT_FDCWD, then `path` is considered relative to the current working directory
 // of the running process.
-bool DoDeleteFile(const PlatformFile at_fd,
-                  const char* const path,
-                  const bool recursive) {
+// Returns 0 on success, or a non-zero errno value on failure.
+int DoDeleteFile(const PlatformFile at_fd,
+                 const char* const path,
+                 const bool recursive) {
   // Get info about item to remove.
   stat_wrapper_t st;
   if (HANDLE_EINTR(fstatat(at_fd, path, &st, AT_SYMLINK_NOFOLLOW)) < 0) {
+    const int saved_errno = errno;
     VPLOG(1) << "Cannot stat " << std::quoted(path);
-    return errno == ENOENT;
+    return saved_errno == ENOENT ? 0 : saved_errno;
   }
 
   // Check if it is a directory or a file.
   if (!S_ISDIR(st.st_mode)) {
     // It is a file or a symlink. Delete it.
-    const bool deleted = unlinkat(at_fd, path, 0) == 0;
-    VPLOG_IF(1, !deleted) << "Cannot delete " << std::quoted(path);
-    return deleted || errno == ENOENT;
+    if (unlinkat(at_fd, path, 0) == 0) {
+      return 0;
+    }
+    const int saved_errno = errno;
+    VPLOG(1) << "Cannot delete " << std::quoted(path);
+    return saved_errno == ENOENT ? 0 : saved_errno;
   }
 
   // It is a directory.
@@ -576,17 +580,19 @@ bool DoDeleteFile(const PlatformFile at_fd,
     const PlatformFile fd = HANDLE_EINTR(
         openat(at_fd, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (fd < 0) {
+      const int saved_errno = errno;
       VPLOG(1) << "Cannot open dir " << std::quoted(path);
-      return false;
+      return saved_errno;
     }
 
     // Create a DIR object from the directory file descriptor.
     // This transfers the ownership of `fd` to `dir` in case of success.
     const std::unique_ptr<DIR, CloseDir> dir(fdopendir(fd));
     if (!dir) {
+      const int saved_errno = errno;
       VPLOG(1) << "Cannot start reading dir " << std::quoted(path);
       IGNORE_EINTR(close(fd));
-      return false;
+      return saved_errno;
     }
 
     // Check all the items in the directory.
@@ -598,39 +604,61 @@ bool DoDeleteFile(const PlatformFile at_fd,
       }
 
       // Recursively delete the found item.
-      if (const std::string_view s = entry->d_name;
-          s != "." && s != ".." && !DoDeleteFile(fd, entry->d_name, true)) {
-        return false;
+      if (const std::string_view s = entry->d_name; s != "." && s != "..") {
+        if (const int error = DoDeleteFile(fd, entry->d_name, true);
+            error != 0) {
+          return error;
+        }
       }
     }
 
     // Finished enumerating the items in the directory.
-    if (errno != 0) {
+    if (const int saved_errno = errno; saved_errno != 0) {
       VPLOG(1) << "Cannot read dir " << std::quoted(path);
-      return false;
+      return saved_errno;
     }
   }
 
   // Remove the (now possibly empty) directory.
-  const bool removed = unlinkat(at_fd, path, AT_REMOVEDIR) == 0;
-  VPLOG_IF(1, !removed) << "Cannot remove " << std::quoted(path);
-  return removed || errno == ENOENT;
+  if (unlinkat(at_fd, path, AT_REMOVEDIR) == 0) {
+    return 0;
+  }
+  const int saved_errno = errno;
+  VPLOG(1) << "Cannot remove " << std::quoted(path);
+  return saved_errno == ENOENT ? 0 : saved_errno;
 }
 
 // TODO(erikkay): The Windows version of this accepts paths like "foo/bar/*"
 // which works both with and without the recursive flag.  I'm not sure we need
 // that functionality. If not, remove from file_util_win.cc, otherwise add it
 // here.
-bool DoDeleteFile(const FilePath& path, bool recursive) {
+// Returns 0 on success, or a non-zero errno value on failure.
+int DoDeleteFile(const FilePath& path, bool recursive) {
   ScopedBlockingCall scoped_blocking_call(FROM_HERE, BlockingType::MAY_BLOCK);
 
 #if BUILDFLAG(IS_ANDROID)
   if (path.IsContentUri()) {
-    return internal::DeleteContentUri(path);
+    // ContentResolver.delete() does not expose a POSIX errno; report EIO so
+    // callers inspecting File::GetLastFileError() see a non-zero error.
+    return internal::DeleteContentUri(path) ? 0 : EIO;
   }
 #endif  // BUILDFLAG(IS_ANDROID)
 
   return DoDeleteFile(AT_FDCWD, path.value().c_str(), recursive);
+}
+
+// Deletes the file/directory at `path` (recursively if `recursive` and `path`
+// names a directory), returning true on success. Restores `errno` after
+// internal cleanup and `ScopedBlockingCall` teardown and returns false on
+// failure.
+bool DeleteFileOrSetLastError(const FilePath& path, bool recursive) {
+  const int error = DoDeleteFile(path, recursive);
+  if (error == 0) {
+    return true;
+  }
+
+  errno = error;
+  return false;
 }
 
 #if !BUILDFLAG(IS_APPLE)
@@ -709,6 +737,54 @@ bool IsVisibleToUser(const FilePath& path) {
 
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
+#if BUILDFLAG(IS_ANDROID)
+int ReadAndroidFileStream(void* cookie, char* buf, int size) {
+  if (size < 0) {
+    errno = EINVAL;
+    return -1;
+  }
+  auto* file = static_cast<File*>(cookie);
+  ssize_t bytes_read;
+  int saved_errno = 0;
+  {
+    ScopedBlockingCall scoped_blocking_call(FROM_HERE, BlockingType::MAY_BLOCK);
+    bytes_read = HANDLE_EINTR(
+        read(file->GetPlatformFile(), buf, checked_cast<size_t>(size)));
+    if (bytes_read < 0) {
+      saved_errno = errno;
+    }
+  }
+  if (bytes_read < 0) {
+    errno = saved_errno;
+    return -1;
+  }
+  return checked_cast<int>(bytes_read);
+}
+
+fpos64_t SeekAndroidFileStream(void* cookie, fpos64_t offset, int whence) {
+  auto* file = static_cast<File*>(cookie);
+  fpos64_t pos;
+  int saved_errno = 0;
+  {
+    ScopedBlockingCall scoped_blocking_call(FROM_HERE, BlockingType::MAY_BLOCK);
+    pos = lseek64(file->GetPlatformFile(), offset, whence);
+    if (pos == static_cast<fpos64_t>(-1)) {
+      saved_errno = errno;
+    }
+  }
+  if (pos == static_cast<fpos64_t>(-1)) {
+    errno = saved_errno;
+  }
+  return pos;
+}
+
+int CloseAndroidFileStream(void* cookie) {
+  std::unique_ptr<File> file(static_cast<File*>(cookie));
+  file->Close();
+  return 0;
+}
+#endif  // BUILDFLAG(IS_ANDROID)
+
 }  // namespace
 
 FilePath MakeAbsoluteFilePath(const FilePath& input) {
@@ -765,11 +841,11 @@ std::optional<FilePath> MakeAbsoluteFilePathNoResolveSymbolicLinks(
 }
 
 bool DeleteFile(const FilePath& path) {
-  return DoDeleteFile(path, /*recursive=*/false);
+  return DeleteFileOrSetLastError(path, /*recursive=*/false);
 }
 
 bool DeletePathRecursively(const FilePath& path) {
-  return DoDeleteFile(path, /*recursive=*/true);
+  return DeleteFileOrSetLastError(path, /*recursive=*/true);
 }
 
 bool ReplaceFile(const FilePath& from_path,
@@ -1356,17 +1432,27 @@ FILE* OpenFile(const FilePath& filename, base::cstring_view mode) {
   FILE* result = nullptr;
 #if BUILDFLAG(IS_ANDROID)
   if (filename.IsContentUri() || filename.IsVirtualDocumentPath()) {
-    std::optional<FilePath> content_uri = base::ResolveToContentUri(filename);
-    if (!content_uri) {
+    // TODO(crbug.com/428129200): Support modes other than read-only.
+    if (mode != "r" && mode != "rb") {
       return nullptr;
     }
-    // TODO(crbug.com/428129200): use mode.
-    int fd = internal::ContentUriGetFd(internal::OpenContentUri(
-        *content_uri, File::FLAG_OPEN | File::FLAG_READ));
-    if (fd < 0) {
+    auto file =
+        std::make_unique<File>(filename, File::FLAG_OPEN | File::FLAG_READ);
+    if (!file->IsValid()) {
       return nullptr;
     }
-    return fdopen(fd, mode.c_str());
+    // Wrap `File` with `funopen64()` so `java_parcel_file_descriptor_` stays
+    // open until `fclose()` runs; closing it early drops the provider
+    // connection and fires `OnCloseListener` while reads are still in flight.
+    // `writefn` is null because only read-only modes are accepted above.
+    FILE* stream =
+        funopen64(file.get(), &ReadAndroidFileStream, /*writefn=*/nullptr,
+                  &SeekAndroidFileStream, &CloseAndroidFileStream);
+    if (!stream) {
+      return nullptr;
+    }
+    file.release();
+    return stream;
   }
 #endif
 #if BUILDFLAG(IS_APPLE)

@@ -83,9 +83,6 @@ BASE_FEATURE(kAutoScreenBrightness, base::FEATURE_ENABLED_BY_DEFAULT);
 // in on a new device.
 BASE_FEATURE(kAutoSignOut, base::FEATURE_ENABLED_BY_DEFAULT);
 
-// Enables params tuning experiment for autocorrect on ChromeOS.
-BASE_FEATURE(kAutocorrectParamsTuning, base::FEATURE_DISABLED_BY_DEFAULT);
-
 // If enabled, the autozoom nudge shown prefs will be reset at the start of
 // each new user session.
 BASE_FEATURE(kAutozoomNudgeSessionReset, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -351,6 +348,9 @@ BASE_FEATURE(kClipboardHistoryPolicy, base::FEATURE_ENABLED_BY_DEFAULT);
 // will cause the clipboard history menu to show. From there, the user can
 // select a clipboard history item to replace the initially pasted content.
 
+// Enables cloud Office file handling in Managed Guest Sessions (MGS).
+BASE_FEATURE(kCloudUploadForMgs, base::FEATURE_DISABLED_BY_DEFAULT);
+
 // Controls enabling/disabling conch.
 BASE_FEATURE(kConch, base::FEATURE_DISABLED_BY_DEFAULT);
 
@@ -394,6 +394,11 @@ BASE_FEATURE(kCrosPrivacyHub, base::FEATURE_ENABLED_BY_DEFAULT);
 // Enables cros safety service for trust and safety filtering for the text/image
 // output of on-device gen ai models.
 BASE_FEATURE(kCrosSafetyService, base::FEATURE_DISABLED_BY_DEFAULT);
+
+// Resolves ChromeOS-only regional SODA language packs (such as `en-GB` and
+// `fr-CA`) in `speech::GetLanguageCode()`. Kill switch for the Dictation,
+// Projector, and BabelOrca switch to on-device regional packs.
+BASE_FEATURE(kCrosSodaRegionalLanguageCode, base::FEATURE_ENABLED_BY_DEFAULT);
 
 // Uses cross-fade animation (for size changes) and transform animation (for
 // position-only changes) instead of bounds animation when animating window
@@ -470,6 +475,10 @@ BASE_FEATURE(kDemoModeWallpaperUpdate, base::FEATURE_ENABLED_BY_DEFAULT);
 // sign in is enable. No-op if demo mode sign in is disabled.
 BASE_FEATURE(kDemoModeSignInFileCleanup, base::FEATURE_ENABLED_BY_DEFAULT);
 
+// When enabled, disables the built-in QuickOffice component extension on
+// ChromeOS.
+BASE_FEATURE(kDeprecateQuickOffice, base::FEATURE_DISABLED_BY_DEFAULT);
+
 // Enable the do not disturb shortcut.
 BASE_FEATURE(kDoNotDisturbShortcut, base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -516,9 +525,6 @@ BASE_FEATURE(kEnableExternalKeyboardsInDiagnostics,
              "EnableExternalKeyboardsInDiagnosticsApp",
              base::FEATURE_DISABLED_BY_DEFAULT);
 
-// Enables OAuth support when printing via the IPP protocol.
-BASE_FEATURE(kEnableOAuthIpp, base::FEATURE_DISABLED_BY_DEFAULT);
-
 // Enables RFC8925 (prefer IPv6-only on an IPv6-only-capable network).
 BASE_FEATURE(kEnableRFC8925, base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -554,6 +560,10 @@ BASE_FEATURE(kEphemeralNetworkPolicies,
 // Control whether the eSIM activation dialog supports submitting an empty code.
 BASE_FEATURE(kESimEmptyActivationCodeSupported,
              base::FEATURE_DISABLED_BY_DEFAULT);
+
+// Terminates the ChromeOS browser process immediately once ShutdownPhase::kDone
+// is reached, skipping exit-time destructors and AtExitManager.
+BASE_FEATURE(kExitAtShutdownDone, base::FEATURE_ENABLED_BY_DEFAULT);
 
 // Enable or disable use of ordinal (unaccelerated) motion by Exo clients.
 BASE_FEATURE(kExoOrdinalMotion, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -695,14 +705,6 @@ BASE_FEATURE(kForceOnDeviceAppControlsForAllRegions,
 // Controls enabling/disabling the forest feature.
 // For more info, see go/crosforest.
 BASE_FEATURE(kForestFeature, base::FEATURE_ENABLED_BY_DEFAULT);
-
-// When enabled, there will be an alert bubble showing up when the device
-// returns from low brightness (e.g., sleep, closed cover) without a lock screen
-// and the active window is in fullscreen.
-// TODO(crbug.com/40140761): Remove this after the feature is launched.
-BASE_FEATURE(kFullscreenAlertBubble,
-             "EnableFullscreenBubble",
-             base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Controls whether the fwupd dbus client should be active. This is used only
 // for testing to prevent the fwupd service from spooling and re-activating
@@ -917,11 +919,6 @@ BASE_FEATURE(kImeDownloaderExperiment, base::FEATURE_DISABLED_BY_DEFAULT);
 // Enable or disable proto-based communication for IME Service.
 BASE_FEATURE(kImeServiceProto, base::FEATURE_DISABLED_BY_DEFAULT);
 
-// Enable or disable system emoji picker mojo based emoji search
-BASE_FEATURE(kImeSystemEmojiPickerMojoSearch,
-             "SystemEmojiPickerMojoSearch",
-             base::FEATURE_DISABLED_BY_DEFAULT);
-
 // Enable or disable system emoji picker global emoji variant grouping
 BASE_FEATURE(kImeSystemEmojiPickerVariantGrouping,
              "SystemEmojiPickerVariantGrouping",
@@ -930,6 +927,11 @@ BASE_FEATURE(kImeSystemEmojiPickerVariantGrouping,
 // Controls whether to show new management disclosure UI page instead of the
 // management warning bubble.
 BASE_FEATURE(kImprovedManagementDisclosure, base::FEATURE_ENABLED_BY_DEFAULT);
+
+// Verifies that the OAuth2 ID token `sub` claim (when present) matches the
+// claimed Gaia ID during ChromeOS inline login before upserting the account.
+BASE_FEATURE(kInlineLoginVerifyIdTokenGaiaId,
+             base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Enables Instant Hotspot on Nearby. b/303121363.
 BASE_FEATURE(kInstantHotspotOnNearby, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -959,6 +961,10 @@ BASE_FEATURE(kIppFirstSetupForUsbPrinters, base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Enables Romaji/Kana mode switch for Japanese VK.
 BASE_FEATURE(kJapaneseInputModeSwitchInVK, base::FEATURE_ENABLED_BY_DEFAULT);
+
+// Kill switch for keeping user-set secure DNS settings out of Local State.
+BASE_FEATURE(kKeepUserSecureDnsOutOfLocalState,
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 // Reboots the device when a Kiosk app does not create its window within a
 // specified timeout. The app is assumed to be hung in this scenario.
@@ -1015,8 +1021,7 @@ BASE_FEATURE(kLocalAuthenticationWithPin, base::FEATURE_ENABLED_BY_DEFAULT);
 
 // Enables client certificate authentication for browser-process network
 // requests on the login screen (e.g. behind an mTLS proxy).
-BASE_FEATURE(kLoginScreenProxyClientCertAuth,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kLoginScreenProxyClientCertAuth, base::FEATURE_ENABLED_BY_DEFAULT);
 
 // Feature to allow MAC address randomization to be enabled for WiFi networks.
 BASE_FEATURE(kMacAddressRandomization, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -1076,9 +1081,6 @@ const base::FeatureParam<base::TimeDelta> kEcheScanningCycleOffTime{
 
 // Enables a limit on the number of notifications that can show.
 BASE_FEATURE(kNotificationLimit, base::FEATURE_ENABLED_BY_DEFAULT);
-
-// Enables notifications to be shown within context menus.
-BASE_FEATURE(kNotificationsInContextMenu, base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Controls whether to enable on-device grammar check service.
 BASE_FEATURE(kOnDeviceGrammarCheck, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -1174,16 +1176,11 @@ BASE_FEATURE(kOrcaServiceProto, base::FEATURE_DISABLED_BY_DEFAULT);
 // Enables or disables Orca resizing support.
 BASE_FEATURE(kOrcaResizingSupport, base::FEATURE_DISABLED_BY_DEFAULT);
 
-// Enables Jelly colors and components to appear in the Parent Access Widget
-// if jelly-colors is also enabled.
-BASE_FEATURE(kParentAccessJelly, base::FEATURE_DISABLED_BY_DEFAULT);
-
 // During online re-authentication, routes users whose PinWeaver-backed
 // password auth factor is locked out (too many wrong attempts) to cryptohome
 // recovery if they have a recovery factor, instead of failing with a generic
 // error until the lockout expires. See b/578979328.
-BASE_FEATURE(kPasswordLockoutRecoveryRouting,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kPasswordLockoutRecoveryRouting, base::FEATURE_ENABLED_BY_DEFAULT);
 
 // Limits the items on the shelf to the ones associated with windows the
 // currently active desk.
@@ -1224,9 +1221,6 @@ BASE_FEATURE(kProjectorServerSideRecognitionFallbackImpl,
 BASE_FEATURE(kProjectorCustomThumbnail,
              "kProjectorCustomThumbnail",
              base::FEATURE_DISABLED_BY_DEFAULT);
-
-// Controls whether the transcript muting feature is enabled.
-BASE_FEATURE(kProjectorMuting, base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Controls whether higher version transcripts should be redirected to PWA.
 BASE_FEATURE(kProjectorRedirectToPwa, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -1304,6 +1298,8 @@ BASE_FEATURE(kSeaPenQueryRewrite, base::FEATURE_ENABLED_BY_DEFAULT);
 BASE_FEATURE(kSeaPenUseExptTemplate, base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Enables automated control of the refresh rate for the internal display.
+// Note that this feature is controlled per-board via cros_config
+// (SEAMLESS_REFRESH_RATE_SWITCHING in cros_config_proto_converter.py).
 BASE_FEATURE(kSeamlessRefreshRateSwitching, base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Enables displaying separate network icons for different networks types.
@@ -1439,11 +1435,11 @@ BASE_FEATURE(kUseAndroidStagingSmds, base::FEATURE_DISABLED_BY_DEFAULT);
 
 // Use direct XKB layout for Thai Kedmanee input method.
 BASE_FEATURE(kUseDirectXkbLayoutForThaiKedmaneeInputMethod,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 // Use direct XKB layout for Thai TIS 820-2531 input method.
 BASE_FEATURE(kUseDirectXkbLayoutForThaiTisInputMethod,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 // Use the AnnotatedAccountId for mapping between User and BrowserContext
 // (a.k.a. browser's Profile).
@@ -1583,10 +1579,6 @@ BASE_FEATURE(kDeviceActiveClientChurnObservationCheckMembership,
 BASE_FEATURE(kDeviceActiveClientChurnObservationNewDeviceMetadata,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
-// Enables or disables certain OOBE config options, set before a powerwash that
-// happens as part of a device move to a new domain.
-BASE_FEATURE(kDeviceMoveConfigSave, base::FEATURE_ENABLED_BY_DEFAULT);
-
 // Enables the OS migration wizard.
 BASE_FEATURE(kDeviceOsMigration, base::FEATURE_DISABLED_BY_DEFAULT);
 
@@ -1623,9 +1615,6 @@ BASE_FEATURE(kDataLeakPreventionFilesRestriction,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kFileTransferEnterpriseConnector,
-             base::FEATURE_ENABLED_BY_DEFAULT);
-
-BASE_FEATURE(kFileTransferEnterpriseConnectorUI,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
 // Enables or disables the Happiness Tracking System for the General survey.
@@ -1885,6 +1874,10 @@ bool IsClipboardHistoryPolicyEnabled() {
   return base::FeatureList::IsEnabled(kClipboardHistoryPolicy);
 }
 
+bool IsCloudUploadForMgsEnabled() {
+  return base::FeatureList::IsEnabled(kCloudUploadForMgs);
+}
+
 bool IsCoralFeatureEnabled() {
   return base::FeatureList::IsEnabled(kCoralFeature) &&
          base::FeatureList::IsEnabled(kCoralFeatureAllowed);
@@ -1936,12 +1929,12 @@ bool IsDemoModeSignInFileCleanupEnabled() {
   return base::FeatureList::IsEnabled(kDemoModeSignInFileCleanup);
 }
 
-bool IsDeskTemplateSyncEnabled() {
-  return base::FeatureList::IsEnabled(kDeskTemplateSync);
+bool IsDeprecateQuickOfficeEnabled() {
+  return base::FeatureList::IsEnabled(kDeprecateQuickOffice);
 }
 
-bool IsDeviceMoveConfigSaveEnabled() {
-  return base::FeatureList::IsEnabled(kDeviceMoveConfigSave);
+bool IsDeskTemplateSyncEnabled() {
+  return base::FeatureList::IsEnabled(kDeskTemplateSync);
 }
 
 bool IsDeviceOsMigrationEnabled() {
@@ -2057,10 +2050,6 @@ bool ShouldForceEnableServerSideSpeechRecognition() {
 #else
   return false;
 #endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING);
-}
-
-bool IsFullscreenAlertBubbleEnabled() {
-  return base::FeatureList::IsEnabled(kFullscreenAlertBubble);
 }
 
 bool IsBlockFwupdClientEnabled() {
@@ -2248,14 +2237,6 @@ bool IsNotificationLimitEnabled() {
   return base::FeatureList::IsEnabled(kNotificationLimit);
 }
 
-bool IsOAuthIppEnabled() {
-  return base::FeatureList::IsEnabled(kEnableOAuthIpp);
-}
-
-bool IsNotificationsInContextMenuEnabled() {
-  return base::FeatureList::IsEnabled(kNotificationsInContextMenu);
-}
-
 bool IsNssDbClientCertsRollbackEnabled() {
   return base::FeatureList::IsEnabled(kEnableNssDbClientCertsRollback);
 }
@@ -2337,10 +2318,6 @@ bool IsOobeSplitModifierKeyboardInfoEnabled() {
   return base::FeatureList::IsEnabled(kOobeSplitModifierKeyboardInfo);
 }
 
-bool IsParentAccessJellyEnabled() {
-  return base::FeatureList::IsEnabled(kParentAccessJelly);
-}
-
 bool IsPasswordLockoutRecoveryRoutingEnabled() {
   return base::FeatureList::IsEnabled(kPasswordLockoutRecoveryRouting);
 }
@@ -2380,10 +2357,6 @@ bool IsProjectorCustomThumbnailEnabled() {
 bool IsProjectorServerSideRecognitionFallbackImplEnabled() {
   return base::FeatureList::IsEnabled(
       kProjectorServerSideRecognitionFallbackImpl);
-}
-
-bool IsProjectorMutingEnabled() {
-  return base::FeatureList::IsEnabled(kProjectorMuting);
 }
 
 bool IsProjectorRedirectToPwaEnabled() {

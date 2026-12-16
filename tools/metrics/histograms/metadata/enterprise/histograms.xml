@@ -87,10 +87,47 @@ chromium-metrics-reviews@google.com.
   <variant name="Text" summary="Content analysis of pasted text."/>
 </variants>
 
+<!-- LINT.IfChange(ContentAreaAccountComparison) -->
+
+<variants name="ContentAreaAccountComparison">
+  <variant name="Fallback"
+      summary="the meta tag was not used and the URL heuristic supplied the
+               account"/>
+  <variant name="Match"
+      summary="the meta tag was used and the URL heuristic named the same
+               account"/>
+  <variant name="Mismatch"
+      summary="the meta tag was used and the URL heuristic named a different
+               account"/>
+</variants>
+
+<!-- LINT.ThenChange(//chrome/browser/enterprise/connectors/analysis/content_area_account_metrics.cc:ContentAreaAccountComparison) -->
+
+<!-- LINT.IfChange(ContentAreaAccountSite) -->
+
+<variants name="ContentAreaAccountSite">
+  <variant name="Calendar" summary="calendar.google.com"/>
+  <variant name="Cloudsearch" summary="cloudsearch.google.com"/>
+  <variant name="Console" summary="console.cloud.google.com"/>
+  <variant name="Datastudio" summary="datastudio.google.com"/>
+  <variant name="Docs" summary="docs.google.com"/>
+  <variant name="Drive" summary="drive.google.com"/>
+  <variant name="Gemini" summary="gemini.google.com"/>
+  <variant name="Keep" summary="keep.google.com"/>
+  <variant name="Mail" summary="mail.google.com"/>
+  <variant name="Meet" summary="meet.google.com"/>
+  <variant name="OtherGoogle" summary="any other google.com site"/>
+  <variant name="Script" summary="script.google.com"/>
+  <variant name="Sites" summary="sites.google.com"/>
+</variants>
+
+<!-- LINT.ThenChange(//components/enterprise/connectors/core/content_area_user_provider.cc:TabWorkspaceDomains) -->
+
 <!-- LINT.IfChange(DeepScanAccessPoint) -->
 
 <variants name="DeepScanAccessPoint">
   <variant name="Actor" summary="Initiated from an actor/agent action"/>
+  <variant name="Copy" summary="Initiated from copying text or an image"/>
   <variant name="Download" summary="Initiated from downloading 1+ file(s)"/>
   <variant name="DragAndDrop"
       summary="Initiated from drag-and-dropping text or 1+ file(s)"/>
@@ -265,6 +302,11 @@ chromium-metrics-reviews@google.com.
     <owner>rbock@google.com</owner>
     <owner>zmin@chromium.org</owner>
   </variant>
+  <variant name=".DeterminePromotionEligibility"
+      summary="Determine Promotion Eligibility.">
+    <owner>pleblanc@google.com</owner>
+    <owner>cbe-eng@google.com</owner>
+  </variant>
   <variant name=".DeviceStateRetrieval" summary="Device State Retrieval.">
     <owner>rbock@google.com</owner>
     <owner>zmin@chromium.org</owner>
@@ -291,6 +333,10 @@ chromium-metrics-reviews@google.com.
     <owner>xzonghan@google.com</owner>
     <owner>zmin@chromium.org</owner>
   </variant>
+  <variant name=".PolicyAgentRegistration" summary="Policy Agent Registration.">
+    <owner>pleblanc@google.com</owner>
+    <owner>cbe-eng@google.com</owner>
+  </variant>
   <variant name=".PolicyFetch" summary="Policy Fetch.">
     <owner>rbock@google.com</owner>
     <owner>zmin@chromium.org</owner>
@@ -313,6 +359,11 @@ chromium-metrics-reviews@google.com.
   </variant>
   <variant name=".RenewDmToken" summary="Renew DM Token.">
     <owner>lizquierdo@google.com</owner>
+    <owner>cbe-eng@google.com</owner>
+  </variant>
+  <variant name=".TokenBasedDeviceRegistration"
+      summary="Token Based Device Registration.">
+    <owner>pleblanc@google.com</owner>
     <owner>cbe-eng@google.com</owner>
   </variant>
   <variant name=".TokenEnrollment" summary="Token Enrollment.">
@@ -366,9 +417,16 @@ chromium-metrics-reviews@google.com.
 
 <!-- LINT.ThenChange(//components/policy/core/common/cloud/device_management_service.cc:EnterpriseDMServerRequest) -->
 
+<variants name="EnterpriseDMServerRetryRequest">
+  <variant name="CertBasedRegistration" summary="Cert Based Registration."/>
+  <variant name="TokenBasedDeviceRegistration"
+      summary="Token Based Device Registration."/>
+</variants>
+
 <variants name="EnterpriseReportingEventType">
   <variant name="All" summary="All events"/>
   <variant name="BrowserCrash" summary="Browser crash events"/>
+  <variant name="BrowserHistogram" summary="Browser histogram events"/>
   <variant name="BrowserLaunch" summary="Browser launch events"/>
   <variant name="DangerousDownload" summary="Dangerous download events"/>
   <variant name="ExtensionInstall" summary="Extension install events"/>
@@ -393,6 +451,21 @@ chromium-metrics-reviews@google.com.
   <variant name=".Authorization"
       summary="the Access Denied (authorization) error category"/>
   <variant name=".Other" summary="the Gateway / Other error category"/>
+</variants>
+
+<variants name="EnterpriseSecureGatewayRouteType">
+  <variant name="Direct" summary="that WebKit is estimated to load directly"/>
+  <variant name="Routed"
+      summary="that WebKit is estimated to load through a Secure Gateway
+               proxy"/>
+</variants>
+
+<variants name="EnterpriseSecureGatewayRuleCacheState">
+  <variant name="CachedRules"
+      summary="all active Provisioning Domains had cached rules at startup"/>
+  <variant name="NoCachedRules"
+      summary="not all active Provisioning Domains had cached rules at
+               startup"/>
 </variants>
 
 <!-- LINT.IfChange(EnterpriseSignals) -->
@@ -446,6 +519,12 @@ chromium-metrics-reviews@google.com.
   <variant name="Content" summary="Content upload step of a Resumable request"/>
   <variant name="Metadata"
       summary="Metadata upload step of a Resumable request."/>
+</variants>
+
+<variants name="SecuritySignalsMode">
+  <variant name="NoSignals" summary="No security signals attached"/>
+  <variant name="SignalsAttached" summary="Security signals attached"/>
+  <variant name="SignalsOnly" summary="Security signals only"/>
 </variants>
 
 <variants name="StateDeterminationDmRequestTypes">
@@ -773,7 +852,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.CBCMPolicyRefresh" enum="EnterprisePolicyRefresh"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>zmin@chromium.org</owner>
   <owner>cbe-eng@google.com</owner>
   <summary>
@@ -784,7 +863,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.CBCMRealTimeReportEnqueue"
-    enum="EnterpriseCloudReportingStatusCode" expires_after="2026-12-01">
+    enum="EnterpriseCloudReportingStatusCode" expires_after="2027-12-01">
   <owner>zmin@chromium.org</owner>
   <owner>src/chrome/browser/enterprise/reporting/OWNERS</owner>
   <summary>
@@ -1042,6 +1121,21 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram name="Enterprise.ClientCertificate.Profile.ComputerNamePermission"
+    enum="DeviceSignalsUserPermission" expires_after="2027-06-01">
+  <owner>pleblanc@google.com</owner>
+  <owner>cbe-device-trust-eng@google.com</owner>
+  <summary>
+    Captures the user signals permission check outcome evaluated in
+    ProfileContextDelegate when ManagedClientCertificateForUserConfig sets
+    common_name_source to computer_name. Recorded at most once per profile
+    session (the first time GetExpectedCommonName evaluates permission while
+    computer_name is configured). When anything other than Granted is recorded,
+    Chrome falls back to using the profile ID as the certificate Subject Common
+    Name.
+  </summary>
+</histogram>
+
 <histogram
     name="Enterprise.ClientCertificate.{Level}.CertificateValidation.Result"
     enum="CertificateValidationResult" expires_after="2027-06-01">
@@ -1058,7 +1152,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Enterprise.ClientCertificate.{Level}.CreateCertificate.Success.HasCert"
-    enum="BooleanSuccess" expires_after="2027-03-07">
+    enum="BooleanSuccess" expires_after="2027-05-23">
   <owner>seblalancette@chromium.org</owner>
   <owner>cbe-device-trust-eng@google.com</owner>
   <summary>
@@ -1081,7 +1175,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.ClientCertificate.{Level}.IOS.ClientIdentityError"
-    enum="ClientIdentityIOSError" expires_after="2027-01-02">
+    enum="ClientIdentityIOSError" expires_after="2027-12-04">
   <owner>antoli@google.com</owner>
   <owner>cbe-device-trust-eng@google.com</owner>
   <summary>
@@ -1128,7 +1222,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Enterprise.ClientCertificate.{Level}.Provisioning.{ProvisioningScenario}.Outcome"
-    enum="BooleanSuccess" expires_after="2027-04-11">
+    enum="BooleanSuccess" expires_after="2027-06-13">
   <owner>seblalancette@chromium.org</owner>
   <owner>cbe-device-trust-eng@google.com</owner>
   <summary>
@@ -1168,7 +1262,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Enterprise.ClientCertificate.{Level}.{UploadScenario}.UploadCode"
-    enum="CombinedHttpResponseAndNetErrorCode" expires_after="2027-04-11">
+    enum="CombinedHttpResponseAndNetErrorCode" expires_after="2027-06-13">
   <owner>seblalancette@chromium.org</owner>
   <owner>cbe-device-trust-eng@google.com</owner>
   <summary>
@@ -1194,7 +1288,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram name="Enterprise.ClientCertificates.ClankKeySecurityLevel"
     enum="ClankClientCertificatesBrowserKeySecurityLevel"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>eliashomsi@google.com</owner>
   <owner>cbe-device-trust-eng@google.com</owner>
   <summary>
@@ -1205,7 +1299,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.CloudExtensionRequestUpdated"
-    enum="EnterpriseCloudExtensionRequestListUpdate" expires_after="2026-12-01">
+    enum="EnterpriseCloudExtensionRequestListUpdate" expires_after="2027-12-01">
   <owner>zmin@chromium.org</owner>
   <owner>src/chrome/browser/enterprise/reporting/OWNERS</owner>
   <summary>
@@ -1216,7 +1310,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.CloudManagement.PolicyFetchingTime" units="ms"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>ftirelo@chromium.org</owner>
   <owner>zmin@chromium.org</owner>
   <summary>
@@ -1227,7 +1321,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram name="Enterprise.CloudManagementEnrollmentTokenLocation.Mac"
     enum="EnterpriseCloudManagementEnrollmentTokenLocationMac"
-    expires_after="2026-12-01">
+    expires_after="2027-12-01">
   <owner>zmin@chromium.org</owner>
   <owner>igorruvinov@chromium.org</owner>
   <summary>
@@ -1248,7 +1342,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.CloudPolicy.LocalCacheSize.{StoreType}" units="KB"
-    expires_after="2027-04-01">
+    expires_after="2027-06-06">
   <owner>ydago@chromium.org</owner>
   <owner>cbe-eng@google.com</owner>
   <summary>
@@ -1307,11 +1401,25 @@ chromium-metrics-reviews@google.com.
     it successfully finishes uploading or returns a final network error.
   </summary>
   <token key="ReportType" variants="ReportingScope"/>
-  <token key="SecuritySignalsMode">
-    <variant name="NoSignals" summary="No security signals attached"/>
-    <variant name="SignalsAttached" summary="Security signals attached"/>
-    <variant name="SignalsOnly" summary="Security signals only"/>
-  </token>
+  <token key="SecuritySignalsMode" variants="SecuritySignalsMode"/>
+</histogram>
+
+<histogram
+    name="Enterprise.CloudReporting.ReportUploadResult.{ReportType}{SecuritySignalsMode}"
+    enum="EnterpriseCloudReportingUploadResult" expires_after="2027-06-01">
+  <owner>pmorgen@google.com</owner>
+  <owner>cbe-eng@google.com</owner>
+  <summary>
+    Records the final upload outcome once per upload cycle for {ReportType}
+    ({SecuritySignalsMode}): succeeded, dropped after transient retries were
+    exhausted, or stopped reporting due to a non-retryable error. Browser
+    includes version-only (kBrowserVersion) reports. Note that
+    DM_STATUS_REQUEST_TOO_LARGE is treated as Success by ReportUploader (unlike
+    Enterprise.CloudReportingResponse). Report generation failures, empty
+    request queues, cancelled uploads, and aborted retries are not recorded.
+  </summary>
+  <token key="ReportType" variants="ReportingScope"/>
+  <token key="SecuritySignalsMode" variants="SecuritySignalsMode"/>
 </histogram>
 
 <histogram name="Enterprise.CloudReporting.SchedulerOverrun" enum="Boolean"
@@ -1329,7 +1437,7 @@ chromium-metrics-reviews@google.com.
 <histogram name="Enterprise.CloudReportingBasicRequestSize" units="KB"
     expires_after="2027-04-11">
   <owner>zmin@chromium.org</owner>
-  <owner>pastarmovj@chromium.org</owner>
+  <owner>ydago@chromium.org</owner>
   <summary>
     The proto size of the basic Chrome browser cloud management reporting
     request. When a report is separated into multiple requests, all of them
@@ -1347,11 +1455,7 @@ chromium-metrics-reviews@google.com.
     profile report. Recorded when a profile report is going to be uploaded with
     security signals mode {SecuritySignalsMode}.
   </summary>
-  <token key="SecuritySignalsMode">
-    <variant name="NoSignals" summary="No security signals attached"/>
-    <variant name="SignalsAttached" summary="Security signals attached"/>
-    <variant name="SignalsOnly" summary="Security signals only"/>
-  </token>
+  <token key="SecuritySignalsMode" variants="SecuritySignalsMode"/>
 </histogram>
 
 <histogram
@@ -1364,16 +1468,12 @@ chromium-metrics-reviews@google.com.
     report. Recorded when a profile report is going to be uploaded with security
     signals mode {SecuritySignalsMode}.
   </summary>
-  <token key="SecuritySignalsMode">
-    <variant name="NoSignals" summary="No security signals attached"/>
-    <variant name="SignalsAttached" summary="Security signals attached"/>
-    <variant name="SignalsOnly" summary="Security signals only"/>
-  </token>
+  <token key="SecuritySignalsMode" variants="SecuritySignalsMode"/>
 </histogram>
 
 <histogram name="Enterprise.CloudReportingReportGenerationError"
     enum="EnterpriseCloudReportingReportGenerationError"
-    expires_after="2027-03-13">
+    expires_after="2027-05-23">
   <owner>hmare@google.com</owner>
   <owner>cbe-eng@google.com</owner>
   <summary>
@@ -1382,9 +1482,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.CloudReportingRequestCount" units="requests"
-    expires_after="2026-12-01">
+    expires_after="2027-12-01">
   <owner>zmin@chromium.org</owner>
-  <owner>pastarmovj@chromium.org</owner>
+  <owner>ydago@chromium.org</owner>
   <summary>
     The number of request for one Chrome browser cloud management report. A
     report is separated into multiple requests when it's too large.
@@ -1392,9 +1492,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.CloudReportingRequestSize.{ReportType}" units="KB"
-    expires_after="2026-12-01">
+    expires_after="2027-12-01">
   <owner>zmin@chromium.org</owner>
-  <owner>pastarmovj@chromium.org</owner>
+  <owner>ydago@chromium.org</owner>
   <summary>
     The proto size of each Chrome browser cloud management {ReportType}
     reporting request. It includes the requests which are more than 5MB and
@@ -1404,9 +1504,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.CloudReportingResponse"
-    enum="EnterpriseCloudReportingResponse" expires_after="2027-04-11">
+    enum="EnterpriseCloudReportingResponse" expires_after="2027-06-13">
   <owner>zmin@chromium.org</owner>
-  <owner>pastarmovj@chromium.org</owner>
+  <owner>ydago@chromium.org</owner>
   <summary>
     The upload result for each cloud reporting request. Note that there may be
     multiple requests per report. Also, one request may creates multiple data
@@ -1426,6 +1526,57 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram
+    name="Enterprise.ContentAnalysis.ContentAreaAccount.FallbackReason.{Site}"
+    enum="EnterpriseContentAreaAccountFallbackReason"
+    expires_after="2027-12-01">
+  <owner>przybytniowska@google.com</owner>
+  <owner>zmin@chromium.org</owner>
+  <summary>
+    Records why the og-profile-acct meta tag of a google.com page was not used
+    as the content area account, so that the URL heuristic was used instead.
+    Logged each time Enterprise.ContentAnalysis.ContentAreaAccount.Result
+    records that the URL heuristic was used. Not recorded when the
+    EnterpriseActiveAccountMetaTag feature is disabled, or when the Gaia cookie
+    jar is empty. Tab site: {Site}.
+  </summary>
+  <token key="Site" variants="ContentAreaAccountSite"/>
+</histogram>
+
+<histogram name="Enterprise.ContentAnalysis.ContentAreaAccount.Result.{Site}"
+    enum="EnterpriseContentAreaAccountResult" expires_after="2027-12-01">
+  <owner>przybytniowska@google.com</owner>
+  <owner>zmin@chromium.org</owner>
+  <summary>
+    Records whether the content area account of a google.com tab, used for
+    enterprise content analysis, Data Controls and their reporting events, came
+    from the og-profile-acct meta tag of the page or from the URL heuristic, and
+    whether the two sources named the same account. Logged each time the account
+    is computed. Not recorded when the EnterpriseActiveAccountMetaTag feature is
+    disabled, or when the Gaia cookie jar is empty. Tab site: {Site}.
+  </summary>
+  <token key="Site" variants="ContentAreaAccountSite"/>
+</histogram>
+
+<histogram
+    name="Enterprise.ContentAnalysis.ContentAreaAccount.UrlHeuristicStep.{Comparison}"
+    enum="EnterpriseContentAreaAccountUrlHeuristicStep"
+    expires_after="2027-12-01">
+  <owner>przybytniowska@google.com</owner>
+  <owner>zmin@chromium.org</owner>
+  <summary>
+    Records which step of the URL heuristic produced its answer for the content
+    area account of a google.com tab. Logged each time
+    Enterprise.ContentAnalysis.ContentAreaAccount.Result is logged. A guess of
+    the default account is recorded under Match or Mismatch like any other step.
+    Under Mismatch, the steps that infer the account indirectly are expected; a
+    mismatch in the tab URL index step is not. Not recorded when the
+    EnterpriseActiveAccountMetaTag feature is disabled, or when the Gaia cookie
+    jar is empty. Recorded when {Comparison}.
+  </summary>
+  <token key="Comparison" variants="ContentAreaAccountComparison"/>
+</histogram>
+
 <histogram name="Enterprise.CwsPromotionBannerEvent"
     enum="CwsPromotionBannerEvent" expires_after="2027-01-29">
   <owner>przybytniowska@google.com</owner>
@@ -1437,7 +1588,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.DataControls.DragAndDrop.EvaluationLatency"
-    units="ms" expires_after="2027-04-11">
+    units="ms" expires_after="2027-06-13">
   <owner>rslan@google.com</owner>
   <owner>cep-se@google.com</owner>
   <summary>
@@ -1448,7 +1599,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.DataControls.DragAndDrop.Verdict"
-    enum="DataControlsDragAndDropVerdict" expires_after="2027-04-11">
+    enum="DataControlsDragAndDropVerdict" expires_after="2027-06-13">
   <owner>rslan@google.com</owner>
   <owner>cep-se@google.com</owner>
   <summary>
@@ -1535,7 +1686,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.DataProtection.URLVerdictSource"
-    enum="DataProtectionURLVerdictSource" expires_after="2027-03-28">
+    enum="DataProtectionURLVerdictSource" expires_after="2027-05-30">
   <owner>alshawwa@chromium.org</owner>
   <owner>cbe-cep-eng@google.com</owner>
   <summary>
@@ -1545,7 +1696,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.DataProtection.VerdictCacheEvent"
-    enum="DataProtectionVerdictCacheEvent" expires_after="2027-03-28">
+    enum="DataProtectionVerdictCacheEvent" expires_after="2027-05-30">
   <owner>alshawwa@chromium.org</owner>
   <owner>cbe-cep-eng@google.com</owner>
   <summary>
@@ -1686,7 +1837,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.DeviceRemoteCommand.Crd.Result"
-    enum="EnterpriseCrdSessionResultCode" expires_after="2027-03-28">
+    enum="EnterpriseCrdSessionResultCode" expires_after="2027-06-06">
   <owner>macinashutosh@google.com</owner>
   <owner>chromeos-commercial-crd@google.com</owner>
   <summary>Reports success/failure when a session is attempted.</summary>
@@ -1708,7 +1859,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Enterprise.DeviceRemoteCommand.Executed{Enterprise_RemoteCommandType}"
-    enum="RemoteCommandExecutionStatus" expires_after="2027-03-07">
+    enum="RemoteCommandExecutionStatus" expires_after="2027-05-30">
   <owner>asumaneev@google.com</owner>
   <owner>chromeos-commercial-remote-management@google.com</owner>
   <summary>
@@ -1738,7 +1889,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.DeviceRemoteCommand.Received"
-    enum="RemoteCommandReceivedStatus" expires_after="2027-03-07">
+    enum="RemoteCommandReceivedStatus" expires_after="2027-11-01">
   <owner>asumaneev@google.com</owner>
   <owner>chromeos-commercial-remote-management@google.com</owner>
   <summary>
@@ -1767,7 +1918,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.DeviceSettings.UpdatedStatus2"
-    enum="DeviceSettingsStatus2" expires_after="2027-03-14">
+    enum="DeviceSettingsStatus2" expires_after="2027-05-23">
   <owner>rbock@google.com</owner>
   <owner>chromeos-commercial-remote-management@google.com</owner>
   <owner>managed-devices@google.com</owner>
@@ -1787,7 +1938,8 @@ chromium-metrics-reviews@google.com.
     Captures the size, in bytes, of the device attestation blob generated to
     bind a signals report to the device. Recorded once per attestation blob
     generation request, only when the generation was successful. Recorded on all
-    platforms that support device attestation (currently Android and iOS).
+    platforms that support device attestation (currently Android, iOS and
+    ChromeOS).
   </summary>
 </histogram>
 
@@ -1800,7 +1952,9 @@ chromium-metrics-reviews@google.com.
     before any work is done. Acts as the denominator for
     Enterprise.DeviceSignals.Attestation.Result: the difference between the two
     counts is the number of requests that never completed. Recorded on all
-    platforms that support device attestation (currently Android and iOS).
+    platforms that support device attestation (currently Android, iOS and
+    ChromeOS). On ChromeOS, attestation is only requested for affiliated
+    profiles on enterprise-managed devices; other profiles record nothing.
   </summary>
 </histogram>
 
@@ -1815,8 +1969,34 @@ chromium-metrics-reviews@google.com.
     is torn down while generation is in flight, record no result; compare
     against Enterprise.DeviceSignals.Attestation.Requested to measure how often
     that happens. Recorded on all platforms that support device attestation
-    (currently Android and iOS).
+    (currently Android, iOS and ChromeOS).
   </summary>
+</histogram>
+
+<histogram
+    name="Enterprise.DeviceSignals.Attestation.{Outcome}.ForegroundLatency"
+    units="ms" expires_after="2027-09-14">
+  <owner>mickaczmarczyk@google.com</owner>
+  <owner>cbe-device-trust-eng@google.com</owner>
+  <improvement direction="LOWER_IS_BETTER"/>
+  <summary>
+    Captures the time taken to generate the device attestation blob that binds a
+    signals report to the device, counting only the time during which the app
+    was in the foreground. Measured from the moment the blob generation was
+    requested until its result was received, minus the time the app spent in the
+    background in between. Complements
+    Enterprise.DeviceSignals.Attestation.Success.Latency and
+    Enterprise.DeviceSignals.Attestation.Failure.Latency, which measure
+    wall-clock time: the OS suspends an app that is in the background, so for a
+    request that is pending across a background period they include the time the
+    app spent suspended. Recorded once per attestation blob generation request,
+    only when the generation was actually attempted and {Outcome}, and not for a
+    request that was pending only while the app was in the background. The app
+    keeps running for a short time after entering the background, which is not
+    counted either, so for a request that overlaps a background period this is a
+    lower bound of the time the generation took. Recorded on iOS only.
+  </summary>
+  <token key="Outcome" variants="DeviceSignalsOutcome"/>
 </histogram>
 
 <histogram name="Enterprise.DeviceSignals.Attestation.{Outcome}.Latency"
@@ -1832,8 +2012,8 @@ chromium-metrics-reviews@google.com.
     {Outcome}. Requests that could not be attempted at all, because no
     attestation service was available, are excluded and are instead recorded to
     Enterprise.DeviceSignals.Attestation.Result as service unavailable. Recorded
-    on all platforms that support device attestation (currently Android and
-    iOS).
+    on all platforms that support device attestation (currently Android, iOS and
+    ChromeOS).
   </summary>
   <token key="Outcome" variants="DeviceSignalsOutcome"/>
 </histogram>
@@ -2227,9 +2407,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.DeviceTrust.Key.TrustLevel" enum="DTKeyTrustLevel"
-    expires_after="2027-04-18">
-  <owner>hmare@google.com</owner>
-  <owner>seblalancette@chromium.org</owner>
+    expires_after="2027-10-01">
+  <owner>mwalachowski@google.com</owner>
+  <owner>cep-se@google.com</owner>
   <summary>
     Recorded every time a Device Trust signing key is successfully loaded from
     persistence. This captures what trust level this key has, which in turn
@@ -2238,9 +2418,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.DeviceTrust.Key.Type" enum="DTKeyType"
-    expires_after="2027-01-02">
-  <owner>hmare@google.com</owner>
-  <owner>seblalancette@chromium.org</owner>
+    expires_after="2027-10-01">
+  <owner>mwalachowski@google.com</owner>
+  <owner>cep-se@google.com</owner>
   <summary>
     Recorded every time a Device Trust signing key is successfully loaded from
     persistence. This captures what algorithm this key was generated with.
@@ -2248,9 +2428,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.DeviceTrust.Key.{Variant}Result"
-    enum="DTKeyRotationResult" expires_after="2027-01-02">
-  <owner>hmare@google.com</owner>
-  <owner>seblalancette@chromium.org</owner>
+    enum="DTKeyRotationResult" expires_after="2027-10-01">
+  <owner>mwalachowski@google.com</owner>
+  <owner>cep-se@google.com</owner>
   <summary>
     Recorded every time the browser attempted to {Variant} a Device Trust
     signing key. This captures the result from this process.
@@ -2262,7 +2442,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.DeviceTrust.KeyRotationCommand.Error"
-    enum="DTKeyRotationCommandError" expires_after="2027-03-07">
+    enum="DTKeyRotationCommandError" expires_after="2027-05-23">
   <owner>seblalancette@chromium.org</owner>
   <owner>cbe-device-trust-eng@google.com</owner>
   <summary>
@@ -2319,9 +2499,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.DeviceTrust.Mac.SecureEnclaveOperation.{KeyType}"
-    enum="DTSecureEnclaveOperationStatus" expires_after="2027-01-02">
-  <owner>hmare@google.com</owner>
-  <owner>seblalancette@chromium.org</owner>
+    enum="DTSecureEnclaveOperationStatus" expires_after="2027-10-01">
+  <owner>mwalachowski@google.com</owner>
+  <owner>cep-se@google.com</owner>
   <summary>
     Recorded when a device attempts to issue an API that interacts with the
     Secure Enclave signing key in the {KeyType} key storage.
@@ -2333,9 +2513,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.DeviceTrust.ManagementService.Error"
-    enum="DTManagementServiceError" expires_after="2027-01-02">
-  <owner>hmare@google.com</owner>
-  <owner>seblalancette@chromium.org</owner>
+    enum="DTManagementServiceError" expires_after="2027-10-01">
+  <owner>mwalachowski@google.com</owner>
+  <owner>cep-se@google.com</owner>
   <summary>
     Captures any terminal failures that occur in the Device Trust management
     service binary during the execution of a command (e.g. key rotation).
@@ -2354,9 +2534,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.DeviceTrust.Persistence.{Operation}.Error"
-    enum="DTKeyPersistenceError" expires_after="2027-01-02">
-  <owner>hmare@google.com</owner>
-  <owner>seblalancette@chromium.org</owner>
+    enum="DTKeyPersistenceError" expires_after="2027-10-01">
+  <owner>mwalachowski@google.com</owner>
+  <owner>cep-se@google.com</owner>
   <summary>
     Captures any terminal failures that occur during the process of creating,
     storing, and loading a Device Trust signing key pair during a key rotation.
@@ -2386,9 +2566,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.DeviceTrust.RotateSigningKey.Tries" units="tries"
-    expires_after="2027-01-02">
-  <owner>hmare@google.com</owner>
-  <owner>seblalancette@chromium.org</owner>
+    expires_after="2027-10-01">
+  <owner>mwalachowski@google.com</owner>
+  <owner>cep-se@google.com</owner>
   <summary>
     Recorded when a device attempts to rotate its device trust signing key.
     Chrome will retry a fixed number of times until the operation either
@@ -2397,9 +2577,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.DeviceTrust.RotateSigningKey.{Nonce}.Status"
-    enum="DeviceTrustKeyRotationStatus" expires_after="2027-01-02">
-  <owner>hmare@google.com</owner>
-  <owner>seblalancette@chromium.org</owner>
+    enum="DeviceTrustKeyRotationStatus" expires_after="2027-10-01">
+  <owner>mwalachowski@google.com</owner>
+  <owner>cep-se@google.com</owner>
   <summary>
     Recorded when a device attempts to rotate its device trust signing key.
     {Nonce}
@@ -2414,9 +2594,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.DeviceTrust.RotateSigningKey.{Nonce}.UploadCode"
-    enum="CombinedHttpResponseAndNetErrorCode" expires_after="2027-01-02">
-  <owner>hmare@google.com</owner>
-  <owner>seblalancette@chromium.org</owner>
+    enum="CombinedHttpResponseAndNetErrorCode" expires_after="2027-10-01">
+  <owner>mwalachowski@google.com</owner>
+  <owner>cep-se@google.com</owner>
   <summary>
     HTTP status code of the key upload request recorded when a device attempts
     to rotate its device trust signing key. {Nonce}
@@ -2545,7 +2725,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.Dlp.DlpPolicyPresent" enum="Boolean"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>poromov@chromium.org</owner>
   <owner>chromeos-dlp@google.com</owner>
   <summary>
@@ -2808,7 +2988,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.Dlp.ReportedBlockLevelRestriction"
-    enum="EnterpriseDlpPolicyRestriction" expires_after="2027-04-11">
+    enum="EnterpriseDlpPolicyRestriction" expires_after="2027-06-13">
   <owner>poromov@chromium.org</owner>
   <owner>chromeos-dlp@google.com</owner>
   <summary>
@@ -2818,7 +2998,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.Dlp.ReportedEventStatus" enum="GoogleRpcCode"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>poromov@chromium.org</owner>
   <owner>chromeos-dlp@google.com</owner>
   <summary>
@@ -2827,7 +3007,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.Dlp.ReportedReportLevelRestriction"
-    enum="EnterpriseDlpPolicyRestriction" expires_after="2027-04-11">
+    enum="EnterpriseDlpPolicyRestriction" expires_after="2027-06-13">
   <owner>poromov@chromium.org</owner>
   <owner>chromeos-dlp@google.com</owner>
   <summary>
@@ -2929,7 +3109,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.Dlp.ScreenshotBlocked" enum="BooleanBlocked"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>poromov@chromium.org</owner>
   <owner>chromeos-dlp@google.com</owner>
   <summary>
@@ -2994,7 +3174,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Enterprise.DMServerCloudPolicyRequestStatus{EnterpriseDMServerCloudPolicyRequest}"
-    enum="EnterpriseDeviceManagementStatus" expires_after="2027-04-04">
+    enum="EnterpriseDeviceManagementStatus" expires_after="2027-06-06">
   <owner>vincb@google.com</owner>
   <owner>zmin@chromium.org</owner>
   <summary>
@@ -3012,8 +3192,58 @@ chromium-metrics-reviews@google.com.
   </token>
 </histogram>
 
+<histogram
+    name="Enterprise.DMServerConfigRetryResult.{EnterpriseDMServerRetryRequest}"
+    enum="EnterpriseDMServerConfigRetryResult" expires_after="2027-12-11">
+  <owner>omse@google.com</owner>
+  <owner>rbock@google.com</owner>
+  <owner>managed-devices@google.com</owner>
+  <summary>
+    Final outcome of a DeviceManagementServer request that performed at least
+    one configuration-requested retry (such as HTTP 429 throttling). Recorded
+    once upon job completion (not recorded for requests with zero
+    configuration-requested retries or canceled mid-retry).
+    {EnterpriseDMServerRetryRequest}
+  </summary>
+  <token key="EnterpriseDMServerRetryRequest"
+      variants="EnterpriseDMServerRetryRequest"/>
+</histogram>
+
+<histogram
+    name="Enterprise.DMServerRequestQueueWaitTime{EnterpriseDMServerRequest}"
+    units="ms" expires_after="2027-11-26">
+  <owner>pleblanc@google.com</owner>
+  <owner>cbe-eng@google.com</owner>
+  <summary>
+    Duration a scoped DMServer request spent waiting in the per-scope priority
+    queue in DeviceManagementService before starting its network request.
+    Recorded only when the QueueContendingDMServerRequests feature is enabled
+    (excluding unscoped or bypassed requests), logging each time a queued
+    request acquires a slot (including 0ms when uncontended).
+    {EnterpriseDMServerRequest}
+  </summary>
+  <token key="EnterpriseDMServerRequest" variants="EnterpriseDMServerRequest"/>
+</histogram>
+
+<histogram
+    name="Enterprise.DMServerRequestQueueWatchdogEvicted{EnterpriseDMServerRequest}"
+    enum="Boolean" expires_after="2027-11-26">
+  <owner>pleblanc@google.com</owner>
+  <owner>cbe-eng@google.com</owner>
+  <summary>
+    Recorded only when the QueueContendingDMServerRequests feature is enabled
+    (excluding unscoped or bypassed requests), when a scoped DMServer request
+    releases its per-scope queue slot. Logs true if the slot lease was evicted
+    by the watchdog timeout while the request was still in flight (even if no
+    other request is queued yet), and false if the request completed, entered
+    delayed retry backoff, or was canceled before the watchdog expired.
+    {EnterpriseDMServerRequest}
+  </summary>
+  <token key="EnterpriseDMServerRequest" variants="EnterpriseDMServerRequest"/>
+</histogram>
+
 <histogram name="Enterprise.DMServerRequestSuccess{EnterpriseDMServerRequest}"
-    enum="EnterpriseDMServerRequestSuccess" expires_after="2027-04-11">
+    enum="EnterpriseDMServerRequestSuccess" expires_after="2027-06-13">
   <owner>rbock@google.com</owner>
   <owner>chromeos-commercial-remote-management@google.com</owner>
   <owner>managed-devices@google.com</owner>
@@ -3036,6 +3266,22 @@ chromium-metrics-reviews@google.com.
     {EnterpriseDMServerRequest}
   </summary>
   <token key="EnterpriseDMServerRequest" variants="EnterpriseDMServerRequest"/>
+</histogram>
+
+<histogram
+    name="Enterprise.DMServerRetryResponseCode.{EnterpriseDMServerRetryRequest}"
+    enum="HttpResponseCode" expires_after="2027-12-11">
+  <owner>omse@google.com</owner>
+  <owner>rbock@google.com</owner>
+  <owner>managed-devices@google.com</owner>
+  <summary>
+    HTTP response code that triggered a configuration-requested retry of a
+    DeviceManagementServer request (for example HTTP 429). Recorded once per
+    scheduled configuration-requested retry; not recorded for network/transport
+    error retries. {EnterpriseDMServerRetryRequest}
+  </summary>
+  <token key="EnterpriseDMServerRetryRequest"
+      variants="EnterpriseDMServerRetryRequest"/>
 </histogram>
 
 <histogram name="Enterprise.EncryptedCache.FactoryCreationSuccess"
@@ -3093,7 +3339,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Enterprise.EncryptedCache.{DecryptionSource}.DecryptionFailureChunkIndex"
-    units="index" expires_after="2027-04-04">
+    units="index" expires_after="2027-06-06">
   <owner>haihan@google.com</owner>
   <owner>valadkevich@google.com</owner>
   <owner>cbe-cep-eng@google.com</owner>
@@ -3107,7 +3353,7 @@ chromium-metrics-reviews@google.com.
 <histogram
     name="Enterprise.EncryptedCache.{DecryptionSource}.DecryptionFailureReason"
     enum="EnterpriseDiskCacheDecryptionFailureReason"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>haihan@google.com</owner>
   <owner>valadkevich@google.com</owner>
   <owner>cbe-cep-eng@google.com</owner>
@@ -3119,7 +3365,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.EncryptedCache.{Operation}.Result"
-    enum="EnterpriseDiskCacheError" expires_after="2027-04-04">
+    enum="EnterpriseDiskCacheError" expires_after="2027-06-06">
   <owner>haihan@google.com</owner>
   <owner>valadkevich@google.com</owner>
   <owner>cbe-cep-eng@google.com</owner>
@@ -3419,8 +3665,10 @@ chromium-metrics-reviews@google.com.
   <summary>
     Records why Extensible Enterprise SSO on macOS failed before IdP
     authentication. Emitted once per checked HTTP(S) navigation or redirect when
-    the OS capability check times out or cannot authorize the URL, including
-    URLs that cannot be converted to NSURL.
+    the URL does not match the URLs of the installed com.apple.extensiblesso MDM
+    payload (only while origin filtering is enabled), or when the OS capability
+    check times out or cannot authorize the URL (including URLs that cannot be
+    converted to NSURL).
 
     Without origin filtering, all HTTP(S) navigations and redirects in
     non-off-the-record profiles are checked when Extensible Enterprise SSO is
@@ -3435,7 +3683,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.ExtensibleEnterpriseSSO.Okta.Failure.Reason"
-    enum="OktaSSOFailureReason" expires_after="2026-12-01">
+    enum="OktaSSOFailureReason" expires_after="2027-06-01">
   <owner>ssolarewicz@chromium.org</owner>
   <owner>cec-growth@google.com</owner>
   <summary>
@@ -3446,7 +3694,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.ExtensibleEnterpriseSSO.Okta.Result"
-    enum="BooleanSuccess" expires_after="2027-05-09">
+    enum="BooleanSuccess" expires_after="2027-06-01">
   <owner>ssolarewicz@chromium.org</owner>
   <owner>cec-growth@google.com</owner>
   <summary>
@@ -3457,8 +3705,33 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram
+    name="Enterprise.ExtensibleEnterpriseSSO.Okta.{Status}.ChallengeType"
+    enum="OktaSSOChallengeType" expires_after="2027-06-01">
+  <owner>ssolarewicz@chromium.org</owner>
+  <owner>cec-growth@google.com</owner>
+  <summary>
+    Records the type of authentication challenge (if any) received via
+    URLSession:task:didReceiveChallenge:completionHandler: by a {Status}
+    NSURLSession request made for Okta Extensible Enterprise SSO. Emitted once
+    per NSURLSession in
+    enterprise_auth::URLSessionURLLoader::RecordSuccessMetrics or
+    RecordFailureMetrics when the request completes or fails. Not emitted if the
+    request fails validation before an NSURLSession is created or if the client
+    disconnects before completion. Because each request uses a fresh ephemeral
+    NSURLSession, ServerTrust indicates a TLS handshake was attempted; for
+    unsuccessful requests, None includes both requests handled locally by the
+    AppSSO extension that failed and network requests that failed before
+    reaching TLS (e.g., offline, DNS, or timeout).
+  </summary>
+  <token key="Status">
+    <variant name="Failure" summary="unsuccessful"/>
+    <variant name="Success" summary="successful"/>
+  </token>
+</histogram>
+
 <histogram name="Enterprise.ExtensibleEnterpriseSSO.Okta.{Status}.Duration"
-    units="ms" expires_after="2027-05-09">
+    units="ms" expires_after="2027-06-01">
   <owner>ssolarewicz@chromium.org</owner>
   <owner>cec-growth@google.com</owner>
   <summary>
@@ -3473,8 +3746,20 @@ chromium-metrics-reviews@google.com.
   </token>
 </histogram>
 
+<histogram name="Enterprise.ExtensibleEnterpriseSSO.Ping.Failure.Reason"
+    enum="PingSsoFailureReason" expires_after="2027-06-01">
+  <owner>ssolarewicz@chromium.org</owner>
+  <owner>cec-growth@google.com</owner>
+  <summary>
+    Records the reason why an Extensible Enterprise SSO authentication request
+    for Ping Identity failed on macOS. Emitted once per failed Ping SSO request
+    when the authorization controller reports an OS error or when the HTTP
+    response from the SSO extension fails validation or header extraction.
+  </summary>
+</histogram>
+
 <histogram name="Enterprise.ExtensibleEnterpriseSSO.Supported.Result"
-    enum="Boolean" expires_after="2027-05-02">
+    enum="Boolean" expires_after="2027-06-01">
   <owner>ydago@chromium.org</owner>
   <owner>cec-growth@google.com</owner>
   <summary>
@@ -3483,8 +3768,68 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram name="Enterprise.ExtensibleEnterpriseSSO.{IdP}.Result"
+    enum="BooleanSuccess" expires_after="2027-06-01">
+  <owner>ssolarewicz@chromium.org</owner>
+  <owner>cec-growth@google.com</owner>
+  <summary>
+    Records whether an Extensible Enterprise SSO authentication request for
+    {IdP} succeeded on macOS. Emitted in
+    enterprise_auth::ExtensibleEnterpriseSSOProvider once the SSO extension
+    request finishes for a URL supported by the OS.
+
+    Success criteria differ by IdP: for Entra, a request counts as successful
+    whenever the OS authorization completes without an OS error, even if the
+    HTTP response is nil or sso_cookies is missing or unparseable. For Ping,
+    response validation and header extraction failures are recorded as failure
+    in addition to OS errors.
+
+    Not emitted when no SSO extension request is made (the IdP is disabled by
+    ExtensibleEnterpriseSSOBlocklist, no SSO extension metadata matches the MDM
+    config, or the configured IdP is not handled by this provider). In those
+    cases Enterprise.ExtensibleEnterpriseSSO.Supported.Result records a failure,
+    so Entra.Result and Ping.Result do not sum to Supported.Result.
+  </summary>
+  <token key="IdP">
+    <variant name="Entra" summary="Microsoft Entra"/>
+    <variant name="Ping" summary="Ping Identity"/>
+  </token>
+</histogram>
+
+<histogram name="Enterprise.ExtensibleEnterpriseSSO.{IdP}.{Status}.Duration"
+    units="ms" expires_after="2027-06-01">
+  <owner>ssolarewicz@chromium.org</owner>
+  <owner>cec-growth@google.com</owner>
+  <summary>
+    The duration of a {Status} Extensible Enterprise SSO interception for {IdP}
+    on macOS. Emitted in enterprise_auth::ExtensibleEnterpriseSSOProvider once
+    the SSO extension request finishes for a URL supported by the OS.
+
+    Success and failure criteria differ by IdP: for Entra, a request counts as
+    successful whenever the OS authorization completes without an OS error, even
+    if the HTTP response is nil or sso_cookies is missing or unparseable. For
+    Ping, response validation and header extraction failures are recorded as
+    Failure in addition to OS errors.
+
+    Not emitted when no SSO extension request is made (the IdP is disabled by
+    ExtensibleEnterpriseSSOBlocklist, no SSO extension metadata matches the MDM
+    config, or the configured IdP is not handled by this provider). In those
+    cases Enterprise.ExtensibleEnterpriseSSO.Supported.Failure.Duration is
+    recorded, so the per-IdP duration counts do not sum to the Supported
+    duration counts.
+  </summary>
+  <token key="IdP">
+    <variant name="Entra" summary="Microsoft Entra"/>
+    <variant name="Ping" summary="Ping Identity"/>
+  </token>
+  <token key="Status">
+    <variant name="Failure" summary="unsuccessful"/>
+    <variant name="Success" summary="successful"/>
+  </token>
+</histogram>
+
 <histogram name="Enterprise.ExtensibleEnterpriseSSO.{Status}.Duration"
-    units="ms" expires_after="2027-04-11">
+    units="ms" expires_after="2027-06-01">
   <owner>ydago@chromium.org</owner>
   <owner>cec-growth@google.com</owner>
   <summary>
@@ -3492,29 +3837,36 @@ chromium-metrics-reviews@google.com.
     {Status}.
   </summary>
   <token key="Status">
+    <variant name="NotInMdmConfig"
+        summary="does not match any URL in the com.apple.extensiblesso MDM
+                 payload, so it was rejected before reaching the OS. Only
+                 recorded while origin filtering is enabled"/>
     <variant name="NotSupported" summary="is not supported by the OS"/>
     <variant name="Supported.Failure" summary="was unsuccessful"/>
     <variant name="Supported.Success" summary="was successful"/>
   </token>
 </histogram>
 
-<histogram name="Enterprise.ExtensionActorAttribution.Lookup.Download.Result"
+<histogram name="Enterprise.ExtensionActorAttribution.Lookup.Download.Result3"
     enum="ExtensionDownloadAttributionSignal" expires_after="2027-11-10">
   <owner>mingyil@google.com</owner>
   <owner>haihan@google.com</owner>
   <owner>cbe-cep-eng@google.com</owner>
   <summary>
     The strongest signal identifying the extension behind a download, checked in
-    order: the chrome.downloads API, a chrome-extension:// request initiator,
-    then an active extension actor on the originating tab. Only the
-    chrome.downloads signal is currently used to attribute the download; the
-    other two size the downloads that bypass that API. Recorded each time Chrome
-    looks up the extension behind a download for an enterprise security event or
-    a content analysis request, while the kEnterpriseExtensionActorAttribution
-    feature is enabled. The tab's actor is read at lookup time, so it can differ
-    from the actor when the download started. A single download can be looked up
-    more than once, and lookups are recorded for every profile, including
-    profiles where enterprise reporting is off.
+    order: the chrome.downloads API, a chrome-extension:// request initiator on
+    a navigation (other than a reload or back/forward) or renderer-initiated
+    download, then the extension that was acting on the originating tab when a
+    navigation or renderer-initiated download was checked. A renderer-initiated
+    download is checked when it starts, and a navigation when its response
+    arrives. The built-in PDF Viewer does not count as a request initiator or
+    saved actor. Recorded each time Chrome looks up the extension behind a
+    download for an enterprise security event or a content analysis request,
+    while the kEnterpriseExtensionActorAttribution feature is enabled. A single
+    download can be looked up more than once, and lookups are recorded for every
+    profile, including profiles where enterprise reporting is off. The extension
+    acting on a tab is only saved in profiles that report security events or
+    check URLs in real time, so that signal is never recorded in other profiles.
   </summary>
 </histogram>
 
@@ -3550,7 +3902,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.FileAnalysisRequest.FileSize" units="KB"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>eliashomsi@google.com</owner>
   <owner>nancylanxiao@google.com</owner>
   <owner>cbe-cep-eng@google.com</owner>
@@ -3618,7 +3970,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.FileOpeningJob.CancelDuration" units="ms"
-    expires_after="2027-03-07">
+    expires_after="2027-06-13">
   <owner>valadkevich@google.com</owner>
   <owner>cbe-cep-eng@google.com</owner>
   <summary>
@@ -3651,7 +4003,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.File{Operation}Obfuscation.{Action}"
-    enum="EnterpriseObfuscationError" expires_after="2027-04-11">
+    enum="EnterpriseObfuscationError" expires_after="2027-06-13">
   <owner>haihan@google.com</owner>
   <owner>domfc@chromium.org</owner>
   <owner>thelex@google.com</owner>
@@ -3682,9 +4034,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.GenerateChromeProfileChallenge.Status"
-    enum="EnterpriseDeviceManagementStatus" expires_after="2027-01-02">
-  <owner>seblalancette@chromium.org</owner>
-  <owner>hmare@google.com</owner>
+    enum="EnterpriseDeviceManagementStatus" expires_after="2027-10-01">
+  <owner>mwalachowski@google.com</owner>
+  <owner>cep-se@google.com</owner>
   <summary>
     Device management server status returned when requesting a profile-level
     attestation challenge for enterprise reporting.
@@ -3876,7 +4228,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.IOS.PasteProtection.ScanTriggered.EventResult"
-    enum="EnterprisePasteProtectionEventResult" expires_after="2027-04-04">
+    enum="EnterprisePasteProtectionEventResult" expires_after="2027-06-06">
   <owner>yixiwu@google.com</owner>
   <owner>bling-enterprise@google.com</owner>
   <summary>
@@ -3886,7 +4238,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.IOS.PasteProtection.ScanTriggered.PasteInvalidated"
-    enum="EnterprisePasteProtectionInvalidatedType" expires_after="2027-04-04">
+    enum="EnterprisePasteProtectionInvalidatedType" expires_after="2027-06-13">
   <owner>yixiwu@google.com</owner>
   <owner>bling-enterprise@google.com</owner>
   <summary>
@@ -3897,7 +4249,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.IOS.PasteProtection.ScanTriggered.ScanTime"
-    units="ms" expires_after="2027-04-04">
+    units="ms" expires_after="2027-06-06">
   <owner>yixiwu@google.com</owner>
   <owner>bling-enterprise@google.com</owner>
   <summary>
@@ -3907,7 +4259,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.IOS.PasteProtection.ScanTriggered.ScanType"
-    enum="EnterprisePasteProtectionScanType" expires_after="2027-04-04">
+    enum="EnterprisePasteProtectionScanType" expires_after="2027-06-06">
   <owner>yixiwu@google.com</owner>
   <owner>bling-enterprise@google.com</owner>
   <summary>
@@ -3927,7 +4279,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Enterprise.IOS.WebState.DataControls.Clipboard.{Action}.Verdict"
-    enum="EnterpriseDlpPolicyLevel" expires_after="2027-04-11">
+    enum="EnterpriseDlpPolicyLevel" expires_after="2027-06-13">
   <owner>eic@google.com</owner>
   <owner>bling-enterprise@google.com</owner>
   <summary>
@@ -3942,7 +4294,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Enterprise.IOS.WebState.DataControls.Clipboard.{Action}.WarningBypassed"
-    enum="Boolean" expires_after="2026-12-29">
+    enum="Boolean" expires_after="2027-06-29">
   <owner>eic@google.com</owner>
   <owner>bling-enterprise@google.com</owner>
   <summary>
@@ -4026,7 +4378,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Enterprise.MachineLevelUserCloudPolicyEnrollment.DMTokenDeletion"
-    enum="BooleanSuccess" expires_after="2027-02-21">
+    enum="BooleanSuccess" expires_after="2027-12-01">
   <owner>igorruvinov@chromium.org</owner>
   <owner>zmin@chromium.org</owner>
   <summary>
@@ -4037,9 +4389,9 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Enterprise.MachineLevelUserCloudPolicyEnrollment.RequestSuccessTime"
-    units="ms" expires_after="2026-12-01">
+    units="ms" expires_after="2027-12-01">
   <owner>zmin@chromium.org</owner>
-  <owner>pastarmovj@chromium.org</owner>
+  <owner>ydago@chromium.org</owner>
   <summary>
     Time since the enrollment request was made until a successful enrollment
     response is returned from the server.
@@ -4048,18 +4400,18 @@ chromium-metrics-reviews@google.com.
 
 <histogram name="Enterprise.MachineLevelUserCloudPolicyEnrollment.Result"
     enum="MachineLevelUserCloudPolicyEnrollmentResult"
-    expires_after="2026-12-01">
+    expires_after="2027-12-01">
   <owner>zmin@chromium.org</owner>
-  <owner>pastarmovj@chromium.org</owner>
+  <owner>ydago@chromium.org</owner>
   <summary>The result of machine level user cloud policy enrollment.</summary>
 </histogram>
 
 <histogram
     name="Enterprise.MachineLevelUserCloudPolicyEnrollment.StartupDialog"
     enum="MachineLevelUserCloudPolicyEnrollmentStartupDialog"
-    expires_after="2026-12-01">
+    expires_after="2027-12-01">
   <owner>zmin@chromium.org</owner>
-  <owner>pastarmovj@chromium.org</owner>
+  <owner>ydago@chromium.org</owner>
   <summary>
     Records whether the machine level user cloud policy enrollment dialog is
     shown to the user and the action they took.
@@ -4068,9 +4420,9 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Enterprise.MachineLevelUserCloudPolicyEnrollment.StartupDialogTime"
-    units="ms" expires_after="2026-12-01">
+    units="ms" expires_after="2027-12-01">
   <owner>zmin@chromium.org</owner>
-  <owner>pastarmovj@chromium.org</owner>
+  <owner>ydago@chromium.org</owner>
   <summary>
     The length of time the machine level user cloud policy enrollment dialog was
     visible to the user.
@@ -4079,7 +4431,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Enterprise.MachineLevelUserCloudPolicyEnrollment.UnenrollSuccess"
-    enum="BooleanSuccess" expires_after="2026-12-01">
+    enum="BooleanSuccess" expires_after="2027-12-01">
   <owner>zmin@chromium.org</owner>
   <owner>domfc@chromium.org</owner>
   <summary>
@@ -4194,6 +4546,68 @@ chromium-metrics-reviews@google.com.
   </token>
 </histogram>
 
+<histogram name="Enterprise.NetworkNameCache.HasValueOnRead" enum="Boolean"
+    expires_after="2027-06-01">
+  <owner>ismaill@google.com</owner>
+  <owner>cbe-cep-eng@google.com</owner>
+  <summary>
+    Records whether NetworkNameCache::GetNetworkName() returned a non-empty
+    network name. Recorded on every read, including the initial read that starts
+    the first asynchronous refresh and reads while disconnected or refreshing.
+  </summary>
+</histogram>
+
+<histogram name="Enterprise.NetworkNameCache.QueryDuration" units="ms"
+    expires_after="2027-06-01">
+  <owner>ismaill@google.com</owner>
+  <owner>cbe-cep-eng@google.com</owner>
+  <summary>
+    Records how long the asynchronous network name query (net::GetWifiSSID())
+    took on the background thread. Recorded each time a background query
+    completes, including queries whose reply is later dropped due to a network
+    change. Uses a 3-minute upper bound to capture Windows 11 24H2+ WLAN API
+    timeouts.
+  </summary>
+</histogram>
+
+<histogram name="Enterprise.NetworkNameCache.QueryResult" enum="Boolean"
+    expires_after="2027-06-01">
+  <owner>ismaill@google.com</owner>
+  <owner>cbe-cep-eng@google.com</owner>
+  <summary>
+    Records whether the asynchronous network name query (net::GetWifiSSID())
+    returned a non-empty network name. Recorded each time a background query
+    completes, including queries whose reply is later dropped due to a network
+    change. Devices without an active Wi-Fi connection legitimately record
+    false.
+  </summary>
+</histogram>
+
+<histogram name="Enterprise.NetworkNameCache.WaitDuration" units="ms"
+    expires_after="2027-06-01">
+  <owner>ismaill@google.com</owner>
+  <owner>cbe-cep-eng@google.com</owner>
+  <summary>
+    Records how long NetworkNameCache::WaitForRefresh() asynchronously delayed
+    its caller while waiting for an in-flight network name query to complete,
+    time out, or be canceled. Not recorded when WaitForRefresh() invokes its
+    callback synchronously (e.g. when the cache is already ready or the caller's
+    timeout had already elapsed).
+  </summary>
+</histogram>
+
+<histogram name="Enterprise.NetworkNameCache.WaitOutcome"
+    enum="EnterpriseNetworkNameCacheWaitOutcome" expires_after="2027-06-01">
+  <owner>ismaill@google.com</owner>
+  <owner>cbe-cep-eng@google.com</owner>
+  <summary>
+    Records the outcome of each NetworkNameCache::WaitForRefresh() call,
+    indicating whether the cache was already ready, completed within the
+    timeout, timed out, or was canceled by a network change or test provider
+    reset.
+  </summary>
+</histogram>
+
 <histogram name="Enterprise.OidcEnrollment.Interception.Funnel"
     enum="OidcInterceptionFunnelStep" expires_after="2027-05-01">
   <owner>xzonghan@chromium.org</owner>
@@ -4290,7 +4704,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.OnBulkDataEntry.DataSize" units="bytes"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>domfc@chromium.org</owner>
   <owner>webprotect-team@google.com</owner>
   <summary>
@@ -4358,7 +4772,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.Policies.Sources" enum="EnterprisePoliciesSources"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>zmin@chromium.org</owner>
   <owner>igorruvinov@chromium.org</owner>
   <owner>chromeos-commercial-remote-management@google.com</owner>
@@ -4372,7 +4786,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.Policies.{PolicyLevel}" enum="EnterprisePolicies"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>zmin@chromium.org</owner>
   <owner>qiutanw@google.com</owner>
   <owner>chromeos-commercial-remote-management@google.com</owner>
@@ -4477,7 +4891,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.PolicyRefresh2" enum="EnterprisePolicyRefresh"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>asumaneev@google.com</owner>
   <owner>chromeos-commercial-remote-management@google.com</owner>
   <summary>
@@ -4532,7 +4946,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.PolicyUI.ButtonUsage.{ButtonType}" units="counts"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>zmin@chromium.org</owner>
   <owner>src/components/policy/OWNERS</owner>
   <summary>
@@ -4563,9 +4977,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.PolicyUpdatePeriod.MachineLevelUser" units="days"
-    expires_after="2026-12-01">
+    expires_after="2027-12-01">
   <owner>zmin@chromium.org</owner>
-  <owner>pastarmovj@chromium.org</owner>
+  <owner>ydago@chromium.org</owner>
   <summary>
     Time since last machine level user policy fetch.. Emitted when policies are
     loaded.
@@ -4805,7 +5219,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.RegisterCloudPolicyService"
-    enum="RegisterCloudPolicyServiceEvent" expires_after="2026-12-01">
+    enum="RegisterCloudPolicyServiceEvent" expires_after="2027-12-01">
   <owner>zmin@chromium.org</owner>
   <owner>ydago@chromium.org</owner>
   <summary>
@@ -4852,7 +5266,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.ReportingEvent.{EventType}.UploadSize" units="B"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>domfc@chromium.org</owner>
   <owner>xanth@google.com</owner>
   <owner>nancylanxiao@google.com</owner>
@@ -4909,7 +5323,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Enterprise.ResumableRequest.{ResumableRequestCheckType}Check.{ContentAnalysisRequestType}.Duration"
-    units="ms" expires_after="2027-04-11">
+    units="ms" expires_after="2027-06-13">
   <owner>nancylanxiao@google.com</owner>
   <owner>domfc@chromium.org</owner>
   <owner>cbe-cep-eng@google.com</owner>
@@ -5005,6 +5419,67 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram
+    name="Enterprise.SecureGateway.PageLoadNetError.{EnterpriseSecureGatewayRouteType}"
+    enum="NetErrorCodes" expires_after="2027-07-01">
+  <owner>dmytriievd@google.com</owner>
+  <owner>bling-enterprise@google.com</owner>
+  <summary>
+    Records the net error of a main-frame page load in a tab
+    {EnterpriseSecureGatewayRouteType}, while WebKit has Secure Gateway proxy
+    configurations, when it fails with a net error rather than the Secure
+    Gateway error. Recorded with
+    Enterprise.SecureGateway.PageLoadResult.{EnterpriseSecureGatewayRouteType}.
+    WebKit errors that have no net error equivalent, such as proxy connection
+    failures, are recorded as ERR_FAILED. Navigations blocked by Chrome with a
+    net error before reaching the network are recorded too, e.g. with
+    ERR_BLOCKED_BY_ADMINISTRATOR for the URL blocklist.
+
+    Only recorded on iOS.
+  </summary>
+  <token key="EnterpriseSecureGatewayRouteType"
+      variants="EnterpriseSecureGatewayRouteType"/>
+</histogram>
+
+<histogram
+    name="Enterprise.SecureGateway.PageLoadResult.{EnterpriseSecureGatewayRouteType}"
+    enum="EnterpriseSecureGatewayPageLoadResult" expires_after="2027-07-01">
+  <owner>dmytriievd@google.com</owner>
+  <owner>bling-enterprise@google.com</owner>
+  <summary>
+    Records the result of a main-frame page load in a tab
+    {EnterpriseSecureGatewayRouteType}, while WebKit has Secure Gateway proxy
+    configurations, when the navigation finishes: whether the page commits, or
+    fails with the Secure Gateway error and shows the Secure Gateway error page,
+    or the generic error page, e.g. when no disguised error was recorded for it,
+    or fails with a net error. Navigations that Chrome blocks with a net error
+    before loading them, e.g. for the URL blocklist, are recorded as failing
+    with a net error. A page that fails after it committed is recorded once, as
+    a success.
+
+    The route is estimated from the proxy configurations that WebKit has when
+    the navigation finishes, by matching the host of the final URL against their
+    domains as suffixes, the only matching that Network.framework documents.
+    Elsewhere, the routing rules are followed: a domain like *.example.com only
+    matches the subdomains of example.com, and the domain * or a configuration
+    without match domains matches every host, while a subnet matches no host, so
+    its hosts are recorded as direct. Local hosts, like localhost, are direct
+    unless a configuration matches them.
+
+    Nothing is recorded while WebKit has no proxy configuration: in profiles
+    without routes, or whose routes are all DIRECT or only use proxies that
+    WebKit doesn't support, on iOS versions before 18.1, and before the routes
+    are applied. URLs that aren't HTTP(S), prerendered, same-document,
+    back/forward, cancelled and failed HTTPS upgrade navigations, downloads, and
+    navigations cancelled to show another interstitial, e.g. by Safe Browsing,
+    aren't recorded either.
+
+    Only recorded on iOS.
+  </summary>
+  <token key="EnterpriseSecureGatewayRouteType"
+      variants="EnterpriseSecureGatewayRouteType"/>
+</histogram>
+
 <histogram name="Enterprise.SecureGateway.ProxyAuthChallengeDecision"
     enum="EnterpriseProxyAuthChallengeDecision" expires_after="2027-07-01">
   <owner>xzonghan@google.com</owner>
@@ -5019,6 +5494,33 @@ chromium-metrics-reviews@google.com.
     credential fetch, and is therefore the denominator for
     Enterprise.SecureGateway.ProxyAuthCredentialFetchOutcome. A persistent gap
     between the two indicates fetches whose result was never delivered.
+  </summary>
+</histogram>
+
+<histogram name="Enterprise.SecureGateway.ProxyAuthChallengeResult"
+    enum="EnterpriseSecureGatewayProxyAuthChallengeResult"
+    expires_after="2027-07-01">
+  <owner>dmytriievd@google.com</owner>
+  <owner>bling-enterprise@google.com</owner>
+  <summary>
+    Records what happens to a proxy authentication challenge that WebKit gives
+    to Chrome, once per challenge: whether it's for a Secure Gateway proxy, and
+    if so, whether WebKit gets credentials, or what happens to the challenge
+    without them. Picks up where
+    Enterprise.SecureGateway.ProxyAuthChallengeDecision and
+    Enterprise.SecureGateway.ProxyAuthCredentialFetchOutcome stop, as those
+    count an access token that the proxy rejects as a success. Recorded for
+    regular profiles on iOS 18.1+, when dynamic route fetching is enabled.
+
+    Credentials given for a challenge with a proposed credential, e.g. because
+    the proxy rejected the previous credentials, are recorded as
+    &quot;Credentials given again&quot;. The proxy challenges again each time it
+    rejects credentials, so one page load can record that bucket many times:
+    compare client counts rather than sample counts. Other results don't depend
+    on the proposed credential, as the proxy also challenges again after
+    accepting the credentials, to report a disguised error.
+
+    Only recorded on iOS.
   </summary>
 </histogram>
 
@@ -5058,7 +5560,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.SecureGateway.Routing.ApplyTime" units="ms"
-    expires_after="2027-11-01">
+    expires_after="2027-07-01">
   <owner>dmytriievd@google.com</owner>
   <owner>bling-enterprise@google.com</owner>
   <summary>
@@ -5072,7 +5574,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.SecureGateway.Routing.MatchDomainCount"
-    units="matchers" expires_after="2027-11-01">
+    units="matchers" expires_after="2027-07-01">
   <owner>dmytriievd@google.com</owner>
   <owner>bling-enterprise@google.com</owner>
   <summary>
@@ -5084,7 +5586,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.SecureGateway.Routing.NativeConfigCount"
-    units="configurations" expires_after="2027-11-01">
+    units="configurations" expires_after="2027-07-01">
   <owner>dmytriievd@google.com</owner>
   <owner>bling-enterprise@google.com</owner>
   <summary>
@@ -5100,7 +5602,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.SecureGateway.Routing.RuleCount" units="rules"
-    expires_after="2027-11-01">
+    expires_after="2027-07-01">
   <owner>dmytriievd@google.com</owner>
   <owner>bling-enterprise@google.com</owner>
   <summary>
@@ -5115,7 +5617,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.SecureGateway.Routing.UnsupportedRuleCount"
-    units="rules" expires_after="2027-11-01">
+    units="rules" expires_after="2027-07-01">
   <owner>dmytriievd@google.com</owner>
   <owner>bling-enterprise@google.com</owner>
   <summary>
@@ -5125,6 +5627,98 @@ chromium-metrics-reviews@google.com.
     lists DIRECT isn't left out: it connects directly instead. Recorded with
     Enterprise.SecureGateway.Routing.RuleCount. Only recorded on iOS.
   </summary>
+</histogram>
+
+<histogram name="Enterprise.SecureGateway.StartupGate.BypassedNavigations"
+    units="navigations" expires_after="2027-11-17">
+  <owner>eic@google.com</owner>
+  <owner>bling-enterprise@google.com</owner>
+  <owner>chrome-enterprise-networking-core@google.com</owner>
+  <summary>
+    Records the number of main-frame HTTP(S) responses seen on iOS 18.1+ while
+    the profile's enterprise proxy startup gate (created only for profiles with
+    at least one valid Provisioning Domain refreshing at startup) was still
+    closed. Recorded once per startup gate when it opens. Any value above 0
+    means a main-frame HTTP(S) navigation produced a response before the gate
+    opened.
+  </summary>
+</histogram>
+
+<histogram name="Enterprise.SecureGateway.StartupGate.HeldNavigations"
+    units="navigations" expires_after="2027-11-17">
+  <owner>eic@google.com</owner>
+  <owner>bling-enterprise@google.com</owner>
+  <owner>chrome-enterprise-networking-core@google.com</owner>
+  <summary>
+    Records the number of main-frame HTTP(S) navigation requests held on iOS
+    18.1+ while the profile's enterprise proxy startup gate (created only for
+    profiles with at least one valid Provisioning Domain refreshing at startup)
+    was closed. Recorded once per startup gate when it opens. A value of 0 means
+    no navigation needed to wait for the gate.
+  </summary>
+</histogram>
+
+<histogram name="Enterprise.SecureGateway.StartupGate.HoldDuration" units="ms"
+    expires_after="2027-11-17">
+  <owner>eic@google.com</owner>
+  <owner>bling-enterprise@google.com</owner>
+  <owner>chrome-enterprise-networking-core@google.com</owner>
+  <summary>
+    Records how long a held main-frame HTTP(S) navigation waited on the iOS
+    18.1+ enterprise proxy startup gate before being released. Recorded once for
+    each held navigation released when the gate opens (excluding navigations
+    superseded or canceled before the gate opened).
+  </summary>
+</histogram>
+
+<histogram name="Enterprise.SecureGateway.StartupGate.OpenReason"
+    enum="EnterpriseSecureGatewayStartupGateOpenReason"
+    expires_after="2027-11-17">
+  <owner>eic@google.com</owner>
+  <owner>bling-enterprise@google.com</owner>
+  <owner>chrome-enterprise-networking-core@google.com</owner>
+  <summary>
+    Records why the iOS 18.1+ enterprise proxy startup gate opened: either a
+    complete rule set was applied to WebKit (including an empty rule set after a
+    permanent Provisioning Domain failure or policy removal), or the startup
+    deadline timer fired (fail open). Recorded once per profile startup gate
+    when it opens (only created for profiles with at least one valid
+    Provisioning Domain refreshing at startup).
+  </summary>
+</histogram>
+
+<histogram
+    name="Enterprise.SecureGateway.StartupGate.TimeToOpen.{RuleCacheState}"
+    units="ms" expires_after="2027-11-17">
+  <owner>eic@google.com</owner>
+  <owner>bling-enterprise@google.com</owner>
+  <owner>chrome-enterprise-networking-core@google.com</owner>
+  <summary>
+    Records how long the iOS 18.1+ enterprise proxy startup gate stayed closed
+    from creation until it opened (either when a complete rule set was applied
+    or when the startup deadline timer fired; samples may exceed the nominal
+    deadline if the UI thread or app was suspended), when {RuleCacheState}.
+    Recorded once per profile startup gate when it opens.
+  </summary>
+  <token key="RuleCacheState" variants="EnterpriseSecureGatewayRuleCacheState"/>
+</histogram>
+
+<histogram
+    name="Enterprise.SecureGateway.StartupGate.TimeToRulesApplied.{RuleCacheState}"
+    units="ms" expires_after="2027-11-17">
+  <owner>eic@google.com</owner>
+  <owner>bling-enterprise@google.com</owner>
+  <owner>chrome-enterprise-networking-core@google.com</owner>
+  <summary>
+    Records the elapsed time on iOS 18.1+ from startup gate creation until the
+    first complete enterprise proxy rule set (including an empty rule set after
+    a permanent Provisioning Domain failure or policy removal) was applied to
+    WebKit, when {RuleCacheState}. Recorded once per profile startup gate when
+    that rule set is applied, including after the gate has already failed open
+    at its deadline. Not recorded if no complete rule set is applied before
+    shutdown.
+  </summary>
+  <token key="RuleCacheState" variants="EnterpriseSecureGatewayRuleCacheState"/>
 </histogram>
 
 <histogram name="Enterprise.SecureGateway.StaticErrorPageRedirectOutcome"
@@ -5157,9 +5751,24 @@ chromium-metrics-reviews@google.com.
   <summary>The source trigger of security signals-only reports</summary>
 </histogram>
 
+<histogram name="Enterprise.SignalsDisclaimer.ConsentStatus"
+    enum="EnterpriseSignalsDisclaimerConsentStatus" expires_after="2027-06-13">
+  <owner>ssolarewicz@chromium.org</owner>
+  <owner>cec-growth@google.com</owner>
+  <summary>
+    Records the permanent device signals collection consent status for each
+    active managed signed-in regular profile (with at least one open
+    non-closing, non-DevTools browser window) on Windows, macOS, Linux, and
+    Android when the platform device signals disclaimer feature is enabled.
+    Emitted with every UMA log via
+    SignalsDisclaimerMetricsProvider::ProvideCurrentSessionData(). Note:
+    &quot;Missing consent (management not accepted)&quot; is Desktop-only.
+  </summary>
+</histogram>
+
 <histogram
     name="Enterprise.SignalsDisclaimer.ExistingProfiles.ImplicitDismissalsBeforeAcceptance"
-    units="dismissals" expires_after="2027-04-01">
+    units="dismissals" expires_after="2027-06-06">
   <owner>ssolarewicz@chromium.org</owner>
   <owner>cec-growth@google.com</owner>
   <summary>
@@ -5170,7 +5779,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.SignalsDisclaimer.ExistingProfiles.Result"
-    enum="EnterpriseSignalsDisclaimerDismissalCause" expires_after="2027-04-01">
+    enum="EnterpriseSignalsDisclaimerDismissalCause" expires_after="2027-06-06">
   <owner>ssolarewicz@chromium.org</owner>
   <owner>cec-growth@google.com</owner>
   <summary>
@@ -5181,7 +5790,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.SignalsDisclaimer.ExistingProfiles.Shown"
-    enum="EnterpriseSignalsDisclaimerShownOn" expires_after="2027-04-01">
+    enum="EnterpriseSignalsDisclaimerShownOn" expires_after="2027-06-06">
   <owner>ssolarewicz@chromium.org</owner>
   <owner>cec-growth@google.com</owner>
   <summary>
@@ -5191,7 +5800,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.SignalsDisclaimer.ExistingProfiles.ShowRequested"
-    enum="EnterpriseSignalsDisclaimerShownOn" expires_after="2027-04-01">
+    enum="EnterpriseSignalsDisclaimerShownOn" expires_after="2027-06-06">
   <owner>ssolarewicz@chromium.org</owner>
   <owner>cec-growth@google.com</owner>
   <summary>
@@ -5204,7 +5813,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Enterprise.SignalsDisclaimer.ExistingProfiles.TimeToUserAction"
-    units="ms" expires_after="2027-04-01">
+    units="ms" expires_after="2027-06-06">
   <owner>ssolarewicz@chromium.org</owner>
   <owner>cec-growth@google.com</owner>
   <summary>
@@ -5224,7 +5833,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.SignalsDisclaimer.Modal.Result"
-    enum="EnterpriseSignalsDisclaimerModalResult" expires_after="2027-04-01">
+    enum="EnterpriseSignalsDisclaimerModalResult" expires_after="2027-06-06">
   <owner>ssolarewicz@chromium.org</owner>
   <owner>cec-growth@google.com</owner>
   <summary>
@@ -5235,7 +5844,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.SignalsDisclaimer.Modal.Shown" enum="BooleanShown"
-    expires_after="2027-04-01">
+    expires_after="2027-06-06">
   <owner>ssolarewicz@chromium.org</owner>
   <owner>cec-growth@google.com</owner>
   <summary>
@@ -5267,7 +5876,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram name="Enterprise.SignalsDisclaimer.ProfilePicker.Result"
     enum="EnterpriseSignalsDisclaimerProfilePickerResult"
-    expires_after="2027-04-01">
+    expires_after="2027-06-06">
   <owner>ssolarewicz@chromium.org</owner>
   <owner>cec-growth@google.com</owner>
   <summary>
@@ -5278,7 +5887,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.SignalsDisclaimer.ProfilePicker.Shown"
-    enum="BooleanShown" expires_after="2027-04-01">
+    enum="BooleanShown" expires_after="2027-06-06">
   <owner>ssolarewicz@chromium.org</owner>
   <owner>cec-growth@google.com</owner>
   <summary>
@@ -5883,9 +6492,9 @@ chromium-metrics-reviews@google.com.
   <owner>zmin@chromium.org</owner>
   <summary>
     The time between the start of a UserCloudManagementStatusFetcher fetch and
-    its successful completion (access token fetch and DM Server request).
-    Recorded once per successful fetch. Fetches that time out or are cancelled
-    by the caller before completing are not recorded here; see
+    its successful completion (access token fetch, DM Server request, and policy
+    validation). Recorded once per successful fetch. Fetches that time out or
+    are cancelled by the caller before completing are not recorded here; see
     Enterprise.UserCloudManagementStatusFetcher.{Caller}.Result. {Caller}
   </summary>
   <token key="Caller" variants="UserCloudManagementStatusFetcherCaller"/>
@@ -5897,11 +6506,11 @@ chromium-metrics-reviews@google.com.
   <owner>ydago@chromium.org</owner>
   <owner>zmin@chromium.org</owner>
   <summary>
-    The result of parsing the profile separation policies returned by the DM
-    Server to UserCloudManagementStatusFetcher. Recorded once per successful
-    fetch for which policies were requested. On any error, the fetcher returns
-    empty policies, so this distinguishes &quot;no policies set&quot; from a
-    parse failure. {Caller}
+    The result of parsing and validating the profile separation policies
+    returned by the DM Server to UserCloudManagementStatusFetcher. Recorded once
+    per successful fetch for which policies were requested. On any error, the
+    fetcher returns empty policies, so this distinguishes &quot;no policies
+    set&quot; from a parse or validation failure. {Caller}
   </summary>
   <token key="Caller" variants="UserCloudManagementStatusFetcherCaller"/>
 </histogram>
@@ -5946,7 +6555,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.UserPolicy.Count" units="policies"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>vincb@google.com</owner>
   <owner>ftirelo@chromium.org</owner>
   <summary>
@@ -6012,7 +6621,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.UserRemoteCommand.Received"
-    enum="RemoteCommandReceivedStatus" expires_after="2026-11-01">
+    enum="RemoteCommandReceivedStatus" expires_after="2027-11-01">
   <owner>asumaneev@google.com</owner>
   <owner>chromeos-commercial-remote-management@google.com</owner>
   <summary>
@@ -6094,7 +6703,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Enterprise.{ContentAnalysisProtocol}Request.{ContentAnalysisRequestType}.Duration"
-    units="ms" expires_after="2027-04-11">
+    units="ms" expires_after="2027-06-13">
   <owner>nancylanxiao@google.com</owner>
   <owner>domfc@chromium.org</owner>
   <owner>cbe-cep-eng@google.com</owner>
@@ -6110,7 +6719,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Enterprise.{ContentAnalysisProtocol}Request.{ContentAnalysisRequestType}.Result"
-    enum="SafeBrowsingBinaryUploadResult" expires_after="2027-04-11">
+    enum="SafeBrowsingBinaryUploadResult" expires_after="2027-06-13">
   <owner>nancylanxiao@google.com</owner>
   <owner>domfc@chromium.org</owner>
   <owner>cbe-cep-eng@google.com</owner>
@@ -6149,7 +6758,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="Enterprise.{LocalOrCloud}ContentAnalysis.{DeepScanAccessPoint}.{FinalResult}.Duration"
-    units="ms" expires_after="2027-04-11">
+    units="ms" expires_after="2027-06-13">
   <owner>alxchn@google.com</owner>
   <owner>cbe-cep-eng@google.com</owner>
   <summary>
@@ -6203,7 +6812,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Enterprise.{UploadEvent}.FileCount" units="count"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>alshawwa@chromium.org</owner>
   <owner>nancylanxiao@google.com</owner>
   <owner>cbe-cep-eng@google.com</owner>
@@ -6228,10 +6837,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="EnterpriseCheck.AzureADJoinStatusCheckTime" units="ms"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>igorruvinov@chromium.org</owner>
   <owner>ydago@chromium.org</owner>
-  <owner>pastarmovj@chromium.org</owner>
   <owner>zmin@chromium.org</owner>
   <summary>
     Time elapsed for checking the Azure AD join status. This is only recorded
@@ -6242,7 +6850,7 @@ chromium-metrics-reviews@google.com.
 <histogram name="EnterpriseCheck.InDomain" enum="BooleanEnabled"
     expires_after="2027-04-11">
   <owner>ydago@chromium.org</owner>
-  <owner>pastarmovj@chromium.org</owner>
+  <owner>zmin@chromium.org</owner>
   <summary>
     Whether the machine is part of an AD domain. This check is performed once at
     start-up on Windows.
@@ -6265,8 +6873,8 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="EnterpriseCheck.InvalidPolicies" enum="EnterprisePolicies"
-    expires_after="2027-04-11">
-  <owner>pastarmovj@chromium.org</owner>
+    expires_after="2027-06-13">
+  <owner>zmin@chromium.org</owner>
   <owner>ydago@chromium.org</owner>
   <summary>
     A set of policy rules that were ignored due to integrity violations while
@@ -6276,9 +6884,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="EnterpriseCheck.InvalidPoliciesDetected"
-    units="disabled policies" expires_after="2027-04-11">
-  <owner>pastarmovj@chromium.org</owner>
-  <owner>zmin@chomium.org</owner>
+    units="disabled policies" expires_after="2027-06-13">
+  <owner>ydago@chromium.org</owner>
+  <owner>zmin@chromium.org</owner>
   <summary>
     The number of disabled policy entries on Windows due to integrity violations
     while parsing the policy data which happens on start-up and when the policy
@@ -6288,7 +6896,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram name="EnterpriseCheck.IsDomainJoined" enum="BooleanEnabled"
     expires_after="2027-04-11">
-  <owner>pastarmovj@chromium.org</owner>
+  <owner>ydago@chromium.org</owner>
   <owner>zmin@chromium.org</owner>
   <summary>
     Whether the machine is joined to an AD domain. This check is performed once
@@ -6297,8 +6905,8 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="EnterpriseCheck.IsEnterpriseUser" enum="BooleanEnabled"
-    expires_after="2027-04-11">
-  <owner>pastarmovj@chromium.org</owner>
+    expires_after="2027-06-13">
+  <owner>ydago@chromium.org</owner>
   <owner>zmin@chromium.org</owner>
   <summary>
     Whether the machine is considered an enterprise user. An enterprise user is
@@ -6308,7 +6916,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="EnterpriseCheck.IsEnterpriseUser2" enum="BooleanEnabled"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>yeroshkin@chromium.org</owner>
   <owner>zmin@chromium.org</owner>
   <summary>
@@ -6319,7 +6927,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="EnterpriseCheck.IsFullyManaged2" enum="IsFullyManagedBoolean"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>twellington@google.com</owner>
   <owner>tedchcoc@chromium.org</owner>
   <summary>
@@ -6330,10 +6938,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="EnterpriseCheck.IsJoinedToAzureAD" enum="BooleanEnabled"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>igorruvinov@chromium.org</owner>
   <owner>ydago@chromium.org</owner>
-  <owner>pastarmovj@chromium.org</owner>
   <owner>zmin@chromium.org</owner>
   <summary>
     Whether the machine is joined to an Azure AD domain or the user has added
@@ -6343,7 +6950,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="EnterpriseCheck.IsJoinedToAzureAD2" enum="BooleanEnabled"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>yeroshkin@chromium.org</owner>
   <owner>zmin@chromium.org</owner>
   <summary>
@@ -6354,9 +6961,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="EnterpriseCheck.IsLocalMachine" enum="Boolean"
-    expires_after="2026-12-01">
+    expires_after="2027-12-01">
   <owner>zmin@chromium.org</owner>
-  <owner>pastarmovj@chromium.org</owner>
+  <owner>ydago@chromium.org</owner>
   <summary>
     Whether the full machine name is the same as the short one, identifying a
     local machine. This check is performed once at start-up on Windows.
@@ -6364,9 +6971,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="EnterpriseCheck.IsLocalUser" enum="Boolean"
-    expires_after="2026-12-01">
+    expires_after="2027-12-01">
   <owner>zmin@chromium.org</owner>
-  <owner>pastarmovj@chromium.org</owner>
+  <owner>ydago@chromium.org</owner>
   <summary>
     Whether the currently logged in user is a local user or not, based on its
     SAM compatible user name and machine name. This check is performed once at
@@ -6375,9 +6982,9 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="EnterpriseCheck.IsManaged2" enum="BooleanEnabled"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>zmin@chromium.org</owner>
-  <owner>pastarmovj@chromium.org</owner>
+  <owner>ydago@chromium.org</owner>
   <summary>
     On Windows: Whether the machine is managed via MDM. On macOS: Whether Chrome
     found a file of managed policies to follow. On Android (OS version
@@ -6388,8 +6995,8 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="EnterpriseCheck.IsManagedOrEnterpriseDevice"
-    enum="BooleanEnabled" expires_after="2027-04-11">
-  <owner>pastarmovj@chromium.org</owner>
+    enum="BooleanEnabled" expires_after="2027-06-13">
+  <owner>ydago@chromium.org</owner>
   <owner>zmin@chromium.org</owner>
   <summary>
     Whether the machine is managed or part of an enterprise. This includes
@@ -6399,7 +7006,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="EnterpriseCheck.IsManagedOrEnterpriseDevice2"
-    enum="BooleanEnabled" expires_after="2027-04-11">
+    enum="BooleanEnabled" expires_after="2027-06-13">
   <owner>yeroshkin@chromium.org</owner>
   <owner>zmin@chromium.org</owner>
   <summary>
@@ -6434,8 +7041,8 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="EnterpriseCheck.Mac.IsCurrentUserDomainUser" enum="Boolean"
-    expires_after="2026-12-01">
-  <owner>pastarmovj@chromium.org</owner>
+    expires_after="2027-12-01">
+  <owner>ydago@chromium.org</owner>
   <owner>zmin@chromium.org</owner>
   <summary>
     On the Mac: Whether the current user has an enterprise identity in Open
@@ -6444,8 +7051,8 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="EnterpriseCheck.Mac.IsDeviceMDMEnrolledNew"
-    enum="EnterpriseMacMDMStatusNew" expires_after="2026-12-01">
-  <owner>pastarmovj@chromium.org</owner>
+    enum="EnterpriseMacMDMStatusNew" expires_after="2027-12-01">
+  <owner>ydago@chromium.org</owner>
   <owner>zmin@chromium.org</owner>
   <summary>
     On the Mac: Whether the machine is managed via MDM, with data obtained via a
@@ -6476,7 +7083,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram name="NetworkedProfile.Check" enum="NetworkedProfileCheck"
     expires_after="2027-05-09">
-  <owner>pastarmovj@chromium.org</owner>
+  <owner>zmin@chromium.org</owner>
   <owner>grt@chromium.org</owner>
   <summary>
     Tracks events connected with checking whether the user profile is configured

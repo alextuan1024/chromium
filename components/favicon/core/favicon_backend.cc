@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <vector>
 
+#include "base/check.h"
 #include "base/containers/span.h"
 #include "base/feature_list.h"
 #include "base/logging.h"
@@ -14,6 +15,7 @@
 #include "base/metrics/histogram_functions.h"
 #include "base/metrics/histogram_macros.h"
 #include "base/rand_util.h"
+#include "base/stl_util.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/time/time.h"
 #include "base/trace_event/trace_event.h"
@@ -199,21 +201,6 @@ FaviconBackend::GetFaviconsForUrl(const GURL& page_url,
   return bitmap_results;
 }
 
-std::vector<favicon_base::FaviconRawBitmapResult>
-FaviconBackend::GetFaviconForId(favicon_base::FaviconID favicon_id,
-                                int desired_size) {
-  TRACE_EVENT0("browser", "FaviconBackend::GetFaviconForID");
-
-  std::vector<favicon_base::FaviconRawBitmapResult> bitmap_results =
-      GetFaviconBitmapResultsForBestMatch({favicon_id}, {desired_size});
-  if (!bitmap_results.empty()) {
-    bitmap_results.assign(1, favicon_base::ResizeFaviconBitmapResult(
-                                 desired_size, bitmap_results));
-  }
-
-  return bitmap_results;
-}
-
 UpdateFaviconMappingsResult FaviconBackend::UpdateFaviconMappingsAndFetch(
     const base::flat_set<GURL>& page_urls,
     const GURL& icon_url,
@@ -226,8 +213,9 @@ UpdateFaviconMappingsResult FaviconBackend::UpdateFaviconMappingsAndFetch(
   bool per_origin_favicon_id_found = false;
 
   for (const GURL& page_url : page_urls) {
-    // We check per-origin so that we don't cross-origin load from the cache.
-    // See crbug.com/1300214 for more context.
+    // Check for an existing regular (non-redirect) mapping on the same origin
+    // so that we don't cross-origin load from the cache. See
+    // crbug.com/1300214 and crbug.com/575086107 for more context.
     const auto per_origin_favicon_id = db_->GetFaviconIDForFaviconURL(
         icon_url, icon_type, url::Origin::Create(page_url));
     if (!per_origin_favicon_id)
@@ -456,6 +444,9 @@ std::set<GURL> FaviconBackend::CloneFaviconMappingsForPages(
 
   std::set<GURL> changed_page_urls;
   for (const IconMapping& icon_mapping : icon_mappings) {
+    if (icon_mapping.page_url_type != PageUrlType::kRegular) {
+      continue;
+    }
     std::vector<GURL> v = SetFaviconMappingsForPagesByPageUrlType(
         regular_page_urls_to_update_mappings,
         redirect_page_urls_to_update_mappings, icon_mapping.icon_type,
@@ -799,6 +790,9 @@ std::vector<GURL> FaviconBackend::SetFaviconMappingsForPagesByPageUrlType(
     const base::flat_set<GURL>& redirect_page_urls,
     favicon_base::IconType icon_type,
     favicon_base::FaviconID icon_id) {
+  CHECK(base::STLSetIntersection<std::vector<GURL>>(regular_page_urls,
+                                                    redirect_page_urls)
+            .empty());
   std::vector<GURL> changed_page_urls;
   SetFaviconMappingsForPages(regular_page_urls, icon_type, icon_id,
                              PageUrlType::kRegular, changed_page_urls);

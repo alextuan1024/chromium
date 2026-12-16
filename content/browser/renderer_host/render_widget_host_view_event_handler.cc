@@ -7,12 +7,14 @@
 #include <utility>
 
 #include "base/command_line.h"
+#include "base/containers/span.h"
 #include "base/feature_list.h"
 #include "base/metrics/user_metrics.h"
 #include "base/metrics/user_metrics_action.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/trace_event/trace_event.h"
 #include "build/build_config.h"
+#include "components/input/cursor_manager.h"
 #include "components/input/render_widget_host_input_event_router.h"
 #include "components/input/switches.h"
 #include "components/viz/common/features.h"
@@ -328,8 +330,10 @@ void RenderWidgetHostViewEventHandler::OnKeyEvent(ui::KeyEvent* event) {
 
   // If the key has been reserved as part of the active KeyboardLock request,
   // then we want to mark it as such so it is not intercepted by the browser.
-  if (IsKeyLocked(*event))
+  // Synthesized IME commit keys must not trigger browser shortcuts either.
+  if (IsKeyLocked(*event) || (event->flags() & ui::EF_IME_FABRICATED_KEY)) {
     webkit_event.skip_if_unhandled = true;
+  }
 
   bool mark_event_as_handled = true;
   delegate_->ForwardKeyboardEventWithLatencyInfo(
@@ -458,6 +462,13 @@ void RenderWidgetHostViewEventHandler::OnMouseEvent(ui::MouseEvent* event) {
       if (event->type() == ui::EventType::kMousePressed) {
         SetKeyboardFocus();
       }
+    } else if (event->type() == ui::EventType::kMouseExited &&
+               !(event->flags() & ui::EF_FROM_TOUCH) &&
+               host_view_->GetRootView() == host_view_) {
+      if (input::CursorManager* cursor_manager =
+              host_view_->GetCursorManager()) {
+        cursor_manager->ClearCursorPosition();
+      }
     }
   }
 
@@ -573,13 +584,30 @@ void RenderWidgetHostViewEventHandler::OnTouchEvent(ui::TouchEvent* event) {
   }
   pointer_state_.CleanupRemovedTouchPoints(*event);
 
-  if (handled)
+  if (had_no_pointer && (handled || !ShouldRouteEvents())) {
+    const gfx::PointF point = event->location_f();
+    host_view_->MaybeDismissUnboundedSurfaceForPoints(
+        base::span_from_ref(point), /*is_touch=*/true);
+  }
+  if (handled) {
     return;
+  }
 
-  if (had_no_pointer)
+  // Each call below can close the touch selection quick menu, which can
+  // synchronously tear down the view. The caller keeps the view in memory for
+  // this dispatch, but the event must not be forwarded to a torn-down view.
+  if (had_no_pointer) {
     delegate_->selection_controller_client()->OnTouchDown();
-  if (!pointer_state_.GetPointerCount())
+    if (!host_ || host_view_->destroy_pending()) {
+      return;
+    }
+  }
+  if (!pointer_state_.GetPointerCount()) {
     delegate_->selection_controller_client()->OnTouchUp();
+    if (!host_ || host_view_->destroy_pending()) {
+      return;
+    }
+  }
 
   // It is important to always mark events as being handled asynchronously when
   // they are forwarded. This ensures that the current event does not get

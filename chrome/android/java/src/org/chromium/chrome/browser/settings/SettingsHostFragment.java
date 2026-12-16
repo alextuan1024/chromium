@@ -33,6 +33,7 @@ import org.chromium.chrome.browser.ChromeBaseAppCompatActivity;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.profiles.ProfileManager;
+import org.chromium.chrome.browser.settings.search.SettingsSearchCoordinator;
 import org.chromium.components.browser_ui.settings.PreferenceUpdateObserver;
 import org.chromium.components.browser_ui.settings.SettingsNavigation;
 
@@ -323,12 +324,17 @@ public class SettingsHostFragment extends Fragment
 
         if (savedInstanceState == null) {
             // When settings is opened in a tab, the host activity (e.g. ChromeTabbedActivity)
-            // does not carry the original launch intent containing extras like EXTRA_SHOW_FRAGMENT.
-            // Prefer the last saved settings intent, falling back to the activity's intent. The
-            // saved intent is consumed so it does not affect settings tabs opened later.
+            // does not always carry the original launch intent containing extras like
+            // EXTRA_SHOW_FRAGMENT. Prefer the last saved settings intent, falling back to the
+            // activity's intent only if it is a trusted settings intent from Chrome. Because
+            // ChromeTabbedActivity is exported, an untrusted activity intent could carry
+            // attacker-controlled extras. https://crbug.com/592298349
             Intent intent = SettingsIntentUtil.takeLastIntent();
             if (intent == null) {
-                intent = requireActivity().getIntent();
+                Intent activityIntent = requireActivity().getIntent();
+                if (SettingsIntentUtil.isTrustedSettingsIntent(activityIntent)) {
+                    intent = activityIntent;
+                }
             }
             Fragment initialFragment = createInitialFragment(intent);
             getChildFragmentManager()
@@ -703,5 +709,11 @@ public class SettingsHostFragment extends Fragment
 
     public @Nullable FragmentDependencyProvider getDependencyProviderForTesting() {
         return mDependencyProvider;
+    }
+
+    public @Nullable SettingsSearchCoordinator getSearchCoordinatorForTesting() {
+        return mDependencyProvider != null
+                ? mDependencyProvider.getSearchCoordinatorForTesting() // IN-TEST
+                : null;
     }
 }

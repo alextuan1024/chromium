@@ -53,6 +53,7 @@
 #include "ui/base/ime/ash/mock_input_method_manager_impl.h"
 #include "ui/base/ime/ash/scoped_input_method_manager_for_testing.h"
 #include "ui/base/shortcut_mapping_pref_delegate.h"
+#include "ui/base/ui_base_features.h"
 #include "ui/events/ash/caps_lock_event_rewriter.h"
 #include "ui/events/ash/discard_key_event_rewriter.h"
 #include "ui/events/ash/event_rewriter_ash.h"
@@ -630,6 +631,15 @@ class EventRewriterTestBase : public ChromeAshTestBase {
  public:
   EventRewriterTestBase() = default;
   ~EventRewriterTestBase() override = default;
+
+  // ChromeAshTestBase:
+  void SetUpInitParams(AshTestHelper::InitParams& init_params) override {
+    ChromeAshTestBase::SetUpInitParams(init_params);
+    // TODO(crbug.com/473653626): Migrate to AshTestHelper::LogIn().
+    // UserManager is initialized before AshTestHelper::SetUp(), so
+    // UserSessionTestEnvironment is not available.
+    init_params.use_legacy_login = true;
+  }
 
   void SetUp() override {
     user_session_test_environment_ =

@@ -7,10 +7,12 @@
 #include <algorithm>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <variant>
 
 #include "android_webview/browser/gfx/aw_gl_surface.h"
+#include "android_webview/browser/gfx/aw_vulkan_context_provider.h"
 #include "android_webview/browser/gfx/display_scheduler_webview.h"
 #include "android_webview/browser/gfx/display_webview.h"
 #include "android_webview/browser/gfx/gpu_service_webview.h"
@@ -24,16 +26,21 @@
 #include "android_webview/common/aw_features.h"
 #include "android_webview/common/aw_switches.h"
 #include "android_webview/common/crash_reporter/crash_keys.h"
+#include "base/android/android_info.h"
+#include "base/cancelable_callback.h"
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
+#include "base/containers/circular_deque.h"
 #include "base/feature_list.h"
 #include "base/functional/callback_helpers.h"
 #include "base/logging.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/metrics/histogram_macros.h"
 #include "base/notreached.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/system/sys_info.h"
+#include "base/task/bind_post_task.h"
 #include "base/trace_event/trace_event.h"
 #include "components/crash/core/common/crash_key.h"
 #include "components/viz/common/display/renderer_settings.h"
@@ -54,12 +61,20 @@
 #include "components/viz/service/display_embedder/skia_output_surface_impl.h"
 #include "components/viz/service/frame_sinks/compositor_frame_sink_support.h"
 #include "components/viz/service/frame_sinks/frame_sink_manager_impl.h"
+#include "gpu/command_buffer/service/shared_context_state.h"
 #include "gpu/config/gpu_finch_features.h"
 #include "third_party/abseil-cpp/absl/functional/overload.h"
+#include "third_party/skia/include/core/SkColor.h"
+#include "third_party/skia/include/gpu/ganesh/GrDirectContext.h"
+#include "third_party/skia/include/gpu/ganesh/GrTypes.h"
+#include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/geometry/transform.h"
+#include "ui/gfx/gpu_fence.h"
 #include "ui/gl/gl_bindings.h"
 #include "ui/gl/gl_context.h"
+#include "ui/gl/gl_display.h"
 #include "ui/gl/gl_share_group.h"
+#include "ui/gl/gl_surface.h"
 #include "ui/gl/gl_surface_egl.h"
 #include "ui/gl/init/gl_factory.h"
 
@@ -74,24 +89,43 @@ class ScopedAcquireExternalContext {
                                gl::GLSurface* surface,
                                bool is_angle)
       : state_(state), surface_(surface), is_angle_(is_angle) {
+    // Avoid acquiring or making GL/ANGLE calls if the context was already
+    // marked lost (e.g., by an earlier failure or another WebView sharing
+    // `state_`).
+    if (state_->context_lost()) {
+      return;
+    }
+
     if (is_angle_) {
       // When using ANGLE, need to make sure ANGLE's internals are in sync
       // with the external context.
 
       // If the context has changed, make sure it gets current now.
       if (!state_->context()->IsCurrent(surface_)) {
-        state_->MakeCurrent(surface_);
+        if (!state_->MakeCurrent(surface_)) {
+          return;
+        }
+      } else if (state_->CheckResetStatus(/*needs_gl=*/false)) {
+        // Even if ANGLE considers `surface_` current, poll reset status so a
+        // driver reset or GL_OUT_OF_MEMORY since the last draw is detected
+        // before acquiring the external context.
+        return;
       }
 
       eglAcquireExternalContextANGLE(state_->display()->GetDisplay(),
                                      surface_->GetHandle());
+      acquired_ = true;
     } else {
       // When not using ANGLE, fake context and surface are used, so the
       // MakeCurrent calls are cheap.
-      state_->MakeCurrent(surface_);
+      acquired_ = state_->MakeCurrent(surface_);
     }
   }
   ~ScopedAcquireExternalContext() {
+    // Only release if context acquisition succeeded.
+    if (!acquired_) {
+      return;
+    }
     if (is_angle_) {
       eglReleaseExternalContextANGLE(state_->display()->GetDisplay());
     } else {
@@ -99,16 +133,60 @@ class ScopedAcquireExternalContext {
     }
   }
 
+  // Returns true if the context is healthy and acquired; callers must check
+  // this before dispatching GPU or Viz work.
+  bool acquired() const { return acquired_; }
+
  private:
   const raw_ptr<gpu::SharedContextState> state_;
   raw_ptr<gl::GLSurface> surface_;
   const bool is_angle_;
+  bool acquired_ = false;
 };
 
 void MoveCopyRequests(CopyOutputRequestQueue* from,
                       CopyOutputRequestQueue* to) {
   std::move(from->begin(), from->end(), std::back_inserter(*to));
   from->clear();
+}
+
+// Purges unlocked Skia GPU resources on non-final teardown when another WebView
+// keeps `context_state` alive. WebView RenderThread has no
+// SingleThreadTaskRunner for GrCacheController::PurgeGrCache(), so unlocked
+// resources from a closed WebView would otherwise remain pinned in the shared
+// cache. Uses checkAsyncWorkCompletion() + purgeUnlockedResources() rather than
+// freeGpuResources() so active glyph atlases stay warm for surviving WebViews,
+// and flushes GL afterward so mobile drivers (e.g. Mali) reclaim deleted
+// allocations promptly even while surviving WebViews are idle.
+void PurgeSharedContextCacheOnTeardown(gpu::SharedContextState& context_state,
+                                       bool is_angle_over_gl) {
+  if (context_state.HasOneRef() || context_state.context_lost() ||
+      !context_state.gr_context()) {
+    return;
+  }
+  auto purge_and_flush = [&context_state]() {
+    context_state.gr_context()->checkAsyncWorkCompletion();
+    context_state.gr_context()->purgeUnlockedResources(
+        GrPurgeResourceOptions::kAllResources);
+    if (context_state.GrContextIsGL() && gl::g_current_gl_context) {
+      gl::g_current_gl_context->glFlushFn();
+    }
+  };
+  if (is_angle_over_gl) {
+    // On ANGLE, bracket GL work with external context acquire/release so ANGLE
+    // syncs from and restores HWUI's native GL state.
+    gl::GLSurface* surface =
+        context_state.context() ? context_state.surface() : nullptr;
+    if (surface && surface->GetHandle() && context_state.display() &&
+        context_state.MakeCurrent(surface)) {
+      eglAcquireExternalContextANGLE(context_state.display()->GetDisplay(),
+                                     surface->GetHandle());
+      purge_and_flush();
+      eglReleaseExternalContextANGLE(context_state.display()->GetDisplay());
+    }
+  } else if (context_state.MakeCurrent(nullptr)) {
+    purge_and_flush();
+  }
 }
 
 viz::BeginFrameArgs NewerBeginFrameArgs(const viz::BeginFrameArgs& args1,
@@ -156,8 +234,21 @@ WebViewDrawAndSubmissionType GetDrawAndSubmissionType(bool invalidated,
 
 class HardwareRenderer::OnViz : public viz::DisplayClient {
  public:
+  using PendingPresentation = base::RefCountedData<
+      std::pair<gl::GLSurface::PresentationCallback,
+                std::optional<gfx::SurfaceControl::TransactionStats>>>;
+
+  static std::unique_ptr<OnViz> Create(
+      OutputSurfaceProviderWebView* output_surface_provider,
+      const scoped_refptr<RootFrameSink>& root_frame_sink,
+      RenderThreadManager* render_thread_manager);
+
   OnViz(OutputSurfaceProviderWebView* output_surface_provider,
-        const scoped_refptr<RootFrameSink>& root_frame_sink);
+        const scoped_refptr<RootFrameSink>& root_frame_sink,
+        RenderThreadManager* render_thread_manager,
+        std::unique_ptr<viz::DisplayCompositorMemoryAndTaskController>
+            display_controller,
+        std::unique_ptr<viz::OutputSurface> output_surface);
 
   OnViz(const OnViz&) = delete;
   OnViz& operator=(const OnViz&) = delete;
@@ -176,6 +267,26 @@ class HardwareRenderer::OnViz : public viz::DisplayClient {
                      std::vector<pid_t>* rendering_thread_ids,
                      base::TimeDelta* preferred_frame_interval);
   void RemoveOverlaysOnViz();
+  void EnqueuePendingPresentationOnViz(
+      scoped_refptr<PendingPresentation> pending) {
+    DCHECK_CALLED_ON_VALID_THREAD(viz_thread_checker_);
+    pending_presentations_.push_back(std::move(pending));
+  }
+  void OnPresentationCallbackOnViz(scoped_refptr<PendingPresentation> pending,
+                                   gl::GLSurface::PresentationCallback cb) {
+    DCHECK_CALLED_ON_VALID_THREAD(viz_thread_checker_);
+    pending->data.first = std::move(cb);
+    pending.reset();
+    CheckPendingPresentationsOnViz();
+  }
+  void OnTransactionCompleteOnViz(scoped_refptr<PendingPresentation> pending,
+                                  gfx::SurfaceControl::TransactionStats stats) {
+    DCHECK_CALLED_ON_VALID_THREAD(viz_thread_checker_);
+    pending->data.second = std::move(stats);
+    pending.reset();
+    CheckPendingPresentationsOnViz();
+  }
+  base::WeakPtr<OnViz> GetWeakPtr() const { return weak_ptr_; }
 
   OverlayProcessorWebView* overlay_processor() {
     return overlay_processor_webview_;
@@ -199,9 +310,17 @@ class HardwareRenderer::OnViz : public viz::DisplayClient {
   void SetWideColorEnabled(bool enabled) override {}
 
  private:
+  void CheckPendingPresentationsOnViz();
+  void SendFrameTimingDetailsOnViz() {
+    DCHECK_CALLED_ON_VALID_THREAD(viz_thread_checker_);
+    render_thread_manager_->PostFrameTimingDetailsToChildCompositorOnViz(
+        child_surface_id_.frame_sink_id(),
+        without_gpu_->TakeChildFrameTimingDetailsMap());
+  }
   viz::FrameSinkManagerImpl* GetFrameSinkManager();
 
   scoped_refptr<RootFrameSink> without_gpu_;
+  const raw_ptr<RenderThreadManager> render_thread_manager_;
 
   const viz::FrameSinkId frame_sink_id_;
   viz::LocalSurfaceId root_local_surface_id_;
@@ -220,21 +339,51 @@ class HardwareRenderer::OnViz : public viz::DisplayClient {
 
   base::TimeDelta preferred_frame_interval_;
 
+  base::circular_deque<scoped_refptr<PendingPresentation>>
+      pending_presentations_;
+  base::CancelableOnceClosure check_pending_presentations_task_;
+
+  // The color for the gutter that the app's top controls leave above the page:
+  // the background of the last frame from the child compositor. White until
+  // there is one, like the child Surface.
+  SkColor4f top_controls_gutter_color_ = SkColors::kWhite;
+
   THREAD_CHECKER(viz_thread_checker_);
+  base::WeakPtr<OnViz> weak_ptr_;
+  base::WeakPtrFactory<OnViz> weak_factory_{this};
 };
 
-HardwareRenderer::OnViz::OnViz(
+// static
+std::unique_ptr<HardwareRenderer::OnViz> HardwareRenderer::OnViz::Create(
     OutputSurfaceProviderWebView* output_surface_provider,
-    const scoped_refptr<RootFrameSink>& root_frame_sink)
-    : without_gpu_(root_frame_sink),
-      frame_sink_id_(without_gpu_->root_frame_sink_id()),
-      viz_frame_submission_(::features::IsUsingVizFrameSubmissionForWebView()) {
-  DCHECK_CALLED_ON_VALID_THREAD(viz_thread_checker_);
-
+    const scoped_refptr<RootFrameSink>& root_frame_sink,
+    RenderThreadManager* render_thread_manager) {
   std::unique_ptr<viz::DisplayCompositorMemoryAndTaskController>
       display_controller = output_surface_provider->CreateDisplayController();
   std::unique_ptr<viz::OutputSurface> output_surface =
       output_surface_provider->CreateOutputSurface(display_controller.get());
+  if (!output_surface) {
+    LOG(ERROR) << "Failed to create SkiaOutputSurface.";
+    return nullptr;
+  }
+  return std::make_unique<OnViz>(
+      output_surface_provider, root_frame_sink, render_thread_manager,
+      std::move(display_controller), std::move(output_surface));
+}
+
+HardwareRenderer::OnViz::OnViz(
+    OutputSurfaceProviderWebView* output_surface_provider,
+    const scoped_refptr<RootFrameSink>& root_frame_sink,
+    RenderThreadManager* render_thread_manager,
+    std::unique_ptr<viz::DisplayCompositorMemoryAndTaskController>
+        display_controller,
+    std::unique_ptr<viz::OutputSurface> output_surface)
+    : without_gpu_(root_frame_sink),
+      render_thread_manager_(render_thread_manager),
+      frame_sink_id_(without_gpu_->root_frame_sink_id()),
+      viz_frame_submission_(::features::IsUsingVizFrameSubmissionForWebView()) {
+  DCHECK_CALLED_ON_VALID_THREAD(viz_thread_checker_);
+  weak_ptr_ = weak_factory_.GetWeakPtr();
 
   stub_begin_frame_source_ = std::make_unique<viz::StubBeginFrameSource>();
 
@@ -317,6 +466,8 @@ void HardwareRenderer::OnViz::DrawAndSwapOnViz(
     // Renderer threads are not trusted, and need to go through verification
     // in SubmitChildCompositorFrame before being reported to the ADPF session.
     browser_io_thread_id_ = child_frame->browser_io_thread_id;
+    top_controls_gutter_color_ =
+        child_frame->frame->metadata.root_background_color;
     without_gpu_->SubmitChildCompositorFrame(child_frame);
   }
 
@@ -349,20 +500,47 @@ void HardwareRenderer::OnViz::DrawAndSwapOnViz(
                       gfx::Transform());
   render_pass->has_transparent_background = false;
 
+  // Draw the child Surface below the visible part of the app's top controls.
+  // The child frame stays as large as the view: its compositor shortens the
+  // page's viewport inside the frame by the shown height, so the rows that
+  // move past the bottom of the view are below that viewport.
+  const int top_offset = std::clamp(child_frame->top_controls_visible_height, 0,
+                                    frame_size.height());
+  const gfx::Rect visible_rect(frame_size.width(),
+                               frame_size.height() - top_offset);
+
   viz::SharedQuadState* quad_state =
       render_pass->CreateAndAppendSharedQuadState();
   quad_state->quad_to_target_transform = transform;
+  // The offset is in the view's own space, so the view's transform applies to
+  // it as well.
+  quad_state->quad_to_target_transform.Translate(0, top_offset);
   quad_state->quad_layer_rect = gfx::Rect(frame_size);
-  quad_state->visible_quad_layer_rect = gfx::Rect(frame_size);
+  quad_state->visible_quad_layer_rect = visible_rect;
   quad_state->opacity = 1.f;
 
   viz::SurfaceDrawQuad* surface_quad =
       render_pass->CreateAndAppendDrawQuad<viz::SurfaceDrawQuad>();
   surface_quad->SetNew(quad_state, gfx::Rect(quad_state->quad_layer_rect),
-                       gfx::Rect(quad_state->quad_layer_rect),
-                       viz::SurfaceRange(std::nullopt, child_id),
+                       visible_rect, viz::SurfaceRange(std::nullopt, child_id),
                        SkColors::kWhite,
                        /*stretch_content_to_fill_bounds=*/false);
+
+  // Fill the gutter above the child Surface with the page's background, unless
+  // that is fully transparent.
+  if (top_offset > 0 && top_controls_gutter_color_.fA != 0.0f) {
+    const gfx::Rect gutter_rect(frame_size.width(), top_offset);
+    viz::SharedQuadState* gutter_state =
+        render_pass->CreateAndAppendSharedQuadState();
+    gutter_state->quad_to_target_transform = transform;
+    gutter_state->quad_layer_rect = gutter_rect;
+    gutter_state->visible_quad_layer_rect = gutter_rect;
+    gutter_state->are_contents_opaque = top_controls_gutter_color_.isOpaque();
+    gutter_state->opacity = 1.0f;
+    render_pass->CreateAndAppendDrawQuad<viz::SolidColorDrawQuad>()->SetNew(
+        gutter_state, gutter_rect, gutter_rect, top_controls_gutter_color_,
+        /*anti_aliasing_off=*/false);
+  }
 
   viz::CompositorFrame frame;
   // We draw synchronously, so acknowledge a manual BeginFrame.
@@ -472,6 +650,62 @@ void HardwareRenderer::OnViz::DrawAndSwapOnViz(
   without_gpu_->SetContainedSurfaces(display_->GetContainedSurfaceIds());
 }
 
+void HardwareRenderer::OnViz::CheckPendingPresentationsOnViz() {
+  DCHECK_CALLED_ON_VALID_THREAD(viz_thread_checker_);
+  check_pending_presentations_task_.Cancel();
+  bool processed_any = false;
+  while (!pending_presentations_.empty()) {
+    auto& [callback, stats] = pending_presentations_.front()->data;
+    if (!callback) {
+      if (!pending_presentations_.front()->HasOneRef()) {
+        break;
+      }
+      pending_presentations_.pop_front();
+      continue;
+    }
+    if (!stats.has_value()) {
+      break;
+    }
+    base::TimeTicks signal_time;
+    auto status = stats->present_fence.is_valid()
+                      ? gfx::GpuFence::GetStatusChangeTime(
+                            stats->present_fence.get(), &signal_time)
+                      : gfx::GpuFence::kInvalid;
+    if (status == gfx::GpuFence::kNotSignaled) {
+      break;
+    }
+    const bool valid = status != gfx::GpuFence::kInvalid;
+    if (!valid) {
+      signal_time = stats->latch_time.is_null() ? base::TimeTicks::Now()
+                                                : stats->latch_time;
+    }
+    gfx::PresentationFeedback feedback(
+        signal_time, base::TimeDelta(),
+        valid ? (gfx::PresentationFeedback::kHWCompletion |
+                 gfx::PresentationFeedback::kVSync)
+              : 0u);
+    feedback.latch_timestamp = stats->latch_time;
+    std::move(callback).Run(feedback);
+    pending_presentations_.pop_front();
+    processed_any = true;
+  }
+  auto* task_runner =
+      VizCompositorThreadRunnerWebView::GetInstance()->task_runner();
+  if (processed_any) {
+    task_runner->PostTask(FROM_HERE,
+                          base::BindOnce(&OnViz::SendFrameTimingDetailsOnViz,
+                                         weak_factory_.GetWeakPtr()));
+  }
+  if (!pending_presentations_.empty() &&
+      pending_presentations_.front()->data.second.has_value()) {
+    check_pending_presentations_task_.Reset(base::BindOnce(
+        &OnViz::CheckPendingPresentationsOnViz, weak_factory_.GetWeakPtr()));
+    task_runner->PostDelayedTask(FROM_HERE,
+                                 check_pending_presentations_task_.callback(),
+                                 base::Seconds(1) / 60);
+  }
+}
+
 void HardwareRenderer::OnViz::PostDrawOnViz(
     viz::FrameTimingDetailsMap* timing_details,
     std::vector<pid_t>* rendering_thread_ids,
@@ -515,6 +749,13 @@ void HardwareRenderer::OnViz::DisplayWillDrawAndSwap(
     viz::AggregatedRenderPassList* render_passes) {
   DCHECK_CALLED_ON_VALID_THREAD(viz_thread_checker_);
   hit_test_aggregator_->Aggregate(child_surface_id_);
+}
+
+// static
+bool HardwareRenderer::CanUseOverlays(OverlaysParams::Mode overlays_mode,
+                                      AwGLSurface* gl_surface) {
+  return overlays_mode == OverlaysParams::Mode::Enabled &&
+         (!gl_surface || !gl_surface->IsDrawingToFBO());
 }
 
 // static
@@ -593,9 +834,13 @@ HardwareRenderer::HardwareRenderer(RenderThreadManager* state,
         ::features::ShouldUseAdpfForSoc(soc_allowlist, soc);
   }
 
+  CrashOnContextLoss();
+
   VizCompositorThreadRunnerWebView::GetInstance()->ScheduleOnVizAndBlock(
       base::BindOnce(&HardwareRenderer::InitializeOnViz, base::Unretained(this),
                      std::move(root_frame_sink_getter)));
+
+  CrashOnContextLoss();
 }
 
 void HardwareRenderer::InitializeOnViz(
@@ -603,16 +848,39 @@ void HardwareRenderer::InitializeOnViz(
   scoped_refptr<RootFrameSink> root_frame_sink =
       std::move(root_frame_sink_getter).Run();
   if (root_frame_sink) {
-    on_viz_ = std::make_unique<OnViz>(&output_surface_provider_,
-                                      std::move(root_frame_sink));
+    on_viz_ = OnViz::Create(&output_surface_provider_,
+                            std::move(root_frame_sink), render_thread_manager_);
   }
 }
 
 HardwareRenderer::~HardwareRenderer() {
   DCHECK_CALLED_ON_VALID_THREAD(render_thread_checker_);
-  output_surface_provider_.shared_context_state()->MakeCurrent(nullptr);
-  VizCompositorThreadRunnerWebView::GetInstance()->ScheduleOnVizAndBlock(
-      base::DoNothingWithBoundArgs(std::move(on_viz_)));
+  // Guard MakeCurrent() against a null or already-lost SharedContextState to
+  // avoid spurious error logs during lost-context teardown. On non-ANGLE GL,
+  // HWUI may have mutated native GL bindings since the last WebView draw, so
+  // reset Skia's cached GL state before tearing down `on_viz_` (whose
+  // ~SkiaOutputSurfaceImplOnGpu() destroys SharedImages and flushes Skia on
+  // the shared GrDirectContext).
+  if (gpu::SharedContextState* context_state =
+          output_surface_provider_.shared_context_state().get();
+      context_state && !context_state->context_lost() &&
+      context_state->MakeCurrent(nullptr) && context_state->GrContextIsGL() &&
+      !IsUsingANGLEOverGL()) {
+    context_state->PessimisticallyResetGrContext();
+  }
+  if (on_viz_) {
+    VizCompositorThreadRunnerWebView::GetInstance()->ScheduleOnVizAndBlock(
+        base::DoNothingWithBoundArgs(std::move(on_viz_)));
+  }
+
+  if (gpu::SharedContextState* context_state =
+          output_surface_provider_.shared_context_state().get()) {
+    // Bind `context_state` before calling the helper so the temporary
+    // `scoped_refptr` returned by `shared_context_state()` is destroyed before
+    // `HasOneRef()` is checked, and `IsUsingANGLEOverGL()` only runs when
+    // `context_state` is non-null.
+    PurgeSharedContextCacheOnTeardown(*context_state, IsUsingANGLEOverGL());
+  }
 
   // Reset draw constraints.
   if (child_frame_) {
@@ -658,6 +926,19 @@ void HardwareRenderer::DrawAndSwap(
     scoped_acquire.emplace(
         output_surface_provider_.shared_context_state().get(),
         output_surface_provider_.gl_surface().get(), IsUsingANGLEOverGL());
+    if (!scoped_acquire->acquired()) {
+      // MakeCurrent()/CheckResetStatus() detecting context loss posts
+      // SkiaOutputSurfaceImpl::ContextLost() to Viz, which clears
+      // `gr_context_thread_safe_`. Handle context loss on RenderThread before
+      // dispatching DrawAndSwapOnViz behind it to avoid crashing Viz on a null
+      // GrContextThreadSafeProxy.
+      CrashOnContextLoss();
+      return;
+    }
+  }
+
+  if (!on_viz_) {
+    return;
   }
 
   viz::FrameTimingDetailsMap timing_details;
@@ -724,9 +1005,8 @@ void HardwareRenderer::DrawAndSwap(
 
   auto* overlay_processor = on_viz_->overlay_processor();
   const bool can_use_overlays =
-      overlays_params.overlays_mode == OverlaysParams::Mode::Enabled &&
-      output_surface_provider_.gl_surface() &&
-      !output_surface_provider_.gl_surface()->IsDrawingToFBO();
+      CanUseOverlays(overlays_params.overlays_mode,
+                     output_surface_provider_.gl_surface().get());
   if (can_use_overlays && overlay_processor) {
     DCHECK(overlays_params.get_surface_control);
     allow_surface_control.emplace(overlay_processor,
@@ -741,7 +1021,40 @@ void HardwareRenderer::DrawAndSwap(
 
   MergeTransactionIfNeeded(overlays_params.merge_transaction);
 
-  if (output_surface_provider_.gl_surface()) {
+  if (base::FeatureList::IsEnabled(
+          features::kWebViewSurfaceControlPresentationTimestamps) &&
+      overlays_params.merge_transaction && gfx::SurfaceControl::IsSupported() &&
+      base::android::android_info::sdk_int() >=
+          base::android::android_info::SDK_VERSION_Sv2) {
+    scoped_refptr<OnViz::PendingPresentation> pending;
+    auto* task_runner =
+        VizCompositorThreadRunnerWebView::GetInstance()->task_runner();
+    if (auto* vk = output_surface_provider_.vulkan_context_provider()) {
+      if (auto* state = vk->active_draw_state();
+          state && !state->post_submit_tasks.empty()) {
+        pending = base::MakeRefCounted<OnViz::PendingPresentation>();
+        state->presentation_receiver = base::BindPostTask(
+            task_runner, base::BindOnce(&OnViz::OnPresentationCallbackOnViz,
+                                        on_viz_->GetWeakPtr(), pending));
+      }
+    } else if (auto* gl = output_surface_provider_.gl_surface().get()) {
+      if (auto cb = gl->TakePresentationCallback()) {
+        pending = base::MakeRefCounted<OnViz::PendingPresentation>();
+        pending->data.first = std::move(cb);
+      }
+    }
+    if (pending) {
+      task_runner->PostTask(
+          FROM_HERE, base::BindOnce(&OnViz::EnqueuePendingPresentationOnViz,
+                                    on_viz_->GetWeakPtr(), pending));
+      gfx::SurfaceControl::Transaction transaction;
+      transaction.SetOnCompleteCb(
+          base::BindOnce(&OnViz::OnTransactionCompleteOnViz,
+                         on_viz_->GetWeakPtr(), std::move(pending)),
+          task_runner);
+      overlays_params.merge_transaction(transaction.GetTransaction());
+    }
+  } else if (output_surface_provider_.gl_surface()) {
     output_surface_provider_.gl_surface()->MaybeDidPresent(
         gfx::PresentationFeedback(base::TimeTicks::Now(), base::TimeDelta(),
                                   0 /* flags */));
@@ -793,6 +1106,9 @@ void HardwareRenderer::DrawAndSwap(
 
 void HardwareRenderer::RemoveOverlays(
     OverlaysParams::MergeTransactionFn merge_transaction) {
+  if (!on_viz_) {
+    return;
+  }
   VizCompositorThreadRunnerWebView::GetInstance()->ScheduleOnVizAndBlock(
       base::BindOnce(&HardwareRenderer::OnViz::RemoveOverlaysOnViz,
                      base::Unretained(on_viz_.get())));
@@ -802,6 +1118,9 @@ void HardwareRenderer::RemoveOverlays(
 
 void HardwareRenderer::MergeTransactionIfNeeded(
     OverlaysParams::MergeTransactionFn merge_transaction) {
+  if (!on_viz_) {
+    return;
+  }
   auto* overlay_processor = on_viz_->overlay_processor();
   if (overlay_processor) {
     auto transaction = overlay_processor->TakeSurfaceTransactionOnRT();

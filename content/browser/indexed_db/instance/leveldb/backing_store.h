@@ -17,6 +17,7 @@
 
 #include "base/dcheck_is_on.h"
 #include "base/files/file_path.h"
+#include "base/functional/callback_forward.h"
 #include "base/gtest_prod_util.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
@@ -26,6 +27,7 @@
 #include "components/services/storage/indexed_db/locks/partitioned_lock.h"
 #include "components/services/storage/privileged/mojom/indexed_db_control_test.mojom.h"
 #include "components/services/storage/public/cpp/buckets/bucket_locator.h"
+#include "components/services/storage/public/mojom/blob_storage_context.mojom-forward.h"
 #include "content/browser/indexed_db/indexed_db_external_object.h"
 #include "content/browser/indexed_db/indexed_db_external_object_storage.h"
 #include "content/browser/indexed_db/indexed_db_leveldb_coding.h"
@@ -118,11 +120,17 @@ class CONTENT_EXPORT BackingStore : public indexed_db::BackingStore {
       : public indexed_db::BackingStore::Transaction {
    public:
     struct BlobWriteState {
-      BlobWriteState();
-      explicit BlobWriteState(int calls_left, BlobWriteCallback on_complete);
+      BlobWriteState(int calls_left,
+                     BlobWriteCallback on_complete,
+                     base::FilePath staging_dir);
       ~BlobWriteState();
       int calls_left = 0;
       BlobWriteCallback on_complete;
+      // Unique per-transaction directory under `blob_path_/t/` where
+      // `WriteBlobToFile()` writes before completed files are moved into place
+      // on the bucket sequence. Deleted on destruction so rolled-back writes
+      // cannot collide with or overwrite committed blob files.
+      base::FilePath staging_dir;
     };
 
     Transaction(base::WeakPtr<Database> database,
@@ -235,6 +243,19 @@ class CONTENT_EXPORT BackingStore : public indexed_db::BackingStore {
     blink::mojom::IDBTransactionMode mode() const { return mode_; }
 
    private:
+    friend class BackingStore;
+
+    struct EncodedKeyComparator {
+      bool operator()(const std::string& a, const std::string& b) const {
+        return CompareKeys(a, b) < 0;
+      }
+    };
+
+    using ExternalObjectChangeMap =
+        std::map<std::string,
+                 std::unique_ptr<IndexedDBExternalObjectChangeRecord>,
+                 EncodedKeyComparator>;
+
     int64_t database_id() const { return *database_->metadata().id; }
 
     Status FindKeyInIndex(int64_t object_store_id,
@@ -258,6 +279,18 @@ class CONTENT_EXPORT BackingStore : public indexed_db::BackingStore {
     // invokes `callback` asynchronously, when done. Otherwise returns false.
     bool WriteNewBlobs(BlobWriteCallback callback);
 
+    // Handles completion of a staged `WriteBlobToFile()` call on the bucket
+    // sequence. Declared `static` so late callbacks after `Transaction`
+    // destruction still delete the staged file and empty staging directory.
+    static void OnBlobWrittenToStagingFile(
+        base::WeakPtr<Transaction> transaction,
+        base::FilePath staging_path,
+        base::FilePath final_path,
+        bool sync_on_commit,
+        base::RepeatingCallback<void(storage::mojom::WriteBlobToFileResult)>
+            on_result,
+        storage::mojom::WriteBlobToFileResult result);
+
     // Called by CommitPhaseTwo: Partition blob references in blobs_to_remove_
     // into live (active references) and dead (no references).
     void PartitionBlobsToRemove(BlobJournalType* dead_blobs,
@@ -277,10 +310,8 @@ class CONTENT_EXPORT BackingStore : public indexed_db::BackingStore {
 
     std::unique_ptr<TransactionalLevelDBTransaction> transaction_;
 
-    std::map<std::string, std::unique_ptr<IndexedDBExternalObjectChangeRecord>>
-        external_object_change_map_;
-    std::map<std::string, std::unique_ptr<IndexedDBExternalObjectChangeRecord>>
-        in_memory_external_object_map_;
+    ExternalObjectChangeMap external_object_change_map_;
+    ExternalObjectChangeMap in_memory_external_object_map_;
 
     // List of blob files being newly written as part of this transaction.
     // These will be added to the recovery blob journal prior to commit, then
@@ -638,8 +669,7 @@ class CONTENT_EXPORT BackingStore : public indexed_db::BackingStore {
   // backing store this is redundant but necessary for backwards compatibility.
   const std::string origin_identifier_;
 
-  std::map<std::string, std::unique_ptr<IndexedDBExternalObjectChangeRecord>>
-      in_memory_external_object_map_;
+  Transaction::ExternalObjectChangeMap in_memory_external_object_map_;
 
   bool execute_journal_cleaning_on_no_txns_ = false;
   int num_aggregated_journal_cleaning_requests_ = 0;

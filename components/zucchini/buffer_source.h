@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <concepts>
 #include <initializer_list>
 #include <type_traits>
 
@@ -27,7 +28,7 @@ namespace zucchini {
 class BufferSource : public ConstBufferView {
  public:
   // LEB128 info: http://dwarfstd.org/doc/dwarf-2.0.0.pdf , Section 7.6.
-  enum : size_t { kMaxLeb128Size = 5 };
+  static constexpr size_t kMaxLeb128Size = 5;
 
   static BufferSource FromRange(const_iterator first, const_iterator last) {
     return BufferSource(ConstBufferView::FromRange(first, last));
@@ -42,6 +43,8 @@ class BufferSource : public ConstBufferView {
   BufferSource(const ConstBufferView& buffer, size_type offset);
 
   BufferSource(const BufferSource&) = default;
+  BufferSource& operator=(const BufferSource&) = default;
+  BufferSource(BufferSource&&) = default;
   BufferSource& operator=(BufferSource&&) = default;
 
   // Advances the cursor by |n| bytes and returns true if there are enough bytes
@@ -52,8 +55,7 @@ class BufferSource : public ConstBufferView {
   // reinterpreted as the integral type |T|.
   template <class T>
   bool CheckNextValue(const T& value) const {
-    static_assert(std::is_integral<T>::value,
-                  "Value type must be an integral type");
+    static_assert(std::integral<T>, "Value type must be an integral type");
     DCHECK_NE(begin(), nullptr);
     if (Remaining() < sizeof(T)) {
       return false;
@@ -76,7 +78,7 @@ class BufferSource : public ConstBufferView {
   // Returns true if sufficient data is available, and false otherwise.
   template <class T>
   bool GetValue(T* value) {
-    static_assert(std::is_standard_layout<T>::value,
+    static_assert(std::is_standard_layout_v<T>,
                   "Value type must be a standard layout type");
 
     DCHECK_NE(begin(), nullptr);
@@ -94,7 +96,7 @@ class BufferSource : public ConstBufferView {
   // data is available.
   template <class T>
   const T* GetPointer() {
-    static_assert(std::is_standard_layout<T>::value,
+    static_assert(std::is_standard_layout_v<T>,
                   "Value type must be a standard layout type");
     // Ensures unaligned data access is allowed.
     static_assert(alignof(T) == 1, "Value type requires byte alignment");
@@ -114,7 +116,7 @@ class BufferSource : public ConstBufferView {
   // empty span if insufficient data is available.
   template <class T>
   base::span<const T> GetArray(size_t count) {
-    static_assert(std::is_standard_layout<T>::value,
+    static_assert(std::is_standard_layout_v<T>,
                   "Value type must be a standard layout type");
     // Ensures unaligned data access is allowed. Currently this is not used
     // with POD types. If the need arises, then more work will be needed (e.g.,

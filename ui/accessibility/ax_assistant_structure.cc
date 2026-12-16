@@ -17,7 +17,7 @@
 #include "ui/accessibility/ax_node.h"
 #include "ui/accessibility/ax_role_properties.h"
 #include "ui/accessibility/ax_selection.h"
-#include "ui/accessibility/ax_serializable_tree.h"
+#include "ui/accessibility/ax_tree.h"
 #include "ui/accessibility/platform/ax_android_constants.h"
 #include "ui/gfx/geometry/rect_conversions.h"
 #include "ui/gfx/geometry/transform.h"
@@ -357,7 +357,7 @@ AssistantTree::AssistantTree(const AssistantTree& other) {
 }
 
 std::unique_ptr<AssistantTree> CreateAssistantTree(const AXTreeUpdate& update) {
-  auto tree = std::make_unique<AXSerializableTree>();
+  auto tree = std::make_unique<AXTree>();
   auto assistant_tree = std::make_unique<AssistantTree>();
   auto* root = AddChild(assistant_tree.get());
   if (!tree->Unserialize(update))
@@ -465,12 +465,48 @@ const char* AXRoleToAndroidClassName(ax::mojom::Role role, bool has_parent) {
       NOTREACHED();
     case ax::mojom::Role::kSearch:
       return kAXSearchViewClassname;
+    case ax::mojom::Role::kBanner:
+      return features::IsAccessibilityMapToNewLandmarkClassNamesEnabled()
+                 ? kAXBannerClassname
+                 : kAXViewClassname;
+    case ax::mojom::Role::kContentInfo:
+      return features::IsAccessibilityMapToNewLandmarkClassNamesEnabled()
+                 ? kAXContentInfoClassname
+                 : kAXViewClassname;
+    // <header> scoped to <body> maps to the same className as role="banner".
+    case ax::mojom::Role::kHeader:
+      return features::IsAccessibilityMapToNewLandmarkClassNamesEnabled()
+                 ? kAXBannerClassname
+                 : kAXViewClassname;
+    // <footer> scoped to <body> maps to the same className as
+    // role="contentinfo".
+    case ax::mojom::Role::kFooter:
+      return features::IsAccessibilityMapToNewLandmarkClassNamesEnabled()
+                 ? kAXContentInfoClassname
+                 : kAXViewClassname;
+    // Includes <header> scoped to <main> or sectioning content.
+    case ax::mojom::Role::kSectionHeader:
+      return features::IsAccessibilityMapToNewLandmarkClassNamesEnabled()
+                 ? kAXSectionHeaderClassname
+                 : kAXViewClassname;
+    case ax::mojom::Role::kMark:
+      return features::
+                     IsAccessibilityMapToNewEditorialAnnotationsClassNamesEnabled()
+                 ? kAXMarkClassname
+                 : kAXViewClassname;
+    // Includes <footer> scoped to <main> or sectioning content.
+    case ax::mojom::Role::kSectionFooter:
+      return features::IsAccessibilityMapToNewLandmarkClassNamesEnabled()
+                 ? kAXSectionFooterClassname
+                 : kAXViewClassname;
     case ax::mojom::Role::kNote:
-      return features::IsAccessibilityMapToNewClassNamesEnabled()
+      return features::
+                     IsAccessibilityMapToNewDocumentStructureClassNamesEnabled()
                  ? kAXNoteClassname
                  : kAXViewClassname;
     case ax::mojom::Role::kTerm:
-      return features::IsAccessibilityMapToNewClassNamesEnabled()
+      return features::
+                     IsAccessibilityMapToNewDocumentStructureClassNamesEnabled()
                  ? kAXTermClassname
                  : kAXViewClassname;
     default:

@@ -42,7 +42,7 @@
 #include "extensions/common/mojom/context_type.mojom-forward.h"
 #include "extensions/common/mojom/event_dispatcher.mojom.h"
 #include "extensions/common/mojom/event_router.mojom.h"
-#include "extensions/common/mojom/host_id.mojom.h"
+#include "extensions/common/mojom/host_id.mojom-forward.h"
 #include "mojo/public/cpp/bindings/associated_receiver_set.h"
 #include "mojo/public/cpp/bindings/associated_remote.h"
 #include "mojo/public/cpp/bindings/pending_associated_receiver.h"
@@ -123,9 +123,6 @@ class EventRouter : public KeyedService,
     virtual void OnListenerAdded(const EventListenerInfo& details) {}
     // Called when a listener is removed.
     virtual void OnListenerRemoved(const EventListenerInfo& details) {}
-    // Called when an existing listener's filter is updated. The listener is
-    // neither added nor removed; only its filter changed.
-    virtual void OnListenerUpdated(const EventListenerInfo& details) {}
 
    protected:
     ~Observer() override = default;
@@ -697,7 +694,6 @@ class EventRouter : public KeyedService,
   // Implementation of EventListenerMap::Delegate.
   void OnListenerAdded(const EventListener* listener) override;
   void OnListenerRemoved(const EventListener* listener) override;
-  void OnListenerUpdated(const EventListener* listener) override;
 
   // RenderProcessHostObserver implementation.
   void RenderProcessExited(
@@ -728,8 +724,7 @@ class EventRouter : public KeyedService,
 
   base::ObserverList<TestObserver>::Unchecked test_observers_;
 
-  std::set<raw_ptr<content::RenderProcessHost, SetExperimental>>
-      observed_process_set_;
+  std::set<raw_ptr<content::RenderProcessHost>> observed_process_set_;
 
   LazyEventDispatchUtil lazy_event_dispatch_util_;
 
@@ -738,7 +733,8 @@ class EventRouter : public KeyedService,
   using DispatcherMap =
       std::map<int /*worker_thread_id*/,
                mojo::AssociatedRemote<mojom::EventDispatcher>>;
-  std::map<content::RenderProcessHost*, DispatcherMap> rph_dispatcher_map_;
+  std::map<raw_ptr<content::RenderProcessHost>, DispatcherMap>
+      rph_dispatcher_map_;
 
   // Listener registration phases for service worker instances.
   ListenerRegistrationPhaseMap listener_registration_phases_;

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "base/feature_list.h"
+#include "base/i18n/language_tag.h"
 #include "base/i18n/legacy_language_tag_helpers.h"
 #include "base/memory/self_deleting.h"
 #include "base/metrics/histogram_functions.h"
@@ -206,11 +207,12 @@ void LiveCaptionSpeechRecognitionHost::DispatchTranslation(
     return;
   }
 
-  std::string target_language =
-      prefs_->GetString(prefs::kLiveTranslateTargetLanguageCode);
+  const base::i18n::LanguageTag target_language =
+      prefs_->GetLanguageTag(prefs::kLiveTranslateTargetLanguageCode);
   auto [string_to_translate, cached_translation] =
       translation_cache_.FindCachedTranslationOrRemaining(
-          result.transcription, source_language_, target_language);
+          result.transcription, source_language_,
+          std::string(target_language.tag_string()));
 
   if (dispatch_behavior != DispatchBehavior::kFlush &&
       base::FeatureList::IsEnabled(live_caption::kLiveTranslateTimeGating) &&
@@ -245,11 +247,13 @@ void LiveCaptionSpeechRecognitionHost::DispatchTranslation(
     characters_translated_ += string_to_translate.size();
     is_translating_ = true;
     live_translate_controller->GetTranslation(
-        string_to_translate, source_language_, target_language,
-        base::BindOnce(&LiveCaptionSpeechRecognitionHost::OnTranslationCallback,
-                       weak_factory_.GetWeakPtr(),
-                       std::move(cached_translation), string_to_translate,
-                       source_language_, target_language, result.is_final));
+        string_to_translate, source_language_,
+        std::string(target_language.tag_string()),
+        base::BindOnce(
+            &LiveCaptionSpeechRecognitionHost::OnTranslationCallback,
+            weak_factory_.GetWeakPtr(), std::move(cached_translation),
+            string_to_translate, source_language_,
+            std::string(target_language.tag_string()), result.is_final));
     return;
   }
   // The entire transcription was cached, dispatch the transcription.
@@ -514,11 +518,10 @@ void LiveCaptionSpeechRecognitionHost::StopTranslationGate() {
 }
 
 bool LiveCaptionSpeechRecognitionHost::IsLiveTranslateActive() const {
-  std::string target_language =
-      prefs_->GetString(prefs::kLiveTranslateTargetLanguageCode);
   return media::IsLiveTranslateEnabled() &&
          prefs_->GetBoolean(prefs::kLiveTranslateEnabled) &&
-         base::i18n::GetLanguageSubtagUsingLanguageTag(target_language) !=
+         prefs_->GetLanguageTag(prefs::kLiveTranslateTargetLanguageCode)
+                 .language_subtag() !=
              base::i18n::GetLanguageSubtagUsingLanguageTag(source_language_);
 }
 

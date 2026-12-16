@@ -4,8 +4,8 @@
 
 #import "ios/chrome/browser/cobrowse/model/cobrowse_browser_agent.h"
 
+#import "base/test/metrics/histogram_tester.h"
 #import "base/test/scoped_feature_list.h"
-#import "base/test/task_environment.h"
 #import "base/time/time.h"
 #import "components/contextual_search/pref_names.h"
 #import "components/prefs/pref_registry_simple.h"
@@ -14,20 +14,29 @@
 #import "ios/chrome/browser/aim/model/ios_chrome_aim_eligibility_service_factory.h"
 #import "ios/chrome/browser/aim/model/mock_ios_chrome_aim_eligibility_service.h"
 #import "ios/chrome/browser/cobrowse/model/cobrowse_context.h"
+#import "ios/chrome/browser/cobrowse/shared/metrics/assistant_aim_metrics_constants.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state_prefs.h"
+#import "ios/chrome/browser/shared/coordinator/scene/state/tab_grid_state.h"
 #import "ios/chrome/browser/shared/coordinator/scene/test/fake_scene_state.h"
 #import "ios/chrome/browser/shared/model/browser/test/test_browser.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_ios.h"
 #import "ios/chrome/browser/shared/model/profile/test/test_profile_manager_ios.h"
+#import "ios/chrome/browser/shared/model/web_state_list/web_state_list.h"
+#import "ios/chrome/browser/shared/public/commands/command_dispatcher.h"
+#import "ios/chrome/browser/shared/public/commands/scene_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/start_surface/ui_bundled/start_surface_util.h"
 #import "ios/chrome/test/ios_chrome_scoped_testing_local_state.h"
+#import "ios/web/public/test/fakes/fake_web_state.h"
+#import "ios/web/public/test/web_task_environment.h"
 #import "net/base/url_util.h"
 #import "testing/gmock/include/gmock/gmock.h"
 #import "testing/gtest/include/gtest/gtest.h"
 #import "testing/gtest_mac.h"
 #import "testing/platform_test.h"
+#import "third_party/ocmock/OCMock/OCMock.h"
+#import "third_party/ocmock/gtest_support.h"
 #import "url/gurl.h"
 
 namespace {
@@ -93,13 +102,26 @@ class CobrowseBrowserAgentTest : public PlatformTest {
     PlatformTest::TearDown();
   }
 
-  base::test::TaskEnvironment task_environment_;
+  // Registers and returns a strict mock `SceneCommands` handler on `browser_`.
+  id RegisterMockSceneHandler() {
+    id mock_scene_handler = OCMStrictProtocolMock(@protocol(SceneCommands));
+    [browser_->GetCommandDispatcher()
+        startDispatchingToTarget:mock_scene_handler
+                     forProtocol:@protocol(SceneCommands)];
+    return mock_scene_handler;
+  }
+
+  // Foundational environment fixtures must precede profile/browser state so
+  // teardown occurs in reverse declaration order (`browser_` before
+  // `scene_state_` and `personal_profile_`).
   base::test::ScopedFeatureList scoped_feature_list_;
+  web::WebTaskEnvironment task_environment_{
+      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
   IOSChromeScopedTestingLocalState scoped_testing_local_state_;
   TestProfileManagerIOS profile_manager_;
   raw_ptr<TestProfileIOS> personal_profile_;
-  std::unique_ptr<TestBrowser> browser_;
   FakeSceneState* scene_state_;
+  std::unique_ptr<TestBrowser> browser_;
 };
 
 // Test that `CobrowseBrowserAgent` restores the conversation URL with `q`,
@@ -228,6 +250,8 @@ TEST_F(CobrowseBrowserAgentTest, TerminateSessionClearsStateAndContext) {
   update->Set("test_session_id",
               CreateSessionPrefDict("my_server_id_123", "my_turn_id_456"));
 
+  id mock_scene_handler = RegisterMockSceneHandler();
+
   CobrowseBrowserAgent::CreateForBrowser(browser_.get());
   CobrowseBrowserAgent* agent =
       CobrowseBrowserAgent::FromBrowser(browser_.get());
@@ -235,13 +259,16 @@ TEST_F(CobrowseBrowserAgentTest, TerminateSessionClearsStateAndContext) {
   EXPECT_TRUE(agent->IsSessionActive());
   EXPECT_NE(agent->GetCobrowseContext(), nil);
 
-  agent->TerminateSession();
+  OCMExpect([mock_scene_handler
+      closeAssistantWithReason:AssistantAimDismissalReason::kUnknown]);
+  agent->TerminateSession(AssistantAimDismissalReason::kUnknown);
 
   EXPECT_FALSE(agent->IsSessionActive());
   EXPECT_EQ(agent->GetCobrowseContext(), nil);
   EXPECT_FALSE(personal_profile_->GetPrefs()
                    ->GetDict(prefs::kCobrowseSessionActiveMap)
                    .contains("test_session_id"));
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
 }
 
 // Tests that transitioning to foreground active terminates the active session
@@ -253,6 +280,8 @@ TEST_F(CobrowseBrowserAgentTest,
   update->Set("test_session_id",
               CreateSessionPrefDict("my_server_id_123", "my_turn_id_456"));
 
+  id mock_scene_handler = RegisterMockSceneHandler();
+
   CobrowseBrowserAgent::CreateForBrowser(browser_.get());
   CobrowseBrowserAgent* agent =
       CobrowseBrowserAgent::FromBrowser(browser_.get());
@@ -263,6 +292,9 @@ TEST_F(CobrowseBrowserAgentTest,
   test::SetStartSurfaceSessionObjectForSceneStateForTesting(
       scene_state_, base::Time::Now() - base::Hours(8));
 
+  OCMExpect(
+      [mock_scene_handler closeAssistantWithReason:AssistantAimDismissalReason::
+                                                       kStartSurfaceTimeout]);
   scene_state_.activationLevel = SceneActivationLevelForegroundActive;
 
   EXPECT_FALSE(agent->IsSessionActive());
@@ -270,6 +302,7 @@ TEST_F(CobrowseBrowserAgentTest,
   EXPECT_FALSE(personal_profile_->GetPrefs()
                    ->GetDict(prefs::kCobrowseSessionActiveMap)
                    .contains("test_session_id"));
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
 }
 
 // Test that `CobrowseBrowserAgent` does not restore the session when
@@ -303,6 +336,8 @@ TEST_F(CobrowseBrowserAgentTest,
   update->Set("test_session_id",
               CreateSessionPrefDict("my_server_id_123", "my_turn_id_456"));
 
+  id mock_scene_handler = RegisterMockSceneHandler();
+
   CobrowseBrowserAgent::CreateForBrowser(browser_.get());
   CobrowseBrowserAgent* agent =
       CobrowseBrowserAgent::FromBrowser(browser_.get());
@@ -310,6 +345,9 @@ TEST_F(CobrowseBrowserAgentTest,
   EXPECT_TRUE(agent->IsSessionActive());
   EXPECT_NE(agent->GetCobrowseContext(), nil);
 
+  OCMExpect(
+      [mock_scene_handler closeAssistantWithReason:AssistantAimDismissalReason::
+                                                       kEligibilityRevoked]);
   personal_profile_->GetPrefs()->SetInteger(
       contextual_search::kSearchContentSharingSettings,
       static_cast<int>(
@@ -320,6 +358,7 @@ TEST_F(CobrowseBrowserAgentTest,
   EXPECT_FALSE(personal_profile_->GetPrefs()
                    ->GetDict(prefs::kCobrowseSessionActiveMap)
                    .contains("test_session_id"));
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
 }
 
 // Tests that `CobrowseBrowserAgent` does not restore the session from prefs on
@@ -360,4 +399,381 @@ TEST_F(CobrowseBrowserAgentTest,
   const base::DictValue& active_map =
       personal_profile_->GetPrefs()->GetDict(prefs::kCobrowseSessionActiveMap);
   EXPECT_FALSE(active_map.contains("test_session_id"));
+}
+
+// Tests that opening a new active tab or switching tabs terminates the session
+// and closes the assistant when `kEphemeralBottomSheet` is enabled.
+TEST_F(CobrowseBrowserAgentTest,
+       TerminatesSessionOnActiveTabChangeWhenEphemeralEnabled) {
+  base::test::ScopedFeatureList feature_list(kEphemeralBottomSheet);
+  id mock_scene_handler = RegisterMockSceneHandler();
+
+  CobrowseBrowserAgent::CreateForBrowser(browser_.get());
+  CobrowseBrowserAgent* agent =
+      CobrowseBrowserAgent::FromBrowser(browser_.get());
+
+  WebStateList* web_state_list = browser_->GetWebStateList();
+  web_state_list->InsertWebState(
+      std::make_unique<web::FakeWebState>(),
+      WebStateList::InsertionParams::Automatic().Activate());
+
+  agent->SetSessionActive(true);
+  agent->SetCobrowseContext(
+      [[CobrowseContext alloc] initWithURL:GURL("https://www.google.com/search?"
+                                                "udm=50&q=hello")]);
+
+  // Opening a new active tab terminates the session with `kNewTab`.
+  OCMExpect([mock_scene_handler
+      closeAssistantWithReason:AssistantAimDismissalReason::kNewTab]);
+  web_state_list->InsertWebState(
+      std::make_unique<web::FakeWebState>(),
+      WebStateList::InsertionParams::Automatic().Activate());
+
+  EXPECT_FALSE(agent->IsSessionActive());
+  EXPECT_EQ(agent->GetCobrowseContext(), nil);
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
+
+  // Switching back to the first tab terminates a new active session with
+  // `kTabSwitch`.
+  agent->SetSessionActive(true);
+  OCMExpect([mock_scene_handler
+      closeAssistantWithReason:AssistantAimDismissalReason::kTabSwitch]);
+  web_state_list->ActivateWebStateAt(0);
+
+  EXPECT_FALSE(agent->IsSessionActive());
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
+
+  // Closing the active tab terminates a new active session with `kTabClosed`.
+  agent->SetSessionActive(true);
+  OCMExpect([mock_scene_handler
+      closeAssistantWithReason:AssistantAimDismissalReason::kTabClosed]);
+  web_state_list->CloseWebStateAt(0, WebStateList::ClosingReason::kDefault);
+
+  EXPECT_FALSE(agent->IsSessionActive());
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
+
+  // Replacing the active tab (e.g. prerender activation) terminates a new
+  // active session with `kWebpageNavigation`.
+  agent->SetSessionActive(true);
+  OCMExpect(
+      [mock_scene_handler closeAssistantWithReason:AssistantAimDismissalReason::
+                                                       kWebpageNavigation]);
+  web_state_list->ReplaceWebStateAt(0, std::make_unique<web::FakeWebState>());
+
+  EXPECT_FALSE(agent->IsSessionActive());
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
+
+  // Detaching the active tab without closing terminates a new active session
+  // with `kTabSwitch`.
+  agent->SetSessionActive(true);
+  OCMExpect([mock_scene_handler
+      closeAssistantWithReason:AssistantAimDismissalReason::kTabSwitch]);
+  std::unique_ptr<web::WebState> detached_web_state =
+      web_state_list->DetachWebStateAt(0);
+
+  EXPECT_TRUE(detached_web_state);
+  EXPECT_FALSE(agent->IsSessionActive());
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
+}
+
+// Tests that background tab insertions and closures do not terminate the
+// session when `kEphemeralBottomSheet` is enabled.
+TEST_F(CobrowseBrowserAgentTest,
+       DoesNotTerminateSessionOnBackgroundTabChangesWhenEphemeralEnabled) {
+  base::test::ScopedFeatureList feature_list(kEphemeralBottomSheet);
+  id mock_scene_handler = RegisterMockSceneHandler();
+
+  CobrowseBrowserAgent::CreateForBrowser(browser_.get());
+  CobrowseBrowserAgent* agent =
+      CobrowseBrowserAgent::FromBrowser(browser_.get());
+
+  WebStateList* web_state_list = browser_->GetWebStateList();
+  web_state_list->InsertWebState(
+      std::make_unique<web::FakeWebState>(),
+      WebStateList::InsertionParams::Automatic().Activate());
+  agent->SetSessionActive(true);
+
+  [[[mock_scene_handler reject] ignoringNonObjectArgs]
+      closeAssistantWithReason:AssistantAimDismissalReason::kUnknown];
+
+  // Opening a background tab does not change the active tab.
+  web_state_list->InsertWebState(std::make_unique<web::FakeWebState>(),
+                                 WebStateList::InsertionParams::Automatic());
+  EXPECT_TRUE(agent->IsSessionActive());
+
+  // Closing the background tab does not change the active tab.
+  web_state_list->CloseWebStateAt(1, WebStateList::ClosingReason::kDefault);
+  EXPECT_TRUE(agent->IsSessionActive());
+
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
+}
+
+// Tests that switching tabs does not terminate the session when
+// `kEphemeralBottomSheet` is disabled.
+TEST_F(CobrowseBrowserAgentTest,
+       DoesNotTerminateSessionOnActiveTabChangeWhenEphemeralDisabled) {
+  id mock_scene_handler = RegisterMockSceneHandler();
+
+  CobrowseBrowserAgent::CreateForBrowser(browser_.get());
+  CobrowseBrowserAgent* agent =
+      CobrowseBrowserAgent::FromBrowser(browser_.get());
+
+  WebStateList* web_state_list = browser_->GetWebStateList();
+  web_state_list->InsertWebState(
+      std::make_unique<web::FakeWebState>(),
+      WebStateList::InsertionParams::Automatic().Activate());
+  agent->SetSessionActive(true);
+
+  [[[mock_scene_handler reject] ignoringNonObjectArgs]
+      closeAssistantWithReason:AssistantAimDismissalReason::kUnknown];
+  web_state_list->InsertWebState(
+      std::make_unique<web::FakeWebState>(),
+      WebStateList::InsertionParams::Automatic().Activate());
+
+  EXPECT_TRUE(agent->IsSessionActive());
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
+}
+
+// Tests that entering the Tab Grid terminates the session and closes the
+// assistant when `kEphemeralBottomSheet` is enabled.
+TEST_F(CobrowseBrowserAgentTest,
+       TerminatesSessionOnEnterTabGridWhenEphemeralEnabled) {
+  base::test::ScopedFeatureList feature_list(kEphemeralBottomSheet);
+  id mock_scene_handler = RegisterMockSceneHandler();
+
+  CobrowseBrowserAgent::CreateForBrowser(browser_.get());
+  CobrowseBrowserAgent* agent =
+      CobrowseBrowserAgent::FromBrowser(browser_.get());
+  agent->SetSessionActive(true);
+  agent->SetCobrowseContext(
+      [[CobrowseContext alloc] initWithURL:GURL("https://www.google.com/search?"
+                                                "udm=50&q=hello")]);
+
+  OCMExpect([mock_scene_handler
+      closeAssistantWithReason:AssistantAimDismissalReason::kTabGrid]);
+  scene_state_.tabGridState.tabGridVisible = YES;
+
+  EXPECT_FALSE(agent->IsSessionActive());
+  EXPECT_EQ(agent->GetCobrowseContext(), nil);
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
+}
+
+// Tests that entering the Tab Grid does not terminate the session when
+// `kEphemeralBottomSheet` is disabled.
+TEST_F(CobrowseBrowserAgentTest,
+       DoesNotTerminateSessionOnEnterTabGridWhenEphemeralDisabled) {
+  id mock_scene_handler = RegisterMockSceneHandler();
+
+  CobrowseBrowserAgent::CreateForBrowser(browser_.get());
+  CobrowseBrowserAgent* agent =
+      CobrowseBrowserAgent::FromBrowser(browser_.get());
+  agent->SetSessionActive(true);
+
+  [[[mock_scene_handler reject] ignoringNonObjectArgs]
+      closeAssistantWithReason:AssistantAimDismissalReason::kUnknown];
+  scene_state_.tabGridState.tabGridVisible = YES;
+
+  EXPECT_TRUE(agent->IsSessionActive());
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
+}
+
+// Tests that backgrounding and foregrounding the app preserves the session and
+// logs `EphemeralPreservedEvent::kAppBackgrounded` when `kEphemeralBottomSheet`
+// is enabled (provided the Start Surface timeout has not elapsed).
+TEST_F(CobrowseBrowserAgentTest,
+       PreservesSessionOnAppBackgroundWhenEphemeralEnabled) {
+  base::test::ScopedFeatureList feature_list(kEphemeralBottomSheet);
+  base::HistogramTester histogram_tester;
+  id mock_scene_handler = RegisterMockSceneHandler();
+
+  CobrowseBrowserAgent::CreateForBrowser(browser_.get());
+  CobrowseBrowserAgent* agent =
+      CobrowseBrowserAgent::FromBrowser(browser_.get());
+  agent->SetSessionActive(true);
+
+  [[[mock_scene_handler reject] ignoringNonObjectArgs]
+      closeAssistantWithReason:AssistantAimDismissalReason::kUnknown];
+  scene_state_.activationLevel = SceneActivationLevelBackground;
+  scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+  // A second background transition in the same session does not log a duplicate
+  // preserved-event sample.
+  scene_state_.activationLevel = SceneActivationLevelBackground;
+  scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+
+  EXPECT_TRUE(agent->IsSessionActive());
+  histogram_tester.ExpectUniqueSample(
+      kAssistantAimEphemeralPreservedEventHistogram,
+      AssistantAimEphemeralPreservedEvent::kAppBackgrounded, 1);
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
+}
+
+// Tests that `RecordEphemeralPreservedEvent()` does not log when no session is
+// active.
+TEST_F(CobrowseBrowserAgentTest, DoesNotLogPreservedEventWhenSessionInactive) {
+  base::test::ScopedFeatureList feature_list(kEphemeralBottomSheet);
+  base::HistogramTester histogram_tester;
+
+  CobrowseBrowserAgent::CreateForBrowser(browser_.get());
+  CobrowseBrowserAgent* agent =
+      CobrowseBrowserAgent::FromBrowser(browser_.get());
+  ASSERT_FALSE(agent->IsSessionActive());
+
+  scene_state_.activationLevel = SceneActivationLevelBackground;
+  scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+  agent->RecordEphemeralPreservedEvent(
+      AssistantAimEphemeralPreservedEvent::kSameDocumentNavigation);
+
+  histogram_tester.ExpectTotalCount(
+      kAssistantAimEphemeralPreservedEventHistogram, 0);
+}
+
+// Tests that `RecordEphemeralPreservedEvent()` does not log when
+// `kEphemeralBottomSheet` is disabled.
+TEST_F(CobrowseBrowserAgentTest,
+       DoesNotLogPreservedEventWhenEphemeralDisabled) {
+  base::HistogramTester histogram_tester;
+
+  CobrowseBrowserAgent::CreateForBrowser(browser_.get());
+  CobrowseBrowserAgent* agent =
+      CobrowseBrowserAgent::FromBrowser(browser_.get());
+  agent->SetSessionActive(true);
+
+  scene_state_.activationLevel = SceneActivationLevelBackground;
+  scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+  agent->RecordEphemeralPreservedEvent(
+      AssistantAimEphemeralPreservedEvent::kSameDocumentNavigation);
+
+  histogram_tester.ExpectTotalCount(
+      kAssistantAimEphemeralPreservedEventHistogram, 0);
+}
+
+// Tests that pausing and resuming the same session (as happens on close
+// snackbar Undo) does not reset preserved-event deduplication, whereas
+// terminating the session and starting a new one does.
+TEST_F(CobrowseBrowserAgentTest,
+       PreservedEventDeduplicationSurvivesResumeAndResetsOnTerminate) {
+  base::test::ScopedFeatureList feature_list(kEphemeralBottomSheet);
+  base::HistogramTester histogram_tester;
+  id mock_scene_handler = RegisterMockSceneHandler();
+
+  CobrowseBrowserAgent::CreateForBrowser(browser_.get());
+  CobrowseBrowserAgent* agent =
+      CobrowseBrowserAgent::FromBrowser(browser_.get());
+  agent->SetSessionActive(true);
+
+  scene_state_.activationLevel = SceneActivationLevelBackground;
+  scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+  histogram_tester.ExpectUniqueSample(
+      kAssistantAimEphemeralPreservedEventHistogram,
+      AssistantAimEphemeralPreservedEvent::kAppBackgrounded, 1);
+
+  // Close tap calls `SetSessionActive(false)` and snackbar Undo calls
+  // `SetSessionActive(true)` without terminating the session. Backgrounding
+  // again in the same session should not log a second sample.
+  agent->SetSessionActive(false);
+  agent->SetSessionActive(true);
+  scene_state_.activationLevel = SceneActivationLevelBackground;
+  scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+  histogram_tester.ExpectUniqueSample(
+      kAssistantAimEphemeralPreservedEventHistogram,
+      AssistantAimEphemeralPreservedEvent::kAppBackgrounded, 1);
+
+  // Terminating the session and starting a new one resets deduplication.
+  OCMExpect(
+      [mock_scene_handler closeAssistantWithReason:AssistantAimDismissalReason::
+                                                       kWebpageNavigation]);
+  agent->TerminateSession(AssistantAimDismissalReason::kWebpageNavigation);
+  agent->SetSessionActive(true);
+  scene_state_.activationLevel = SceneActivationLevelBackground;
+  scene_state_.activationLevel = SceneActivationLevelForegroundActive;
+  histogram_tester.ExpectUniqueSample(
+      kAssistantAimEphemeralPreservedEventHistogram,
+      AssistantAimEphemeralPreservedEvent::kAppBackgrounded, 2);
+  EXPECT_OCMOCK_VERIFY(mock_scene_handler);
+}
+
+// Tests that reopening a session within 3 minutes of an automatic ephemeral
+// dismissal logs both the overall and trigger-specific
+// `TimeToReopenAfterAutoDismissal` histograms, whereas reopening after 3
+// minutes or after a non-automatic dismissal does not.
+TEST_F(CobrowseBrowserAgentTest, TimeToReopenAfterAutoDismissal) {
+  base::test::ScopedFeatureList feature_list(kEphemeralBottomSheet);
+  base::HistogramTester histogram_tester;
+
+  CobrowseBrowserAgent::CreateForBrowser(browser_.get());
+  CobrowseBrowserAgent* agent =
+      CobrowseBrowserAgent::FromBrowser(browser_.get());
+
+  // Reopening within 3 minutes of a navigation dismissal logs overall and
+  // `.Navigation`.
+  agent->SetSessionActive(true);
+  agent->TerminateSession(AssistantAimDismissalReason::kWebpageNavigation);
+  task_environment_.FastForwardBy(base::Seconds(12));
+  agent->SetSessionActive(true);
+
+  histogram_tester.ExpectUniqueTimeSample(
+      kAssistantAimTimeToReopenAfterAutoDismissalHistogram, base::Seconds(12),
+      1);
+  histogram_tester.ExpectUniqueTimeSample(
+      kAssistantAimTimeToReopenAfterAutoDismissalNavigationHistogram,
+      base::Seconds(12), 1);
+
+  // Reopening after a manual close (without `TerminateSession`) does not
+  // double-log the earlier automatic dismissal.
+  agent->SetSessionActive(false);
+  task_environment_.FastForwardBy(base::Seconds(5));
+  agent->SetSessionActive(true);
+  histogram_tester.ExpectTotalCount(
+      kAssistantAimTimeToReopenAfterAutoDismissalHistogram, 1);
+
+  // Reopening within 3 minutes of a sheet link click logs overall and
+  // `.SheetLinkClick`.
+  agent->TerminateSession(AssistantAimDismissalReason::kSheetLinkClick);
+  task_environment_.FastForwardBy(base::Seconds(8));
+  agent->SetSessionActive(true);
+
+  histogram_tester.ExpectTotalCount(
+      kAssistantAimTimeToReopenAfterAutoDismissalHistogram, 2);
+  histogram_tester.ExpectUniqueTimeSample(
+      kAssistantAimTimeToReopenAfterAutoDismissalSheetLinkClickHistogram,
+      base::Seconds(8), 1);
+
+  // Reopening within 3 minutes of a tab change logs overall and `.TabChange`.
+  agent->TerminateSession(AssistantAimDismissalReason::kTabGrid);
+  task_environment_.FastForwardBy(base::Seconds(6));
+  agent->SetSessionActive(true);
+
+  histogram_tester.ExpectTotalCount(
+      kAssistantAimTimeToReopenAfterAutoDismissalHistogram, 3);
+  histogram_tester.ExpectUniqueTimeSample(
+      kAssistantAimTimeToReopenAfterAutoDismissalTabChangeHistogram,
+      base::Seconds(6), 1);
+
+  // Reopening after more than 3 minutes does not log.
+  agent->TerminateSession(AssistantAimDismissalReason::kTabSwitch);
+  task_environment_.FastForwardBy(base::Minutes(4));
+  agent->SetSessionActive(true);
+
+  histogram_tester.ExpectTotalCount(
+      kAssistantAimTimeToReopenAfterAutoDismissalHistogram, 3);
+  histogram_tester.ExpectTotalCount(
+      kAssistantAimTimeToReopenAfterAutoDismissalTabChangeHistogram, 1);
+
+  // Reopening after a non-automatic dismissal does not log.
+  agent->TerminateSession(AssistantAimDismissalReason::kEligibilityRevoked);
+  task_environment_.FastForwardBy(base::Seconds(5));
+  agent->SetSessionActive(true);
+
+  histogram_tester.ExpectTotalCount(
+      kAssistantAimTimeToReopenAfterAutoDismissalHistogram, 3);
+
+  // A non-automatic `TerminateSession` firing while no session is active
+  // clears any pending auto-dismissal timestamp so a later reopen does not log.
+  agent->TerminateSession(AssistantAimDismissalReason::kWebpageNavigation);
+  agent->TerminateSession(AssistantAimDismissalReason::kStartSurfaceTimeout);
+  task_environment_.FastForwardBy(base::Seconds(5));
+  agent->SetSessionActive(true);
+
+  histogram_tester.ExpectTotalCount(
+      kAssistantAimTimeToReopenAfterAutoDismissalHistogram, 3);
 }

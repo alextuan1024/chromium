@@ -55,6 +55,10 @@ source_set("metrics") {
     "//chrome/browser:chrome_browser_field_trials",
     "//chrome/browser:main_extra_parts",
     "//chrome/browser:memory_details",
+
+    # TODO(crbug.com/504980566): Move to `:impl` once `:metrics` headers and
+    # downstream callers (e.g. `profiles:misc`, `safe_browsing`, `enterprise/*`)
+    # declare their direct `//chrome/browser/policy` and transitive deps.
     "//chrome/browser/policy",
     "//chrome/browser/profiles:profile",
     "//chrome/browser/resource_coordinator:mojo_bindings",
@@ -72,6 +76,8 @@ source_set("metrics") {
     "//components/sync",
     "//components/ukm:observers",
     "//components/unified_consent",
+    "//components/variations",
+    "//components/variations/feature_list_creator",
     "//components/variations/service",
     "//components/webui/flags",
     "//pdf:buildflags",
@@ -280,6 +286,7 @@ source_set("impl") {
     "//chrome/browser:flags",
     "//chrome/browser/content_settings:content_settings_factory",
     "//chrome/browser/devtools",
+    "//chrome/browser/enterprise",
     "//chrome/browser/first_run",
     "//chrome/browser/glic",
     "//chrome/browser/google",
@@ -290,6 +297,7 @@ source_set("impl") {
     "//chrome/browser/net",
     "//chrome/browser/page_load_metrics",
     "//chrome/browser/performance_manager",
+    "//chrome/browser/policy",
     "//chrome/browser/prefs",
     "//chrome/browser/reading_list",
     "//chrome/browser/regional_capabilities",
@@ -356,9 +364,6 @@ source_set("impl") {
       "//chrome/browser/prefs/android:jni_cc",
       "//chrome/browser/ui/browser_window",
     ]
-    if (current_cpu == "arm") {
-      deps += [ "//third_party/cpu_features:ndk_compat" ]
-    }
   }
 
   if (!is_android) {
@@ -401,7 +406,7 @@ source_set("impl") {
       "//chrome/browser/ui/tabs:features",
       "//chrome/browser/ui/tabs:tab_enums",
       "//chrome/browser/ui/tabs:tab_strip",
-      "//chrome/browser/ui/waap:manager",
+      "//chrome/browser/ui/webui/webui_toolbar:initial_webui_features_switch",
       "//chrome/browser/web_applications:web_applications_metrics",
     ]
   }
@@ -453,6 +458,7 @@ source_set("impl") {
       "//chrome/browser/ash/system_web_apps/apps/personalization_app",
       "//chrome/browser/ui/ash/shelf:chrome_shelf_metrics_provider",
       "//chrome/browser/ui/webui/ash/settings/services/metrics",
+      "//chrome/common",
       "//chromeos/ash/components/browser_context_helper",
       "//chromeos/ash/components/demo_mode",
       "//chromeos/ash/components/signin:identity_manager_provider",
@@ -580,6 +586,7 @@ source_set("unit_tests") {
     "cpu_performance_metrics_provider_unittest.cc",
     "metrics_provider_process_observer_unittest.cc",
     "process_memory_metrics_emitter_unittest.cc",
+    "server_urls_unittest.cc",
     "tab_footprint_aggregator_unittest.cc",
     "tab_stats/tab_stats_data_store_unittest.cc",
     "tab_stats/tab_stats_tracker_unittest.cc",
@@ -592,6 +599,7 @@ source_set("unit_tests") {
     "//chrome/browser/performance_manager:test_support",
     "//chrome/browser/sync",
     "//chrome/browser/ui:ui_features",
+    "//chrome/common:constants",
     "//chrome/test:test_support",
     "//chrome/test/base:chrome_render_view_host_test_harness",
     "//chrome/test/base:testing_browser_process",
@@ -607,6 +615,7 @@ source_set("unit_tests") {
     "//components/ukm",
     "//components/ukm:test_support",
     "//components/ukm:ukm_test_helper",
+    "//components/variations",
     "//content/test:test_support",
     "//services/resource_coordinator/public/cpp/memory_instrumentation:browser",
     "//testing/gmock",
@@ -628,7 +637,7 @@ source_set("unit_tests") {
     deps += [
       "//chrome/services/util_win:lib",
       "//components/tabs:test_support",
-      "//components/variations",
+      "//third_party/metrics_proto",
       "//ui/accessibility",
     ]
   }
@@ -722,6 +731,7 @@ source_set("unit_tests") {
       "//chromeos/dbus/power",
       "//chromeos/dbus/u2f",
       "//components/account_id",
+      "//components/metrics/structured:structured_events",
       "//components/metrics/structured:test_support",
       "//components/session_manager/core",
       "//components/session_manager/test:test_support",
@@ -775,9 +785,7 @@ source_set("platform_browser_tests") {
 
   sources = [
     "cloned_install_client_id_reset_browsertest.cc",
-    "metrics_log_browsertest.cc",
     "sampled_out_client_id_saved_browsertest.cc",
-    "server_urls_browsertest.cc",
     "startup_metrics_browsertest.cc",
     "tab_stats/tab_stats_tracker_browsertest.cc",
     "variations/field_trials_provider_browsertest.cc",
@@ -793,6 +801,7 @@ source_set("platform_browser_tests") {
     "//chrome/browser/net",
     "//chrome/test:test_support",
     "//chrome/test/base:chrome_test_utils",
+    "//components/webui/flags:switches",
     "//content/test:test_support",
     "//media:test_support",
     "//testing/gtest",
@@ -828,7 +837,7 @@ if (!is_android) {
     defines = [ "HAS_OUT_OF_PROC_TEST_RUNNER" ]
 
     sources = [
-      "dwa_browsertest.cc",
+      "chrome_feature_list_creator_browsertest.cc",
       "metrics_consent_migration_browsertest.cc",
       "metrics_reporting_state_browsertest.cc",
       "metrics_service_browsertest.cc",
@@ -849,6 +858,8 @@ if (!is_android) {
       ":test_support",
       "//base",
       "//chrome/browser:chrome_browser_main",
+      "//chrome/browser:flags",
+      "//chrome/browser:startup_data",
       "//chrome/browser/metrics/structured:test_support",
       "//chrome/browser/sync",
       "//chrome/browser/sync/test/integration:sync_integration_test_support",
@@ -859,23 +870,21 @@ if (!is_android) {
       "//chrome/test/base:tracing",
       "//components/metrics/demographics",
       "//components/metrics/demographics:test_support",
-      "//components/metrics/private_metrics",
-      "//components/metrics/private_metrics:dwa_recorder",
-      "//components/metrics/private_metrics:private_metrics_features",
       "//components/metrics/structured",
       "//components/policy:cloud_policy_proto_generated_compile",
       "//components/policy:generated",
       "//components/policy/core/browser",
       "//components/policy/core/common",
       "//components/policy/core/common:test_support",
+      "//components/variations",
       "//components/webui/chrome_urls",
+      "//components/webui/flags",
+      "//components/webui/flags:switches",
       "//content/test:browsertest_support",
       "//content/test:test_support",
       "//extensions/buildflags",
       "//testing/gmock",
       "//testing/gtest",
-      "//third_party/federated_compute:confidential_compute",
-      "//third_party/federated_compute:confidential_compute_crypto_test_util",
     ]
 
     if (is_chromeos) {
@@ -902,6 +911,7 @@ if (!is_android) {
         "//chrome/browser/ash/settings:test_support",
         "//chromeos/ash/components/policy/device_policy:test_support",
         "//chromeos/ash/components/settings",
+        "//components/policy/test_support",
       ]
     }
 
@@ -922,7 +932,6 @@ if (is_android) {
 
     sources = [
       "android/background_upload_task_browsertest.cc",
-      "dwa_browsertest.cc",
       "metrics_service_user_demographics_browsertest.cc",
       "ukm_browsertest.cc",
     ]
@@ -941,9 +950,6 @@ if (is_android) {
       "//components/background_task_scheduler:factory",
       "//components/metrics/demographics",
       "//components/metrics/demographics:test_support",
-      "//components/metrics/private_metrics",
-      "//components/metrics/private_metrics:dwa_recorder",
-      "//components/metrics/private_metrics:private_metrics_features",
       "//components/metrics/structured",
       "//components/policy:generated",
       "//components/policy/core/browser",
@@ -955,8 +961,6 @@ if (is_android) {
       "//extensions/buildflags",
       "//testing/gmock",
       "//testing/gtest",
-      "//third_party/federated_compute:confidential_compute",
-      "//third_party/federated_compute:confidential_compute_crypto_test_util",
     ]
   }
 }

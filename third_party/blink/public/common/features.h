@@ -46,6 +46,11 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kAIPageContentIncludePopupWindows);
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
     kAIPageContentMissingSubframesFailSilently);
 
+// Detaches the compositor input delegate and RenderFrameMetadataObserver
+// asynchronously when releasing a LayerTreeView without reattaching.
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
+    kAsyncDetachInputDelegateOnDelayedRelease);
+
 // Avoids copying ResourceRequest::TrustedParams when possible.
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kAvoidTrustedParamsCopies);
 
@@ -66,6 +71,14 @@ enum class AsyncTouchMoveThrottlingPolicy {
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
     AsyncTouchMoveThrottlingPolicy,
     kAsyncTouchMoveThrottlingPolicyParam);
+
+// Controls the minimum interval at which async touchmove events are throttled
+// during scroll. When enabled, uses the configured `interval` param; when
+// disabled, falls back to the legacy throttling interval.
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kConfigurableAsyncTouchMoveInterval);
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
+    base::TimeDelta,
+    kConfigurableAsyncTouchMoveIntervalParam);
 
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kLowerHighResolutionTimerThreshold);
 
@@ -103,6 +116,15 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kAllowURNsInIframes);
 
 #if BUILDFLAG(IS_ANDROID)
+// Caches Android system font fallback lookups by script/codepoint, style, and
+// locale to avoid repeated Skia font scans.
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kAndroidCharacterFallbackCache);
+// Maximum entries in the Android character fallback cache. Values <= 0 disable
+// caching; reaching the limit clears the cache wholesale.
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
+    int,
+    kAndroidCharacterFallbackCacheMaxEntries);
+
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kAndroidDesktopWebPrefsLargeDisplays);
 
 // If enabled, renders styling similar to Android native UI for spelling and
@@ -172,6 +194,12 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
     std::string,
     kBackForwardCacheCCNSAllowedDomains);
 
+// When enabled, empty cross-origin `no-cors` opaque `fetch()` responses without
+// `Timing-Allow-Origin` that carry `Cache-Control: no-store` will not disable
+// back/forward cache.
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
+    kBackForwardCacheCCNSExemptEmptyOpaqueFetch);
+
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kBackgroundResourceFetch);
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
     bool,
@@ -204,6 +232,8 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
     std::string,
     kBackgroundTracingPerformanceMark_AllowList);
 
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kBigString16Use8BitIfPossible);
+
 // Block all MIDI access with the MIDI_SYSEX permission
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kBlockMidiByDefault);
 
@@ -215,18 +245,6 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
     kBoostRenderBlockingStyleLoadingTaskPriority);
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
     kBoostNonRenderBlockingStyleLoadingTaskPriority);
-
-BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kCacheStorageCodeCacheHintHeader);
-BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
-    std::string,
-    kCacheStorageCodeCacheHintHeaderName);
-
-// Flushes canvas if the recording limit has been exceeded.
-BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kCanvas2DAutoFlushParams);
-BLINK_COMMON_EXPORT extern const base::FeatureParam<int> kMaxRecordedOpKB;
-BLINK_COMMON_EXPORT extern const base::FeatureParam<int> kMaxPinnedImageKB;
-BLINK_COMMON_EXPORT extern const base::FeatureParam<int>
-    kMaxRecordedOpGraphiteKB;
 
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kCanvas2DHibernation);
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kCanvas2DHibernationDefer);
@@ -421,6 +439,11 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kDevToolsAllowInterestForcing);
 // Enables the DevTools 'Application > Application > Ads' panel.
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kDevToolsAdsPanel);
 
+// Gates browser-authoritative CDP Page.Frame construction and typed Mojo Page
+// lifecycle and navigation events. See https://crbug.com/595134705.
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
+    kDevToolsBrowserAuthoritativePageEvents);
+
 // TODO(https://crbug.com/1201109): temporary flag to disable new ArrayBuffer
 // size limits, so that tests can be written against code receiving these
 // buffers. Remove when the bindings code instituting these limits is removed.
@@ -582,6 +605,10 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kGMSCoreEmoji);
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kGMSCoreEmojiCompatNone);
 
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
+    base::TimeDelta,
+    kHTMLParserOptimizeRenderBlockingParsingBudget);
+
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
     std::string,
     kHTMLParserYieldEventNameForPause);
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
@@ -589,6 +616,33 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
     kHTMLParserYieldEventNameForResume);
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(size_t,
                                                kHTMLParserYieldTimeoutInMs);
+
+// If enabled, uses Highway SIMD bulk scanning in HTMLTokenizer for states such
+// as kScriptDataState and kRAWTEXTState.
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kHTMLTokenizerSimdScan);
+// Enables SIMD bulk scanning in kScriptDataState (e.g. inside <script>).
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
+    bool,
+    kHTMLTokenizerSimdScanScriptData);
+// Enables SIMD bulk scanning in kRAWTEXTState (e.g. inside <style>).
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(bool,
+                                               kHTMLTokenizerSimdScanRawtext);
+// Enables SIMD bulk scanning in quoted attribute value states
+// (kAttributeValueDoubleQuotedState and kAttributeValueSingleQuotedState).
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
+    bool,
+    kHTMLTokenizerSimdScanAttributeValue);
+// Minimum remaining length of the current input buffer (SegmentedSubstring)
+// required to enter the SIMD scanning fast path.
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
+    size_t,
+    kHTMLTokenizerSimdScanMinRemainingLength);
+// Minimum number of characters already buffered in the current token or
+// attribute value before entering the SIMD scanning fast path. This avoids
+// SIMD setup overhead on short attribute values or short text blocks.
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
+    size_t,
+    kHTMLTokenizerSimdScanMinBufferedLength);
 
 // Whether blink::HeapVector promptly frees its backing store via
 // Allocator::FreeVectorBacking(). When disabled, the backing store is left to
@@ -652,11 +706,9 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
 // RenderFrameMetadata.
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kInputCursorAnchorInfoMigration);
 
-// This flag is used to set field parameters to choose predictor we use when
-// kResamplingInputEvents is disabled. It's used for gathering accuracy metrics
-// on finch and also for choosing predictor type for predictedEvents API without
-// enabling resampling. It does not have any effect when the resampling flag is
-// enabled.
+// This flag is used to set field parameters to choose predictor we use. It's
+// used for gathering accuracy metrics on finch and also for choosing predictor
+// type for predictedEvents API.
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kInputPredictorTypeChoice);
 
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kIntensiveWakeUpThrottling);
@@ -1273,6 +1325,10 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kOriginAgentClusterDefaultEnabled);
 
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kPath2DPaintCache);
 
+// When enabled, wheel scrolling under pointer lock starts from the locked
+// element's scroll target rather than the cursor position.
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kPointerLockWheelScrollTarget);
+
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kPaintHolding);
 
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS)
@@ -1388,6 +1444,11 @@ BLINK_COMMON_EXPORT extern const char
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
     kPrerender2EarlyDocumentLifecycleUpdate);
 
+// When enabled, selections made by script (e.g. `select()`) aren't written to
+// the PRIMARY selection clipboard on Linux. Kill switch for
+// https://crbug.com/591676472.
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kPrimarySelectionIgnoresScript);
+
 // If set, HTMLDocumentParser processes data immediately rather than after a
 // delay. This is further controlled by the feature params starting with the
 // same name. Also note that this only applies to uses that are normally
@@ -1444,13 +1505,6 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
 
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kRemoveCommitRedirectUrlsArray);
 
-// When enabled, this ensures only XHR sync requests from contexts attached to a
-// DOMWindow (as opposed to a worker) can bypass TCP Socket Pool limits.
-// When disabled, any XHR sync request can bypass TCP Socket Pool limits.
-// See crbug.com/563817431.
-BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
-    kRequiresLoadIgnoreLimitsForDomWindowsOnly);
-
 // Allows same-document available-image reuse for no-store images.
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
     kReuseNoStoreImageOnSameSrcReassignment);
@@ -1462,8 +1516,6 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
 // https://github.com/WICG/turtledove/blob/main/FLEDGE.md#23-scoring-bids
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kRenderSizeInScoreAdBrowserSignals);
 
-// Enables resampling input events on main thread.
-BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kResamplingInputEvents);
 // Enables resampling GestureScroll events on compositor thread.
 // Uses the kPredictorName* values in ui_base_features.h as the 'predictor'
 // feature param.
@@ -1553,6 +1605,11 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
 // Enables single-allocation SIMD UTF-8 decoding in TextCodecUtf8::Decode via
 // simdutf.
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kSimdutfTextCodecUtf8Decode);
+
+// Skips pointer hit-testing for canceled non-hovering active touches when
+// pointer dispatch is suppressed and the hit-test target is not needed.
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
+    kSkipHitTestForCanceledNonHoveringPointers);
 
 // When enabled, RemoteFrame::DidStopLoading() skips sending a redundant
 // RemoteFrameHost::CheckCompleted() IPC when the parent in the current renderer
@@ -1652,6 +1709,14 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
     bool,
     kServiceWorkerSyntheticResponseCaptureInterceptedHeaders);
 
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
+    base::TimeDelta,
+    kServiceWorkerSyntheticResponseMaxStoredHeaderAge);
+
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
+    bool,
+    kServiceWorkerSyntheticResponsePersistHeadersAcrossSessions);
+
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kBoostRenderProcessForLoading);
 
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(
@@ -1676,11 +1741,6 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kStreamlineRendererInit);
 
 // Subsample a very chatty UKM metric.
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kSubSampleWindowProxyUsageMetrics);
-
-// When enabled, task state traces are emitted for microtasks when the
-// "task_attribution" trace category is enabled.
-BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
-    kTaskAttributionTraceMicrotaskTaskState);
 
 // If enabled, reads and decodes navigation body data off the main thread.
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kThreadedBodyLoader);
@@ -1711,6 +1771,13 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kUACHOverrideBlank);
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
     kEmulateLoadStartedForInspectorOncePerResource);
 
+// Kill switch for unifying opaque-origin potential trustworthiness between
+// Blink and the browser process via
+// `blink::IsOriginOpaqueAndPotentiallyTrustworthy()`, and consulting
+// `has_potentially_trustworthy_unique_origin` in
+// `FrameTreeNode::AreAncestorsSecure()`.
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kUnifiedOpaqueOriginTrustworthiness);
+
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kUnloadBlocklisted);
 
 // When enabled, recompute the compositor's ManagedMemoryPolicy when the
@@ -1724,6 +1791,12 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kUrgentMainFrameForInput);
 // to canonicalize URL properties. See https://crbug.com/409350827
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kURLPatternDummyURLCanonicalization);
 
+#if BUILDFLAG(IS_ANDROID)
+// If set, the PerformanceHelper determines when to boost CPU performance
+// via affinity hints.
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kUsePerformanceHelper);
+#endif  // BUILDFLAG(IS_ANDROID)
+
 // Always use IsPersistentCacheForCodeCacheEnabled() rather than checking this
 // feature directly.
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kUsePersistentCacheForCodeCache);
@@ -1731,6 +1804,10 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kUsePersistentCacheForCodeCache);
 
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kUseZstdForParkableStrings);
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE_PARAM(int, kZstdCompressionLevel);
+
+// Defers Visit-2 V8 code cache serialization in Window contexts to main-thread
+// idle tasks after HTML parsing finishes.
+BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kV8IdleCodeCacheProduction);
 
 // Feature flag for driving decoding with the Metronome by VSyncs instead of by
 // timer.
@@ -1766,18 +1843,6 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kWebBluetoothCancelConnect);
 // WebRTC track source.
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kWebRtcUseCaptureBeginTimestamp);
 
-
-// Enables the use of specific thread types (kPresentation for video,
-// kInteractive for audio processing) for media tasks.
-BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kWebRtcUseMediaThreadTypes);
-
-// When enabled, the main thread's type is reduced from `kDisplayCritical` to
-// `kDefault` when WebRTC is in use within the renderer. This is a simple
-// workaround meant to be merged to higher channels while we're working on a
-// more refined solution. See crbug.com/1513904.
-BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
-    kRendererMainIsDefaultThreadTypeForWebRTC);
-
 // This feature enables using Post-Quantum Crypto(PQC) for DTLS to improve
 // WebRTC's security.
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kWebRtcPqcForDtls);
@@ -1790,7 +1855,6 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kWebAppEnableScopeExtensionsBySite);
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
     kWebAppEnableScopeExtensionsForIsolatedWebApps);
-BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kWebAppManifestLockScreen);
 
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kWebAudioDeferPullStatusUpdate);
 
@@ -1828,9 +1892,6 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(
 // Indicates that renderer is running on an Android XR (AR/VR) device.
 // Enables certain features which are not needed on other platforms.
 BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kXrDevice);
-
-// Enable the 'unframed' display override for IWAs. go/unframed-explainer-doc.
-BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kUnframedIwa);
 
 // When adding new features or constants for features, please keep the features
 // sorted by identifier name (e.g. `kAwesomeFeature`), and the constants for

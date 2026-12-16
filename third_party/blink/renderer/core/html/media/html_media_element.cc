@@ -61,12 +61,14 @@
 #include "third_party/blink/renderer/core/core_probes_inl.h"
 #include "third_party/blink/renderer/core/css/style_change_reason.h"
 #include "third_party/blink/renderer/core/css/style_engine.h"
+#include "third_party/blink/renderer/core/display_lock/display_lock_utilities.h"
 #include "third_party/blink/renderer/core/dom/attribute.h"
 #include "third_party/blink/renderer/core/dom/dom_exception.h"
 #include "third_party/blink/renderer/core/dom/element_traversal.h"
 #include "third_party/blink/renderer/core/dom/events/event.h"
 #include "third_party/blink/renderer/core/dom/events/event_queue.h"
 #include "third_party/blink/renderer/core/dom/shadow_root.h"
+#include "third_party/blink/renderer/core/dom/slot_assignment_recalc_forbidden_scope.h"
 #include "third_party/blink/renderer/core/execution_context/agent.h"
 #include "third_party/blink/renderer/core/fileapi/url_file_api.h"
 #include "third_party/blink/renderer/core/frame/csp/content_security_policy.h"
@@ -95,6 +97,7 @@
 #include "third_party/blink/renderer/core/html/track/cue_timeline.h"
 #include "third_party/blink/renderer/core/html/track/html_track_element.h"
 #include "third_party/blink/renderer/core/html/track/loadable_text_track.h"
+#include "third_party/blink/renderer/core/html/track/text_track.h"
 #include "third_party/blink/renderer/core/html/track/text_track_container.h"
 #include "third_party/blink/renderer/core/html/track/text_track_list.h"
 #include "third_party/blink/renderer/core/html/track/video_track.h"
@@ -215,6 +218,10 @@ enum class MediaPlaybackInterruptionType {
   kMaxValue = kFrameHiddenWhilePlaying
 };
 
+constexpr char kPlayInterruptedByLoadMessage[] =
+    "The play() request was interrupted by a new load "
+    "request. https://goo.gl/LdLk22";
+
 static const base::TimeDelta kStalledNotificationInterval = base::Seconds(3);
 
 void RecordMediaPlaybackInterruptionType(MediaPlaybackInterruptionType type) {
@@ -269,10 +276,7 @@ String BuildElementErrorMessage(const String& error) {
   // collection and aggregation of UA-specific-error codes from
   // MediaError.message by web apps. WebMediaPlayer::GetErrorMessage() should
   // similarly conform to this format.
-  StringBuilder builder;
-  builder.Append(String::FromLiteral<"MEDIA_ELEMENT_ERROR: ">());
-  builder.Append(error);
-  return builder.ToString();
+  return StrCat({"MEDIA_ELEMENT_ERROR: ", error});
 }
 
 class [[nodiscard]] AudioSourceProviderClientLockScope {
@@ -530,6 +534,16 @@ void HTMLMediaElement::DidMoveToNewDocument(Document& old_document) {
 
   autoplay_policy_->DidMoveToNewDocument(old_document);
 
+  if (auto* old_frame = old_document.GetFrame()) {
+    old_frame->RemoveVisibilityObserver(this);
+  }
+  if (auto* new_frame = GetDocument().GetFrame()) {
+    new_frame->AddVisibilityObserver(this);
+    is_frame_hidden_ = new_frame->IsHiddenForMediaPlayback();
+  } else {
+    is_frame_hidden_.reset();
+  }
+
   if (cue_timeline_) {
     cue_timeline_->DidMoveToNewDocument(old_document);
   }
@@ -543,6 +557,11 @@ void HTMLMediaElement::DidMoveToNewDocument(Document& old_document) {
     // Incrementing the load event delay count so that destruction of
     // web_media_player_ can not cause load event dispatching in oldDocument.
     old_document.IncrementLoadEventDelayCount();
+  }
+
+  RemoveAllTextTracksFromStyleEngine(old_document);
+  if (isConnected()) {
+    AddRenderedTextTracksToStyleEngine();
   }
 
   RemoveElementFromDocumentMap(this, &old_document);
@@ -642,6 +661,17 @@ void HTMLMediaElement::DidMoveToNewDocument(Document& old_document) {
   }
 
   HTMLElement::DidMoveToNewDocument(old_document);
+  UpdateContentVisibilityState();
+  prerender_play_document_ = nullptr;
+  if (!deferred_play_promise_resolvers_.empty()) {
+    if (GetDocument().IsPrerendering() &&
+        AutoplayPolicy::ShouldBlockForInitialAutoplayRestriction(
+            GetDocument())) {
+      RegisterPrerenderActivationForPlay();
+    } else {
+      ProcessDeferredPlay();
+    }
+  }
 }
 bool HTMLMediaElement::ShouldReusePlayer(Document& old_document,
                                          Document& new_document) const {
@@ -934,6 +964,13 @@ Node::InsertionNotificationRequest HTMLMediaElement::InsertedInto(
 
   HTMLElement::InsertedInto(insertion_point);
   if (insertion_point.isConnected()) {
+    AddRenderedTextTracksToStyleEngine();
+    if (RuntimeEnabledFeatures::ContentVisibilityMediaPlaybackEnabled()) {
+      if (auto* view = insertion_point.GetDocument().View()) {
+        view->RegisterForLifecycleNotifications(this);
+      }
+    }
+    UpdateContentVisibilityState();
     if (auto* frame = insertion_point.GetDocument().GetFrame()) {
       frame->AddVisibilityObserver(this);
       is_frame_hidden_ = frame->IsHiddenForMediaPlayback();
@@ -973,8 +1010,18 @@ void HTMLMediaElement::RemovedFrom(ContainerNode& insertion_point) {
   if (auto* frame = insertion_point.GetDocument().GetFrame()) {
     frame->RemoveVisibilityObserver(this);
   }
+  if (insertion_point.isConnected()) {
+    RemoveAllTextTracksFromStyleEngine(insertion_point.GetDocument());
+    if (RuntimeEnabledFeatures::ContentVisibilityMediaPlaybackEnabled()) {
+      if (auto* view = insertion_point.GetDocument().View()) {
+        view->UnregisterFromLifecycleNotifications(this);
+        view->CancelOneShotPostLifecycleNotification(this);
+      }
+    }
+  }
 
   HTMLElement::RemovedFrom(insertion_point);
+  UpdateContentVisibilityState();
 }
 
 void HTMLMediaElement::AttachLayoutTree(AttachContext& context) {
@@ -1030,14 +1077,14 @@ void HTMLMediaElement::ScheduleEvent(Event* event) {
 void HTMLMediaElement::LoadTimerFired(TimerBase*) {
   // Text track selection is scheduled separately on the kMediaElementEvent
   // task source via ScheduleAutomaticTextTrackSelection().
-  if (pending_action_flags_ & kLoadMediaResource) {
-    if (load_state_ == kLoadingFromSourceElement)
+  const PendingActionFlags actions = std::exchange(pending_action_flags_, 0);
+  if (actions & kLoadMediaResource) {
+    if (load_state_ == kLoadingFromSourceElement) {
       LoadNextSourceChild();
-    else
+    } else {
       LoadInternal();
+    }
   }
-
-  pending_action_flags_ = 0;
 }
 
 MediaError* HTMLMediaElement::error() const {
@@ -1190,6 +1237,12 @@ void HTMLMediaElement::InvokeLoadAlgorithm() {
   // 4 - Remove each task in pending tasks from its task queue.
   CancelPendingEventsAndCallbacks();
 
+  // A new load also cancels deferred play() requests. They have not called
+  // PlayInternal(), so paused_ may still be true or network_state_ may be
+  // kNetworkEmpty. Neither case reaches the rejection below.
+  RejectDeferredPlayPromises(DOMExceptionCode::kAbortError,
+                             kPlayInterruptedByLoadMessage);
+
   // 5 - If the media element's networkState is set to NETWORK_LOADING or
   // NETWORK_IDLE, queue a task to fire a simple event named abort at the media
   // element.
@@ -1228,8 +1281,7 @@ void HTMLMediaElement::InvokeLoadAlgorithm() {
       // 4.6.2 - Take pending play promises and reject pending play promises
       // with the result and an "AbortError" DOMException.
       RejectPlayPromises(DOMExceptionCode::kAbortError,
-                         "The play() request was interrupted by a new load "
-                         "request. https://goo.gl/LdLk22");
+                         kPlayInterruptedByLoadMessage);
     }
 
     // 4.7 - If seeking is true, set it to false.
@@ -1394,6 +1446,7 @@ void HTMLMediaElement::SelectMediaResource() {
       LazyMediaHelper::ShouldDeferMediaLoad(*GetDocument().GetFrame(), this)) {
     DVLOG(3) << "selectMediaResource(" << *this
              << "), deferring due to lazy loading";
+    ResetActiveLoadIfNeeded();
     lazy_media_load_state_ = LazyMediaLoadState::kDeferred;
     // Only start IntersectionObserver monitoring if the element is connected
     // to the document. Disconnected elements remain deferred until they are
@@ -1437,7 +1490,9 @@ void HTMLMediaElement::SelectMediaResource() {
 }
 
 void HTMLMediaElement::LoadSourceFromObject() {
-  DCHECK(src_object_stream_descriptor_ || src_object_media_source_handle_);
+  if (!HasSrcObject()) {
+    return;
+  }
   load_state_ = kLoadingFromSrcObject;
 
   if (src_object_media_source_handle_) {
@@ -1572,10 +1627,15 @@ void HTMLMediaElement::LoadResource(const WebMediaPlayerSource& source,
 
   StartProgressEventTimer();
 
+  // Ensure any previously deferred load, active player, or MediaSource
+  // attachment is torn down before attaching a new resource so an existing
+  // MediaSourceAttachment can never be overwritten without Close().
+  ResetActiveLoadIfNeeded();
+
   SetPlayerPreload();
 
-  DCHECK(!media_source_attachment_);
-  DCHECK(!media_source_tracer_);
+  CHECK(!media_source_attachment_);
+  CHECK(!media_source_tracer_);
   DCHECK(!error_);
 
   bool attempt_load = true;
@@ -1623,7 +1683,7 @@ void HTMLMediaElement::LoadResource(const WebMediaPlayerSource& source,
   bool can_load_resource =
       source.IsMediaStream() || CanLoadURL(url, content_type);
   if (attempt_load && can_load_resource) {
-    DCHECK(!web_media_player_);
+    CHECK(!web_media_player_);
 
     // Conditionally defer the load if effective preload is 'none'.
     // Skip this optional deferral for MediaStream sources or any blob URL,
@@ -1721,7 +1781,7 @@ bool HTMLMediaElement::HandleCommandInternal(HTMLElement& invoker,
 }
 
 void HTMLMediaElement::StartPlayerLoad() {
-  DCHECK(!web_media_player_);
+  CHECK(!web_media_player_);
 
   // OOM interventions may destroy the JavaScript context while still allowing
   // the page to operate without JavaScript. The media element is too
@@ -1810,6 +1870,7 @@ void HTMLMediaElement::StartPlayerLoad() {
   // wrapper.
   audio_source_provider_.Wrap(web_media_player_->GetAudioSourceProvider());
   web_media_player_->SetVolume(EffectiveMediaVolume());
+  UpdateVolumeMultiplier();
 
   web_media_player_->SetPoster(PosterImageURL());
 
@@ -1826,6 +1887,13 @@ void HTMLMediaElement::StartPlayerLoad() {
                          &is_cache_disabled);
   auto load_timing = web_media_player_->Load(GetLoadType(), source, CorsMode(),
                                              is_cache_disabled);
+  // WebMediaPlayer::Load() can synchronously report a network or ready state
+  // change (e.g., an immediate load failure), which notifies MediaControls via
+  // SetNetworkState() and may re-entrantly invoke load() / ClearMediaPlayer(),
+  // clearing `web_media_player_`.
+  if (!web_media_player_) {
+    return;
+  }
   if (load_timing == WebMediaPlayer::LoadTiming::kDeferred) {
     // Deferred media loading is not part of the spec, but intuition is that
     // this should not hold up the Window's "load" event (similar to user
@@ -1893,6 +1961,8 @@ void HTMLMediaElement::ExecuteDeferredLoad() {
   SetNetworkState(kNetworkLoading);
 
   StartProgressEventTimer();
+
+  ResetActiveLoadIfNeeded();
 
   StartPlayerLoad();
 }
@@ -1995,16 +2065,56 @@ void HTMLMediaElement::TextTrackModeChanged(TextTrack* track) {
     text_tracks_when_resource_selection_began_.push_back(track);
   }
 
-  if (track->IsRendered()) {
-    GetDocument().GetStyleEngine().AddTextTrack(track);
-  } else {
-    GetDocument().GetStyleEngine().RemoveTextTrack(track);
-  }
+  UpdateTextTrackStyleRegistration(*track);
 
   ConfigureTextTrackDisplay();
 
   DCHECK(textTracks()->Contains(track));
   textTracks()->ScheduleChangeEvent();
+}
+
+void HTMLMediaElement::TextTrackKindChanged(TextTrack* track) {
+  UpdateTextTrackStyleRegistration(*track);
+}
+
+void HTMLMediaElement::UpdateTextTrackStyleRegistration(TextTrack& track) {
+  StyleEngine& style_engine = GetDocument().GetStyleEngine();
+  if (isConnected() && GetDocument().IsActive() && track.IsRendered()) {
+    if (style_engine.AddTextTrack(track)) {
+      if (track.ClearMediaQueryRuleSets()) {
+        SetNeedsStyleRecalc(
+            kSubtreeStyleChange,
+            StyleChangeReasonForTracing::Create(style_change_reason::kShadow));
+      }
+    }
+  } else {
+    style_engine.RemoveTextTrack(track);
+  }
+}
+
+void HTMLMediaElement::AddRenderedTextTracksToStyleEngine() {
+  if (!text_tracks_ || !text_tracks_->length() || !GetDocument().IsActive()) {
+    return;
+  }
+  StyleEngine& style_engine = GetDocument().GetStyleEngine();
+  for (unsigned i = 0; i < text_tracks_->length(); ++i) {
+    TextTrack* track = text_tracks_->AnonymousIndexedGetter(i);
+    if (track->IsRendered()) {
+      if (style_engine.AddTextTrack(*track)) {
+        track->ClearMediaQueryRuleSets();
+      }
+    }
+  }
+}
+
+void HTMLMediaElement::RemoveAllTextTracksFromStyleEngine(Document& document) {
+  if (!text_tracks_ || !text_tracks_->length()) {
+    return;
+  }
+  StyleEngine& style_engine = document.GetStyleEngine();
+  for (unsigned i = 0; i < text_tracks_->length(); ++i) {
+    style_engine.RemoveTextTrack(*text_tracks_->AnonymousIndexedGetter(i));
+  }
 }
 
 void HTMLMediaElement::DisableAutomaticTextTrackSelection() {
@@ -2097,7 +2207,8 @@ void HTMLMediaElement::NoneSupported(const String& input_message) {
   current_source_node_ = nullptr;
 
   String empty_string;
-  const String& message = MediaShouldBeOpaque() ? empty_string : input_message;
+  const String& message =
+      ErrorMessageShouldBeOpaque() ? empty_string : input_message;
 
   // 4.8.12.5
   // The dedicated media source failure steps are the following steps:
@@ -2181,8 +2292,9 @@ void HTMLMediaElement::MediaLoadingFailed(WebMediaPlayer::NetworkState error,
   bool should_be_opaque = MediaShouldBeOpaque();
   if (should_be_opaque)
     error = WebMediaPlayer::kNetworkStateNetworkError;
+  bool hide_error_message = should_be_opaque || ErrorMessageShouldBeOpaque();
   String empty_string;
-  const String& message = should_be_opaque ? empty_string : input_message;
+  const String& message = hide_error_message ? empty_string : input_message;
 
   StopPeriodicTimers();
 
@@ -3057,17 +3169,24 @@ void HTMLMediaElement::LoadDeferredMediaIfNeededInternal() {
   DCHECK(RuntimeEnabledFeatures::LazyLoadVideoAndAudioEnabled());
   // Check that we're still in the right state (element may have been removed
   // or state changed since the microtask was queued).
-  if (lazy_media_load_state_ != LazyMediaLoadState::kFullMedia) {
+  if (!GetExecutionContext() || GetExecutionContext()->IsContextDestroyed() ||
+      lazy_media_load_state_ != LazyMediaLoadState::kFullMedia) {
     return;
   }
 
   // Notify subclass (e.g., HTMLVideoElement for poster loading).
   OnLazyLoadResumed();
 
+  // Cancel any pending load_timer_ so resource selection cannot run twice
+  // (e.g. if a <source> was appended after loading="eager" queued this
+  // microtask).
+  pending_action_flags_ &= ~kLoadMediaResource;
+  load_timer_.Stop();
+
   // Continue with normal resource selection.
   // Note: Autoplay is handled by existing AutoplayPolicy which already
   // uses IntersectionObserver to defer muted autoplay until visible.
-  SelectMediaResource();
+  LoadInternal();
 
   // Load any deferred track elements.
   LoadDeferredTracks();
@@ -3156,6 +3275,24 @@ ScriptPromise<IDLUndefined> HTMLMediaElement::playForBindings(
   auto* resolver =
       MakeGarbageCollected<ScriptPromiseResolver<IDLUndefined>>(script_state);
   auto promise = resolver->Promise();
+
+  // If earlier requests are still waiting for prerender activation (including
+  // during prerenderingchange before post-prerendering activation steps run),
+  // keep later calls behind them so promise order and playback state stay
+  // consistent.
+  if (prerender_play_document_ == &GetDocument()) {
+    deferred_play_promise_resolvers_.push_back(resolver);
+    return promise;
+  }
+
+  // Defer muted playback too: unmuting before activation must not reject a
+  // request that could be allowed at activation.
+  if (GetDocument().IsPrerendering() &&
+      AutoplayPolicy::ShouldBlockForInitialAutoplayRestriction(GetDocument())) {
+    deferred_play_promise_resolvers_.push_back(resolver);
+    RegisterPrerenderActivationForPlay();
+    return promise;
+  }
 
   // When the media-playback-while-not-visible policy is active and the frame's
   // visibility state is not yet known, defer the play request until the
@@ -3278,6 +3415,20 @@ void HTMLMediaElement::PauseInternal(WebMediaPlayer::PauseReason pause_reason) {
 
   can_autoplay_ = false;
 
+  // Deferred play() leaves paused_ unchanged, so explicit pauses must still
+  // cancel it without firing a pause event. Autoplay-only auto-pause must not
+  // cancel a deferred explicit play().
+  const bool should_cancel_deferred_play =
+      !deferred_play_promise_resolvers_.empty() &&
+      pause_reason != WebMediaPlayer::PauseReason::kAutoplayAutoPause;
+  if (should_cancel_deferred_play) {
+    play_promise_resolvers_.append_range(deferred_play_promise_resolvers_);
+    deferred_play_promise_resolvers_.clear();
+    prerender_play_document_ = nullptr;
+  }
+
+  const bool should_reject_play_promises =
+      !paused_ || should_cancel_deferred_play;
   if (!paused_) {
     SetPaused(true);
     ScheduleTimeupdateEvent(false);
@@ -3288,7 +3439,8 @@ void HTMLMediaElement::PauseInternal(WebMediaPlayer::PauseReason pause_reason) {
     // blocking is desired while paused, but its good to update it one final
     // time to accurately reflect movie time at the moment we paused.
     SetOfficialPlaybackPosition(CurrentPlaybackPosition());
-
+  }
+  if (should_reject_play_promises) {
     ScheduleRejectPlayPromises(PauseReasonToPlayPromiseError(pause_reason));
   }
 
@@ -3334,12 +3486,14 @@ void HTMLMediaElement::FlingingStopped() {
 }
 
 void HTMLMediaElement::CloseMediaSource() {
-  if (!media_source_attachment_)
+  if (!media_source_attachment_) {
     return;
+  }
 
-  media_source_attachment_->Close(media_source_tracer_);
-  media_source_attachment_.reset();
-  media_source_tracer_ = nullptr;
+  scoped_refptr<MediaSourceAttachment> attachment =
+      std::move(media_source_attachment_);
+  MediaSourceTracer* tracer = media_source_tracer_.Release();
+  attachment->Close(tracer);
 }
 
 bool HTMLMediaElement::Loop() const {
@@ -3510,6 +3664,67 @@ double HTMLMediaElement::EffectiveMediaVolume() const {
   return volume_;
 }
 
+double HTMLMediaElement::ComputeVolumeMultiplier() const {
+  return muted_by_content_visibility_ ? 0 : volume_multiplier_;
+}
+
+void HTMLMediaElement::UpdateVolumeMultiplier() {
+  if (web_media_player_) {
+    web_media_player_->SetVolumeMultiplier(ComputeVolumeMultiplier());
+  }
+}
+
+void HTMLMediaElement::DidFinishPostLifecycleSteps(const LocalFrameView&) {
+  UpdateContentVisibilityState();
+}
+
+void HTMLMediaElement::DisplayLockedStateChanged(const LocalFrameView&) {
+  UpdateContentVisibilityState();
+}
+
+void HTMLMediaElement::UpdateContentVisibilityState() {
+  if (!RuntimeEnabledFeatures::ContentVisibilityMediaPlaybackEnabled()) {
+    return;
+  }
+
+  bool should_mute = false;
+  if (isConnected()) {
+    // DOM mutation notifications (InsertedInto, RemovedFrom) and
+    // DisplayLockedStateChanged (during an ancestor frame's
+    // RunPostLifecycleSteps) run under SlotAssignmentRecalcForbiddenScope,
+    // where the flat-tree traversal below is not allowed.
+    // DidFinishPostLifecycleSteps recomputes the state once the tree is stable
+    // again; if this frame can be render-throttled (e.g. display-locked), the
+    // regular observer is suppressed, so request a one-shot kFireWhenThrottled
+    // notification.
+    if (SlotAssignmentRecalcForbiddenScope::IsForbidden()) {
+      if (LocalFrameView* frame_view = GetDocument().View();
+          frame_view && frame_view->CanThrottleRendering()) {
+        frame_view->RequestOneShotPostLifecycleNotification(
+            this, LocalFrameView::PostLifecycleNotificationBehavior::
+                      kFireWhenThrottled);
+      }
+      return;
+    }
+    // A Picture-in-Picture video is presented in its own window, so a skipped
+    // in-page subtree does not hide it from the user. Only subtrees skipped
+    // by `content-visibility: hidden` count; `auto` contents may remain
+    // relevant to the user (e.g. playing audio scrolled out of view).
+    should_mute = GetDisplayType() !=
+                      WebMediaPlayer::DisplayType::kVideoPictureInPicture &&
+                  DisplayLockUtilities::
+                      IsKnownInContentVisibilityHiddenSubtreeCrossingFrames(
+                          *this, kIncludeSelf);
+  }
+  if (muted_by_content_visibility_ == should_mute) {
+    return;
+  }
+
+  muted_by_content_visibility_ = should_mute;
+  UpdateVolumeMultiplier();
+  async_event_queue_->SetFrozen(should_mute);
+}
+
 // The spec says to fire periodic timeupdate events (those sent while playing)
 // every "15 to 250ms", we choose the slowest frequency
 static const base::TimeDelta kMaxTimeupdateEventFrequency =
@@ -3538,6 +3753,17 @@ void HTMLMediaElement::PlaybackProgressTimerFired() {
 
   if (!seeking_)
     ScheduleTimeupdateEvent(true);
+
+  // Counts media that css-contain-2 would mute and whose events it would
+  // defer: playing while its contents are skipped by
+  // 'content-visibility: hidden'.
+  if (!paused_ && DisplayLockUtilities::
+                      IsKnownInContentVisibilityHiddenSubtreeCrossingFrames(
+                          *this, kIncludeSelf)) {
+    UseCounter::Count(
+        GetDocument(),
+        WebFeature::kMediaElementPlayingWhileContentVisibilityHidden);
+  }
 
   // Playback progress is chosen here for simplicity as a proxy for a good
   // periodic time to also update the attached MediaSource, if any, with our
@@ -3767,6 +3993,9 @@ void HTMLMediaElement::DidAddTrackElement(HTMLTrackElement* track_element) {
     return;
 
   textTracks()->Append(text_track);
+  if (text_track->IsRendered()) {
+    UpdateTextTrackStyleRegistration(*text_track);
+  }
 
   // Do not schedule the track loading until parsing finishes so we don't start
   // before all tracks in the markup have been added.
@@ -3793,6 +4022,7 @@ void HTMLMediaElement::DidRemoveTrackElement(HTMLTrackElement* track_element) {
   // media element, then the user agent must remove the track element's
   // corresponding text track from the media element's list of text tracks.
   text_tracks_->Remove(text_track);
+  GetDocument().GetStyleEngine().RemoveTextTrack(*text_track);
 
   wtf_size_t index =
       text_tracks_when_resource_selection_began_.Find(text_track);
@@ -4080,6 +4310,15 @@ void HTMLMediaElement::TimeChanged() {
       //  abort these steps.
       Seek(EarliestPossiblePosition());
     } else {
+      // The current playback position has changed to the end of the media
+      // resource, so run the "time marches on" steps. Otherwise cues ending at
+      // the end are never deactivated, as the cue event timer is cancelled
+      // below when playback is paused. This is done before queueing the
+      // timeupdate, pause and ended events so the cue events come first.
+      if (!IsShowPosterFlagSet()) {
+        GetCueTimeline().InvokeTimeMarchesOn();
+      }
+
       // Queue a task to fire a simple event named timeupdate at the media
       // element.
       ScheduleTimeupdateEvent(false);
@@ -4298,7 +4537,7 @@ void HTMLMediaElement::UpdatePlayState(
            << ") - shouldBePlaying = " << base::ToString(should_be_playing)
            << ", isPlaying = " << base::ToString(is_playing);
 
-  if (should_be_playing && !muted()) {
+  if (should_be_playing && EffectiveMediaVolume()) {
     was_always_muted_ = false;
   }
 
@@ -4390,6 +4629,8 @@ void HTMLMediaElement::
     media_player_observer_remote_set_->Value().Clear();
   }
 
+  is_encrypted_media_ = false;
+  has_cdm_attached_ = false;
   OnWebMediaPlayerCleared();
 }
 
@@ -4436,6 +4677,12 @@ void HTMLMediaElement::ContextDestroyed() {
 
   // Close the async event queue so that no events are enqueued.
   CancelPendingEventsAndCallbacks();
+  for (auto& resolver : deferred_play_promise_resolvers_) {
+    resolver->Detach();
+  }
+  deferred_play_promise_resolvers_.clear();
+  prerender_play_document_ = nullptr;
+  registered_prerender_activation_document_ = nullptr;
 
   // Clear everything in the Media Element
   if (media_source_attachment_)
@@ -4469,6 +4716,13 @@ bool HTMLMediaElement::HasPendingActivity() const {
 }
 
 bool HTMLMediaElement::HasPendingActivityInternal() const {
+  // Deferred play() may have no player or queued media events to keep the
+  // element alive. Keep it alive until playback starts or rejection runs.
+  if (!deferred_play_promise_resolvers_.empty() ||
+      play_promise_reject_task_handle_.IsActive()) {
+    return true;
+  }
+
   // The delaying-the-load-event flag is set by resource selection algorithm
   // when looking for a resource to load, before networkState has reached to
   // kNetworkLoading.
@@ -4808,10 +5062,22 @@ void HTMLMediaElement::ResetMediaPlayerAndMediaSource() {
     GetAudioSourceProvider().SetClient(audio_source_node_);
 }
 
+void HTMLMediaElement::ResetActiveLoadIfNeeded() {
+  if (LoadIsDeferred()) {
+    CancelDeferredLoad();
+  }
+  if (media_source_attachment_ || web_media_player_) {
+    ForgetResourceSpecificTracks();
+    ResetMediaPlayerAndMediaSource();
+  }
+}
+
 void HTMLMediaElement::SetAudioSourceNode(
     AudioSourceProviderClient* source_node) {
   DCHECK(IsMainThread());
   audio_source_node_ = source_node;
+
+  MaybeReportAudioSourceNodeWithCdm();
 
   // No need to lock the |audio_source_node| because it locks itself when
   // setFormat() is invoked.
@@ -4840,6 +5106,9 @@ void HTMLMediaElement::SetCcLayer(cc::Layer* cc_layer) {
 void HTMLMediaElement::MediaSourceOpened(
     std::unique_ptr<WebMediaSource> web_media_source) {
   SetShouldDelayLoadEvent(false);
+  if (!media_source_attachment_) {
+    return;
+  }
   media_source_attachment_->CompleteAttachingToMediaElement(
       media_source_tracer_, std::move(web_media_source));
 }
@@ -4887,6 +5156,8 @@ void HTMLMediaElement::Trace(Visitor* visitor) const {
   visitor->Trace(play_promise_resolve_list_);
   visitor->Trace(play_promise_reject_list_);
   visitor->Trace(deferred_play_promise_resolvers_);
+  visitor->Trace(prerender_play_document_);
+  visitor->Trace(registered_prerender_activation_document_);
   visitor->Trace(audio_source_provider_);
   visitor->Trace(src_object_stream_descriptor_);
   visitor->Trace(src_object_media_source_handle_);
@@ -5016,10 +5287,14 @@ void HTMLMediaElement::ScheduleNotifyPlaying() {
 }
 
 void HTMLMediaElement::ResolveScheduledPlayPromises() {
-  for (auto& resolver : play_promise_resolve_list_)
+  // Swap into a stack-local vector before settling so re-entrant calls (e.g.
+  // during a debugger pause) cannot clear or reallocate the backing store
+  // while iterating.
+  HeapVector<Member<ScriptPromiseResolverBase>> resolvers;
+  play_promise_resolve_list_.swap(resolvers);
+  for (auto& resolver : resolvers) {
     resolver->DowncastTo<IDLUndefined>()->Resolve();
-
-  play_promise_resolve_list_.clear();
+  }
 }
 
 void HTMLMediaElement::RejectScheduledPlayPromises() {
@@ -5080,11 +5355,20 @@ void HTMLMediaElement::RejectPlayPromises(DOMExceptionCode code,
   play_promise_reject_list_.append_range(play_promise_resolvers_);
   play_promise_resolvers_.clear();
 
-  // Also reject any deferred play promises that were waiting for visibility.
-  play_promise_reject_list_.append_range(deferred_play_promise_resolvers_);
-  deferred_play_promise_resolvers_.clear();
-
   RejectPlayPromisesInternal(code, message);
+}
+
+void HTMLMediaElement::RejectDeferredPlayPromises(DOMExceptionCode code,
+                                                  const String& message) {
+  prerender_play_document_ = nullptr;
+  if (deferred_play_promise_resolvers_.empty()) {
+    return;
+  }
+  HeapVector<Member<ScriptPromiseResolverBase>> resolvers;
+  deferred_play_promise_resolvers_.swap(resolvers);
+  for (auto& resolver : resolvers) {
+    resolver->Reject(MakeGarbageCollected<DOMException>(code, message));
+  }
 }
 
 void HTMLMediaElement::RejectPlayPromisesInternal(DOMExceptionCode code,
@@ -5092,10 +5376,14 @@ void HTMLMediaElement::RejectPlayPromisesInternal(DOMExceptionCode code,
   DCHECK(code == DOMExceptionCode::kAbortError ||
          code == DOMExceptionCode::kNotSupportedError ||
          code == DOMExceptionCode::kNotAllowedError);
-  for (auto& resolver : play_promise_reject_list_)
+  // Swap into a stack-local vector before settling so re-entrant calls (e.g.
+  // during a debugger pause) cannot clear or reallocate the backing store
+  // while iterating.
+  HeapVector<Member<ScriptPromiseResolverBase>> resolvers;
+  play_promise_reject_list_.swap(resolvers);
+  for (auto& resolver : resolvers) {
     resolver->Reject(MakeGarbageCollected<DOMException>(code, message));
-
-  play_promise_reject_list_.clear();
+  }
 }
 
 void HTMLMediaElement::OnRemovedFromDocumentTimerFired(TimerBase*) {
@@ -5248,6 +5536,7 @@ void HTMLMediaElement::DidMediaMetadataChange(
   if (is_encrypted_media_changed) {
     UpdateVideoFrameAvailability();
   }
+  UpdateHardwareSecureVideoState();
 
   OnRemotePlaybackMetadataChange();
 }
@@ -5288,6 +5577,24 @@ void HTMLMediaElement::OnRemotePlaybackDisabled(bool disabled) {
   OnRemotePlaybackMetadataChange();
 }
 
+void HTMLMediaElement::OnCdmAttached(const media::CdmConfig& /*cdm_config*/) {
+  has_cdm_attached_ = true;
+  MaybeReportAudioSourceNodeWithCdm();
+}
+
+void HTMLMediaElement::MaybeReportAudioSourceNodeWithCdm() {
+  if (!audio_source_node_ || !has_cdm_attached_) {
+    return;
+  }
+
+  // Measure MediaElementAudioSourceNode usage when a CDM is attached, ahead of
+  // applying W3C EME section 7.6 media element restrictions.
+  //
+  // https://w3c.github.io/encrypted-media/#media-element-restrictions
+  UseCounter::Count(GetDocument(),
+                    WebFeature::kMediaElementAudioSourceWithEncryptedMedia);
+}
+
 void HTMLMediaElement::OnFrameHidden() {
   if (is_frame_hidden_.has_value() && is_frame_hidden_.value()) {
     return;
@@ -5320,19 +5627,53 @@ void HTMLMediaElement::OnFrameShown() {
   }
 }
 
+void HTMLMediaElement::RegisterPrerenderActivationForPlay() {
+  Document& document = GetDocument();
+  DCHECK(document.IsPrerendering());
+  prerender_play_document_ = &document;
+  if (registered_prerender_activation_document_ == &document) {
+    return;
+  }
+  registered_prerender_activation_document_ = &document;
+  document.AddPostPrerenderingActivationStep(
+      BindOnce(&HTMLMediaElement::OnPrerenderActivationForPlay,
+               WrapWeakPersistent(this), WrapWeakPersistent(&document)));
+}
+
+void HTMLMediaElement::OnPrerenderActivationForPlay(const Document* document) {
+  if (registered_prerender_activation_document_ == document) {
+    registered_prerender_activation_document_ = nullptr;
+  }
+  if (prerender_play_document_ != document) {
+    return;
+  }
+  prerender_play_document_ = nullptr;
+  ProcessDeferredPlay();
+}
+
 void HTMLMediaElement::ProcessDeferredPlay() {
-  if (deferred_play_promise_resolvers_.empty()) {
+  if (deferred_play_promise_resolvers_.empty() || prerender_play_document_) {
+    return;
+  }
+
+  if (!CanPlayWhileHidden() && !is_frame_hidden_.has_value()) {
     return;
   }
 
   // Move deferred promise resolvers into the main play promise list before
   // calling Play(), so they participate in the normal resolve/reject flow.
-  play_promise_resolvers_.append_range(deferred_play_promise_resolvers_);
-  deferred_play_promise_resolvers_.clear();
+  HeapVector<Member<ScriptPromiseResolverBase>> resolvers;
+  deferred_play_promise_resolvers_.swap(resolvers);
+  const wtf_size_t original_size = play_promise_resolvers_.size();
+  play_promise_resolvers_.append_range(resolvers);
 
   std::optional<DOMExceptionCode> code = Play();
-  if (code) {
-    RejectPlayPromises(code.value(), GetPlayErrorMessage(code.value()));
+  if (code.has_value()) {
+    play_promise_resolvers_.Shrink(original_size);
+    const String message = GetPlayErrorMessage(*code);
+    for (auto& resolver : resolvers) {
+      resolver->Reject(MakeGarbageCollected<DOMException>(*code, message));
+    }
   }
 }
 
@@ -5430,8 +5771,8 @@ void HTMLMediaElement::RequestMute(bool mute) {
 }
 
 void HTMLMediaElement::SetVolumeMultiplier(double multiplier) {
-  if (web_media_player_)
-    web_media_player_->SetVolumeMultiplier(multiplier);
+  volume_multiplier_ = multiplier;
+  UpdateVolumeMultiplier();
 }
 
 void HTMLMediaElement::SetPowerExperimentState(bool enabled) {
@@ -5465,6 +5806,14 @@ void HTMLMediaElement::RequestSaveVideoFrame() {}
 bool HTMLMediaElement::MediaShouldBeOpaque() const {
   return !IsMediaDataCorsSameOrigin() && ready_state_ < kHaveMetadata &&
          network_state_maximum_ >= NetworkState::kNetworkLoading;
+}
+
+bool HTMLMediaElement::ErrorMessageShouldBeOpaque() const {
+  if (ready_state_ < kHaveMetadata) {
+    return MediaShouldBeOpaque();
+  }
+  return web_media_player_ && !media_source_attachment_ &&
+         web_media_player_->WouldTaintOrigin();
 }
 
 void HTMLMediaElement::SetError(MediaError* error) {

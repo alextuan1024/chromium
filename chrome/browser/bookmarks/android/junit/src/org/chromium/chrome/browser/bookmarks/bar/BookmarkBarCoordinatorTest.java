@@ -9,14 +9,16 @@ import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
+import static org.robolectric.Shadows.shadowOf;
 
 import static org.chromium.ui.test.util.MockitoHelper.clearInvocations;
 
@@ -24,6 +26,7 @@ import android.app.Activity;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Rect;
+import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup.LayoutParams;
 import android.view.ViewGroup.MarginLayoutParams;
@@ -36,11 +39,13 @@ import androidx.recyclerview.widget.RecyclerView;
 import androidx.test.core.app.ActivityScenario.ActivityAction;
 import androidx.test.ext.junit.rules.ActivityScenarioRule;
 
+import org.jni_zero.JniRawPtr;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.ArgumentCaptor;
+import org.mockito.Captor;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnit;
@@ -48,12 +53,14 @@ import org.mockito.junit.MockitoRule;
 import org.robolectric.shadows.ShadowLooper;
 
 import org.chromium.base.Callback;
+import org.chromium.base.DeviceInfo;
 import org.chromium.base.supplier.ObservableSuppliers;
 import org.chromium.base.supplier.OneshotSupplierImpl;
 import org.chromium.base.supplier.SettableMonotonicObservableSupplier;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.Criteria;
 import org.chromium.base.test.util.CriteriaHelper;
+import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.bookmarks.BookmarkManagerOpener;
@@ -63,8 +70,10 @@ import org.chromium.chrome.browser.bookmarks.FakeBookmarkModel;
 import org.chromium.chrome.browser.browser_controls.BrowserControlsOffsetTagsInfo;
 import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider;
 import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider.ControlsPosition;
+import org.chromium.chrome.browser.browser_controls.BrowserControlsUtils;
 import org.chromium.chrome.browser.browser_controls.TopControlsStacker;
 import org.chromium.chrome.browser.browser_controls.TopControlsStacker.TopControlType;
+import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.fullscreen.BrowserControlsManager;
 import org.chromium.chrome.browser.fullscreen.FullscreenManager;
 import org.chromium.chrome.browser.layouts.CompositorModelChangeProcessor;
@@ -85,6 +94,7 @@ import org.chromium.chrome.browser.ui.side_ui.SideUiStateProvider;
 import org.chromium.chrome.browser.ui.theme.BrandedColorScheme;
 import org.chromium.components.bookmarks.BookmarkId;
 import org.chromium.components.browser_ui.widget.CoordinatorLayoutForPointer;
+import org.chromium.ui.base.ActivityWindowAndroid;
 import org.chromium.ui.base.TestActivity;
 import org.chromium.ui.listmenu.ListItemType;
 import org.chromium.ui.listmenu.ListMenuItemProperties;
@@ -116,6 +126,7 @@ public class BookmarkBarCoordinatorTest {
     @Mock private BookmarkBarSceneLayer.Natives mBookmarkBarSceneLayerJniMock;
     @Mock private ResourceFactory.Natives mResourceFactoryJniMock;
 
+    @Mock private ActivityWindowAndroid mWindowAndroid;
     @Mock private ActivityLifecycleDispatcher mActivityLifecycleDispatcher;
     @Mock private LayoutManager mLayoutManager;
     @Mock private CompositorModelChangeProcessor mChangeProcessor;
@@ -128,6 +139,7 @@ public class BookmarkBarCoordinatorTest {
     @Mock private Callback<Void> mHeightChangeCallback;
     @Mock private ImageServiceBridgeJni mImageServiceBridgeJni;
     @Mock private Profile mProfile;
+    @Mock private Profile mOtherProfile;
     @Mock private Tab mCurrentTab;
     @Mock private BookmarkOpener mBookmarkOpener;
     @Mock private BookmarkManagerOpener mBookmarkManagerOpener;
@@ -137,6 +149,11 @@ public class BookmarkBarCoordinatorTest {
     @Mock private TabObscuringHandler mTabObscuringHandler;
     @Mock private ModalDialogManager mModalDialogManager;
     @Mock private SnackbarManager mSnackbarManager;
+
+    @Captor
+    private ArgumentCaptor<BrowserControlsStateProvider.Observer> mBrowserControlsObserverCaptor;
+
+    @Captor private ArgumentCaptor<SideUiObserver> mSideUiObserverCaptor;
 
     private ShadowLooper mShadowLooper;
     private BookmarkBarCoordinator mCoordinator;
@@ -152,7 +169,7 @@ public class BookmarkBarCoordinatorTest {
 
     @Before
     public void setUp() {
-        mShadowLooper = ShadowLooper.shadowMainLooper();
+        mShadowLooper = shadowOf(Looper.getMainLooper());
 
         mModel = FakeBookmarkModel.createModel();
         mDesktopFolderId = mModel.getDesktopFolderId();
@@ -215,6 +232,8 @@ public class BookmarkBarCoordinatorTest {
         mCoordinator =
                 new BookmarkBarCoordinator(
                         activity,
+                        mWindowAndroid,
+                        /* chromeAndroidTaskSupplier= */ new OneshotSupplierImpl<>(),
                         mActivityLifecycleDispatcher,
                         mLayoutManager,
                         mLayoutManagerRequestUpdate,
@@ -471,9 +490,12 @@ public class BookmarkBarCoordinatorTest {
                     assertItemRenderedAtIndex(itemIds.get(1), 1);
 
                     // Test case: profile w/ populated model.
+                    FakeBookmarkModel newModel = FakeBookmarkModel.createModel();
+                    mModel = newModel;
+                    mDesktopFolderId = mModel.getDesktopFolderId();
                     itemIds = setItemsWithinDesktopFolder(List.of("Item 3", "Item 4"));
                     BookmarkModel.setInstanceForTesting(mModel);
-                    mProfileSupplier.set(Mockito.mock(Profile.class));
+                    mProfileSupplier.set(mOtherProfile);
                     ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
                     assertItemsRenderedCount(2);
                     assertItemRenderedAtIndex(itemIds.get(0), 0);
@@ -523,9 +545,9 @@ public class BookmarkBarCoordinatorTest {
                 .thenAnswer(invocation -> topControlOffset.get());
 
         // Simulate top controls offset changed to non-zero value.
-        final var obs = ArgumentCaptor.forClass(BrowserControlsStateProvider.Observer.class);
-        verify(mBrowserControlsManager).addObserver(obs.capture());
-        obs.getValue()
+        verify(mBrowserControlsManager).addObserver(mBrowserControlsObserverCaptor.capture());
+        mBrowserControlsObserverCaptor
+                .getValue()
                 .onControlsOffsetChanged(
                         mBrowserControlsManager.getTopControlOffset(),
                         mBrowserControlsManager.getTopControlsMinHeightOffset(),
@@ -543,7 +565,8 @@ public class BookmarkBarCoordinatorTest {
 
         // Simulate top controls offset changed to zero value.
         topControlOffset.set(0);
-        obs.getValue()
+        mBrowserControlsObserverCaptor
+                .getValue()
                 .onControlsOffsetChanged(
                         mBrowserControlsManager.getTopControlOffset(),
                         mBrowserControlsManager.getTopControlsMinHeightOffset(),
@@ -658,37 +681,32 @@ public class BookmarkBarCoordinatorTest {
         mSideUiStateProviderSupplier.set(mSideUiStateProvider);
         mShadowLooper.idle();
 
-        ArgumentCaptor<SideUiObserver> observerCaptor =
-                ArgumentCaptor.forClass(SideUiObserver.class);
-        verify(mSideUiStateProvider).addObserver(observerCaptor.capture());
+        verify(mSideUiStateProvider).addObserver(mSideUiObserverCaptor.capture());
 
         mCoordinator.destroy();
-        verify(mSideUiStateProvider).removeObserver(observerCaptor.getValue());
+        verify(mSideUiStateProvider).removeObserver(mSideUiObserverCaptor.getValue());
     }
 
     @Test
     public void testSideUiObserver_MarginUpdates() {
-        MarginLayoutParams params = (MarginLayoutParams) mView.getLayoutParams();
-        int initialStartMargin = params.getMarginStart();
-        int initialEndMargin = params.getMarginEnd();
-        int initialWidth = mView.getWidth();
-
         mSideUiStateProviderSupplier.set(mSideUiStateProvider);
         mShadowLooper.idle();
 
-        ArgumentCaptor<SideUiObserver> observerCaptor =
-                ArgumentCaptor.forClass(SideUiObserver.class);
-        verify(mSideUiStateProvider).addObserver(observerCaptor.capture());
-        SideUiObserver observer = observerCaptor.getValue();
+        MarginLayoutParams params = (MarginLayoutParams) mView.getLayoutParams();
+        assertEquals(100, params.getMarginStart());
+        assertEquals(200, params.getMarginEnd());
 
-        SideUiSpecs specs = new SideUiSpecs(100, 200);
+        verify(mSideUiStateProvider).addObserver(mSideUiObserverCaptor.capture());
+        SideUiObserver observer = mSideUiObserverCaptor.getValue();
+
+        SideUiSpecs specs =
+                new SideUiSpecs(/* leftContainerWidth= */ 150, /* rightContainerWidth= */ 250);
         observer.onSideUiSpecsChangeStarted(
                 specs, UiUpdateRequest.getRequestForTesting(/* suppressAnimations= */ true));
 
         params = (MarginLayoutParams) mView.getLayoutParams();
-        assertNotEquals(initialStartMargin, params.getMarginStart());
-        assertNotEquals(initialEndMargin, params.getMarginEnd());
-        assertNotEquals(initialWidth, mView.getWidth());
+        assertEquals(150, params.getMarginStart());
+        assertEquals(250, params.getMarginEnd());
     }
 
     @Test
@@ -768,5 +786,60 @@ public class BookmarkBarCoordinatorTest {
                             R.color.default_icon_color_tint_list,
                             itemModel.get(ListMenuItemProperties.ICON_TINT_COLOR_STATE_LIST_ID));
                 });
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testCapturesDisabledOnDesktopWhenTopControlsLocked() {
+        DeviceInfo.setIsDesktopForTesting(true);
+        when(mTopControlsStacker.isScrollingDisabled()).thenReturn(true);
+        when(mBookmarkBarSceneLayerJniMock.init(any())).thenReturn(Mockito.mock(JniRawPtr.class));
+        clearInvocations(
+                mDynamicResourceLoader, mBookmarkBarSceneLayerJniMock, mLayoutManagerRequestUpdate);
+
+        onActivity(this::createCoordinator);
+
+        mCoordinator.setVisibility(true);
+        mCoordinator.updateBackgroundColor(mCurrentTab);
+        mCoordinator.handleBookmarkBarChange();
+
+        verify(mDynamicResourceLoader, never()).registerResource(anyInt(), any());
+        verify(mBookmarkBarSceneLayerJniMock, never()).showBookmarkBar(any());
+        verify(mLayoutManagerRequestUpdate, never()).run();
+        verify(mBookmarkBarSceneLayerJniMock, never())
+                .updateBookmarkBarLayer(
+                        any(), any(), anyInt(), anyInt(), anyInt(), anyInt(), anyInt(), anyInt(),
+                        anyInt(), anyInt(), anyInt(), any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    @EnableFeatures(ChromeFeatureList.ANDROID_TOOLBAR_CAPTURE_ON_DESKTOP)
+    public void testCapturesEnabledOnDesktopWhenOverrideFlagEnabled() {
+        DeviceInfo.setIsDesktopForTesting(true);
+        when(mTopControlsStacker.isScrollingDisabled()).thenReturn(true);
+        when(mBookmarkBarSceneLayerJniMock.init(any())).thenReturn(Mockito.mock(JniRawPtr.class));
+        clearInvocations(
+                mDynamicResourceLoader, mBookmarkBarSceneLayerJniMock, mLayoutManagerRequestUpdate);
+
+        onActivity(this::createCoordinator);
+
+        verify(mDynamicResourceLoader).registerResource(anyInt(), any());
+        verify(mBookmarkBarSceneLayerJniMock).showBookmarkBar(any());
+    }
+
+    @Test
+    public void testOnExitFullscreen_createdDuringFullscreenWithLockTopControls_doesNotAssert() {
+        BrowserControlsUtils.setsSyncMinHeightWithTotalHeightForTesting(true);
+        when(mFullscreenManager.getPersistentFullscreenMode()).thenReturn(true);
+
+        onActivity(this::createCoordinator);
+
+        // With LockTopControls enabled, the coordinator must not treat itself as hidden by
+        // fullscreen during construction, and exiting fullscreen must complete without tripping
+        // the LockTopControls assertion.
+        assertEquals(View.VISIBLE, mView.getVisibility());
+        mCoordinator.onExitFullscreen(mCurrentTab);
+        verify(mTopControlsStacker).requestLayerUpdateSync(false);
     }
 }

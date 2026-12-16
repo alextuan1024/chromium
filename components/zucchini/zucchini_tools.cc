@@ -9,22 +9,51 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <ostream>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "base/check_op.h"
+#include "base/containers/span.h"
 #include "base/functional/bind.h"
 #include "base/logging.h"
 #include "base/strings/stringprintf.h"
+#include "components/zucchini/buffer_view.h"
 #include "components/zucchini/disassembler.h"
 #include "components/zucchini/element_detection.h"
 #include "components/zucchini/ensemble_matcher.h"
 #include "components/zucchini/heuristic_ensemble_matcher.h"
+#include "components/zucchini/image_utils.h"
 #include "components/zucchini/imposed_ensemble_matcher.h"
 #include "components/zucchini/io_utils.h"
+#include "components/zucchini/version_info.h"
 #include "components/zucchini/zucchini.h"
 
 namespace zucchini {
+
+void PrintInfo(std::ostream& out) {
+  out << "Version: " << kMajorVersion << "." << kMinorVersion << std::endl;
+  out << "Supported architectures:" << std::endl;
+
+  const base::span<const DisassemblerVersionInfo> disassemblers =
+      GetSupportedDisassemblers();
+  size_t max_name_len = 0;
+  for (const auto& info : disassemblers) {
+    max_name_len = std::max(max_name_len, info.name.size());
+  }
+
+  // Each architecture currently supports a single version, so default, gen,
+  // and apply print the same value; separate columns are kept for upcoming
+  // multi-version disassembler support.
+  for (const auto& info : disassemblers) {
+    out << "  " << CastExecutableTypeToString(info.exe_type) << "  "
+        << info.name << std::string(max_name_len - info.name.size() + 2, ' ')
+        << "default=" << info.version << "  gen=[" << info.version
+        << "]  apply=[" << info.version << "]" << std::endl;
+  }
+}
 
 status::Code ReadReferences(ConstBufferView image,
                             bool do_dump,
@@ -39,16 +68,17 @@ status::Code ReadReferences(ConstBufferView image,
   for (const auto& group : disasm->MakeReferenceGroups()) {
     targets.clear();
     auto refs = group.GetReader(disasm.get());
-    for (auto ref = refs->GetNext(); ref.has_value(); ref = refs->GetNext())
+    for (auto ref = refs->GetNext(); ref.has_value(); ref = refs->GetNext()) {
       targets.push_back(ref->target);
+    }
 
     size_t num_locations = targets.size();
     std::sort(targets.begin(), targets.end());
     targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
     size_t num_targets = targets.size();
 
-    out << "Type " << int(group.type_tag().value())
-        << ": Pool=" << static_cast<uint32_t>(group.pool_tag().value())
+    out << "Type " << int{group.type_tag().value()}
+        << ": Pool=" << uint32_t{group.pool_tag().value()}
         << ", width=" << group.width() << ", #locations=" << num_locations
         << ", #targets=" << num_targets;
     if (num_targets > 0) {
@@ -96,15 +126,17 @@ status::Code DetectAll(ConstBufferView image,
     sub_image_list->push_back(sub_image);
     size_t pos = sub_image.begin() - image.begin();
     size_t prog_size = sub_image.size();
-    if (last_out_pos < pos)
+    if (last_out_pos < pos) {
       print_range(last_out_pos, pos - last_out_pos, "?");
+    }
     auto disasm = MakeDisassemblerOfType(sub_image, element->exe_type);
     print_range(pos, prog_size, disasm->GetExeTypeString());
     total_bytes_found += prog_size;
     last_out_pos = pos + prog_size;
   }
-  if (last_out_pos < size)
+  if (last_out_pos < size) {
     print_range(last_out_pos, size - last_out_pos, "?");
+  }
   out << std::endl;
 
   // Print summary, using decimal instead of hexadecimal.
@@ -138,8 +170,9 @@ status::Code MatchAll(ConstBufferView old_image,
       << "To impose the same matches by command line, use: " << std::endl
       << "  -impose=";
   PrefixSep sep(",");
-  for (const ElementMatch& match : matcher->matches())
+  for (const ElementMatch& match : matcher->matches()) {
     out << sep << match.ToString();
+  }
   out << std::endl;
 
   return status::kStatusSuccess;

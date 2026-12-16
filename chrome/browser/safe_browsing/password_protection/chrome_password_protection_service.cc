@@ -10,10 +10,13 @@
 
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
+#include "base/memory/scoped_refptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/metrics/histogram_macros.h"
 #include "base/metrics/user_metrics.h"
 #include "base/metrics/user_metrics_action.h"
+#include "base/notreached.h"
 #include "base/observer_list.h"
 #include "base/rand_util.h"
 #include "base/strings/strcat.h"
@@ -47,7 +50,6 @@
 #include "components/content_settings/core/browser/host_content_settings_map.h"
 #include "components/enterprise/connectors/core/reporting_event_router.h"
 #include "components/google/core/common/google_util.h"
-#include "components/omnibox/common/omnibox_features.h"
 #include "components/os_crypt/async/browser/os_crypt_async.h"
 #include "components/password_manager/core/browser/features/password_features.h"
 #include "components/password_manager/core/browser/form_parsing/form_data_parser.h"
@@ -396,6 +398,13 @@ void ChromePasswordProtectionService::Shutdown() {
   if (pref_change_registrar_)
     pref_change_registrar_->RemoveAll();
   scoped_observation_.Reset();
+  log_password_capture_timer_.Stop();
+  task_tracker_.TryCancelAll();
+  weak_ptr_factory_.InvalidateWeakPtrs();
+  PasswordProtectionService::weak_ptr_factory_.InvalidateWeakPtrs();
+  InvalidateWeakPtrsAndCancelTasks();
+  CancelPendingRequests();
+  CancelWarningRequests();
 }
 
 void ChromePasswordProtectionService::RequestFinished(
@@ -465,17 +474,6 @@ bool ChromePasswordProtectionService::ShouldShowPasswordReusePageInfoBubble(
                                                  .Serialize());
 }
 
-safe_browsing::LoginReputationClientRequest::UrlDisplayExperiment
-ChromePasswordProtectionService::GetUrlDisplayExperiment() const {
-  safe_browsing::LoginReputationClientRequest::UrlDisplayExperiment experiment;
-  // Delayed warnings parameters:
-  experiment.set_delayed_warnings_enabled(
-      base::FeatureList::IsEnabled(safe_browsing::kDelayedWarnings));
-  experiment.set_delayed_warnings_mouse_clicks_enabled(
-      safe_browsing::kDelayedWarningsEnableMouseClicks.Get());
-  return experiment;
-}
-
 void ChromePasswordProtectionService::ShowModalWarning(
     PasswordProtectionRequest* request,
     LoginReputationClientResponse::VerdictType verdict_type,
@@ -489,49 +487,98 @@ void ChromePasswordProtectionService::ShowModalWarning(
             (password_type.account_type() ==
              ReusedPasswordAccountType::SAVED_PASSWORD),
         base::NotFatalUntil::M162);
+  scoped_refptr<PasswordProtectionRequest> request_holder(request);
   PasswordProtectionRequestContent* request_content =
       static_cast<PasswordProtectionRequestContent*>(request);
   content::WebContents* raw_web_contents = request_content->web_contents();
-  if (!raw_web_contents) {
+  if (!raw_web_contents || raw_web_contents->IsBeingDestroyed()) {
+    request->set_is_modal_warning_showing(false);
     return;
   }
   base::WeakPtr<content::WebContents> web_contents =
       raw_web_contents->GetWeakPtr();
   RequestOutcome outcome = request->request_outcome();
   // Don't show warning again if there is already a modal warning showing.
+  // Leave `is_modal_warning_showing` unchanged so a concurrent pending request
+  // for this WebContents remains tracked in `warning_requests_` until the
+  // existing modal warning is dismissed.
   if (IsModalWarningShowingInWebContents(web_contents.get())) {
     return;
   }
+  if (password_type.account_type() !=
+          ReusedPasswordAccountType::SAVED_PASSWORD &&
+      password_type.account_type() != ReusedPasswordAccountType::GMAIL &&
+      password_type.account_type() != ReusedPasswordAccountType::GSUITE &&
+      password_type.account_type() !=
+          ReusedPasswordAccountType::NON_GAIA_ENTERPRISE) {
+    request->set_is_modal_warning_showing(false);
+    return;
+  }
+
+  // Mark the warning active and register `request` in `warning_requests_`
+  // before ExitFullscreen() and dialog creation so navigation deferral,
+  // duplicate-modal checks, and synchronous dismissal during nested run loops
+  // observe consistent state.
+  request->set_is_modal_warning_showing(true);
+  MaybeTrackWarningRequest(request);
+
+  base::WeakPtr<ChromePasswordProtectionService> weak_this =
+      weak_ptr_factory_.GetWeakPtr();
 
   // Exit fullscreen if this |web_contents| is showing in fullscreen mode.
-  if (web_contents->IsFullscreen())
+  if (web_contents->IsFullscreen()) {
     web_contents->ExitFullscreen(true);
-  // On MacOS, displaying a modal triggers a nested run loop where WebContents
-  // could have been destroyed. So, if WebContents was destroyed, return early.
-  if (!web_contents) {
+  }
+  if (!weak_this) {
+    request->set_is_modal_warning_showing(false);
+    return;
+  }
+  // Exiting fullscreen or displaying a modal on macOS can spin a nested run
+  // loop where WebContents may have been destroyed.
+  if (!web_contents || web_contents->IsBeingDestroyed()) {
+    request->set_is_modal_warning_showing(false);
+    RemoveWarningRequest(request);
+    return;
+  }
+  if (request->is_canceled() || !request->is_modal_warning_showing()) {
+    request->set_is_modal_warning_showing(false);
+    RemoveWarningRequest(request);
     return;
   }
 
 #if BUILDFLAG(IS_ANDROID)
   (new PasswordReuseControllerAndroid(
        web_contents.get(), this, profile_->GetPrefs(), password_type,
-       base::BindOnce(&ChromePasswordProtectionService::OnUserAction,
-                      weak_ptr_factory_.GetWeakPtr(), web_contents,
-                      password_type, outcome, verdict_type, verdict_token,
-                      WarningUIType::MODAL_DIALOG)))
+       base::BindOnce(&ChromePasswordProtectionService::OnUserAction, weak_this,
+                      web_contents, password_type, outcome, verdict_type,
+                      verdict_token, WarningUIType::MODAL_DIALOG)))
       ->ShowDialog();
 #else   // !BUILDFLAG(IS_ANDROID)
   ShowPasswordReuseModalWarningDialog(
       web_contents.get(), this, password_type,
-      base::BindOnce(&ChromePasswordProtectionService::OnUserAction,
-                     weak_ptr_factory_.GetWeakPtr(), web_contents,
-                     password_type, outcome, verdict_type, verdict_token,
-                     WarningUIType::MODAL_DIALOG));
+      base::BindOnce(&ChromePasswordProtectionService::OnUserAction, weak_this,
+                     web_contents, password_type, outcome, verdict_type,
+                     verdict_token, WarningUIType::MODAL_DIALOG));
 #endif  // BUILDFLAG(IS_ANDROID)
 
+  if (!weak_this) {
+    request->set_is_modal_warning_showing(false);
+    return;
+  }
   // If web_contents was destroyed during the nested run loop (e.g. on Mac),
-  // we must not proceed.
-  if (!web_contents) {
+  // clean up and return.
+  if (!web_contents || web_contents->IsBeingDestroyed()) {
+    request->set_is_modal_warning_showing(false);
+    RemoveWarningRequest(request);
+    return;
+  }
+
+  // If the dialog was synchronously dismissed before ShowDialog() returned,
+  // OnUserAction() already cleared `is_modal_warning_showing` and removed
+  // `request` from `warning_requests_`; do not record post-warning state.
+  if (request->is_canceled() || !request->is_modal_warning_showing()) {
+    request->set_is_modal_warning_showing(false);
+    RemoveWarningRequest(request);
     return;
   }
 
@@ -552,7 +599,7 @@ void ChromePasswordProtectionService::ShowModalWarning(
                                                password_type, verdict_token);
       break;
     default:
-      return;
+      NOTREACHED();
   }
 }
 
@@ -606,15 +653,28 @@ void ChromePasswordProtectionService::OnModalWarningShownForEnterprisePassword(
 }
 
 void ChromePasswordProtectionService::ShowInterstitial(
-    content::WebContents* web_contents,
+    content::WebContents* raw_web_contents,
     ReusedPasswordAccountType password_type) {
   CHECK(password_type.account_type() ==
                 ReusedPasswordAccountType::NON_GAIA_ENTERPRISE ||
             password_type.account_type() == ReusedPasswordAccountType::GSUITE,
         base::NotFatalUntil::M162);
-  // Exit fullscreen if this |web_contents| is showing in fullscreen mode.
-  if (web_contents->IsFullscreen())
+  if (!raw_web_contents || raw_web_contents->IsBeingDestroyed()) {
+    return;
+  }
+  base::WeakPtr<ChromePasswordProtectionService> weak_this =
+      weak_ptr_factory_.GetWeakPtr();
+  base::WeakPtr<content::WebContents> web_contents =
+      raw_web_contents->GetWeakPtr();
+  // Exit fullscreen if this `web_contents` is showing in fullscreen mode.
+  // Exiting fullscreen may synchronously destroy `web_contents` (and `this`
+  // in an off-the-record profile).
+  if (web_contents->IsFullscreen()) {
     web_contents->ExitFullscreen(/*will_cause_resize=*/true);
+  }
+  if (!weak_this || !web_contents || web_contents->IsBeingDestroyed()) {
+    return;
+  }
 
   content::OpenURLParams params =
       content::OpenURLParams::CreateBrowserInitiated(
@@ -665,12 +725,14 @@ void ChromePasswordProtectionService::OnUserAction(
     LogWarningAction(ui_type, action, password_type);
   }
 
+  base::WeakPtr<ChromePasswordProtectionService> weak_this =
+      weak_ptr_factory_.GetWeakPtr();
   switch (ui_type) {
     case WarningUIType::PAGE_INFO:
       HandleUserActionOnPageInfo(web_contents.get(), password_type, action);
       break;
     case WarningUIType::MODAL_DIALOG:
-      HandleUserActionOnModalWarning(web_contents.get(), password_type, outcome,
+      HandleUserActionOnModalWarning(web_contents, password_type, outcome,
                                      verdict_type, verdict_token, action);
       break;
     case WarningUIType::INTERSTITIAL:
@@ -680,6 +742,9 @@ void ChromePasswordProtectionService::OnUserAction(
       break;
     default:
       NOTREACHED();
+  }
+  if (!weak_this) {
+    return;
   }
 
 #if !BUILDFLAG(IS_ANDROID)
@@ -1096,12 +1161,17 @@ GURL ChromePasswordProtectionService::GetDefaultChangePasswordURL() const {
 }
 
 void ChromePasswordProtectionService::HandleUserActionOnModalWarning(
-    content::WebContents* web_contents,
+    base::WeakPtr<content::WebContents> web_contents,
     ReusedPasswordAccountType password_type,
     RequestOutcome outcome,
     LoginReputationClientResponse::VerdictType verdict_type,
     const std::string& verdict_token,
     WarningAction action) {
+  if (!web_contents || web_contents->IsBeingDestroyed()) {
+    return;
+  }
+  base::WeakPtr<ChromePasswordProtectionService> weak_this =
+      weak_ptr_factory_.GetWeakPtr();
   const Origin origin =
       web_contents->GetPrimaryMainFrame()->GetLastCommittedOrigin();
   int64_t navigation_id =
@@ -1114,9 +1184,10 @@ void ChromePasswordProtectionService::HandleUserActionOnModalWarning(
   if (action == WarningAction::CHANGE_PASSWORD) {
     RecordAction(UserMetricsAction(
         "PasswordProtection.ModalWarning.ChangePasswordButtonClicked"));
-    LogDialogMetricsOnChangePassword(web_contents, password_type, navigation_id,
-                                     outcome, verdict_type, verdict_token);
-    OpenPasswordCheck(web_contents, password_type);
+    LogDialogMetricsOnChangePassword(web_contents.get(), password_type,
+                                     navigation_id, outcome, verdict_type,
+                                     verdict_token);
+    OpenPasswordCheck(web_contents.get(), password_type);
   } else if (action == WarningAction::IGNORE_WARNING &&
              password_type.is_account_syncing()) {
     RecordAction(UserMetricsAction(
@@ -1132,9 +1203,15 @@ void ChromePasswordProtectionService::HandleUserActionOnModalWarning(
     MaybeLogPasswordReuseDialogInteraction(
         navigation_id, PasswordReuseDialogInteraction::WARNING_UI_IGNORED);
   }
-  RemoveWarningRequestsByWebContents(web_contents);
+  if (!weak_this || !web_contents || web_contents->IsBeingDestroyed()) {
+    return;
+  }
+  RemoveWarningRequestsByWebContents(web_contents.get());
+  if (!weak_this || !web_contents || web_contents->IsBeingDestroyed()) {
+    return;
+  }
   MaybeFinishCollectingThreatDetails(
-      web_contents,
+      web_contents.get(),
       /*did_proceed=*/action == WarningAction::CHANGE_PASSWORD);
 }
 
@@ -1234,9 +1311,9 @@ void ChromePasswordProtectionService::OpenPasswordCheck(
     // reuses.
     RecordAction(UserMetricsAction(
         "PasswordProtection.NonGaiaEnterprise.ChangePasswordButtonClicked"));
+    web_contents_with_unhandled_enterprise_reuses_.erase(web_contents);
     OpenUrl(web_contents, GetEnterpriseChangePasswordURL(), content::Referrer(),
             /*in_new_tab=*/true);
-    web_contents_with_unhandled_enterprise_reuses_.erase(web_contents);
   } else if (password_type.account_type() !=
              ReusedPasswordAccountType::SAVED_PASSWORD) {
     // Opens accounts.google.com in a new tab.
@@ -1754,14 +1831,17 @@ bool ChromePasswordProtectionService::IsPingingEnabled(
       return extended_reporting_enabled;
     }
 
-// Only saved password reuse, GAIA password reuse, and OTP field detection can
-// result in enforcement for Android users. Therefore, other types of password
-// reuse events should be gated by Safe Browsing extended reporting because
-// phishy verdicts won't be enforced making the pings telemetry-only.
+// Only saved password reuse, GAIA password reuse, enterprise password reuse,
+// and OTP field detection can result in enforcement for Android users.
+// Therefore, other types of password reuse events should be gated by Safe
+// Browsing extended reporting because phishy verdicts won't be enforced making
+// the pings telemetry-only.
 #if BUILDFLAG(IS_ANDROID)
     if (password_type.account_type() ==
             ReusedPasswordAccountType::SAVED_PASSWORD ||
         password_type.account_type() == ReusedPasswordAccountType::GMAIL ||
+        password_type.account_type() ==
+            ReusedPasswordAccountType::NON_GAIA_ENTERPRISE ||
         trigger_type ==
             LoginReputationClientRequest::ONE_TIME_PASSWORD_FIELD_DETECTED) {
       return true;
@@ -1926,6 +2006,9 @@ bool ChromePasswordProtectionService::UserClickedThroughSBInterstitial(
   PasswordProtectionRequestContent* request_content =
       static_cast<PasswordProtectionRequestContent*>(request);
   content::WebContents* web_contents = request_content->web_contents();
+  if (!web_contents) {
+    return false;
+  }
   SBThreatType current_threat_type;
   if (!ui_manager_->IsUrlAllowlistedOrPendingForWebContents(
           web_contents->GetLastCommittedURL().GetWithEmptyPath(),

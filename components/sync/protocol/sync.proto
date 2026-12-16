@@ -374,9 +374,12 @@ message CommitResponse {
     // Datatype specific error (if any).
     optional DatatypeSpecificError datatype_specific_error = 11;
 
-    // If the commit updated an attachment, echoes back the server-assigned
-    // modification time of the attachment (in milliseconds since Unix epoch).
-    optional int64 attachment_modification_time_unix_epoch_millis = 12;
+    reserved 12;
+    reserved "attachment_modification_time_unix_epoch_millis";
+
+    // If the commit uploaded an attachment, echoes back the server-generated
+    // UUID linking to the committed blob.
+    optional string attachment_id = 13;
   }
 }
 

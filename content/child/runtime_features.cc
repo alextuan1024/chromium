@@ -43,7 +43,6 @@
 #include "third_party/blink/public/common/loader/referrer_utils.h"
 #include "third_party/blink/public/common/switches.h"
 #include "third_party/blink/public/platform/web_runtime_features.h"
-#include "ui/accessibility/accessibility_features.h"
 #include "ui/base/ui_base_features.h"
 #include "ui/events/blink/blink_features.h"
 #include "ui/gfx/switches.h"
@@ -133,8 +132,6 @@ void SetRuntimeFeaturesFromChromiumFeatures() {
   // in the next list.
   const RuntimeFeatureToChromiumFeatureMap<void (*)(bool)>
       blink_feature_to_base_feature_mapping[] = {
-          {wf::EnableAccessibilityUseAXPositionForDocumentMarkers,
-           features::kUseAXPositionForDocumentMarkers},
           {wf::EnableBackgroundFetch, features::kBackgroundFetch},
           {wf::EnableBoundaryEventDispatchTracksNodeRemoval,
            blink::features::kBoundaryEventDispatchTracksNodeRemoval},
@@ -180,9 +177,6 @@ void SetRuntimeFeaturesFromChromiumFeatures() {
           {wf::EnableInstalledApp, features::kInstalledApp},
           {wf::EnableIntegrityPolicyScript,
            network::features::kIntegrityPolicyScript},
-#if BUILDFLAG(IS_CHROMEOS)
-          {wf::EnableLockedMode, blink::features::kLockedMode},
-#endif
           {wf::EnableMediaEngagementBypassAutoplayPolicies,
            media::kMediaEngagementBypassAutoplayPolicies},
           {wf::EnablePaymentApp, features::kServiceWorkerPaymentApps},
@@ -217,8 +211,6 @@ void SetRuntimeFeaturesFromChromiumFeatures() {
           {wf::EnableWebIdentityDigitalCredentialsCreation,
            features::kWebIdentityDigitalCredentialsCreation, kDefault},
           {wf::EnableWebOTP, features::kWebOTP, kSetOnlyIfOverridden},
-          {wf::EnableWebOTPAssertionFeaturePolicy,
-           features::kWebOTPAssertionFeaturePolicy, kSetOnlyIfOverridden},
           {wf::EnableWebUSB, features::kWebUsb},
           {wf::EnableWebXR, features::kWebXr},
 #if BUILDFLAG(ENABLE_VR)
@@ -248,8 +240,6 @@ void SetRuntimeFeaturesFromChromiumFeatures() {
   // EnableFeatureFromString.
   const RuntimeFeatureToChromiumFeatureMap<const char*>
       runtime_feature_name_to_chromium_feature_mapping[] = {
-          {"AllowContentInitiatedDataUrlNavigations",
-           features::kAllowContentInitiatedDataUrlNavigations},
           {"AllowURNsInIframes", blink::features::kAllowURNsInIframes},
           {"AllowURNsInIframes", features::kPrivacySandboxAdsAPIsOverride,
            kSetOnlyIfOverridden},
@@ -302,7 +292,9 @@ void SetRuntimeFeaturesFromChromiumFeatures() {
            webnn::mojom::features::kExperimentalWebMachineLearningNeuralNetwork,
            kSetOnlyIfOverridden},
           {"LocalNetworkAccessPermissionPolicy",
-           network::features::kLocalNetworkAccessChecks}};
+           network::features::kLocalNetworkAccessChecks},
+          {"AllowUserAgentHeaderFromScript",
+           net::features::kAllowUserAgentHeaderFromScript}};
   for (const auto& mapping : runtime_feature_name_to_chromium_feature_mapping) {
     SetRuntimeFeatureFromChromiumFeature(
         mapping.chromium_feature, mapping.option, [&mapping](bool enabled) {
@@ -356,8 +348,6 @@ void SetRuntimeFeaturesFromCommandLine(const base::CommandLine& command_line) {
       {wrf::EnableScriptedSpeechSynthesis, switches::kDisableSpeechSynthesisAPI,
        false},
       {wrf::EnableSharedWorker, switches::kDisableSharedWorkers, false},
-      {wrf::EnableStandardizedBrowserZoom,
-       blink::switches::kDisableStandardizedBrowserZoom, false},
       {wrf::EnableTextFragmentIdentifiers,
        switches::kDisableScrollToTextFragment, false},
       {wrf::EnableWebAuthenticationRemoteDesktopSupport,
@@ -370,8 +360,6 @@ void SetRuntimeFeaturesFromCommandLine(const base::CommandLine& command_line) {
        switches::kEnableWebGPUDeveloperFeatures, true},
       {wrf::EnableWebGPUExperimentalFeatures, switches::kEnableUnsafeWebGPU,
        true},
-      {wrf::EnableWebAudioBypassOutputBufferingOptOut,
-       blink::switches::kWebAudioBypassOutputBufferingOptOut, true},
 #if BUILDFLAG(IS_ANDROID)
       {wrf::EnableMediaSession, switches::kDisableMediaSessionAPI, false},
 #endif
@@ -552,6 +540,33 @@ void ResolveInvalidConfigurations() {
     WebRuntimeFeatures::EnableCSPHashesV1(false);
   }
 
+  // AllowUserAgentHeaderFromScript cannot be enabled without the support of
+  // the network service, which rejects `content_user_agent` unless its own
+  // feature is enabled. --enable-blink-features is applied after the Chromium
+  // features are mapped, so it can enable only the Blink feature.
+  if (!base::FeatureList::IsEnabled(
+          net::features::kAllowUserAgentHeaderFromScript)) {
+    LOG_IF(WARNING,
+           WebRuntimeFeatures::IsAllowUserAgentHeaderFromScriptEnabled())
+        << "AllowUserAgentHeaderFromScript cannot be enabled in this "
+           "configuration. Use --"
+        << switches::kEnableFeatures << "="
+        << net::features::kAllowUserAgentHeaderFromScript.name << " instead.";
+    WebRuntimeFeatures::EnableAllowUserAgentHeaderFromScript(false);
+  }
+
+  if (!base::FeatureList::IsEnabled(
+          blink::features::kPermissionsPolicyForDedicatedWorkers)) {
+    LOG_IF(WARNING,
+           WebRuntimeFeatures::IsPermissionsPolicyForDedicatedWorkersEnabled())
+        << "PermissionsPolicyForDedicatedWorkers cannot be enabled in this "
+           "configuration. Use --"
+        << switches::kEnableFeatures << "="
+        << blink::features::kPermissionsPolicyForDedicatedWorkers.name
+        << " instead.";
+    WebRuntimeFeatures::EnablePermissionsPolicyForDedicatedWorkers(false);
+  }
+
   if (!base::FeatureList::IsEnabled(
           blink::features::kPermissionsPolicyForSharedWorkers)) {
     LOG_IF(WARNING,
@@ -562,6 +577,13 @@ void ResolveInvalidConfigurations() {
         << blink::features::kPermissionsPolicyForSharedWorkers.name
         << " instead.";
     WebRuntimeFeatures::EnablePermissionsPolicyForSharedWorkers(false);
+  }
+
+  // WindowOpenAlwaysOnTop cannot be enabled without browser-process support
+  // (VerifyCreateNewWindowParams rejects always_on_top when the base::Feature
+  // is disabled).
+  if (!base::FeatureList::IsEnabled(blink::features::kWindowOpenAlwaysOnTop)) {
+    WebRuntimeFeatures::EnableFeatureFromString("WindowOpenAlwaysOnTop", false);
   }
 
   // LegacyAbstractRange (containers on AbstractRange.prototype) is the
@@ -620,11 +642,8 @@ void SetRuntimeFeaturesDefaultsAndUpdateFromArgs(
     WebRuntimeFeatures::EnableFeatureFromString(feature, false);
   }
 
-  if (command_line.HasSwitch(blink::switches::kXSLTEnabledPolicy)) {
-    std::string value =
-        command_line.GetSwitchValueASCII(blink::switches::kXSLTEnabledPolicy);
-    WebRuntimeFeatures::EnableXSLT(value == "true");
-  }
+  WebRuntimeFeatures::ApplyEnterprisePolicySwitchesFromCommandLine(
+      command_line);
 
   ResolveInvalidConfigurations();
 }

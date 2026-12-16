@@ -12,9 +12,13 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cmath>
+#include <optional>
 #include <utility>
 
 #include "base/auto_reset.h"
+#include "base/check.h"
+#include "base/check_op.h"
 #include "base/containers/heap_array.h"
 #include "base/debug/gdi_debug_util_win.h"
 #include "base/feature_list.h"
@@ -24,6 +28,7 @@
 #include "base/logging.h"
 #include "base/memory/ptr_util.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/notimplemented.h"
 #include "base/strings/string_util.h"
@@ -529,6 +534,8 @@ HWNDMessageHandler::HWNDMessageHandler(HWNDMessageHandlerDelegate* delegate,
       background_fullscreen_hack_(false) {}
 
 HWNDMessageHandler::~HWNDMessageHandler() {
+  CHECK_EQ(menu_depth_, 0);
+
   // Unhook MoveLoopMouseWatcher, to prevent call backs to this after deletion.
   MoveLoopMouseWatcher::UnhookForHost(this);
 
@@ -625,6 +632,15 @@ void HWNDMessageHandler::CloseNow() {
 }
 
 void HWNDMessageHandler::DestroyHandler() {
+  user_resize_move_detector_.Reset();
+  // Clear global menu-loop state if the window is destroyed before
+  // `WM_EXITMENULOOP` arrives.
+  if (menu_depth_ > 0) {
+    CHECK(g_is_in_native_menu_loop);
+    g_is_in_native_menu_loop = false;
+    menu_depth_ = 0;
+  }
+
   delegate_ = nullptr;
   observation_.Reset();
   user_resize_move_detector_.set_hwnd_delegate(nullptr);
@@ -685,7 +701,9 @@ void HWNDMessageHandler::GetWindowPlacement(
   WINDOWPLACEMENT wp;
   wp.length = sizeof(wp);
   bool succeeded = !!::GetWindowPlacement(hwnd(), &wp);
-  CHECK(succeeded, base::NotFatalUntil::M163);
+  // TODO(crbug.com/595611866): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(succeeded);
 
   if (bounds != nullptr) {
     if (wp.showCmd == SW_SHOWNORMAL) {
@@ -792,10 +810,16 @@ void HWNDMessageHandler::SetDwmFrameExtension(DwmFrameState state) {
     if (last_dwm_frame_insets_ == insets) {
       return;
     }
-    last_dwm_frame_insets_ = insets;
-    MARGINS m = {insets.left(), insets.right(), insets.top(), insets.bottom()};
-    DwmExtendFrameIntoClientArea(hwnd(), &m);
+    ExtendDwmFrame(insets);
   }
+}
+
+void HWNDMessageHandler::ExtendDwmFrame(const gfx::Insets& insets) {
+  last_dwm_frame_insets_ = insets;
+  ++dwm_extend_frame_call_count_for_testing_;
+  MARGINS margins = {insets.left(), insets.right(), insets.top(),
+                     insets.bottom()};
+  DwmExtendFrameIntoClientArea(hwnd(), &margins);
 }
 
 void HWNDMessageHandler::SetSize(const gfx::Size& size) {
@@ -883,10 +907,16 @@ void HWNDMessageHandler::Show(ui::mojom::WindowShowState show_state,
               is_maximized_or_arranged ? SW_SHOW : SW_SHOWNORMAL;
         }
         break;
-      case ui::mojom::WindowShowState::kFullscreen:
+      case ui::mojom::WindowShowState::kFullscreen: {
         native_show_state = SW_SHOWNORMAL;
+        base::WeakPtr<HWNDMessageHandler> ref =
+            msg_handler_weak_factory_.GetWeakPtr();
         SetFullscreen(true, display::kInvalidDisplayId);
+        if (!ref || IsDestroyed()) {
+          return;
+        }
         break;
+      }
       default:
         native_show_state = delegate_->GetInitialShowState();
         break;
@@ -933,7 +963,12 @@ void HWNDMessageHandler::Hide() {
 
 void HWNDMessageHandler::Maximize() {
   if (IsFullscreen()) {
+    base::WeakPtr<HWNDMessageHandler> ref =
+        msg_handler_weak_factory_.GetWeakPtr();
     SetFullscreen(false, display::kInvalidDisplayId);
+    if (!ref || IsDestroyed()) {
+      return;
+    }
   }
   StopIgnoringPosChanges();
   ExecuteSystemMenuCommand(SC_MAXIMIZE);
@@ -957,8 +992,10 @@ void HWNDMessageHandler::Restore() {
 void HWNDMessageHandler::Activate() {
   if (IsMinimized()) {
     notify_restore_on_activate_ = true;
+    base::WeakPtr<HWNDMessageHandler> ref =
+        msg_handler_weak_factory_.GetWeakPtr();
     ::ShowWindow(hwnd(), SW_RESTORE);
-    if (IsDestroyed()) {
+    if (!ref || IsDestroyed()) {
       return;
     }
     notify_restore_on_activate_ = false;
@@ -1184,8 +1221,14 @@ void HWNDMessageHandler::SetFullscreen(bool fullscreen,
 
   background_fullscreen_hack_ = false;
   StopIgnoringPosChanges();
+  // The fullscreen transition may spin a nested message loop that deletes
+  // `this` (not just the HWND) when invoked outside `OnWndProc`
+  // (`message_handling_depth_ == 0`), so guard with a WeakPtr before checking
+  // `IsDestroyed()`.
+  base::WeakPtr<HWNDMessageHandler> ref =
+      msg_handler_weak_factory_.GetWeakPtr();
   fullscreen_handler()->SetFullscreen(fullscreen, target_display_id);
-  if (IsDestroyed()) {
+  if (!ref || IsDestroyed()) {
     return;
   }
 
@@ -1202,12 +1245,20 @@ void HWNDMessageHandler::SetFullscreen(bool fullscreen,
   }
 }
 
-void HWNDMessageHandler::SetAspectRatio(float aspect_ratio,
+void HWNDMessageHandler::SetAspectRatio(std::optional<float> aspect_ratio,
                                         const gfx::Size& excluded_margin) {
-  // If the aspect ratio is not in the valid range, do nothing.
-  CHECK_GT(aspect_ratio, 0.0f, base::NotFatalUntil::M163);
+  if (!aspect_ratio.has_value()) {
+    aspect_ratio_.reset();
+    excluded_margin_dip_ = gfx::Size();
+    return;
+  }
 
-  aspect_ratio_ = aspect_ratio;
+  // If the aspect ratio is not in the valid range, do nothing.
+  if (!std::isfinite(*aspect_ratio) || *aspect_ratio <= 0.0f) {
+    return;
+  }
+
+  aspect_ratio_ = *aspect_ratio;
   excluded_margin_dip_ = excluded_margin;
 
   // When the aspect ratio is set, size the window to adhere to it. This keeps
@@ -1428,6 +1479,11 @@ LRESULT HWNDMessageHandler::HandleMouseMessage(unsigned int message,
   LRESULT ret = HandleMouseEventInternal(message, w_param, l_param, false);
   *handled = IsDestroyed() || msg_handled_;
   return ret;
+}
+
+bool HWNDMessageHandler::ShouldPreventMouseActivate(
+    unsigned int mouse_msg) const {
+  return false;
 }
 
 LRESULT HWNDMessageHandler::HandleKeyboardMessage(unsigned int message,
@@ -2102,7 +2158,23 @@ void HWNDMessageHandler::OnCaptureChanged(HWND window) {
 }
 
 void HWNDMessageHandler::OnClose() {
-  delegate_->HandleClose();
+  // Defer closing asynchronously so a re-entrant WM_CLOSE (for example,
+  // dispatched while the UI thread is inside a synchronous Windows
+  // accessibility or IME callout) cannot synchronously tear down tabs or
+  // widgets underneath an active call stack.
+  if (!handle_close_pending_) {
+    handle_close_pending_ = true;
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(&HWNDMessageHandler::HandleCloseAsync,
+                                  msg_handler_weak_factory_.GetWeakPtr()));
+  }
+}
+
+void HWNDMessageHandler::HandleCloseAsync() {
+  handle_close_pending_ = false;
+  if (CanDispatchEvent()) {
+    delegate_->HandleClose();
+  }
 }
 
 void HWNDMessageHandler::OnCommand(UINT notification_code,
@@ -2120,9 +2192,15 @@ LRESULT HWNDMessageHandler::OnCreate(CREATESTRUCT* create_struct) {
     // This is part of the magic to emulate layered windows with Aura
     // see the explanation elsewere when we set is_translucent_.
     MARGINS margins = {-1, -1, -1, -1};
+    ++dwm_extend_frame_call_count_for_testing_;
     DwmExtendFrameIntoClientArea(hwnd(), &margins);
 
     ::SetProp(hwnd(), ui::kWindowTranslucent, reinterpret_cast<HANDLE>(1));
+  } else if (base::FeatureList::IsEnabled(
+                 features::kSkipRedundantInitialDwmFrameExtension)) {
+    // Non-translucent HWNDs start with zero DWM frame margins; seed the cache
+    // to skip the first zero-inset `DwmExtendFrameIntoClientArea()` call.
+    last_dwm_frame_insets_ = gfx::Insets();
   }
 
   if (base::win::GetVersion() >= base::win::Version::WIN11 &&
@@ -4027,10 +4105,7 @@ void HWNDMessageHandler::UpdateDwmFrame() {
     if (last_dwm_frame_insets_ == insets) {
       return;
     }
-    last_dwm_frame_insets_ = insets;
-    MARGINS margins = {insets.left(), insets.right(), insets.top(),
-                       insets.bottom()};
-    DwmExtendFrameIntoClientArea(hwnd(), &margins);
+    ExtendDwmFrame(insets);
   }
 }
 

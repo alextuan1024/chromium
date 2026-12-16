@@ -27,10 +27,6 @@ export class HistoryRouterElement extends CrLitElement {
     return 'history-router';
   }
 
-  static get template() {
-    return null;
-  }
-
   static override get properties() {
     return {
       lastSelectedTab: {
@@ -80,9 +76,10 @@ export class HistoryRouterElement extends CrLitElement {
         router, 'cr-router-path-changed',
         (e: Event) => this.onPathChanged_((e as CustomEvent<string>).detail));
     this.eventTracker_.add(
-        router, 'cr-router-query-params-changed',
-        (e: Event) => this.onQueryParamsChanged_(
-            (e as CustomEvent<URLSearchParams>).detail));
+        router, 'cr-router-query-params-changed', (e: Event) => {
+          this.onQueryParamsChanged_(
+              (e as CustomEvent<URLSearchParams>).detail);
+        });
   }
 
   override disconnectedCallback() {

@@ -34,13 +34,23 @@ COMPONENT_EXPORT(OPTIMIZATION_GUIDE_FEATURES)
 extern const char kChromeSuggestionsSettings[];
 COMPONENT_EXPORT(OPTIMIZATION_GUIDE_FEATURES)
 extern const char kGeminiSettings[];
-COMPONENT_EXPORT(OPTIMIZATION_GUIDE_FEATURES)
-extern const char kFindAndFillWithGeminiSettings[];
 
 // Values for the `kGeminiSettings` pref. Integer pref that determines
 // the Gemini enabling state for this user profile. This is controlled by
 // enterprise policy.
 enum class GeminiSettingsPolicyState {
+  kMinValue = 0,
+
+  kEnabled = kMinValue,
+  kDisabled = 1,
+
+  kMaxValue = kDisabled
+};
+
+// Values for the `kChromeSuggestionsSettings` pref. Integer pref that
+// determines whether Chrome suggestions are enabled for this user profile.
+// This is controlled by enterprise policy.
+enum class ChromeSuggestionsSettingsPolicyState {
   kMinValue = 0,
 
   kEnabled = kMinValue,

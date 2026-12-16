@@ -1499,6 +1499,10 @@ policies:
   1498: SystemTitleBarEnabled
   1499: SearchFromDesktopEnabled
   1500: IsolatedModeForceInstalledExtensionsSettings
+  1501: DeviceSystemNetworkRequestsAutoSelectCertificateForUrls
+  1502: WebRtcRtpHeaderEncryptionEnabled
+  1503: ReportClassToolsSessions
+  1504: ThirdPartyAgentsEnabled
 
 atomic_groups:
   1: Homepage

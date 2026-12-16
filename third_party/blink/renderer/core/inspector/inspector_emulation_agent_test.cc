@@ -4,30 +4,72 @@
 
 #include "third_party/blink/renderer/core/inspector/inspector_emulation_agent.h"
 
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "base/containers/span.h"
 #include "base/feature_list.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/scoped_refptr.h"
+#include "base/strings/string_number_conversions.h"
 #include "media/media_buildflags.h"
+#include "mojo/public/cpp/bindings/associated_receiver.h"
+#include "mojo/public/cpp/bindings/associated_remote.h"
+#include "mojo/public/cpp/bindings/pending_receiver.h"
+#include "mojo/public/cpp/bindings/pending_remote.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/buildflags.h"
 #include "third_party/blink/public/common/features.h"
+#include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/mojom/cpu_performance.mojom-blink.h"
-#include "third_party/blink/public/web/web_script_source.h"
+#include "third_party/blink/public/mojom/devtools/devtools_agent.mojom-blink.h"
+#include "third_party/blink/public/mojom/devtools/devtools_network_event.mojom-blink.h"
+#include "third_party/blink/renderer/core/css/properties/longhands.h"
+#include "third_party/blink/renderer/core/css/style_change_reason.h"
+#include "third_party/blink/renderer/core/css/style_engine.h"
+#include "third_party/blink/renderer/core/dom/document.h"
+#include "third_party/blink/renderer/core/dom/element.h"
 #include "third_party/blink/renderer/core/exported/web_view_impl.h"
 #include "third_party/blink/renderer/core/frame/frame_test_helpers.h"
+#include "third_party/blink/renderer/core/frame/local_frame.h"
+#include "third_party/blink/renderer/core/frame/settings.h"
 #include "third_party/blink/renderer/core/frame/web_local_frame_impl.h"
+#include "third_party/blink/renderer/core/html/forms/html_input_element.h"
+#include "third_party/blink/renderer/core/inspector/devtools_agent.h"
+#include "third_party/blink/renderer/core/inspector/devtools_session.h"
+#include "third_party/blink/renderer/core/inspector/inspected_frames.h"
+#include "third_party/blink/renderer/core/inspector/inspector_css_agent.h"
+#include "third_party/blink/renderer/core/inspector/inspector_dom_agent.h"
+#include "third_party/blink/renderer/core/inspector/inspector_network_agent.h"
+#include "third_party/blink/renderer/core/inspector/inspector_resource_container.h"
+#include "third_party/blink/renderer/core/inspector/inspector_resource_content_loader.h"
 #include "third_party/blink/renderer/core/inspector/inspector_session_state.h"
+#include "third_party/blink/renderer/core/inspector/inspector_task_runner.h"
+#include "third_party/blink/renderer/core/inspector/main_thread_debugger.h"
+#include "third_party/blink/renderer/core/inspector/protocol/dom.h"
 #include "third_party/blink/renderer/core/inspector/protocol/protocol.h"
 #include "third_party/blink/renderer/core/loader/document_loader.h"
+#include "third_party/blink/renderer/core/page/page.h"
 #include "third_party/blink/renderer/core/probe/core_probes.h"
-#include "third_party/blink/renderer/platform/bindings/v8_binding.h"
+#include "third_party/blink/renderer/core/style/computed_style.h"
+#include "third_party/blink/renderer/platform/graphics/color.h"
+#include "third_party/blink/renderer/platform/heap/cross_thread_handle.h"
 #include "third_party/blink/renderer/platform/scheduler/public/page_scheduler.h"
 #include "third_party/blink/renderer/platform/scheduler/public/thread_cpu_throttler.h"
 #include "third_party/blink/renderer/platform/testing/task_environment.h"
+#include "third_party/blink/renderer/platform/testing/unit_test_helpers.h"
 #include "third_party/blink/renderer/platform/testing/url_loader_test_delegate.h"
 #include "third_party/blink/renderer/platform/testing/url_test_helpers.h"
+#include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
+#include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
 #include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
+#include "third_party/blink/renderer/platform/wtf/vector.h"
+#include "third_party/inspector_protocol/crdtp/json.h"
 #include "third_party/inspector_protocol/crdtp/span.h"
-#include "v8/include/v8.h"
 
 namespace blink {
 
@@ -49,7 +91,7 @@ String BuildExpectedAcceptHeader(bool include_webp, bool include_avif) {
     sb.Append("image/webp,");
   }
   sb.Append("image/apng,image/svg+xml,image/*,*/*;q=0.8");
-  return sb.ToString();
+  return sb.ReleaseString();
 }
 
 class DummyFrontendChannel : public protocol::FrontendChannel {
@@ -63,107 +105,6 @@ class DummyFrontendChannel : public protocol::FrontendChannel {
 };
 
 class InspectorEmulationAgentTest : public testing::Test {};
-
-class AnimationTrackingWebFrameWidget
-    : public frame_test_helpers::TestWebFrameWidget {
- public:
-  template <typename... Args>
-  explicit AnimationTrackingWebFrameWidget(Args&&... args)
-      : frame_test_helpers::TestWebFrameWidget(std::forward<Args>(args)...) {}
-
-  bool AnimationScheduled() const { return animation_scheduled_; }
-  void UnsetAnimationScheduled() { animation_scheduled_ = false; }
-
- protected:
-  void ScheduleAnimation(cc::BeginMainFrameReason reason,
-                         bool urgent) override {
-    animation_scheduled_ = true;
-    frame_test_helpers::TestWebFrameWidget::ScheduleAnimation(reason, urgent);
-  }
-
- private:
-  bool animation_scheduled_ = false;
-};
-
-TEST_F(InspectorEmulationAgentTest,
-       VirtualKeyboardGeometryOverrideSchedulesAnimation) {
-  test::TaskEnvironment task_environment;
-  frame_test_helpers::WebViewHelper helper(blink::BindRepeating(
-      &frame_test_helpers::WebViewHelper::CreateTestWebFrameWidget<
-          AnimationTrackingWebFrameWidget>));
-  WebViewImpl* web_view = helper.Initialize();
-  WebLocalFrameImpl* web_frame = web_view->MainFrameImpl();
-  LocalFrame* frame = web_frame->GetFrame();
-  auto* virtual_time_controller =
-      web_frame->ViewImpl()->Scheduler()->GetVirtualTimeController();
-
-  DummyFrontendChannel channel;
-  protocol::UberDispatcher dispatcher(&channel);
-  auto reattach_state = mojom::blink::DevToolsSessionState::New();
-  InspectorSessionState session_state(std::move(reattach_state));
-  auto* agent = MakeGarbageCollected<InspectorEmulationAgent>(
-      web_frame, *virtual_time_controller);
-  agent->Init(frame->GetProbeSink(), &dispatcher, &session_state,
-              V8SessionHolder(), ClientIsTrusted(true));
-
-  auto protocol_rect = protocol::DOM::Rect::create()
-                           .setX(10)
-                           .setY(500)
-                           .setWidth(380)
-                           .setHeight(250)
-                           .build();
-  auto* widget = static_cast<AnimationTrackingWebFrameWidget*>(
-      helper.GetMainFrameWidget());
-  widget->UnsetAnimationScheduled();
-  EXPECT_TRUE(
-      agent->setVirtualKeyboardGeometryOverride(std::move(protocol_rect))
-          .IsSuccess());
-  EXPECT_TRUE(widget->AnimationScheduled());
-
-  agent->Dispose();
-  helper.Reset();
-}
-
-TEST_F(InspectorEmulationAgentTest,
-       VirtualKeyboardGeometryOverridePersistsAcrossDocumentCommit) {
-  test::TaskEnvironment task_environment;
-  frame_test_helpers::WebViewHelper helper;
-  WebViewImpl* web_view = helper.Initialize();
-  WebLocalFrameImpl* web_frame = web_view->MainFrameImpl();
-  LocalFrame* frame = web_frame->GetFrame();
-  auto* virtual_time_controller =
-      web_view->Scheduler()->GetVirtualTimeController();
-
-  DummyFrontendChannel channel;
-  protocol::UberDispatcher dispatcher(&channel);
-  auto reattach_state = mojom::blink::DevToolsSessionState::New();
-  InspectorSessionState session_state(std::move(reattach_state));
-  auto* agent = MakeGarbageCollected<InspectorEmulationAgent>(
-      web_frame, *virtual_time_controller);
-  agent->Init(frame->GetProbeSink(), &dispatcher, &session_state,
-              V8SessionHolder(), ClientIsTrusted(true));
-
-  const gfx::Rect expected_rect(10, 500, 380, 250);
-  auto protocol_rect = protocol::DOM::Rect::create()
-                           .setX(expected_rect.x())
-                           .setY(expected_rect.y())
-                           .setWidth(expected_rect.width())
-                           .setHeight(expected_rect.height())
-                           .build();
-  EXPECT_TRUE(
-      agent->setVirtualKeyboardGeometryOverride(std::move(protocol_rect))
-          .IsSuccess());
-  EXPECT_EQ(expected_rect, frame->VirtualKeyboardOverlayRect());
-
-  frame->SetVirtualKeyboardOverlayGeometry(gfx::Rect());
-  agent->DidCommitLoadForLocalFrame(frame);
-  EXPECT_EQ(expected_rect, frame->VirtualKeyboardOverlayRect());
-
-  agent->disable();
-  EXPECT_TRUE(frame->VirtualKeyboardOverlayRect().IsEmpty());
-  agent->Dispose();
-  helper.Reset();
-}
 
 TEST_F(InspectorEmulationAgentTest, ModifiesAcceptHeader) {
   HashSet<String> disabled_types;
@@ -207,7 +148,7 @@ TEST_F(InspectorEmulationAgentTest, MultiSessionCPUThrottlingRestoreTest) {
   auto* agent_a = MakeGarbageCollected<InspectorEmulationAgent>(
       web_frame, *virtual_time_controller);
   agent_a->Init(frame->GetProbeSink(), &dispatcher_a, &session_state_a,
-                V8SessionHolder(), ClientIsTrusted(true));
+                V8SessionHolder());
 
   DummyFrontendChannel channel_b;
   protocol::UberDispatcher dispatcher_b(&channel_b);
@@ -217,7 +158,7 @@ TEST_F(InspectorEmulationAgentTest, MultiSessionCPUThrottlingRestoreTest) {
   auto* agent_b = MakeGarbageCollected<InspectorEmulationAgent>(
       web_frame, *virtual_time_controller);
   agent_b->Init(frame->GetProbeSink(), &dispatcher_b, &session_state_b,
-                V8SessionHolder(), ClientIsTrusted(true));
+                V8SessionHolder());
 
   // Initially, throttling thread should not exist (no throttling active).
   EXPECT_DOUBLE_EQ(blink::scheduler::ThreadCPUThrottler::GetInstance()
@@ -279,7 +220,7 @@ TEST_F(InspectorEmulationAgentTest, CPUPerformanceOverrideRestoreAndDisable) {
   auto* agent = MakeGarbageCollected<InspectorEmulationAgent>(
       web_frame, *virtual_time_controller);
   agent->Init(frame->GetProbeSink(), &dispatcher, &session_state,
-              V8SessionHolder(), ClientIsTrusted(true));
+              V8SessionHolder());
 
   // Without an override.
   mojom::blink::PerformanceTier tier = mojom::blink::PerformanceTier::kUltra;
@@ -366,7 +307,7 @@ TEST_F(InspectorEmulationAgentTest, VirtualTimePolicyIteratorInvalidation) {
   auto* agent = MakeGarbageCollected<InspectorEmulationAgent>(
       web_frame, *virtual_time_controller);
   agent->Init(frame->GetProbeSink(), &dispatcher, &session_state,
-              V8SessionHolder(), ClientIsTrusted(true));
+              V8SessionHolder());
 
   double base_ms = 0;
   agent->setVirtualTimePolicy(protocol::Emulation::VirtualTimePolicyEnum::Pause,
@@ -408,6 +349,257 @@ TEST_F(InspectorEmulationAgentTest, VirtualTimePolicyIteratorInvalidation) {
   agent->disable();
   agent->Dispose();
   helper.Reset();
+}
+
+class NoopDevToolsAgentHost final : public mojom::blink::DevToolsAgentHost {
+ public:
+  void ChildTargetCreated(
+      mojo::PendingRemote<mojom::blink::DevToolsAgent>,
+      mojo::PendingReceiver<mojom::blink::DevToolsAgentHost>,
+      const KURL&,
+      const String&,
+      const DevToolsWorkerToken&,
+      bool,
+      mojom::blink::DevToolsExecutionContextType) override {}
+  void MainThreadDebuggerPaused() override {}
+  void MainThreadDebuggerResumed() override {}
+  void BringToForeground() override {}
+};
+
+class RecordingDevToolsSessionHost final
+    : public mojom::blink::DevToolsSessionHost {
+ public:
+  void DispatchProtocolResponse(
+      mojom::blink::DevToolsMessagePtr message,
+      int32_t call_id,
+      mojom::blink::RendererOriginatingSessionStatePtr) override {
+    responses_.emplace_back(
+        call_id, String::FromUtf8(base::span<const uint8_t>(message->data)));
+  }
+  void DispatchProtocolNotification(
+      mojom::blink::DevToolsMessagePtr,
+      mojom::blink::RendererOriginatingSessionStatePtr) override {}
+  void ReportNetworkEvent(mojom::blink::DevToolsNetworkEventPtr) override {}
+
+  const Vector<std::pair<int32_t, String>>& Responses() const {
+    return responses_;
+  }
+
+ private:
+  Vector<std::pair<int32_t, String>> responses_;
+};
+
+class EmulationAndCSSSessionClient final
+    : public GarbageCollected<EmulationAndCSSSessionClient>,
+      public DevToolsAgent::Client {
+ public:
+  EmulationAndCSSSessionClient(WebLocalFrameImpl* web_frame,
+                               VirtualTimeController* virtual_time_controller)
+      : web_frame_(web_frame),
+        virtual_time_controller_(virtual_time_controller) {}
+
+  void Trace(Visitor* visitor) const override {
+    visitor->Trace(web_frame_);
+    visitor->Trace(session_);
+    visitor->Trace(dom_agent_);
+    visitor->Trace(emulation_agent_);
+    DevToolsAgent::Client::Trace(visitor);
+  }
+
+  void AttachSession(DevToolsSession* session, bool restore) override {
+    session_ = session;
+    LocalFrame* frame = web_frame_->GetFrame();
+    v8::Isolate* isolate = frame->GetPage()->GetAgentGroupScheduler().Isolate();
+    MainThreadDebugger* debugger = MainThreadDebugger::Instance(isolate);
+    session->ConnectToV8(debugger->GetV8Inspector(),
+                         debugger->ContextGroupId(frame));
+    auto* inspected_frames = MakeGarbageCollected<InspectedFrames>(frame);
+    dom_agent_ =
+        session->CreateAndAppend<InspectorDOMAgent>(isolate, inspected_frames);
+    dom_agent_->FrameDocumentUpdated(frame);
+    auto* network_agent = session->CreateAndAppend<InspectorNetworkAgent>(
+        inspected_frames, nullptr, /*client_is_trusted=*/true);
+    session->CreateAndAppend<InspectorCSSAgent>(
+        dom_agent_, inspected_frames, network_agent,
+        MakeGarbageCollected<InspectorResourceContentLoader>(frame),
+        MakeGarbageCollected<InspectorResourceContainer>(inspected_frames));
+    emulation_agent_ = session->CreateAndAppend<InspectorEmulationAgent>(
+        web_frame_, *virtual_time_controller_);
+  }
+
+  void DetachSession(DevToolsSession*) override {
+    session_ = nullptr;
+    dom_agent_ = nullptr;
+    emulation_agent_ = nullptr;
+  }
+
+  void InspectElement(const gfx::Point&) override {}
+  void DebuggerTaskStarted() override {}
+  void DebuggerTaskFinished() override {}
+
+  DevToolsSession* Session() { return session_; }
+  InspectorDOMAgent* DomAgent() { return dom_agent_; }
+  InspectorEmulationAgent* EmulationAgent() { return emulation_agent_; }
+
+ private:
+  Member<WebLocalFrameImpl> web_frame_;
+  raw_ptr<VirtualTimeController> virtual_time_controller_;
+  Member<DevToolsSession> session_;
+  Member<InspectorDOMAgent> dom_agent_;
+  Member<InspectorEmulationAgent> emulation_agent_;
+};
+
+// Regression test for crbug.com/581395122.
+TEST_F(InspectorEmulationAgentTest,
+       SetScriptExecutionDisabledDuringInterruptFlushesBeforeNextCommand) {
+  test::TaskEnvironment task_environment;
+  frame_test_helpers::WebViewHelper helper;
+  WebViewImpl* web_view = helper.Initialize();
+  WebLocalFrameImpl* web_frame = web_view->MainFrameImpl();
+  LocalFrame* frame = web_frame->GetFrame();
+  Document* doc = frame->GetDocument();
+  doc->GetSettings()->SetScriptEnabled(true);
+
+  NoopDevToolsAgentHost agent_host;
+  mojo::AssociatedReceiver<mojom::blink::DevToolsAgentHost> agent_host_receiver(
+      &agent_host);
+  mojo::AssociatedRemote<mojom::blink::DevToolsAgent> agent_remote;
+  RecordingDevToolsSessionHost session_host;
+  mojo::AssociatedReceiver<mojom::blink::DevToolsSessionHost>
+      session_host_receiver(&session_host);
+  mojo::AssociatedRemote<mojom::blink::DevToolsSession> session_remote;
+  mojo::PendingRemote<mojom::blink::DevToolsSession> io_session_remote;
+
+  auto* client = MakeGarbageCollected<EmulationAndCSSSessionClient>(
+      web_frame, web_view->Scheduler()->GetVirtualTimeController());
+  auto* devtools_agent = MakeGarbageCollected<DevToolsAgent>(
+      client, MakeGarbageCollected<InspectedFrames>(frame),
+      frame->GetProbeSink(), frame->GetInspectorTaskRunner(),
+      frame->GetTaskRunner(TaskType::kInternalInspector));
+  base::ScopedClosureRunner cleanup(base::BindOnce(
+      [](Persistent<DevToolsAgent> agent,
+         frame_test_helpers::WebViewHelper* web_view_helper) {
+        agent->Dispose();
+        test::RunPendingTasks();
+        web_view_helper->Reset();
+      },
+      WrapPersistent(devtools_agent), &helper));
+
+  devtools_agent->BindReceiver(
+      agent_host_receiver.BindNewEndpointAndPassDedicatedRemote(),
+      agent_remote.BindNewEndpointAndPassDedicatedReceiver(),
+      frame->GetTaskRunner(TaskType::kInternalInspector));
+
+  auto reattach_state = mojom::blink::DevToolsSessionState::New();
+  reattach_state->browser_originating_session_state =
+      mojom::blink::BrowserOriginatingSessionState::New();
+  static_cast<mojom::blink::DevToolsAgent*>(devtools_agent)
+      ->AttachDevToolsSession(
+          session_host_receiver.BindNewEndpointAndPassDedicatedRemote(),
+          session_remote.BindNewEndpointAndPassDedicatedReceiver(),
+          io_session_remote.InitWithNewPipeAndPassReceiver(),
+          std::move(reattach_state),
+          /*client_expects_binary_responses=*/false,
+          /*client_is_trusted=*/true,
+          /*session_id=*/String(),
+          /*session_waits_for_debugger=*/false);
+  test::RunPendingTasks();
+
+  DevToolsSession* session = client->Session();
+  InspectorEmulationAgent* emulation_agent = client->EmulationAgent();
+  ASSERT_TRUE(session);
+  ASSERT_TRUE(emulation_agent);
+
+  auto dispatch_json = [&](int call_id, const char* method,
+                           const std::string& json) {
+    std::vector<uint8_t> cbor;
+    ASSERT_TRUE(
+        crdtp::json::ConvertJSONToCBOR(crdtp::SpanFrom(json), &cbor).ok());
+    static_cast<mojom::blink::DevToolsSession*>(session)
+        ->DispatchProtocolCommand(call_id, String(method), cbor, String());
+  };
+
+  dispatch_json(1, "DOM.enable", R"({"id":1,"method":"DOM.enable"})");
+  dispatch_json(2, "CSS.enable", R"({"id":2,"method":"CSS.enable"})");
+  test::RunPendingTasks();
+
+  doc->body()->SetInnerHTMLWithoutTrustedTypes(R"HTML(
+    <style>input:invalid { color: rgb(255, 0, 0); }</style>
+    <style>@media (scripting: none) { #target { color: rgb(0, 128, 0); } }</style>
+    <input id="input" pattern="[a-z]+" value="12345">
+    <div id="target"></div>
+  )HTML");
+  doc->UpdateStyleAndLayout(DocumentUpdateReason::kTest);
+
+  auto* input =
+      To<HTMLInputElement>(doc->getElementById(AtomicString("input")));
+  Element* target = doc->getElementById(AtomicString("target"));
+  ASSERT_TRUE(input);
+  ASSERT_TRUE(target);
+  ASSERT_NE(
+      Color::FromRGB(0, 128, 0),
+      target->ComputedStyleRef().VisitedDependentColor(GetCSSPropertyColor()));
+
+  std::unique_ptr<protocol::DOM::Node> dom_root;
+  ASSERT_TRUE(client->DomAgent()
+                  ->getDocument(std::nullopt, std::nullopt, &dom_root)
+                  .IsSuccess());
+  int target_node_id = 0;
+  ASSERT_TRUE(
+      client->DomAgent()
+          ->querySelector(dom_root->getNodeId(), "#target", &target_node_id)
+          .IsSuccess());
+  ASSERT_GT(target_node_id, 0);
+
+  // Dirty `#input` so style recalc runs `ScriptRegexp::Match()` and services
+  // the queued V8 interrupt mid-recalc.
+  input->SetValue("67890");
+  input->SetNeedsStyleRecalc(kLocalStyleChange,
+                             StyleChangeReasonForTracing::Create("test"));
+
+  bool interrupt_ran = false;
+  frame->GetInspectorTaskRunner()->AppendTask(CrossThreadBindOnce(
+      [](Document* document, InspectorEmulationAgent* agent,
+         bool* interrupt_ran) {
+        *interrupt_ran = true;
+        EXPECT_TRUE(InspectorTaskRunner::IsInterruptingOnCurrentThread());
+        EXPECT_TRUE(document->InStyleRecalc());
+        EXPECT_TRUE(agent->setScriptExecutionDisabled(true).IsSuccess());
+        // `script_enabled_` updates synchronously while `kMediaQuery`
+        // invalidation is deferred via
+        // `Page::ScopedDeferMediaQueryInvalidation`.
+        EXPECT_FALSE(document->GetSettings()->GetScriptEnabled());
+        EXPECT_FALSE(document->GetStyleEngine().NeedsActiveStyleUpdate());
+      },
+      MakeUnwrappingCrossThreadHandle(doc),
+      MakeUnwrappingCrossThreadHandle(emulation_agent),
+      CrossThreadUnretained(&interrupt_ran)));
+
+  doc->UpdateStyleAndLayout(DocumentUpdateReason::kTest);
+  EXPECT_TRUE(interrupt_ran);
+  EXPECT_FALSE(doc->GetSettings()->GetScriptEnabled());
+  // Deferred `DefaultTaskRunner` task has not run yet.
+  EXPECT_FALSE(doc->GetStyleEngine().NeedsActiveStyleUpdate());
+
+  // Immediately dispatch a normal `CSS.getComputedStyleForNode` command BEFORE
+  // running pending tasks: `DevToolsSession::DispatchProtocolCommandImpl()`
+  // must flush the deferred media-query invalidation first so the response
+  // observes the updated `@media (scripting: none)` rule.
+  std::string get_computed_cmd =
+      R"({"id":3,"method":"CSS.getComputedStyleForNode","params":{"nodeId":)" +
+      base::NumberToString(target_node_id) + "}}";
+  dispatch_json(3, "CSS.getComputedStyleForNode", get_computed_cmd);
+  test::RunPendingTasks();
+
+  String computed_response;
+  for (const auto& [call_id, payload] : session_host.Responses()) {
+    if (call_id == 3) {
+      computed_response = payload;
+    }
+  }
+  ASSERT_FALSE(computed_response.IsNull());
+  EXPECT_TRUE(computed_response.contains("rgb(0, 128, 0)"))
+      << computed_response;
 }
 
 }  // namespace

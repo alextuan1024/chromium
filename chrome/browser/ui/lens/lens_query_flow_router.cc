@@ -173,18 +173,25 @@ bool ShouldFetchActiveTabForInvocationSource(
 LensQueryFlowRouter::LensQueryFlowRouter(
     LensSearchController* lens_search_controller)
     : lens_search_controller_(lens_search_controller) {
+  Profile* const current_profile = profile();
   contextualizer_delegate_ =
       std::make_unique<contextual_tasks::DesktopQueryContextualizerDelegate>(
+          current_profile,
           base::BindRepeating(&LensQueryFlowRouter::GetOrCreateSessionHandle,
                               base::Unretained(this)),
           base::BindRepeating(&LensQueryFlowRouter::GetViewportEncodingOptions,
                               base::Unretained(this)),
-          contextual_tasks::ContextualTasksContextServiceFactory::GetForProfile(
-              profile()),
+          current_profile
+              ? contextual_tasks::ContextualTasksContextServiceFactory::
+                    GetForProfile(current_profile)
+              : nullptr,
           base::BindRepeating(&LensQueryFlowRouter::browser_window_interface,
                               base::Unretained(this)));
   auto* contextual_tasks_service =
-      contextual_tasks::ContextualTasksServiceFactory::GetForProfile(profile());
+      current_profile
+          ? contextual_tasks::ContextualTasksServiceFactory::GetForProfile(
+                current_profile)
+          : nullptr;
   if (contextual_tasks_service) {
     query_contextualizer_ =
         std::make_unique<contextual_tasks::QueryContextualizer>(
@@ -263,10 +270,10 @@ void LensQueryFlowRouter::StartQueryFlow(
     if (IsSelectedRegionOnlyInvocationSource(
             profile(), lens_search_controller_->invocation_source())) {
       context_upload_mode_ = ContextUploadMode::kSelectedRegionOnly;
-      // For region-only uploads, page context is not uploaded, but page context
-      // eligibility is evaluated to ensure protected pages are blocked.
-      lens_search_contextualization_controller()
-          ->CheckPageContextEligibilityOnly();
+      // For region-only uploads, page context is not uploaded. Page context
+      // eligibility has already been evaluated during page contextualization
+      // (with full frame metadata for web pages, or by URL for PDFs) and is
+      // checked before sending any region search.
       return;
     }
 
@@ -1145,7 +1152,7 @@ LensQueryFlowRouter::CreateContextualInputData(
       !ShouldPopulateFullPageContext()) {
     contextual_input_data->primary_content_type = lens::MimeType::kImage;
     contextual_input_data->tab_session_id = std::nullopt;
-    contextual_input_data->page_url = GURL();
+    contextual_input_data->page_url = std::nullopt;
     contextual_input_data->page_title = std::nullopt;
     contextual_input_data->context_input = std::vector<lens::ContextualInput>();
   } else {
@@ -1365,9 +1372,13 @@ bool LensQueryFlowRouter::IsActiveTabContextEligible() const {
 }
 
 Profile* LensQueryFlowRouter::profile() const {
-  return web_contents()
-             ? Profile::FromBrowserContext(web_contents()->GetBrowserContext())
-             : nullptr;
+  if (!tab_interface()) {
+    return nullptr;
+  }
+  if (content::WebContents* contents = web_contents()) {
+    return Profile::FromBrowserContext(contents->GetBrowserContext());
+  }
+  return tab_interface()->GetProfile();
 }
 
 }  // namespace lens

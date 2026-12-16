@@ -7,8 +7,10 @@
 #include <memory>
 
 #include "build/build_config.h"
+#include "chrome/common/extensions/api/agent/agent_info.h"
 #include "chrome/common/extensions/api/omnibox/omnibox_handler.h"
 #include "chrome/common/extensions/api/side_panel/side_panel_info.h"
+#include "chrome/common/extensions/api/sidebar/sidebar_info.h"
 #include "chrome/common/extensions/api/storage/storage_schema_manifest_handler.h"
 #include "chrome/common/extensions/manifest_handlers/app_launch_info.h"
 #include "chrome/common/extensions/manifest_handlers/minimum_chrome_version_checker.h"
@@ -25,12 +27,14 @@
 namespace extensions {
 
 void RegisterChromeManifestHandlers(ManifestHandlerRegistry* registry) {
+  registry->RegisterHandler(std::make_unique<AgentManifestHandler>());
   registry->RegisterHandler(std::make_unique<AppLaunchManifestHandler>());
   registry->RegisterHandler(std::make_unique<MinimumChromeVersionChecker>());
   registry->RegisterHandler(std::make_unique<NativelyConnectableHandler>());
   registry->RegisterHandler(std::make_unique<OmniboxHandler>());
   registry->RegisterHandler(std::make_unique<SettingsOverridesHandler>());
   registry->RegisterHandler(std::make_unique<SidePanelManifestHandler>());
+  registry->RegisterHandler(std::make_unique<SidebarManifestHandler>());
   registry->RegisterHandler(std::make_unique<StorageSchemaManifestHandler>());
   registry->RegisterHandler(std::make_unique<ThemeHandler>());
 

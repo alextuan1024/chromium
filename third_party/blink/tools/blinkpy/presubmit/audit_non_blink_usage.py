@@ -217,6 +217,7 @@ _CONFIG = [
             # //base/observer_list.h.
             'base::CheckedObserver',
             'base::ObserverList',
+            'base::ReentrantObserverList',
             # //base/functional/callback_helpers.h.
             'base::DoNothing',
             'base::DoNothingAs',
@@ -264,7 +265,6 @@ _CONFIG = [
             'base::ClampFloor',
             'base::ClampRound',
             'base::IsTypeInRangeForNumericType',
-            'base::IsUnicodeControl',
             'base::IsValueInRangeForNumericType',
             'base::IsValueNegative',
             'base::MakeStrictNum',
@@ -424,6 +424,9 @@ _CONFIG = [
         'allowed': [
             # BCP47 language tags used as keys in manifest localization maps.
             'base::i18n::LanguageTag',
+            # Validate manifest file handler extensions for Unicode control and
+            # format characters.
+            'base::i18n::ContainsUnicodeControlOrFormat',
             # Abseil containers for locale-keyed maps.
             'absl::flat_hash_map',
             # Base types for string conversions and error handling.
@@ -482,7 +485,7 @@ _CONFIG = [
         # reimplementing it, matching the browser-side PreloadingDecider.
         'paths': [
             'third_party/blink/renderer/core/speculation_rules/'
-            'document_speculation_rules.cc',
+            'speculation_candidate_enactor.cc',
         ],
         'allowed': ['net::HttpNoVarySearchData'],
     },
@@ -562,6 +565,25 @@ _CONFIG = [
     },
     {
         'paths': [
+            'third_party/blink/common/security/'
+            'opaque_origin_trustworthiness.cc',
+            'third_party/blink/public/common/security/'
+            'opaque_origin_trustworthiness.h',
+        ],
+        'allowed': [
+            # Shared between content/ and Blink to compute opaque origin
+            # trustworthiness.
+            'GURL',
+            'net::IsOriginPotentiallyTrustworthy',
+            'net::IsUrlPotentiallyTrustworthy',
+            'url::kAboutScheme',
+            'url::kDataScheme',
+            'url::Origin',
+            'url::SchemeHostPort',
+        ],
+    },
+    {
+        'paths': [
             'third_party/blink/common/navigation/navigation_params.cc',
         ],
         'allowed': [
@@ -611,6 +633,7 @@ _CONFIG = [
             'cc::DeferredPropertyKey',
             'cc::DeferredPropertyType',
             'cc::DrawImage',
+            'cc::DrawImageWithTarget',
             'cc::DrawLooper',
             'cc::InspectablePaintRecorder',
             'cc::InspectableRecordPaintCanvas',
@@ -837,6 +860,7 @@ _CONFIG = [
             'url::.+',
             # Nested namespaces under the blink namespace
             '[a-z_]+_names::.+',
+            'absolute_zoom::.+',
             'bindings::.+',
             'canvas_heuristic_parameters::.+',
             'compositor_target_property::.+',
@@ -862,6 +886,7 @@ _CONFIG = [
             'layered_api::.+',
             'layout_invalidation_reason::.+',
             'layout_text_control::.+',
+            'layout_theme_font_provider::.+',
             'media_constraints_impl::.+',
             'media_element_parser_helpers::.+',
             'network_utils::.+',
@@ -876,9 +901,12 @@ _CONFIG = [
             'shadow_element_utils::.+',
             'style_change_extra_data::.+',
             'style_change_reason::.+',
+            'svg_layout_support::.+',
             'svg_path_parser::.+',
+            'svg_resources::.+',
             'touch_action_util::.+',
             'trace_event::.+',
+            'transform_helper::.+',
             'uchar::.+',
             'unicode::.+',
             'v8_compile_hints::.+',
@@ -1600,15 +1628,6 @@ _CONFIG = [
     },
     {
         'paths': [
-            'third_party/blink/public/common/fingerprinting_protection/noise_token.h',
-        ],
-        'allowed': [
-            # Needed to expose a default constructor to Mojo for typemapping.
-            'mojo::DefaultConstruct',
-        ],
-    },
-    {
-        'paths': [
             'third_party/blink/public/common/loader/',
             'third_party/blink/common/loader/',
         ],
@@ -1799,7 +1818,6 @@ _CONFIG = [
             'third_party/blink/renderer/core/inspector',
             'third_party/blink/renderer/controller/dev_tools_frontend_impl.h',
             'third_party/blink/renderer/controller/dev_tools_frontend_impl.cc',
-            'third_party/blink/renderer/modules/credentialmanagement/authentication_credentials_container.cc',
             'third_party/blink/renderer/modules/credentialmanagement/digital_identity_credential.cc',
             'third_party/blink/renderer/modules/credentialmanagement/identity_provider.cc',
             'third_party/blink/renderer/modules/filesystem/dev_tools_host_file_system.cc',
@@ -1810,8 +1828,19 @@ _CONFIG = [
             'base::DictValue',
             'base::ListValue',
             'base::Value',
+        ],
+    },
+    {
+        'paths': [
+            'third_party/blink/renderer/modules/credentialmanagement/authentication_credentials_container.cc',
+        ],
+        'allowed': [
+            # Used to convert FedCM tokens between base::Value and v8::Value.
+            'base::Value',
             # PRF inputs are validated in AuthenticationCredentialsContainer.
             'device::kMaxPRFInputSize',
+            # COSE algorithm bitfield is shared with device/fido metrics.
+            'device::CoseAlgorithmsToBitfield',
         ],
     },
     {
@@ -1900,6 +1929,7 @@ _CONFIG = [
             'display::Display',
             'gfx::BufferUsage',
             'gl::GpuPreference',
+            'gpu::ClientImage',
             'gpu::ClientSharedImage',
             'gpu::ContextSupport',
             'gpu::gles2::GLES2Interface',
@@ -2798,14 +2828,6 @@ _CONFIG = [
     },
     {
         'paths': [
-            'third_party/blink/renderer/core/loader/frame_client_hints_preferences_context.cc',
-        ],
-        'allowed': [
-            'base::NoDestructor',
-        ],
-    },
-    {
-        'paths': [
             'third_party/blink/renderer/core/loader/frame_loader.cc',
         ],
         'allowed': [
@@ -3077,6 +3099,7 @@ _CONFIG = [
             'third_party/blink/public/common/permissions/',
             'third_party/blink/public/common/permissions_policy/',
             'third_party/blink/public/common/use_counter/',
+            'third_party/blink/public/platform/web_dedicated_worker_host_factory_client.h',
             'third_party/blink/public/web/',
         ],
         'allowed': [
@@ -3106,14 +3129,6 @@ _CONFIG = [
     },
     {
         'paths': [
-            'third_party/blink/renderer/core/canvas_interventions/',
-        ],
-        'allowed': [
-            'gfx::SkPixmapToWritableSpan',
-        ],
-    },
-    {
-        'paths': [
             'third_party/blink/common/features.cc',
         ],
         'allowed': [
@@ -3127,7 +3142,7 @@ _CONFIG = [
         ],
         'allowed': [
             'GURL',
-            'network::GetClientHintToPolicyFeatureMap',
+            'network::kClientHintToPolicyFeatureMap',
             'network::PermissionsPolicy',
         ],
     },
@@ -3158,6 +3173,7 @@ _CONFIG = [
         ],
         'allowed': [
             'GURL',
+            'base::CommandLine',
             'base::SplitStringPiece',
             'base::SPLIT_WANT_NONEMPTY',
             'base::TRIM_WHITESPACE',
@@ -3179,7 +3195,7 @@ _CONFIG = [
             'third_party/blink/renderer/core/xml/parser/xml_ffi_callbacks.h',
         ],
         'allowed': [
-            'rust::(Str(ing)?|Box|Vec)',
+            'rust::(Str(ing)?|Box|Slice|Vec)',
             'xml_ffi::.*',
             'base::(SpanToRustSlice|StringViewToRustSlice|RustStrToStringView)',
             're2::StringPiece',

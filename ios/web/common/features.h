@@ -63,10 +63,6 @@ BASE_DECLARE_FEATURE(kSmoothScrollingUseDelegate);
 // experiment.
 bool ShouldUseBroadcasterForSmoothScrolling();
 
-// Feature flag to enable a scroll threshold before entering or exiting
-// fullscreen.
-BASE_DECLARE_FEATURE(kFullscreenScrollThreshold);
-
 // Feature flag that force the use of the synthesized native WKWebView
 // session instead of the (maybe inexistent) saved native session. The
 // purpose of this flag it to allow to testing this code path.
@@ -94,14 +90,6 @@ BASE_DECLARE_FEATURE(kLogCrWebJavaScriptErrors);
 
 // When enabled, JavaScript errors will crash the application.
 BASE_DECLARE_FEATURE(kAssertOnJavaScriptErrors);
-
-// A flag parameter to set the number of pixels to use as the threshold.
-inline constexpr char kFullscreenScrollThresholdAmount[] =
-    "fullscreen_scroll_threshold_amount";
-
-// Returns true if SmoothScrollingDefault is disabled and
-// FullscreenScrollThreshold is enabled.
-bool IsFullscreenScrollThresholdEnabled();
 
 // When true, an option to enable Web Inspector should be present in Settings.
 bool IsWebInspectorSupportEnabled();
@@ -157,9 +145,33 @@ BASE_DECLARE_FEATURE(kNewGeolocationPermissionDelegate);
 // Used to enable a different method of zooming web pages.
 BASE_DECLARE_FEATURE(kWebPageAlternativeTextZoom);
 
+// Used to enable a different method of evaluating JavaScript in iframes.
+BASE_DECLARE_FEATURE(kWebFrameAlternativeJavaScriptEvaluation);
+
 // When enabled on iOS 27+, disables DOM clobbering of built-in properties in
 // `ContentWorld::kIsolatedWorld`.
 BASE_DECLARE_FEATURE(kIsolatedWorldDisableLegacyBuiltinOverrides);
+
+// Feature flag for sustained page mode.
+BASE_DECLARE_FEATURE(kSustainedPageMode);
+
+// Returns whether sustained page mode is enabled for web views.
+bool IsSustainedPageModeEnabled();
+
+// Enable to avoid unnecessary `WKBackForwardList` scans when reading
+// navigation items.
+// TODO(crbug.com/592225692): Remove this flag once the experiment is complete.
+BASE_DECLARE_FEATURE(kOptimizeWKBackForwardListAccess);
+
+// Defers SSL status updates when WKWebView security features change until the
+// next run loop iteration.
+BASE_DECLARE_FEATURE(kDeferSSLStatusUpdateOnSecurityFeaturesChange);
+
+// Kill switch for reloading error pages via `[WKWebView reload]` and tracking
+// `loadHTMLString:baseURL:` error pages committed over existing history items.
+// TODO(crbug.com/596043641): Remove this kill switch after one milestone on
+// stable.
+BASE_DECLARE_FEATURE(kUseWebViewReloadForErrorPages);
 
 }  // namespace web::features
 

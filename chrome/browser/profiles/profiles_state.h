@@ -34,16 +34,19 @@ namespace profiles {
 // TODO(michaelpg): Most of these functions can be inlined or moved to more
 // appropriate locations.
 
-// Checks if multiple profiles is enabled.
+// Checks if multiple profiles is enabled. On Android, this follows
+// `chrome::android::kAndroidMultiprofile`. Code shared with other platforms
+// should check this instead of the feature directly.
 bool IsMultipleProfilesEnabled();
 
 #if BUILDFLAG(IS_ANDROID)
-// Returns whether Android profile startup supports multiple profiles
-// (features::kAndroidMultiprofileStartupData). Android startup code paths that
-// are only needed for multiple profiles should check this instead of a feature
-// directly, so the gating lives in one place. This is independent of
-// IsMultipleProfilesEnabled(), which follows kAndroidMultiprofile on Android.
-bool IsAndroidMultiprofileStartupDataEnabled();
+// Returns whether `base_name` is a secondary profile marked ephemeral in
+// `prefs::kProfileAttributes` or listed in `prefs::kProfilesDeleted`. These
+// directories are swept during startup cleanup and must not be selected as the
+// startup profile. Always returns false for the initial ('Default') profile,
+// which is never deleted on Android.
+bool IsProfileDirectoryEphemeralOrDeleted(const PrefService& local_state,
+                                          const base::FilePath& base_name);
 
 // The Java SharedPreferences key that holds the base name of the profile that
 // Chrome is expected to start with, so that Java can read it before native is
@@ -52,10 +55,28 @@ bool IsAndroidMultiprofileStartupDataEnabled();
 inline constexpr char kLastUsedProfileBaseNameSharedPreferenceKey[] =
     "Chrome.Profiles.LastUsedProfileBaseName";
 
-// Writes `base_name` to kLastUsedProfileBaseNameSharedPreferenceKey. Called
-// when Chrome starts with a profile, and, with AndroidMultiprofileStartupData,
-// from SetLastUsedProfile().
+// Writes `base_name` to `kLastUsedProfileBaseNameSharedPreferenceKey`. Called
+// when Chrome starts with a profile, and, with AndroidMultiprofile, from
+// `SetLastUsedProfile()` and when a profile is added.
 void WriteLastUsedProfileBaseName(const base::FilePath& base_name);
+
+// Returns the base name of the last used profile to start Chrome with on
+// Android. Falls back to the initial profile if AndroidMultiprofile is
+// disabled, if none is recorded, if it names the system profile, if the name
+// has no entry in `ProfileAttributesStorage` (`prefs::kProfileAttributes` in
+// `local_state`), or if `IsProfileDirectoryEphemeralOrDeleted()` is true.
+base::FilePath GetLastUsedProfileBaseNameForStartup(
+    const PrefService& local_state);
+
+// Reconciles `prefs::kProfileLastUsed` with the `startup_profile` already
+// selected by `StartupData`. If `command_line_profile` matches
+// `startup_profile`, records it as last used and returns true (indicating an
+// explicit `--profile-directory` launch). Otherwise, repairs a stale
+// `prefs::kProfileLastUsed` to `startup_profile` if they differ (including
+// after a fallback or when AndroidMultiprofile is disabled) and returns false.
+bool ReconcileLastUsedProfileForAndroidStartup(
+    const base::FilePath& startup_profile,
+    const base::FilePath& command_line_profile);
 #endif
 
 // Returns the path to the default profile directory, based on the given
@@ -64,37 +85,42 @@ base::FilePath GetDefaultProfileDir(const base::FilePath& user_data_dir);
 
 // Returns the base name of the last used profile recorded in `local_state`.
 // Falls back to the initial profile if none is recorded or it names the system
-// profile. On Android with AndroidMultiprofileStartupData enabled, it also
-// falls back unless the name has an entry in ProfileAttributesStorage
-// (prefs::kProfileAttributes in `local_state`).
+// profile.
 base::FilePath GetLastUsedProfileBaseName(const PrefService& local_state);
+
+// Returns whether `base_name` is a valid single profile directory name
+// (non-empty, relative, no path separators, no path traversal, not ".", and
+// round-trips through UTF-8). Accepts `chrome::kSystemProfileDir` and
+// `chrome::kGuestProfileDir`.
+bool IsValidProfileDirectoryName(const base::FilePath& base_name);
 
 // Returns the profile directory specified with --profile-directory on
 // `command_line`, if multiple profiles are enabled. Returns an empty path if no
-// profile directory is specified, or if
+// profile directory is specified, if the value is invalid (including the system
+// and guest profile directories), or if
 // --ignore-profile-directory-if-not-exists is also specified and the directory
-// doesn't exist in `user_data_dir`. On Android with
-// AndroidMultiprofileStartupData, also returns an empty path unless the profile
-// has an entry in ProfileAttributesStorage (prefs::kProfileAttributes in
-// `local_state`).
+// doesn't exist in `user_data_dir`.
 base::FilePath GetProfileDirFromCommandLine(
     const base::CommandLine& command_line,
-    const base::FilePath& user_data_dir,
-    const PrefService& local_state);
+    const base::FilePath& user_data_dir);
 
 // Register multi-profile related preferences in Local State.
 void RegisterPrefs(PrefRegistrySimple* registry);
 
 // Sets the last used profile pref to |profile_dir|, unless |profile_dir| is the
 // System Profile directory, which is an invalid last used profile. On Android
-// with AndroidMultiprofileStartupData, also writes the base name of the profile
-// that Chrome will start with, see WriteLastUsedProfileBaseName().
+// with AndroidMultiprofile, also writes the base name of the profile that
+// Chrome will start with, see `WriteLastUsedProfileBaseName()`.
 void SetLastUsedProfile(const base::FilePath& profile_dir);
 
 // Returns true if the profile is a regular profile and specifically not an Ash
 // internal profile. Callers who do not care about checking for Ash internal
 // profiles should use `Profile::IsRegularProfile()` instead.
 bool IsRegularUserProfile(Profile* profile);
+
+// Deletes all browsing data for the profile given by `profile_path` using a
+// `BrowsingDataRemover` if the profile is loaded in `ProfileManager`.
+void RemoveBrowsingDataForProfile(const base::FilePath& profile_path);
 
 #if !BUILDFLAG(IS_ANDROID)
 // Returns the display name of the specified on-the-record profile (or guest),
@@ -151,10 +177,6 @@ bool IsProfileLocked(const base::FilePath& profile_path);
 void UpdateGaiaProfileInfoIfNeeded(Profile* profile);
 #endif  // !BUILDFLAG(IS_CHROMEOS)
 
-// If the profile given by |profile_path| is loaded in the ProfileManager, use
-// a BrowsingDataRemover to delete all the Profile's data.
-void RemoveBrowsingDataForProfile(const base::FilePath& profile_path);
-
 // Returns true if the current session is a Demo session.
 bool IsDemoSession();
 
@@ -171,12 +193,18 @@ std::u16string GetDefaultNameForNewEnterpriseProfile(
     std::optional<std::string_view> hosted_domain = std::nullopt);
 
 // Returns the default name for a new signed-in profile, based on
-// `account_info`. Never returns an empty string.
+// `account_info`. `account_info.IsManaged()` must not be
+// `signin::Tribool::kUnknown`. For managed accounts, delegates to
+// `GetDefaultNameForNewEnterpriseProfile()` using `GetHostedDomain()`. For
+// non-managed accounts, uses the given name, falling back to the full name or
+// email (which must be non-empty if both names are absent). Never returns an
+// empty string.
 std::u16string GetDefaultNameForNewSignedInProfile(
     const AccountInfo& account_info);
 
-// The same as above but using incomplete account info. `account_info` must be
-// valid. Never returns an empty string.
+// Returns the default name for a new signed-in profile when only
+// `CoreAccountInfo` is available (uses `account_info.email`, which must be
+// non-empty). Never returns an empty string.
 std::u16string GetDefaultNameForNewSignedInProfileWithIncompleteInfo(
     const CoreAccountInfo& account_info);
 #endif  // !BUILDFLAG(IS_CHROMEOS)

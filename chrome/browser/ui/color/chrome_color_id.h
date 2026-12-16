@@ -44,6 +44,7 @@
   E_CPONLY(kColorAppMenuZoomButtonBackground) \
   E_CPONLY(kColorAppMenuZoomButtonHover) \
   E_CPONLY(kColorAppMenuZoomSeparator) \
+  E_CPONLY(kColorAppMenuSeparator) \
   /* Actor UI colors.*/ \
   E_CPONLY(kColorActorUiHandoffButtonBackground) \
   E_CPONLY(kColorActorUiHandoffButtonBorder) \
@@ -54,6 +55,8 @@
   E_CPONLY(kColorActorUiScrimMiddle) \
   E_CPONLY(kColorActorUiScrimEnd) \
   E_CPONLY(kColorActorUiMagicCursor) \
+  E_CPONLY(kColorActorUiChipBackground) \
+  E_CPONLY(kColorActorUiChipForeground) \
   /* Content settings activity indicators popup dialog colors */ \
   E_CPONLY(kColorActivityIndicatorForeground) \
   E_CPONLY(kColorActivityIndicatorSubtitleForeground) \
@@ -430,11 +433,24 @@
   E_CPONLY(kColorNewTabPageModuleCalendarEventTimeStatusBackground) \
   E_CPONLY(kColorNewTabPageModuleCalendarAttachmentScrollbarThumb) \
   E_CPONLY(kColorNewTabPageModuleCalendarDividerColor) \
+  E_CPONLY(kColorNewTabPageModuleDriveHeroDocBackground) \
+  E_CPONLY(kColorNewTabPageModuleDriveHeroDocForeground) \
+  E_CPONLY(kColorNewTabPageModuleDriveHeroOtherBackground) \
+  E_CPONLY(kColorNewTabPageModuleDriveHeroOtherForeground) \
+  E_CPONLY(kColorNewTabPageModuleDriveHeroPdfBackground) \
+  E_CPONLY(kColorNewTabPageModuleDriveHeroPdfForeground) \
+  E_CPONLY(kColorNewTabPageModuleDriveHeroSheetBackground) \
+  E_CPONLY(kColorNewTabPageModuleDriveHeroSheetForeground) \
+  E_CPONLY(kColorNewTabPageModuleDriveHeroSlideBackground) \
+  E_CPONLY(kColorNewTabPageModuleDriveHeroSlideForeground) \
   E_CPONLY(kColorNewTabPageModuleIconBackground) \
   E_CPONLY(kColorNewTabPageModuleElementDivider) \
   E_CPONLY(kColorNewTabPageModuleIconContainerBackground) \
   E_CPONLY(kColorNewTabPageModuleItemBackground) \
   E_CPONLY(kColorNewTabPageModuleItemBackgroundHovered) \
+  E_CPONLY(kColorNewTabPageModuleLaunchpadErrorForeground) \
+  E_CPONLY(kColorNewTabPageModuleLaunchpadSuccessBackground) \
+  E_CPONLY(kColorNewTabPageModuleLaunchpadSuccessForeground) \
   E_CPONLY(kColorNewTabPageModuleScrollButtonBackground) \
   E_CPONLY(kColorNewTabPageModuleScrollButtonBackgroundHovered) \
   E_CPONLY(kColorNewTabPageModuleTabGroupsGrey) \
@@ -459,6 +475,14 @@
   E_CPONLY(kColorNewTabPageMostVisitedTileBackground) \
   E_CPONLY(kColorNewTabPageMostVisitedTileBackgroundThemed) \
   E_CPONLY(kColorNewTabPageMostVisitedTileBackgroundUnthemed) \
+  E_CPONLY(kColorNewTabPageOnboardingBannerAccent) \
+  E_CPONLY(kColorNewTabPageOnboardingBannerBackground) \
+  E_CPONLY(kColorNewTabPageOnboardingBannerCardBackground) \
+  E_CPONLY(kColorNewTabPageOnboardingBannerOutline) \
+  E_CPONLY(kColorNewTabPageOnboardingBannerPrimaryButtonForeground) \
+  E_CPONLY(kColorNewTabPageOnboardingBannerPrimaryButtonHoverBackground) \
+  E_CPONLY(kColorNewTabPageOnboardingBannerPrimaryForeground) \
+  E_CPONLY(kColorNewTabPageOnboardingBannerSecondaryForeground) \
   E_CPONLY(kColorNewTabPageOnThemeForeground) \
   E_CPONLY(kColorNewTabPageOverlayBackground) \
   E_CPONLY(kColorNewTabPageOverlayForeground) \
@@ -568,6 +592,7 @@
   E_CPONLY(kColorOmniboxSecurityChipText) \
   E_CPONLY(kColorOmniboxSelectionBackground) \
   E_CPONLY(kColorOmniboxSelectionForeground) \
+  E_CPONLY(kColorOmniboxSuperGIconBackground) \
   E_CPONLY(kColorOmniboxText) \
   E_CPONLY(kColorOmniboxTextDimmed) \
   /* Organizer Panel colors. */ \
@@ -884,9 +909,6 @@
   E_CPONLY(kColorSavedTabGroupOutlinePurple) \
   E_CPONLY(kColorSavedTabGroupOutlineCyan) \
   E_CPONLY(kColorSavedTabGroupOutlineOrange) \
-  /* Screenshot captured bubble colors. */ \
-  E_CPONLY(kColorScreenshotCapturedImageBackground) \
-  E_CPONLY(kColorScreenshotCapturedImageBorder) \
   /* Settings columned section colors. */ \
   E_CPONLY(kColorSettingsColumnedSectionBackground) \
   E_CPONLY(kColorSettingsColumnedSectionDescriptionHeader) \
@@ -902,6 +924,10 @@
   E_CPONLY(kColorSettingsSectionBackground) \
   E_CPONLY(kColorSettingsRowBackgroundHovered) \
   E_CPONLY(kColorSettingsRowBackgroundActive) \
+  /* Related Settings button colors. */ \
+  E_CPONLY(kColorSettingsRelatedButtonBackground) \
+  E_CPONLY(kColorSettingsRelatedButtonBackgroundHovered) \
+  E_CPONLY(kColorSettingsRelatedButtonForeground) \
   /* Share-this-tab dialog colors. */ \
   E_CPONLY(kColorShareThisTabAudioToggleBackground) \
   E_CPONLY(kColorShareThisTabSourceViewBorder) \
@@ -1092,6 +1118,9 @@
   E_CPONLY(kColorTabGroupEphemeralHeaderBackgroundFrameInactive) \
   E_CPONLY(kColorTabGroupEphemeralHeaderForegroundFrameActive) \
   E_CPONLY(kColorTabGroupEphemeralHeaderForegroundFrameInactive) \
+  E_CPONLY(kColorTabGroupAgentHeaderBackgroundGradientStart) \
+  E_CPONLY(kColorTabGroupAgentHeaderBackgroundGradientEnd) \
+  E_CPONLY(kColorTabGroupAgentHeaderForeground) \
   E_CPONLY(kColorTabStrokeFrameActive) \
   E_CPONLY(kColorTabStrokeFrameInactive) \
   E_CPONLY(kColorTabstripScrollContainerShadow) \

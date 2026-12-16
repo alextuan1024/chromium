@@ -26,10 +26,10 @@
 #include "base/timer/timer.h"
 #include "base/types/expected.h"
 #include "base/types/pass_key.h"
-#include "chrome/browser/actor/actor_surface_handle.h"
 #include "chrome/browser/actor/actor_task.h"
 #include "chrome/browser/actor/actor_task_delegate.h"
 #include "chrome/browser/actor/actor_task_options.h"
+#include "chrome/browser/actor/task_ui/buildflags.h"
 #include "chrome/browser/actor/tools/registry/tool_registry.h"
 #include "chrome/browser/actor/tools/tool_result.h"
 #include "chrome/browser/glic/host/glic.mojom.h"
@@ -38,6 +38,7 @@
 #include "chrome/common/actor/action_result.h"
 #include "chrome/common/actor_webui.mojom.h"
 #include "chrome/common/buildflags.h"
+#include "components/actor/core/actor_surface_handle.h"
 #include "components/actor/core/aggregated_journal.h"
 #include "components/actor/core/task_id.h"
 #include "components/actor/core/task_source_info.h"
@@ -66,8 +67,11 @@ class ActorUiStateManagerInterface;
 class UiEventDispatcher;
 }  // namespace ui
 
+class ActorEnterprisePolicyChecker;
 class ActorKeyedService;
+class ActorKeyedServiceFactory;
 class ActorSurfaceRegistry;
+class ActorTaskUiModel;
 class ChromeActuationTransportHandlerFactory;
 class EnterprisePolicyChecker;
 class ActorTaskMetadata;
@@ -135,7 +139,8 @@ class ActorKeyedService : public KeyedService,
   std::vector<TaskId> FindActiveTaskIdsForActorSurface(
       ActorSurfaceHandle actor_surface_handle) const;
 
-  // Stop and clear all active tasks for testing only.
+  // Stop and synchronously destroy all active and pending-delete tasks for
+  // testing only.
   void ResetForTesting();
 
   using AllowedSchemes = ActorTask::AllowedSchemes;
@@ -145,9 +150,10 @@ class ActorKeyedService : public KeyedService,
   // The provided `policy_checker` and `ui_state_manager` must be non-null and
   // must outlive the ActorTask.
   //
-  // If `options.execution_mode` is HEADLESS and `options` has no initial
-  // surface, CreateTaskWithOptions() creates a headless surface for the task.
-  // This service destroys the surface when the task completes.
+  // If `options.execution_mode` is HEADLESS, `options` has no initial surface,
+  // and `SupportsHeadlessSurfaceCreation()` is true, CreateTaskWithOptions()
+  // creates a headless surface for the task. This service destroys the surface
+  // when the task completes.
   TaskId CreateTask(
       const TaskSourceInfo& source_info,
       const EnterprisePolicyChecker* policy_checker,
@@ -162,6 +168,12 @@ class ActorKeyedService : public KeyedService,
       const TaskSourceInfo& source_info,
       const EnterprisePolicyChecker* policy_checker,
       ActorTaskOptions options = {});
+  // Creates a task using the service's `ActorUiStateManager` with custom
+  // options.
+  TaskId CreateTaskWithOptionsForTesting(
+      const TaskSourceInfo& source_info,
+      const EnterprisePolicyChecker* policy_checker,
+      ActorTaskOptions options);
 
   // Executes the given ToolRequest actions using the execution engine for the
   // given task id.
@@ -245,14 +257,24 @@ class ActorKeyedService : public KeyedService,
   ui::ActorUiStateManager* GetActorUiStateManager(
       base::PassKey<ui::ActorUiStateManager>);
 
+  // Returns the per-profile task UI model for surfaces outside the tab. Null
+  // after `Shutdown()`, which destroys the model, so observers must stop
+  // observing it before then.
+  ActorTaskUiModel* GetActorTaskUiModel();
+  // Replaces the per-profile task UI model for tests. Must be called before
+  // any UI surface observes the model.
+  void SetActorTaskUiModelForTesting(std::unique_ptr<ActorTaskUiModel> model);
+#if BUILDFLAG(ENABLE_ACTOR_TASK_UI_FAKE_SCENARIO)
+  // Replaces the default task UI model with a fake for trying the UI without
+  // a server (`--actor-task-ui-fake-scenario`). Called only during factory
+  // construction, before any UI surface observes the model.
+  void SetActorTaskUiModel(base::PassKey<ActorKeyedServiceFactory>,
+                           std::unique_ptr<ActorTaskUiModel> model);
+#endif
+
   // Returns true if there is a task that is actively (i.e. not paused) acting
   // in the given `tab`.
   bool IsActiveOnTab(const tabs::TabInterface& tab) const;
-
-  // Deprecated: Use GetTaskFromActorSurface() instead. Returns an ActorTask
-  // which has the given tab in its set. Returns null if no task has `tab`.
-  // Note: a returned task may be paused.
-  ActorTask* GetTaskFromTab(const tabs::TabInterface& tab) const;
 
   // Returns an ActorTask which has the given surface in its set. Returns null
   // if no task has `actor_surface_handle`. Note: a returned task may be paused.
@@ -263,15 +285,6 @@ class ActorKeyedService : public KeyedService,
 
   using TabObservationResult =
       page_content_annotations::FetchPageContextResultCallbackArg;
-  // Request a TabObservation be generated from the given tab.
-  void RequestTabObservation(
-      tabs::TabInterface& tab,
-      TaskId task_id,
-      std::optional<page_content_annotations::ScreenshotOptions::
-                        ScreenshotCollectionOptions>
-          screenshot_collection_options,
-      base::OnceCallback<void(TabObservationResult)> callback);
-
   // Request a TabObservation be generated from the given surface.
   void RequestActorSurfaceObservation(
       ActorSurfaceHandle actor_surface_handle,
@@ -289,12 +302,14 @@ class ActorKeyedService : public KeyedService,
       const TabObservationResult& result);
 
   using TaskStateChangedCallback = base::RepeatingCallback<void(ActorTask&)>;
-  // Registers a callback to be notified of state changes for any task. The
-  // callback receives a reference to the affected ActorTask. Note: For
-  // transitions to a completed state, the task is removed from the service's
-  // internal tracking before the callback is invoked. Consequently, the task
-  // will not be discoverable via GetTask() or GetActiveTasks() during this
-  // final notification.
+  // Registers a callback to be notified of state changes for any task. Also
+  // fires on `ActorTask::TakeOver()` even when the task's `State` does not
+  // change (for example, when already under user control). The callback
+  // receives a reference to the affected ActorTask. Note: For transitions to a
+  // completed state, the task is removed from the service's internal tracking
+  // before the callback is invoked. Consequently, the task will not be
+  // discoverable via GetTask() or GetActiveTasks() during this final
+  // notification.
   base::CallbackListSubscription AddTaskStateChangedCallback(
       TaskStateChangedCallback callback);
 
@@ -327,6 +342,19 @@ class ActorKeyedService : public KeyedService,
       TaskStepProgressChangedCallback callback);
   void NotifyTaskStepProgressChanged(ActorTask& task,
                                      const std::string& step_progress);
+
+  // Notifies subscribers when an active `ActorTask`'s controlled surfaces
+  // change (a surface is added, removed, promoted to a tab, or becomes
+  // `last_actuated_tab_`). Not emitted for per-surface teardown removals
+  // performed inside `ActorTask::Stop()`. Subscribers must not synchronously
+  // mutate or stop `task`.
+  // TODO(b/587942594): Temporary hook; remove once the Glic locality
+  // consumer can read surface changes from the task UI model or
+  // `ActorFlowDelegate`.
+  using TaskSurfacesChangedCallback = base::RepeatingCallback<void(ActorTask&)>;
+  base::CallbackListSubscription AddTaskSurfacesChangedCallback(
+      TaskSurfacesChangedCallback callback);
+  void NotifyTaskSurfacesChanged(ActorTask& task);
 
   // Returns the acting task for web_contents. Returns nullptr if acting task
   // does not exist.
@@ -414,6 +442,8 @@ class ActorKeyedService : public KeyedService,
   base::WeakPtr<ActorKeyedService> GetWeakPtr();
 
  private:
+  friend class ActorKeyedServiceWithGlicTest;
+
   // Placeholder key for the external trigger pending task, which has no
   // triggering context ID until the FCM message arrives.
   struct ExternalTriggerToken {
@@ -445,6 +475,19 @@ class ActorKeyedService : public KeyedService,
                          std::vector<ToolResultWithLatencyInfo> action_results,
                          TabObservationStrategy observation_strategy);
 
+  // Returns the policy checker to evaluate for `task_id`, falling back to a
+  // profile-level checker when `task_id` is null or no matching task exists.
+  // Returns `nullptr` only if the service has shut down.
+  const EnterprisePolicyChecker* GetPolicyCheckerForObservation(TaskId task_id);
+
+  static bool ValidateFetchedTabObservation(
+      ActorKeyedService* service,
+      TaskId task_id,
+      ActorSurfaceHandle actor_surface_handle,
+      const page_content_annotations::FetchPageContextResultCallbackArg& result,
+      AggregatedJournal::PendingAsyncEntry& pending_journal_entry,
+      base::OnceCallback<void(TabObservationResult)>& callback);
+
   // The jounrnal should be last in destruction order since other things like
   // ActorTask might be using a SafeRef to this object.
   AggregatedJournal journal_;
@@ -468,6 +511,10 @@ class ActorKeyedService : public KeyedService,
   // Note: This field should not be used directly, use the
   // ActorUiStateManagerInterface* passed in via CreateTaskImpl instead.
   std::unique_ptr<ui::ActorUiStateManager> actor_ui_state_manager_;
+
+  // Lists the profile's browser actuation tasks for UI surfaces outside the
+  // tab, such as a side panel or notifications. See `GetActorTaskUiModel()`.
+  std::unique_ptr<ActorTaskUiModel> actor_task_ui_model_;
 
   // Declared before `surface_registry_` so the manager outlives the registry
   // that uses it, and before `active_tasks_` so tasks are destroyed before
@@ -508,6 +555,11 @@ class ActorKeyedService : public KeyedService,
   base::RepeatingCallbackList<void(ActorTask&)>
       task_state_change_callback_list_;
 
+  // TODO(b/587942594): Temporary hook; remove with
+  // `AddTaskSurfacesChangedCallback()`.
+  base::RepeatingCallbackList<void(ActorTask&)>
+      task_surfaces_changed_callback_list_;
+
   base::ObserverList<BackgroundActuationObserver> observers_;
 
   base::RepeatingCallbackList<void(const std::string&)>
@@ -522,6 +574,12 @@ class ActorKeyedService : public KeyedService,
   // Expiry for the `ExternalTriggerToken` entry only. The state itself lives
   // in `pending_tasks_`.
   base::OneShotTimer external_trigger_expiry_;
+
+  // Lazily created profile-level policy checker used for observations without
+  // an active task (null or ended/missing `TaskId`) when `GlicKeyedService`
+  // does not own one. Destroyed in `Shutdown()`.
+  std::unique_ptr<ActorEnterprisePolicyChecker> fallback_policy_checker_;
+  bool shut_down_ = false;
 
   // Owns this.
   raw_ptr<Profile> profile_;

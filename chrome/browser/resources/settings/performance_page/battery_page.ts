@@ -18,7 +18,9 @@ import {loadTimeData} from '../i18n_setup.js';
 
 import {getCss} from './battery_page.css.js';
 import {getHtml} from './battery_page.html.js';
+// <if expr="_google_chrome">
 import {PerformanceBrowserProxyImpl, PerformanceFeedbackCategory} from './performance_browser_proxy.js';
+// </if>
 import type {PerformanceMetricsProxy} from './performance_metrics_proxy.js';
 import {BatterySaverModeState, PerformanceMetricsProxyImpl} from './performance_metrics_proxy.js';
 
@@ -43,13 +45,12 @@ export class SettingsBatteryPageElement extends SettingsBatteryPageElementBase {
 
   static override get properties() {
     return {
-      isBatterySaverModeManagedByOs_: {type: Boolean},
       numericUncheckedValues_: {type: Array},
       batterySaverStatePref_: {type: Object},
     };
   }
 
-  protected accessor isBatterySaverModeManagedByOs_: boolean =
+  protected readonly isBatterySaverModeManagedByOs_: boolean =
       loadTimeData.getBoolean('isBatterySaverModeManagedByOS');
   protected accessor numericUncheckedValues_: BatterySaverModeState[] =
       [BatterySaverModeState.DISABLED];

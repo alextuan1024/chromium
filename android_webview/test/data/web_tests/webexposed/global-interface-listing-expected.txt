@@ -1226,7 +1226,7 @@ interface CanvasRenderingContext2D
     getter fontVariantCaps
     getter globalAlpha
     getter globalCompositeOperation
-    getter globalHDRHeadroom
+    getter globalLinearHDRHeadroom
     getter imageSmoothingEnabled
     getter imageSmoothingQuality
     getter lang
@@ -1314,7 +1314,7 @@ interface CanvasRenderingContext2D
     setter fontVariantCaps
     setter globalAlpha
     setter globalCompositeOperation
-    setter globalHDRHeadroom
+    setter globalLinearHDRHeadroom
     setter imageSmoothingEnabled
     setter imageSmoothingQuality
     setter lang
@@ -2378,6 +2378,7 @@ interface EditContext : EventTarget
     getter oncharacterboundsupdate
     getter oncompositionend
     getter oncompositionstart
+    getter oncontextrequest
     getter ontextformatupdate
     getter ontextupdate
     getter selectionEnd
@@ -2386,6 +2387,7 @@ interface EditContext : EventTarget
     method attachedElements
     method characterBounds
     method constructor
+    method invalidate
     method updateCharacterBounds
     method updateControlBounds
     method updateSelection
@@ -2394,6 +2396,7 @@ interface EditContext : EventTarget
     setter oncharacterboundsupdate
     setter oncompositionend
     setter oncompositionstart
+    setter oncontextrequest
     setter ontextformatupdate
     setter ontextupdate
 interface Element : Node
@@ -3883,6 +3886,7 @@ interface HTMLElement : Element
     getter editContext
     getter enterKeyHint
     getter focusGroup
+    getter focusGroupRow
     getter focusGroupStart
     getter hidden
     getter inert
@@ -4039,6 +4043,7 @@ interface HTMLElement : Element
     setter editContext
     setter enterKeyHint
     setter focusGroup
+    setter focusGroupRow
     setter focusGroupStart
     setter hidden
     setter inert
@@ -4986,6 +4991,22 @@ interface HTMLQuoteElement : HTMLElement
     getter cite
     method constructor
     setter cite
+interface HTMLRangeGroupElement : HTMLElement
+    attribute @@toStringTag
+    getter disabled
+    getter form
+    getter max
+    getter min
+    getter name
+    getter stepBetween
+    getter type
+    getter willValidate
+    method constructor
+    setter disabled
+    setter max
+    setter min
+    setter name
+    setter stepBetween
 interface HTMLScriptElement : HTMLElement
     static method supports
     attribute @@toStringTag
@@ -6613,6 +6634,8 @@ interface MutationObserver
     method takeRecords
 interface MutationRecord
     attribute @@toStringTag
+    getter activeTemplateAttributes
+    getter activeTemplateStatus
     getter addedNodes
     getter attributeName
     getter attributeNamespace
@@ -7019,7 +7042,7 @@ interface OffscreenCanvasRenderingContext2D
     getter fontVariantCaps
     getter globalAlpha
     getter globalCompositeOperation
-    getter globalHDRHeadroom
+    getter globalLinearHDRHeadroom
     getter imageSmoothingEnabled
     getter imageSmoothingQuality
     getter lang
@@ -7106,7 +7129,7 @@ interface OffscreenCanvasRenderingContext2D
     setter fontVariantCaps
     setter globalAlpha
     setter globalCompositeOperation
-    setter globalHDRHeadroom
+    setter globalLinearHDRHeadroom
     setter imageSmoothingEnabled
     setter imageSmoothingQuality
     setter lang
@@ -7859,7 +7882,6 @@ interface RTCPeerConnection : EventTarget
     method close
     method constructor
     method createAnswer
-    method createDTMFSender
     method createDataChannel
     method createOffer
     method getConfiguration
@@ -7917,6 +7939,10 @@ interface RTCRtpReceiver
     setter jitterBufferTarget
     setter playoutDelayHint
     setter transform
+interface RTCRtpSFrameEncryptor
+    attribute @@toStringTag
+    method constructor
+    method setEncryptionKey
 interface RTCRtpScriptTransform
     attribute @@toStringTag
     method constructor
@@ -10151,6 +10177,23 @@ interface ToolCancelEvent : Event
     attribute @@toStringTag
     getter toolName
     method constructor
+interface ToolManager : EventTarget
+    attribute @@toStringTag
+    getter ontoolactivated
+    getter ontoolcancel
+    method constructor
+    method registerTool
+    method resumeTool
+    method waitForToolsUntil
+    setter ontoolactivated
+    setter ontoolcancel
+interface ToolSource : EventTarget
+    attribute @@toStringTag
+    getter onchange
+    getter source
+    getter tools
+    method constructor
+    setter onchange
 interface Touch
     attribute @@toStringTag
     getter clientX
@@ -12318,7 +12361,6 @@ interface webkitRTCPeerConnection : EventTarget
     method close
     method constructor
     method createAnswer
-    method createDTMFSender
     method createDataChannel
     method createOffer
     method getConfiguration
@@ -12598,7 +12640,6 @@ namespace console
     attribute awConsole
     attribute globalThis
     attribute propertyNamesInGlobal
-    getter alwaysOnTopPopup
     getter caches
     getter clientInformation
     getter closed
@@ -12793,6 +12834,7 @@ namespace console
     getter status
     getter statusbar
     getter styleMedia
+    getter toolManager
     getter toolbar
     getter top
     getter trustedTypes

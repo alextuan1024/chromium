@@ -6,8 +6,14 @@
 
 #import <UIKit/UIKit.h>
 
+#import <utility>
+
 #import "base/apple/foundation_util.h"
 #import "base/check.h"
+#import "base/check_op.h"
+#import "base/functional/bind.h"
+#import "base/functional/callback.h"
+#import "base/functional/callback_helpers.h"
 #import "base/ios/block_types.h"
 #import "base/notreached.h"
 #import "ios/chrome/app/task_request+testing.h"
@@ -18,6 +24,7 @@
 #import "ios/chrome/browser/shared/coordinator/scene/scene_delegate.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
+#import "mojo/public/cpp/bindings/callback_helpers.h"
 
 @interface TaskRequestForTesting : TaskRequest
 @end
@@ -29,7 +36,7 @@
 - (instancetype)initWithScene:(UIScene*)scene
                  executeBlock:(ProceduralBlock)executeBlock {
   if ((self = [super initWithScene:scene])) {
-    CHECK(executeBlock);
+    CHECK(executeBlock, base::NotFatalUntil::M170);
     _executeBlock = [executeBlock copy];
   }
   return self;
@@ -49,11 +56,17 @@
   __weak UIScene* _scene;
   BOOL _isColdStart;
   __weak SceneState* _sceneState;
+  // Called once the execution and its deferred steps complete.
+  base::OnceClosure _executionCompletion;
+  // Number of closures returned by `-deferExecutionCompletion` not yet run or
+  // destroyed.
+  int _deferredCompletionCount;
 }
 
 @synthesize minimumStage = _minimumStage;
 @synthesize gaiaID = _gaiaID;
 @synthesize URL = _URL;
+@synthesize executing = _executing;
 
 - (UIScene*)scene {
   return _scene;
@@ -111,7 +124,7 @@
                        isColdStart:(BOOL)isColdStart {
   self = [super init];
   if (self) {
-    CHECK(IsEnableNewStartupFlowEnabled());
+    CHECK(IsEnableNewStartupFlowEnabled(), base::NotFatalUntil::M170);
     _sceneState = sceneState;
     _scene = sceneState.scene;
     _isColdStart = isColdStart;
@@ -131,6 +144,17 @@
   return self;
 }
 
+- (void)executeWithCompletion:(base::OnceClosure)completion {
+  CHECK(!_executing, base::NotFatalUntil::M170);
+  _executing = YES;
+  _executionCompletion = std::move(completion);
+  // Defers the completion until `-execute` returns, so asynchronous steps
+  // ending synchronously don't complete the execution early.
+  base::ScopedClosureRunner executionCompletion(
+      [self deferExecutionCompletion]);
+  [self execute];
+}
+
 - (void)execute {
   NOTREACHED();
 }
@@ -143,8 +167,27 @@
   if (sceneDelegate.sceneState) {
     _sceneState = sceneDelegate.sceneState;
   }
-  CHECK(_sceneState);
+  CHECK(_sceneState, base::NotFatalUntil::M170);
   return _sceneState;
+}
+
+- (base::OnceClosure)deferExecutionCompletion {
+  ++_deferredCompletionCount;
+  __weak __typeof(self) weakSelf = self;
+  return mojo::WrapCallbackWithDefaultInvokeIfNotRun(base::BindOnce(^{
+    [weakSelf deferredExecutionStepDidEnd];
+  }));
+}
+
+#pragma mark - Private
+
+// Completes the execution once no step defers it anymore.
+- (void)deferredExecutionStepDidEnd {
+  CHECK_GT(_deferredCompletionCount, 0, base::NotFatalUntil::M170);
+  --_deferredCompletionCount;
+  if (_deferredCompletionCount == 0 && _executionCompletion) {
+    std::move(_executionCompletion).Run();
+  }
 }
 
 @end

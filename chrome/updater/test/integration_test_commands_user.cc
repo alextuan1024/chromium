@@ -76,7 +76,6 @@ class IntegrationTestCommandsUser : public IntegrationTestCommands {
                             const std::string& child_window_text_to_find,
                             const bool always_launch_cmd,
                             const bool verify_app_logo_loaded,
-                            const bool expect_success,
                             const bool wait_for_the_installer,
                             const int expected_exit_code,
                             const base::ListValue& additional_switches,
@@ -84,8 +83,8 @@ class IntegrationTestCommandsUser : public IntegrationTestCommands {
     updater::test::InstallUpdaterAndApp(
         updater_scope_, app_id, is_silent_install, tag,
         child_window_text_to_find, always_launch_cmd, verify_app_logo_loaded,
-        expect_success, wait_for_the_installer, expected_exit_code,
-        additional_switches, updater_path);
+        wait_for_the_installer, expected_exit_code, additional_switches,
+        updater_path);
   }
 
   void ExpectInstalled() const override {
@@ -104,13 +103,12 @@ class IntegrationTestCommandsUser : public IntegrationTestCommands {
                      const GURL& event_logging_url,
                      base::TimeDelta idle_timeout,
                      base::TimeDelta server_keep_alive_time,
-                     base::TimeDelta ceca_connection_timeout,
                      std::optional<EventLoggingPermissionProvider>
                          event_logging_permission_provider) const override {
-    updater::test::EnterTestMode(
-        update_url, crash_upload_url, app_logo_url, event_logging_url,
-        idle_timeout, server_keep_alive_time, ceca_connection_timeout,
-        std::move(event_logging_permission_provider));
+    updater::test::EnterTestMode(update_url, crash_upload_url, app_logo_url,
+                                 event_logging_url, idle_timeout,
+                                 server_keep_alive_time,
+                                 std::move(event_logging_permission_provider));
   }
 
   void ExitTestMode() const override {
@@ -585,12 +583,11 @@ class IntegrationTestCommandsUser : public IntegrationTestCommands {
                                  const std::string& platform,
                                  const std::string& installer_text,
                                  const bool always_launch_cmd,
-                                 const int expected_exit_code,
-                                 bool expect_success) override {
+                                 const int expected_exit_code) override {
     updater::test::RunMockOfflineMetaInstall(
         updater_scope_, app_id, version, tag, installer_path, arguments,
         is_silent_install, platform, installer_text, always_launch_cmd,
-        expected_exit_code, expect_success);
+        expected_exit_code);
   }
 
   void DMPushEnrollmentToken(const std::string& enrollment_token) override {

@@ -23,6 +23,7 @@
 #include "ui/menus/simple_menu_model.h"
 #include "ui/strings/grit/ui_strings.h"
 #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+#include "ui/views/bubble/bubble_frame_view.h"
 #include "ui/views/controls/button/md_text_button.h"
 #include "ui/views/window/dialog_client_view.h"
 
@@ -54,7 +55,7 @@ class ToastViewTest : public DialogBrowserTest {
   void ShowUi(const std::string& name) override {
     anchor_view_ =
         BrowserView::GetBrowserViewForBrowser(browser())->top_container();
-    std::u16string toast_text = l10n_util::GetStringUTF16(IDS_LINK_COPIED);
+    std::u16string toast_text = u"Link copied";
     if (!options_.text.empty()) {
       toast_text = options_.text;
     }

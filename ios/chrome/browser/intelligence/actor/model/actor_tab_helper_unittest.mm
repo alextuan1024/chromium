@@ -17,10 +17,12 @@
 #import "base/test/run_until.h"
 #import "base/test/scoped_feature_list.h"
 #import "base/test/test_future.h"
+#import "components/optimization_guide/proto/features/common_quality_data.pb.h"
 #import "ios/chrome/browser/intelligence/actor/model/actor_tab_helper_observer.h"
 #import "ios/chrome/browser/intelligence/actor/public/actor_control_state.h"
 #import "ios/chrome/browser/intelligence/actor/util/actor_test_utils.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
+#import "ios/web/public/test/fakes/fake_navigation_context.h"
 #import "ios/web/public/test/fakes/fake_navigation_manager.h"
 #import "ios/web/public/test/fakes/fake_web_state.h"
 #import "ios/web/public/test/web_task_environment.h"
@@ -80,20 +82,6 @@ void FakeActorTabHelperObserver::OnControlStateChanged(
   last_previous_control_state_value_ = previous_control_state;
   last_new_control_state_value_ = new_control_state;
 }
-
-class FakeLegacyActorTabHelperObserver : public ActorTabHelperObserver {
- public:
-  // ActorTabHelperObserver:
-  void OnActuationStateChanged(ActorTabHelper* tab_helper,
-                               web::WebState* web_state,
-                               bool actuating) override {
-    on_actuation_state_changed_called_ = true;
-    last_actuating_value_ = actuating;
-  }
-
-  bool on_actuation_state_changed_called_ = false;
-  bool last_actuating_value_ = false;
-};
 
 // A `FakeWebState` subclass that records `SetKeepRenderProcessAlive` and
 // `IsBeingDestroyed` state for `ActorTabHelperTest`.
@@ -314,89 +302,6 @@ TEST_F(ActorTabHelperTest, ControlStateChanges_NotifiesSubscriptions) {
   ASSERT_TRUE(future2.IsReady());
   EXPECT_EQ(future2.Take(), std::make_tuple(ActorControlState::kActorControlled,
                                             ActorControlState::kInactive));
-}
-
-// Test deprecated `IsActuating`, `AddActuationStateChangedCallback`, and
-// `OnActuationStateChanged` compatibility with `SetControlState`.
-TEST_F(ActorTabHelperTest, DeprecatedActuatingCompatibility) {
-  EXPECT_FALSE(tab_helper_->IsActuating());
-
-  FakeLegacyActorTabHelperObserver observer;
-  base::ScopedObservation<ActorTabHelper, ActorTabHelperObserver>
-      scoped_observation(&observer);
-  scoped_observation.Observe(tab_helper_);
-
-  base::test::TestFuture<bool> future;
-  base::CallbackListSubscription subscription =
-      tab_helper_->AddActuationStateChangedCallback(
-          future.GetRepeatingCallback());
-
-  tab_helper_->SetControlState(ActorControlState::kActorControlled);
-  EXPECT_TRUE(tab_helper_->IsActuating());
-  EXPECT_EQ(tab_helper_->GetControlState(),
-            ActorControlState::kActorControlled);
-  EXPECT_TRUE(observer.on_actuation_state_changed_called_);
-  EXPECT_TRUE(observer.last_actuating_value_);
-  ASSERT_TRUE(future.IsReady());
-  EXPECT_TRUE(future.Take());
-
-  observer.on_actuation_state_changed_called_ = false;
-  tab_helper_->SetControlState(ActorControlState::kInactive);
-  EXPECT_FALSE(tab_helper_->IsActuating());
-  EXPECT_EQ(tab_helper_->GetControlState(), ActorControlState::kInactive);
-  EXPECT_TRUE(observer.on_actuation_state_changed_called_);
-  EXPECT_FALSE(observer.last_actuating_value_);
-  ASSERT_TRUE(future.IsReady());
-  EXPECT_FALSE(future.Take());
-
-  // Test deprecated `SetActuating` method.
-  observer.on_actuation_state_changed_called_ = false;
-  tab_helper_->SetActuating(true);
-  EXPECT_TRUE(tab_helper_->IsActuating());
-  EXPECT_EQ(tab_helper_->GetControlState(),
-            ActorControlState::kActorControlled);
-  EXPECT_TRUE(observer.on_actuation_state_changed_called_);
-  EXPECT_TRUE(observer.last_actuating_value_);
-  ASSERT_TRUE(future.IsReady());
-  EXPECT_TRUE(future.Take());
-
-  observer.on_actuation_state_changed_called_ = false;
-  tab_helper_->SetActuating(false);
-  EXPECT_FALSE(tab_helper_->IsActuating());
-  EXPECT_EQ(tab_helper_->GetControlState(), ActorControlState::kInactive);
-  EXPECT_TRUE(observer.on_actuation_state_changed_called_);
-  EXPECT_FALSE(observer.last_actuating_value_);
-  ASSERT_TRUE(future.IsReady());
-  EXPECT_FALSE(future.Take());
-
-  // Transitioning between `kInactive` and `kUserControlled` does not mark the
-  // tab as actuating or notify legacy actuation listeners.
-  observer.on_actuation_state_changed_called_ = false;
-  tab_helper_->SetControlState(ActorControlState::kUserControlled);
-  EXPECT_FALSE(tab_helper_->IsActuating());
-  EXPECT_FALSE(observer.on_actuation_state_changed_called_);
-  EXPECT_FALSE(future.IsReady());
-
-  tab_helper_->SetControlState(ActorControlState::kActorControlled);
-  EXPECT_TRUE(tab_helper_->IsActuating());
-  EXPECT_TRUE(observer.on_actuation_state_changed_called_);
-  EXPECT_TRUE(observer.last_actuating_value_);
-  ASSERT_TRUE(future.IsReady());
-  EXPECT_TRUE(future.Take());
-
-  observer.on_actuation_state_changed_called_ = false;
-  tab_helper_->SetControlState(ActorControlState::kUserControlled);
-  EXPECT_FALSE(tab_helper_->IsActuating());
-  EXPECT_TRUE(observer.on_actuation_state_changed_called_);
-  EXPECT_FALSE(observer.last_actuating_value_);
-  ASSERT_TRUE(future.IsReady());
-  EXPECT_FALSE(future.Take());
-
-  observer.on_actuation_state_changed_called_ = false;
-  tab_helper_->SetControlState(ActorControlState::kInactive);
-  EXPECT_FALSE(tab_helper_->IsActuating());
-  EXPECT_FALSE(observer.on_actuation_state_changed_called_);
-  EXPECT_FALSE(future.IsReady());
 }
 
 // Test streaming operator and string conversion for ActorControlState.
@@ -721,8 +626,7 @@ TEST_F(ActorTabHelperTest, SetControlStateIgnoresActorControlForTtcTaskSource) {
       &observer);
   observation.Observe(tab_helper_);
 
-  const actor::TaskSourceInfo ttc_source(actor::TaskSourceInfo::Client::kTtc,
-                                         /*id=*/std::nullopt);
+  const actor::TaskSourceInfo ttc_source(actor::TaskSourceInfo::Client::kTtc);
   tab_helper_->SetControlState(ActorControlState::kActorControlled, ttc_source);
   EXPECT_EQ(ActorControlState::kInactive, tab_helper_->GetControlState());
   EXPECT_FALSE(web_state_->keep_render_process_alive());
@@ -856,6 +760,142 @@ TEST_F(ActorTabHelperTest, IsActorControlledAndObserveControlStateHelpers) {
   tab_helper_->SetControlState(ActorControlState::kInactive);
   EXPECT_FALSE(ActorTabHelper::IsActorControlled(web_state_.get()));
   EXPECT_EQ(3, callback_count);
+}
+
+// Tests that `DidObserveContent` caches actionable `AnnotatedPageContent`
+// snapshots and replaces older snapshots with newer actionable ones.
+TEST_F(ActorTabHelperTest, DidObserveContentCachesAndReplacesActionable) {
+  using optimization_guide::proto::
+      ANNOTATED_PAGE_CONTENT_MODE_ACTIONABLE_ELEMENTS;
+
+  EXPECT_EQ(tab_helper_->GetLastObservedPageContent(), nullptr);
+
+  tab_helper_->DidObserveContent(actor::BuildAnnotatedPageContent(
+      "doc-1", ANNOTATED_PAGE_CONTENT_MODE_ACTIONABLE_ELEMENTS));
+  const optimization_guide::proto::AnnotatedPageContent* cached =
+      tab_helper_->GetLastObservedPageContent();
+  ASSERT_NE(cached, nullptr);
+  EXPECT_EQ(cached->mode(), ANNOTATED_PAGE_CONTENT_MODE_ACTIONABLE_ELEMENTS);
+  EXPECT_EQ(cached->main_frame_data().document_identifier().serialized_token(),
+            "doc-1");
+
+  tab_helper_->DidObserveContent(actor::BuildAnnotatedPageContent(
+      "doc-2", ANNOTATED_PAGE_CONTENT_MODE_ACTIONABLE_ELEMENTS));
+  cached = tab_helper_->GetLastObservedPageContent();
+  ASSERT_NE(cached, nullptr);
+  EXPECT_EQ(cached->main_frame_data().document_identifier().serialized_token(),
+            "doc-2");
+}
+
+// Tests that `DidObserveContent` ignores non-actionable `AnnotatedPageContent`
+// snapshots both when the cache is empty and when an actionable snapshot is
+// already cached.
+TEST_F(ActorTabHelperTest, DidObserveContentIgnoresNonActionable) {
+  using optimization_guide::proto::
+      ANNOTATED_PAGE_CONTENT_MODE_ACTIONABLE_ELEMENTS;
+  using optimization_guide::proto::ANNOTATED_PAGE_CONTENT_MODE_DEFAULT;
+
+  tab_helper_->DidObserveContent(actor::BuildAnnotatedPageContent(
+      "doc-default-initial", ANNOTATED_PAGE_CONTENT_MODE_DEFAULT));
+  EXPECT_EQ(tab_helper_->GetLastObservedPageContent(), nullptr);
+
+  tab_helper_->DidObserveContent(actor::BuildAnnotatedPageContent(
+      "doc-1", ANNOTATED_PAGE_CONTENT_MODE_ACTIONABLE_ELEMENTS));
+  tab_helper_->DidObserveContent(actor::BuildAnnotatedPageContent(
+      "doc-default-later", ANNOTATED_PAGE_CONTENT_MODE_DEFAULT));
+
+  const optimization_guide::proto::AnnotatedPageContent* cached =
+      tab_helper_->GetLastObservedPageContent();
+  ASSERT_NE(cached, nullptr);
+  EXPECT_EQ(cached->main_frame_data().document_identifier().serialized_token(),
+            "doc-1");
+}
+
+// Tests that `ClearLastObservedPageContent` clears the cached observation while
+// allowing subsequent actionable observations to be cached again.
+TEST_F(ActorTabHelperTest, ClearLastObservedPageContentClearsCache) {
+  using optimization_guide::proto::
+      ANNOTATED_PAGE_CONTENT_MODE_ACTIONABLE_ELEMENTS;
+
+  tab_helper_->DidObserveContent(actor::BuildAnnotatedPageContent(
+      "doc-1", ANNOTATED_PAGE_CONTENT_MODE_ACTIONABLE_ELEMENTS));
+  ASSERT_NE(tab_helper_->GetLastObservedPageContent(), nullptr);
+
+  tab_helper_->ClearLastObservedPageContent();
+  EXPECT_EQ(tab_helper_->GetLastObservedPageContent(), nullptr);
+
+  tab_helper_->DidObserveContent(actor::BuildAnnotatedPageContent(
+      "doc-2", ANNOTATED_PAGE_CONTENT_MODE_ACTIONABLE_ELEMENTS));
+  const optimization_guide::proto::AnnotatedPageContent* cached =
+      tab_helper_->GetLastObservedPageContent();
+  ASSERT_NE(cached, nullptr);
+  EXPECT_EQ(cached->main_frame_data().document_identifier().serialized_token(),
+            "doc-2");
+}
+
+// Tests that `WebStateDestroyed` clears the cached observation and causes later
+// `DidObserveContent` updates to be ignored.
+TEST_F(ActorTabHelperTest,
+       WebStateDestroyedClearsObservedContentAndIgnoresUpdates) {
+  using optimization_guide::proto::
+      ANNOTATED_PAGE_CONTENT_MODE_ACTIONABLE_ELEMENTS;
+
+  const optimization_guide::proto::AnnotatedPageContent content =
+      actor::BuildAnnotatedPageContent(
+          "doc-1", ANNOTATED_PAGE_CONTENT_MODE_ACTIONABLE_ELEMENTS);
+  tab_helper_->DidObserveContent(content);
+  ASSERT_NE(tab_helper_->GetLastObservedPageContent(), nullptr);
+
+  tab_helper_->WebStateDestroyed(web_state_.get());
+  EXPECT_EQ(tab_helper_->GetLastObservedPageContent(), nullptr);
+
+  tab_helper_->DidObserveContent(content);
+  EXPECT_EQ(tab_helper_->GetLastObservedPageContent(), nullptr);
+}
+
+// Tests that `is_showing_error_page` tracks committed non-same-document
+// navigations and ignores uncommitted or same-document navigations.
+TEST_F(ActorTabHelperTest, TracksCommittedErrorPageState) {
+  EXPECT_FALSE(tab_helper_->is_showing_error_page());
+
+  // Uncommitted error navigation does not mark the tab as showing an error.
+  web::FakeNavigationContext uncommitted_error;
+  uncommitted_error.SetHasCommitted(false);
+  uncommitted_error.SetError([NSError
+      errorWithDomain:NSURLErrorDomain
+                 code:NSURLErrorNotConnectedToInternet
+             userInfo:nil]);
+  web_state_->OnNavigationFinished(&uncommitted_error);
+  EXPECT_FALSE(tab_helper_->is_showing_error_page());
+
+  // Committed error navigation marks the tab as showing an error page.
+  web::FakeNavigationContext committed_error;
+  committed_error.SetHasCommitted(true);
+  committed_error.SetError([NSError
+      errorWithDomain:NSURLErrorDomain
+                 code:NSURLErrorNotConnectedToInternet
+             userInfo:nil]);
+  web_state_->OnNavigationFinished(&committed_error);
+  EXPECT_TRUE(tab_helper_->is_showing_error_page());
+
+  // Same-document navigation preserves the error-page state.
+  web::FakeNavigationContext same_document;
+  same_document.SetHasCommitted(true);
+  same_document.SetIsSameDocument(true);
+  web_state_->OnNavigationFinished(&same_document);
+  EXPECT_TRUE(tab_helper_->is_showing_error_page());
+
+  // Uncommitted non-error navigation preserves the error-page state.
+  web::FakeNavigationContext uncommitted_ok;
+  uncommitted_ok.SetHasCommitted(false);
+  web_state_->OnNavigationFinished(&uncommitted_ok);
+  EXPECT_TRUE(tab_helper_->is_showing_error_page());
+
+  // Subsequent committed non-error navigation clears the error-page state.
+  web::FakeNavigationContext committed_ok;
+  committed_ok.SetHasCommitted(true);
+  web_state_->OnNavigationFinished(&committed_ok);
+  EXPECT_FALSE(tab_helper_->is_showing_error_page());
 }
 
 }  // namespace

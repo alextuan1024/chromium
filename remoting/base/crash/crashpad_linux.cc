@@ -9,15 +9,25 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
 #include "base/base_paths.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
+#include "base/files/scoped_file.h"
 #include "base/logging.h"
+#include "base/no_destructor.h"
 #include "base/path_service.h"
 #include "base/posix/eintr_wrapper.h"
-#include "base/time/time.h"
+#include "remoting/base/crash/crashpad_config_posix.h"
 #include "remoting/base/crash/crashpad_database_manager.h"
 #include "remoting/base/file_path_util_linux.h"
+#include "remoting/base/loggable.h"
 #include "remoting/base/logging.h"
 #include "remoting/base/passwd_utils.h"
 #include "remoting/base/username.h"
@@ -28,9 +38,13 @@ namespace remoting {
 
 namespace {
 
-constexpr char kChromotingCrashpadHandler[] = "crashpad-handler";
-constexpr char kDefaultCrashpadUploadUrl[] =
-    "https://clients2.google.com/cr/report";
+constexpr char kInstalledCrashpadHandler[] = "crashpad-handler";
+constexpr char kBuildOutputCrashpadHandler[] = "remoting_crashpad_handler";
+
+base::FilePath& GetTestConfigPathOverride() {
+  static base::NoDestructor<base::FilePath> path;
+  return *path;
+}
 
 bool SetupCrashpadDirectory() {
   if (getuid() != 0) {
@@ -105,11 +119,24 @@ bool CrashpadLinux::Initialize() {
   annotations["ver"] = REMOTING_VERSION_STRING;
   annotations["plat"] = std::string("Linux");
 
+  const Config config = ReadConfig();
+  const std::string upload_url =
+      config.upload_url.value_or(kDefaultCrashpadUploadUrl);
+  if (config.upload_url.has_value()) {
+    LOG(WARNING) << "Overriding Crashpad upload URL via " << GetConfigFilePath()
+                 << ": " << upload_url;
+  }
+
   std::vector<std::string> arguments;
   // Make sure Crashpad's generate_dump tool includes monitor-self annotations.
   // This creates a second crashpad instance that monitors the handler so it can
   // report crashes in the handler.
   arguments.push_back("--monitor-self-annotation=ptype=crashpad-handler");
+  if (config.disable_rate_limit) {
+    arguments.push_back("--no-rate-limit");
+    LOG(WARNING) << "Disabling Crashpad upload rate limit via "
+                 << GetConfigFilePath();
+  }
 
   base::FilePath handler_path;
   if (!GetCrashpadHandlerPath(&handler_path)) {
@@ -118,8 +145,8 @@ bool CrashpadLinux::Initialize() {
 
   crashpad::CrashpadClient client;
   if (!client.StartHandler(handler_path, GetCrashpadDatabasePath(),
-                           metrics_path, kDefaultCrashpadUploadUrl, annotations,
-                           arguments, false, false)) {
+                           metrics_path, upload_url, annotations, arguments,
+                           false, false)) {
     LOG(ERROR) << "Failed to start Crashpad handler.";
     return false;
   }
@@ -170,12 +197,39 @@ bool CrashpadLinux::GetHandlerSocket(base::ScopedFD& socket, pid_t& pid) {
 }
 
 // static
+base::FilePath CrashpadLinux::GetConfigFilePath() {
+  const base::FilePath& test_override = GetTestConfigPathOverride();
+  if (!test_override.empty()) {
+    return test_override;
+  }
+  return GetMultiProcessHostGlobalConfigDir().Append(kCrashpadConfigFileName);
+}
+
+// static
+CrashpadLinux::Config CrashpadLinux::ReadConfig() {
+  const uid_t expected_owner_uid =
+      GetTestConfigPathOverride().empty() ? 0 : geteuid();
+  return ReadCrashpadConfigFile(GetConfigFilePath(), expected_owner_uid);
+}
+
+// static
+void CrashpadLinux::SetConfigPathForTesting(const base::FilePath& path) {
+  GetTestConfigPathOverride() = path;
+}
+
+// static
 bool CrashpadLinux::GetCrashpadHandlerPath(base::FilePath* handler_path) {
-  if (!base::PathService::Get(base::DIR_EXE, handler_path)) {
+  base::FilePath exe_dir;
+  if (!base::PathService::Get(base::DIR_EXE, &exe_dir)) {
     LOG(ERROR) << "Unable to get exe dir for crashpad handler";
     return false;
   }
-  *handler_path = handler_path->Append(kChromotingCrashpadHandler);
+  base::FilePath installed_path = exe_dir.Append(kInstalledCrashpadHandler);
+  if (base::PathExists(installed_path)) {
+    *handler_path = std::move(installed_path);
+    return true;
+  }
+  *handler_path = exe_dir.Append(kBuildOutputCrashpadHandler);
   return true;
 }
 

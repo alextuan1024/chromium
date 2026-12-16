@@ -15,7 +15,7 @@
 class Profile;
 
 namespace content {
-class SecurityPrincipal;
+class BrowserContext;
 class WebContents;
 }  // namespace content
 
@@ -31,7 +31,8 @@ namespace waap {
 // its source.
 // LINT.IfChange(NewWindowCreationSource)
 enum class NewWindowCreationSource {
-  kUnknown = 0,
+  // kUnknown = 0,  // Deprecated; unset source is now represented with
+  //                // `std::optional`.
   // kBrowserInitiated = 1,  // Deprecated; split into specific sources below.
   // Created by dragging tab(s) out of a tab strip into a new window via
   // `TabDragController` or `TabDragWindowAdapterImpl`.
@@ -85,7 +86,11 @@ enum class NewWindowCreationSource {
   // `chrome.runtime.openOptionsPage()`, `OpenTabHelper`, or
   // `ChromeExtensionHostDelegate`.
   kExtension = 9,
-  kMaxValue = kExtension,
+  // Created by test helpers (e.g. `InProcessBrowserTest::AddBlankTabAndShow()`,
+  // `CreateBrowser()`, `CreateIncognitoBrowser()`, `CreateGuestBrowser()`, or
+  // `SyncTest`). Not recorded to `InitialWebUI.NewWindow.*` histograms.
+  kTest = 10,
+  kMaxValue = kTest,
 };
 // LINT.ThenChange(//tools/metrics/histograms/metadata/ui/histograms.xml:CreationSource)
 
@@ -109,47 +114,67 @@ enum class InitialWebUISurfaceSyncResult {
 };
 // LINT.ThenChange(//tools/metrics/histograms/metadata/ui/enums.xml:InitialWebUISurfaceSyncResult)
 
-// Returns true if the given URL or SecurityPrincipal is for the initial WebUI.
-bool IsForInitialWebUI(const GURL& url);
-bool IsForInitialWebUI(const content::SecurityPrincipal& principal);
+// Returns true if the given URL is for an enabled initial WebUI under
+// `browser_context` (see `content::WebUIConfig::IsInitialWebUI()`). This only
+// checks the URL; callers that already have a `content::WebContents` should
+// use `WebContents::IsForInitialWebUI()` instead.
+bool IsForInitialWebUI(content::BrowserContext* browser_context,
+                       const GURL& url);
 
 class PrewarmHelper {
  public:
   // Configures the WebContents used for a non-tab WebUI (e.g. page type, page
   // load metrics, task manager tag, background color, and zoom gestures).
-  // `profile` is the profile of the window showing `web_contents`. On
-  // non-Android platforms, when `web_contents` is in TopChromeWebUIProfile,
-  // `profile` is first set as its user profile.
+  // `profile` is the profile of the window showing `web_contents`. When
+  // `web_contents` is in TopChromeWebUIProfile, `profile` is first set as its
+  // user profile.
   static void ConfigureWebUIContents(content::WebContents* web_contents,
                                      Profile* profile,
                                      int task_manager_string_id);
+
+  // Creates the WebContents of the Top Chrome WebUI at `url` in
+  // `contents_profile`, without configuring or navigating it. If `url` is for
+  // an initial WebUI (see `IsForInitialWebUI()`), the WebContents is created
+  // for an initial WebUI (see
+  // `content::WebContents::CreateParams::is_for_initial_webui`), so only a
+  // WebContents created here commits `url` as an initial WebUI navigation.
+  // When `initially_hidden` is true, the WebContents starts hidden so
+  // background prewarming does not register as a visible page load.
+  static std::unique_ptr<content::WebContents> CreateWebUIContents(
+      Profile& contents_profile,
+      const GURL& url,
+      bool initially_hidden = false);
+
+  // Prewarms the WebContents of the Top Chrome WebUI at `url` for a window of
+  // `profile`. Creates the WebContents in
+  // webui::GetProfileForTopChromeWebUIContents() and configures it for
+  // `profile` using ConfigureWebUIContents(). If `pre_navigate` is true, starts
+  // loading `url`; otherwise, only initializes the renderer process. When
+  // `initially_hidden` is true, the WebContents starts hidden so background
+  // prewarming does not register as a visible page load.
+  static std::unique_ptr<content::WebContents> PrewarmWebUiContents(
+      Profile* profile,
+      const GURL& url,
+      int task_manager_string_id,
+      bool pre_navigate,
+      bool initially_hidden = false);
 
 #if !BUILDFLAG(IS_ANDROID)
   // Returns the color provider key that `ConfigureWebUIContents()` gives the
   // WebContents, which the WebUI keeps until it is attached to a window.
   static ui::ColorProviderKey GetColorProviderKey(Profile* profile);
 
-  // Prewarms the WebContents of the Top Chrome WebUI at `url` for a window of
-  // `profile`. Creates the WebContents in
-  // webui::GetProfileForTopChromeWebUIContents() and configures it for
-  // `profile` using ConfigureWebUIContents(). If `pre_navigate` is true, starts
-  // loading `url`; otherwise, only initializes the renderer process.
-  // TODO(crbug.com/581783426): Enable on Android for the tab strip new tab
-  // button, once TopChromeWebUIProfile is supported there.
-  static std::unique_ptr<content::WebContents> PrewarmWebUiContents(
-      Profile* profile,
-      const GURL& url,
-      int task_manager_string_id,
-      bool pre_navigate);
-
   // Prewarms and navigates an unbound WebUI toolbar WebContents in
   // TopChromeWebUIProfile, seeding its prewarm color provider key from
   // `template_profile` without binding a user profile. Runs `seed` after
   // configuring the WebContents and before `LoadURL()`, since
-  // `WebUIRenderFrameCreated()` can run inside `LoadURL()`.
+  // `WebUIRenderFrameCreated()` can run inside `LoadURL()`. When
+  // `initially_hidden` is true, the WebContents starts hidden so background
+  // prewarming does not register as a visible page load.
   static std::unique_ptr<content::WebContents> PrewarmUnboundWebUIContents(
       Profile& template_profile,
-      base::FunctionRef<void(content::WebContents&)> seed);
+      base::FunctionRef<void(content::WebContents&)> seed,
+      bool initially_hidden = false);
 
   // Binds an unbound `web_contents` in TopChromeWebUIProfile to `profile`: sets
   // its user profile, creates `PrefsTabHelper` and syncs renderer prefs,

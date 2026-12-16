@@ -89,7 +89,6 @@ export class OmniboxComposeboxElement extends ComposeboxEmbedderMixin
       disableCaretColorAnimation: {type: Boolean, reflect: true},
       energyEffectEnabled: {type: Boolean, reflect: true},
       showMenuOnClick: {type: Boolean},
-      usePecApi: {type: Boolean, reflect: true},
       contextManagementInComposeboxEnabled: {type: Boolean, reflect: true},
       smartComposeEnabled: {type: Boolean, reflect: true},
       submitButtonIconType: {type: String},
@@ -124,6 +123,10 @@ export class OmniboxComposeboxElement extends ComposeboxEmbedderMixin
         type: Boolean,
         reflect: true,
       },
+      isGoogleChromeBranded_: {
+        type: Boolean,
+        reflect: true,
+      },
     };
   }
 
@@ -141,8 +144,6 @@ export class OmniboxComposeboxElement extends ComposeboxEmbedderMixin
   override accessor energyEffectEnabled: boolean =
       loadTimeData.getBoolean('energyEffectEnabled');
   override accessor showMenuOnClick: boolean = false;
-  override accessor usePecApi: boolean =
-      loadTimeData.getBoolean('contextualMenuUsePecApi');
   override accessor contextManagementInComposeboxEnabled: boolean =
       loadTimeData.getBoolean('contextManagementInComposeboxEnabled');
   override accessor smartComposeEnabled: boolean =
@@ -180,6 +181,8 @@ export class OmniboxComposeboxElement extends ComposeboxEmbedderMixin
   // When true, this element paints the popup's background, rounded corners and
   // drop shadow instead of the Views frame.
   accessor webuiShadowEnabled: boolean = false;
+  protected accessor isGoogleChromeBranded_: boolean =
+      loadTimeData.getBoolean('isGoogleChromeBranded');
 
   protected onLensSearchClick_(e: Event) {
     e.stopPropagation();
@@ -220,10 +223,10 @@ export class OmniboxComposeboxElement extends ComposeboxEmbedderMixin
 
     this.addEventListener(
         'composebox-submit', () => this.onComposeboxSubmit_());
-    this.addEventListener(
-        'voice-permission-prompt-changed',
-        e => this.onVoicePermissionPromptChanged_(
-            e as CustomEvent<VoicePermissionPromptState>));
+    this.addEventListener('voice-permission-prompt-changed', e => {
+      this.onVoicePermissionPromptChanged_(
+          e as CustomEvent<VoicePermissionPromptState>);
+    });
   }
 
   override connectedCallback() {
@@ -594,7 +597,6 @@ export class OmniboxComposeboxElement extends ComposeboxEmbedderMixin
         pendingStatus, {
           dataUrl: fileAttachment.imageDataUrl ?? null,
           iconUrl: fileAttachment.iconUrl,
-          thumbnailUrl: fileAttachment.thumbnailUrl ?? null,
           supportsUnimodal: true,
         });
     this.onFileContextAdded(composeboxFile);
@@ -648,9 +650,10 @@ export class OmniboxComposeboxElement extends ComposeboxEmbedderMixin
 
   private hasGridSuggestionsGroup_(): boolean {
     return this.richImageSuggestionsEnabled &&
-        (this.result?.matches.some(
-             match => this.result?.suggestionGroupsMap[match.suggestionGroupId]
-                          ?.renderType === RenderType.kGrid) ??
+        (this.result?.matches.some(match => {
+             return this.result?.suggestionGroupsMap[match.suggestionGroupId]
+                        ?.renderType === RenderType.kGrid;
+           }) ??
          false);
   }
 

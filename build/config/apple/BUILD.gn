@@ -2,10 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/config/apple/arch.gni")
 import("//build/config/apple/symbols.gni")
 
-# The ldflags referenced below are handled by
-# //build/toolchain/apple/linker_driver.py.
+# The -Wcrl,* ldflags referenced below are non-standard (Chromium-only) and
+# handled by //build/toolchain/apple/linker_driver.py.
 # Remove this config if a target wishes to change the arguments passed to the
 # strip command during linking. This config by default strips all symbols
 # from a binary, but some targets may wish to specify an exports file to
@@ -13,5 +14,28 @@ import("//build/config/apple/symbols.gni")
 config("strip_all") {
   if (enable_stripping) {
     ldflags = [ "-Wcrl,strip,-x,-S" ]
+
+    # N_OSO is stripped in official builds, but its paths are used as input
+    # to LC_UUID, which does go into the binary. So having absolute paths in
+    # the N_OSO means worse build reproducibility.
+    # Therefore, use relative paths. The exception is official builds with
+    # dSYMs disabled: in that case a separate unstripped binary is generated
+    # and we still want that binary to be debuggable from every location.
+    # See https://crbug.com/594422081#comment3.
+    if (!save_unstripped_output) {
+      ldflags += [ "-Wl,-oso_prefix,." ]
+    }
+  }
+}
+
+# Skip dSYM generation and intermediate LTO object emission for build-time
+# executables that never need symbolication, writing empty stub files at the
+# toolchain's declared .dSYM output paths instead.
+config("no_dsym") {
+  if (enable_dsyms) {
+    _archs_mapping_os = archs_mapping[current_os]
+    _archs_mapping_os_cpu = _archs_mapping_os[current_cpu]
+    _dsym_arch = _archs_mapping_os_cpu.dsym_arch
+    ldflags = [ "-Wcrl,nodsym,${_dsym_arch}" ]
   }
 }

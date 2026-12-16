@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "chrome/updater/test/integration_tests_win.h"
+#include <windows.h>
 
 #include <inttypes.h>
 #include <regstr.h>
@@ -19,6 +19,7 @@
 #include <optional>
 #include <ranges>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -243,6 +244,7 @@ void CheckInstallation(UpdaterScope scope,
         for (const wchar_t* key :
              {kRegKeyCompanyCloudManagement, UPDATER_POLICIES_KEY}) {
           EXPECT_FALSE(RegKeyExists(HKEY_LOCAL_MACHINE, key));
+          EXPECT_FALSE(RegKeyExists64(HKEY_LOCAL_MACHINE, key));
         }
       }
       if (!IsSystemInstall(scope)) {
@@ -266,7 +268,7 @@ void CheckInstallation(UpdaterScope scope,
                 RegKeyExistsCOM(root, GetComServerAppidRegistryPath(clsid)));
     }
 
-    const std::wstring progid(GetProgIdForClsid(clsid));
+    const std::wstring_view progid = GetProgIdForClsid(clsid);
     if (!progid.empty()) {
       EXPECT_EQ(is_installed,
                 RegKeyExistsCOM(root, GetComProgIdRegistryPath(progid)));
@@ -548,6 +550,12 @@ bool BuildTestAppInstaller(const base::FilePath& installer_script,
   return RunVPythonCommand(command) == 0;
 }
 
+// Runs an offline install of a test app for `platform`, and expects it to exit
+// with `expected_exit_code`. The app's installer reports `installer_result` and
+// `installer_error`. If `expected_exit_code` is `kErrorOk`, expects the app to
+// be registered. Otherwise, expects it not to be registered and, for an
+// interactive install, closes the error dialog that shows
+// `string_resource_id_to_find` in `language`.
 void RunOfflineInstallWithManifest(UpdaterScope scope,
                                    bool is_legacy_install,
                                    bool is_silent_install,
@@ -557,10 +565,11 @@ void RunOfflineInstallWithManifest(UpdaterScope scope,
                                    base::cstring_view platform,
                                    int string_resource_id_to_find,
                                    const std::string& language,
-                                   bool expect_success) {
+                                   int expected_exit_code) {
   static constexpr wchar_t kTestAppID[] =
       L"{CDABE316-39CD-43BA-8440-6D1E0547AEE6}";
   static constexpr char kAppInstallerName[] = "TestAppSetup.exe";
+  const bool expect_success = expected_exit_code == kErrorOk;
   const base::Version kTestPV("1.2.3.4");
   const std::wstring manifest_filename(L"OfflineManifest.gup");
   const std::wstring offline_dir_guid(
@@ -616,19 +625,32 @@ void RunOfflineInstallWithManifest(UpdaterScope scope,
       const std::string value;
     };
     std::vector<RegItems> reg_items = {
-        {app_client_state_key_utf8, "InstallerResult", "REG_DWORD",
-         base::ToString(installer_result)},
-        {app_client_state_key_utf8, "InstallerError", "REG_DWORD",
-         base::ToString(installer_error)},
-        {app_client_state_key_utf8, "InstallerExtraCode1", "REG_DWORD", "0"},
-        {app_client_state_key_utf8, "InstallerResultUIString", "REG_SZ",
-         "CoolApp"},
-        {app_client_state_key_utf8, "InstallerSuccessLaunchCmdLine", "REG_SZ",
-         base::WideToUTF8(post_install_cmd.GetCommandLineString())},
+        {.subkey = app_client_state_key_utf8,
+         .value_name = "InstallerResult",
+         .type = "REG_DWORD",
+         .value = base::ToString(installer_result)},
+        {.subkey = app_client_state_key_utf8,
+         .value_name = "InstallerError",
+         .type = "REG_DWORD",
+         .value = base::ToString(installer_error)},
+        {.subkey = app_client_state_key_utf8,
+         .value_name = "InstallerExtraCode1",
+         .type = "REG_DWORD",
+         .value = "0"},
+        {.subkey = app_client_state_key_utf8,
+         .value_name = "InstallerResultUIString",
+         .type = "REG_SZ",
+         .value = "CoolApp"},
+        {.subkey = app_client_state_key_utf8,
+         .value_name = "InstallerSuccessLaunchCmdLine",
+         .type = "REG_SZ",
+         .value = base::WideToUTF8(post_install_cmd.GetCommandLineString())},
     };
     if (expect_success) {
-      reg_items.push_back({base::WideToUTF8(app_clients_key), "pv", "REG_SZ",
-                           kTestPV.GetString()});
+      reg_items.push_back({.subkey = base::WideToUTF8(app_clients_key),
+                           .value_name = "pv",
+                           .type = "REG_SZ",
+                           .value = kTestPV.GetString()});
     }
 
     std::vector<std::string> commands;
@@ -678,10 +700,10 @@ void RunOfflineInstallWithManifest(UpdaterScope scope,
   EXPECT_TRUE(base::WriteFile(manifest_path, manifest));
 
   // Trigger offline install.
-  ASSERT_TRUE(LaunchOfflineInstallProcess(
-                  is_legacy_install, updater_exe.value(), scope, kTestAppID,
-                  offline_dir_guid, is_silent_install, language, install_source)
-                  .IsValid());
+  const base::Process install_process = LaunchOfflineInstallProcess(
+      is_legacy_install, updater_exe.value(), scope, kTestAppID,
+      offline_dir_guid, is_silent_install, language, install_source);
+  ASSERT_TRUE(install_process.IsValid());
 
   // * Silent installs do not show any UI.
   // * Successful interactive installs show a progress UI, but once the install
@@ -695,6 +717,15 @@ void RunOfflineInstallWithManifest(UpdaterScope scope,
     CloseInstallCompleteDialog({}, base::UTF8ToWide(language),
                                GetLocalizedString(string_resource_id_to_find,
                                                   base::UTF8ToWide(language)));
+  }
+
+  // If the test already failed, for example because the install didn't finish,
+  // don't wait another timeout for the install to exit.
+  if (!::testing::Test::HasFailure()) {
+    int exit_code = -1;
+    ASSERT_TRUE(install_process.WaitForExitWithTimeout(
+        TestTimeouts::action_max_timeout(), &exit_code));
+    EXPECT_EQ(exit_code, expected_exit_code);
   }
 
   scoped_refptr<GlobalPrefs> global_prefs = CreateGlobalPrefs(scope);
@@ -796,6 +827,7 @@ void Clean(UpdaterScope scope) {
          {kRegKeyCompanyCloudManagement, kRegKeyCompanyEnrollment,
           UPDATER_POLICIES_KEY}) {
       EXPECT_TRUE(DeleteRegKey(HKEY_LOCAL_MACHINE, key));
+      EXPECT_TRUE(DeleteRegKey64(HKEY_LOCAL_MACHINE, key));
     }
   }
 
@@ -806,7 +838,7 @@ void Clean(UpdaterScope scope) {
       EXPECT_TRUE(DeleteRegKeyCOM(root, GetComServerAppidRegistryPath(clsid)));
     }
 
-    const std::wstring progid(GetProgIdForClsid(clsid));
+    const std::wstring_view progid = GetProgIdForClsid(clsid);
     if (!progid.empty()) {
       EXPECT_TRUE(DeleteRegKeyCOM(root, GetComProgIdRegistryPath(progid)));
     }
@@ -874,6 +906,7 @@ void Clean(UpdaterScope scope) {
 
   if (IsSystemInstall(scope)) {
     ASSERT_NO_FATAL_FAILURE(UninstallEnterpriseCompanionApp());
+    DMCleanup(scope);
   }
 }
 
@@ -920,6 +953,7 @@ void ExpectClean(UpdaterScope scope) {
              FILE_PATH_LITERAL(","));
   if (IsSystemInstall(scope)) {
     ASSERT_NO_FATAL_FAILURE(ExpectEnterpriseCompanionAppNotInstalled());
+    ExpectDMClean(scope);
   }
 }
 
@@ -1829,8 +1863,8 @@ std::vector<TestUpdaterVersion> GetRealUpdaterLowerVersions(
         const base::FilePath updater_setup_path =
             old_updater_path.AppendUTF8(base::StrCat({arch, arch_suffix}))
                 .Append(path_suffix);
-        return {updater_setup_path,
-                base::Version(base::UTF16ToUTF8(
+        return {.updater_setup_path = updater_setup_path,
+                .version = base::Version(base::UTF16ToUTF8(
                     FileVersionInfo::CreateFileVersionInfo(updater_setup_path)
                         ->file_version()))};
       });
@@ -2210,20 +2244,35 @@ void RunOfflineInstall(UpdaterScope scope,
                        int installer_result,
                        int installer_error,
                        const std::string& install_source) {
-  RunOfflineInstallWithManifest(
-      scope, is_legacy_install, is_silent_install, installer_result,
-      installer_error, install_source, "win",
-      IDS_BUNDLE_INSTALLED_SUCCESSFULLY_BASE, "en", !installer_result);
+  // `InstallerApiResult::kExitCode` would make the install succeed, since the
+  // test installer exits with 0.
+  ASSERT_GE(installer_result, std::to_underlying(InstallerApiResult::kSuccess));
+  ASSERT_LT(installer_result,
+            std::to_underlying(InstallerApiResult::kExitCode));
+  // An interactive install looks for the success text, which a failed install
+  // doesn't show.
+  ASSERT_TRUE(!installer_result || is_silent_install);
+  int expected_exit_code = kErrorOk;
+  if (installer_result) {
+    expected_exit_code =
+        installer_error ? installer_error : kErrorApplicationInstallerFailed;
+  }
+  RunOfflineInstallWithManifest(scope, is_legacy_install, is_silent_install,
+                                installer_result, installer_error,
+                                install_source, /*platform=*/"win",
+                                IDS_BUNDLE_INSTALLED_SUCCESSFULLY_BASE,
+                                /*language=*/"en", expected_exit_code);
 }
 
 void RunOfflineInstallOsNotSupported(UpdaterScope scope,
                                      bool is_legacy_install,
                                      bool is_silent_install,
                                      const std::string& language) {
-  RunOfflineInstallWithManifest(
-      scope, is_legacy_install, is_silent_install,
-      /*installer_result=*/0, /*installer_error=*/0, /*install_source=*/"",
-      "minix", IDS_UPDATER_OS_NOT_SUPPORTED_BASE, language, false);
+  RunOfflineInstallWithManifest(scope, is_legacy_install, is_silent_install,
+                                /*installer_result=*/0, /*installer_error=*/0,
+                                /*install_source=*/"", /*platform=*/"minix",
+                                IDS_UPDATER_OS_NOT_SUPPORTED_BASE, language,
+                                GOOPDATE_E_OS_NOT_SUPPORTED);
 }
 
 void RunMockOfflineMetaInstall(UpdaterScope scope,
@@ -2236,8 +2285,7 @@ void RunMockOfflineMetaInstall(UpdaterScope scope,
                                const std::string& platform,
                                const std::string& installer_text,
                                const bool always_launch_cmd,
-                               const int expected_exit_code,
-                               bool expect_success) {
+                               const int expected_exit_code) {
   if (installer_path.MatchesExtension(L".msi")) {
     ASSERT_EQ(scope, UpdaterScope::kSystem);
   }
@@ -2279,7 +2327,7 @@ void RunMockOfflineMetaInstall(UpdaterScope scope,
   ASSERT_NO_FATAL_FAILURE(
       InstallUpdaterAndApp(scope, app_id, is_silent_install,
                            /*tag=*/tag, installer_text, always_launch_cmd,
-                           /*verify_app_logo_loaded=*/false, expect_success,
+                           /*verify_app_logo_loaded=*/false,
                            /*wait_for_the_installer=*/true, expected_exit_code,
                            /*additional_switches=*/{}, output_metainstaller));
   ASSERT_TRUE(WaitForUpdaterExit());

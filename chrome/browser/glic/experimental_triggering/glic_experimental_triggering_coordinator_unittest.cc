@@ -63,6 +63,7 @@
 #include "components/actor/core/actor_features.h"
 #include "components/actor/core/aggregated_journal.h"
 #include "components/actor/core/journal_details_builder.h"
+#include "components/actor/core/task_source_info.h"
 #include "components/actor/public/mojom/actor_types.mojom.h"
 #include "components/optimization_guide/content/browser/page_content_proto_util.h"
 #include "components/policy/core/common/management/management_service.h"
@@ -102,7 +103,7 @@ class TestExperimentalTriggeringManager
     : public GlicExperimentalTriggeringManager {
  public:
   TestExperimentalTriggeringManager()
-      : GlicExperimentalTriggeringManager(nullptr, nullptr) {}
+      : GlicExperimentalTriggeringManager(nullptr, nullptr, nullptr) {}
   ~TestExperimentalTriggeringManager() override = default;
 
   void GetExperimentalTriggeringUpdates(
@@ -177,11 +178,18 @@ class TestGlicExperimentalTriggeringCoordinator
   void set_is_chrome_in_background(bool in_background) {
     is_chrome_in_background_ = in_background;
   }
+  bool IsAnyBrowserLockedFullscreen() const override {
+    return is_any_browser_locked_fullscreen_;
+  }
+  void set_is_any_browser_locked_fullscreen(bool locked) {
+    is_any_browser_locked_fullscreen_ = locked;
+  }
 
  private:
   raw_ptr<BrowserWindowInterface> browser_window_ = nullptr;
   raw_ptr<tabs::TabInterface> active_tab_ = nullptr;
   bool is_chrome_in_background_ = false;
+  bool is_any_browser_locked_fullscreen_ = false;
 };
 
 class GlicExperimentalTriggeringCoordinatorTest : public testing::Test {
@@ -1843,6 +1851,66 @@ TEST_F(GlicExperimentalTriggeringCoordinatorOptInTest,
 
   ASSERT_EQ(results.size(), 1u);
   EXPECT_EQ(*results[0].device_opt_in_result, DeviceOptInResult::kAccepted);
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorOptInTest,
+       ResentOptInWhenUnavailable_CancelsPendingOptInAndCleansUpHandler) {
+  std::vector<ExperimentalTriggeringResponse> async_results;
+  auto record =
+      base::BindLambdaForTesting([&](ExperimentalTriggeringResponse response) {
+        if (response.device_opt_in_result.has_value()) {
+          async_results.push_back(std::move(response));
+        }
+      });
+
+  EXPECT_FALSE(
+      SendRequestWithCallback(CreateRequest(DeviceOptInRequest{}), record)
+          .has_value());
+  ASSERT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 1u);
+
+  policy::ScopedManagementServiceOverrideForTesting browser_management(
+      policy::ManagementServiceFactory::GetForProfile(profile_),
+      policy::EnterpriseManagementAuthority::CLOUD);
+  profile_->GetPrefs()->SetInteger(
+      glic::prefs::kGlicSparkPolicySettings,
+      static_cast<int>(glic::prefs::GlicSparkPolicyState::kDisabled));
+
+  auto sync_response =
+      SendRequestWithCallback(CreateRequest(DeviceOptInRequest{}), record);
+  ASSERT_TRUE(sync_response.has_value());
+  ASSERT_TRUE(sync_response->device_opt_in_result.has_value());
+  EXPECT_EQ(*sync_response->device_opt_in_result, DeviceOptInResult::kFailed);
+  EXPECT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 0u);
+
+  // Flush the pending opt-in callback and verify no duplicate response fires.
+  base::RunLoop run_loop;
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, run_loop.QuitClosure());
+  run_loop.Run();
+
+  EXPECT_TRUE(async_results.empty());
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorOptInTest,
+       PendingOptInAcceptedWhenUnavailable_SendsFailedAndCleansUpHandler) {
+  base::test::TestFuture<ExperimentalTriggeringResponse> result_future;
+  EXPECT_FALSE(SendRequestWithCallback(CreateRequest(DeviceOptInRequest{}),
+                                       result_future.GetRepeatingCallback())
+                   .has_value());
+  ASSERT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 1u);
+
+  policy::ScopedManagementServiceOverrideForTesting browser_management(
+      policy::ManagementServiceFactory::GetForProfile(profile_),
+      policy::EnterpriseManagementAuthority::CLOUD);
+  profile_->GetPrefs()->SetInteger(
+      glic::prefs::kGlicSparkPolicySettings,
+      static_cast<int>(glic::prefs::GlicSparkPolicyState::kDisabled));
+
+  ASSERT_TRUE(result_future.Wait());
+  auto result = result_future.Take();
+  ASSERT_TRUE(result.device_opt_in_result.has_value());
+  EXPECT_EQ(*result.device_opt_in_result, DeviceOptInResult::kFailed);
+  EXPECT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 0u);
 }
 
 TEST_F(GlicExperimentalTriggeringCoordinatorTest,
@@ -4293,6 +4361,64 @@ TEST_F(GlicExperimentalTriggeringCoordinatorCannotActOnWebTest,
   EXPECT_TRUE(feature_request_response->task_update->metadata.empty());
 }
 
+TEST_F(GlicExperimentalTriggeringCoordinatorCannotActOnWebTest,
+       OnProtoMessage_DeviceOptIn_OmittedVersionRejectedWhenUnavailable) {
+  components_sharing_message::GlicExperimentalTriggering proto;
+  proto.set_context_id(kTestContextId);
+  proto.mutable_task_metadata()->set_sender_sequence_number(7);
+  proto.mutable_request()->mutable_device_opt_in_request();
+  ASSERT_FALSE(proto.has_glic_experimental_triggering_version());
+
+  auto response = SendProtoMessage(proto);
+  ASSERT_TRUE(response.has_value());
+  EXPECT_FALSE(response->device_opt_in_result.has_value());
+  ASSERT_TRUE(response->task_update.has_value());
+  EXPECT_EQ(response->task_update->state, TaskUpdate::State::kFailed);
+  EXPECT_EQ(response->task_update->data,
+            "Rejected: version mismatch or unavailable.");
+  EXPECT_THAT(response->task_update->metadata,
+              ElementsAre(Pair("chrome_error_code", "ET_CANNOT_ACT_ON_WEB")));
+  EXPECT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 0u);
+  histogram_tester_.ExpectUniqueSample(
+      "Glic.ExperimentalTriggering.IncomingMessageResult."
+      "BrowserActuatorTransport",
+      GlicExperimentalTriggeringIncomingMessageResult::
+          kVersionMismatchOrUnavailable,
+      1);
+
+  // When disabled by Spark policy on a managed profile, the unversioned
+  // opt-in request is still rejected without misattributing to
+  // `ET_CANNOT_ACT_ON_WEB`.
+  policy::ScopedManagementServiceOverrideForTesting browser_management(
+      policy::ManagementServiceFactory::GetForProfile(profile_),
+      policy::EnterpriseManagementAuthority::CLOUD);
+  profile_->GetPrefs()->SetInteger(
+      glic::prefs::kGlicSparkPolicySettings,
+      static_cast<int>(glic::prefs::GlicSparkPolicyState::kDisabled));
+
+  auto spark_response = SendProtoMessage(proto);
+  ASSERT_TRUE(spark_response.has_value());
+  EXPECT_FALSE(spark_response->device_opt_in_result.has_value());
+  ASSERT_TRUE(spark_response->task_update.has_value());
+  EXPECT_EQ(spark_response->task_update->state, TaskUpdate::State::kFailed);
+  EXPECT_TRUE(spark_response->task_update->metadata.empty());
+  EXPECT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 0u);
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorCannotActOnWebTest,
+       DeviceOptIn_RejectedWhenUnavailable) {
+  auto response = SendRequest(CreateRequest(DeviceOptInRequest{}));
+  ASSERT_TRUE(response.has_value());
+  ASSERT_TRUE(response->device_opt_in_result.has_value());
+  EXPECT_EQ(*response->device_opt_in_result, DeviceOptInResult::kFailed);
+  EXPECT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 0u);
+  histogram_tester_.ExpectUniqueSample(
+      "Glic.ExperimentalTriggering.IncomingMessageResult.SharingMessage",
+      GlicExperimentalTriggeringIncomingMessageResult::
+          kVersionMismatchOrUnavailable,
+      1);
+}
+
 TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
        ExecuteActions_SuccessAndStop) {
   auto* user_data = optimization_guide::DocumentIdentifierUserData::
@@ -4324,6 +4450,25 @@ TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
   ASSERT_TRUE(stop_response->task_update.has_value());
   EXPECT_EQ(stop_response->task_update->state, TaskUpdate::State::kStopped);
   EXPECT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 0u);
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
+       ExecuteActions_CreatesTaskWithoutConversation) {
+  auto* user_data = optimization_guide::DocumentIdentifierUserData::
+      GetOrCreateForCurrentDocument(web_contents_->GetPrimaryMainFrame());
+  ExperimentalTriggeringRequest request = CreateExecuteScriptToolRequest(
+      /*tab_id=*/std::nullopt, user_data->serialized_token());
+
+  auto response = SendRequest(request);
+  ASSERT_FALSE(response.has_value());
+
+  auto* actor_service =
+      actor::ActorKeyedServiceFactory::GetActorKeyedService(profile_);
+  ASSERT_TRUE(actor_service);
+  const auto& active_tasks = actor_service->GetActiveTasks();
+  ASSERT_EQ(active_tasks.size(), 1u);
+  EXPECT_FALSE(
+      active_tasks.begin()->second->source_info().conversation.has_value());
 }
 
 TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
@@ -5202,6 +5347,9 @@ TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
 
 TEST_F(GlicExperimentalTriggeringCoordinatorTest,
        DeviceOptInRequestFailsWhenChromeInBackground) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(
+      features::kGlicExperimentalTriggeringBackgroundOptInNotification);
   OptOut();
   coordinator_->set_is_chrome_in_background(true);
 
@@ -5242,8 +5390,6 @@ class GlicExperimentalTriggeringCoordinatorBackgroundOptInTest
  public:
   void SetUp() override {
     GlicExperimentalTriggeringCoordinatorWithTabTest::SetUp();
-    background_opt_in_feature_.InitAndEnableFeature(
-        features::kGlicExperimentalTriggeringBackgroundOptInNotification);
     BackgroundOptInNotifier::Get().SetCallbacksForTesting(
         base::BindLambdaForTesting([this]() {
           if (!can_show_background_opt_in_notification_) {
@@ -5292,7 +5438,6 @@ class GlicExperimentalTriggeringCoordinatorBackgroundOptInTest
   }
 
  private:
-  base::test::ScopedFeatureList background_opt_in_feature_;
   bool can_show_background_opt_in_notification_ = true;
   bool is_background_opt_in_notification_showing_ = false;
 };
@@ -5635,6 +5780,38 @@ TEST_F(GlicExperimentalTriggeringCoordinatorBackgroundOptInTest,
 }
 
 TEST_F(GlicExperimentalTriggeringCoordinatorBackgroundOptInTest,
+       DeferredOptInFailsWhenTriggeringBecomesUnavailable) {
+  base::test::TestFuture<ExperimentalTriggeringResponse> update_future;
+  EXPECT_FALSE(SendOptInRequest(update_future).has_value());
+  EXPECT_TRUE(is_background_opt_in_notification_showing());
+
+  // Even if the user's opt-in prefs become satisfied while backgrounded,
+  // unavailability must fail the deferred request instead of accepting it.
+  // Call OptIn() before disabling Spark policy since OptIn() enables it.
+  OptIn();
+  policy::ScopedManagementServiceOverrideForTesting browser_management(
+      policy::ManagementServiceFactory::GetForProfile(profile_),
+      policy::EnterpriseManagementAuthority::CLOUD);
+  profile_->GetPrefs()->SetInteger(
+      glic::prefs::kGlicSparkPolicySettings,
+      static_cast<int>(glic::prefs::GlicSparkPolicyState::kDisabled));
+  auto* glic_service =
+      GlicKeyedServiceFactory::GetGlicKeyedService(profile_, /*create=*/false);
+  ASSERT_TRUE(glic_service);
+  ASSERT_EQ(glic_service->enabling().GetExperimentalTriggeringState(),
+            syncer::DeviceInfo::GlicExperimentalTriggeringState::kUnavailable);
+  ASSERT_EQ(glic_service->enabling().GetRequiredExperimentalOptIn(),
+            RequiredExperimentalOptIn::kNotNeeded);
+
+  ForegroundChrome();
+
+  auto result = update_future.Take();
+  EXPECT_FALSE(is_background_opt_in_notification_showing());
+  EXPECT_EQ(result.device_opt_in_result, DeviceOptInResult::kFailed);
+  EXPECT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 0u);
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorBackgroundOptInTest,
        ResentRequestSyncFailureStopsBackgroundWaitAndCleansUpHandler) {
   base::test::TestFuture<ExperimentalTriggeringResponse> update_future;
   EXPECT_FALSE(SendOptInRequest(update_future).has_value());
@@ -5710,7 +5887,7 @@ class FakeExperimentalTriggeringClient
 
 TEST_F(GlicExperimentalTriggeringCoordinatorTest,
        ManagerClientDisconnect_ResetsRemoteAndRunsPendingUpdatesCallbackFalse) {
-  GlicExperimentalTriggeringManager manager(nullptr, nullptr);
+  GlicExperimentalTriggeringManager manager(nullptr, nullptr, nullptr);
   EXPECT_FALSE(manager.IsClientBound());
 
   int bound_notifications = 0;
@@ -5730,7 +5907,7 @@ TEST_F(GlicExperimentalTriggeringCoordinatorTest,
                                            registration_future.GetCallback());
 
   // Wait until the Mojo request arrives at fake_client, then drop the pipe
-  // without replying (simulating a mid-handshake <webview> reload).
+  // without replying (simulating a mid-handshake guest reload).
   ASSERT_TRUE(base::test::RunUntil(
       [&]() { return fake_client.has_held_updates_reply(); }));
   fake_client.DisconnectWithoutReplying();
@@ -6179,7 +6356,7 @@ TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
             TaskUpdate::State::kRunning);
 
   // Simulate GlicInstanceImpl::CloseInstanceAndShutdown notifying synchronously
-  // right before <webview> teardown drops the Mojo updates pipe.
+  // right before guest teardown drops the Mojo updates pipe.
   test_triggering_manager_.NotifyInstanceWillBeDestroyed(
       GlicExperimentalTriggeringManager::InstanceTeardownReason::kTabClosed);
   test_triggering_manager_.ResetHandler();
@@ -6975,6 +7152,397 @@ TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
       histogram_tester, GlicExperimentalTriggeringSequenceAnomaly::kRequestGap,
       0);
   ExpectSequenceAnomalyTotalCount(histogram_tester, 2);
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
+       LockedFullscreen_RejectsDeviceOptInRequest) {
+  auto* glic_service =
+      GlicKeyedServiceFactory::GetGlicKeyedService(profile_, /*create=*/true);
+  ASSERT_TRUE(glic_service);
+  glic_service->enabling().SetExperimentalTriggeringEnabled(false);
+
+  coordinator_->set_is_any_browser_locked_fullscreen(true);
+
+  base::HistogramTester histogram_tester;
+  auto response = SendRequest(CreateRequest(DeviceOptInRequest{}));
+
+  ASSERT_TRUE(response.has_value());
+  ASSERT_TRUE(response->device_opt_in_result.has_value());
+  EXPECT_EQ(*response->device_opt_in_result, DeviceOptInResult::kFailed);
+#if !BUILDFLAG(IS_ANDROID)
+  EXPECT_EQ(glic_service->opt_in_controller().GetDialogWidgetForTesting(),
+            nullptr);
+#endif
+  EXPECT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 0u);
+  histogram_tester.ExpectUniqueSample(
+      "Glic.ExperimentalTriggering.IncomingMessageResult.SharingMessage",
+      GlicExperimentalTriggeringIncomingMessageResult::kLockedFullscreen, 1);
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
+       LockedFullscreen_RejectsTriggerActuationRequest) {
+  coordinator_->set_is_any_browser_locked_fullscreen(true);
+
+  base::HistogramTester histogram_tester;
+  auto response = SendRequest(
+      CreateRequest(TriggerActuationRequest{.initial_prompt = "hello"}));
+
+  ASSERT_TRUE(response.has_value());
+  ASSERT_TRUE(response->task_update.has_value());
+  EXPECT_EQ(response->task_update->state, TaskUpdate::State::kFailed);
+  EXPECT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 0u);
+  histogram_tester.ExpectUniqueSample(
+      "Glic.ExperimentalTriggering.IncomingMessageResult.SharingMessage",
+      GlicExperimentalTriggeringIncomingMessageResult::kLockedFullscreen, 1);
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
+       LockedFullscreen_RejectsExecuteActionsRequest) {
+  coordinator_->set_is_any_browser_locked_fullscreen(true);
+
+  base::HistogramTester histogram_tester;
+  auto response = SendRequest(CreateRequest(ExecuteActionsRequest{}));
+
+  ASSERT_TRUE(response.has_value());
+  ASSERT_TRUE(response->task_update.has_value());
+  EXPECT_EQ(response->task_update->state, TaskUpdate::State::kFailed);
+  EXPECT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 0u);
+  histogram_tester.ExpectUniqueSample(
+      "Glic.ExperimentalTriggering.IncomingMessageResult.SharingMessage",
+      GlicExperimentalTriggeringIncomingMessageResult::kLockedFullscreen, 1);
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
+       LockedFullscreen_RejectsGetScreenshotRequest) {
+  coordinator_->set_is_any_browser_locked_fullscreen(true);
+
+  base::HistogramTester histogram_tester;
+  GetScreenshotRequest screenshot_request;
+  screenshot_request.request_token = {1, 2, 3};
+  auto response = SendRequest(CreateRequest(std::move(screenshot_request)));
+
+  ASSERT_TRUE(response.has_value());
+  ASSERT_TRUE(response->screenshot_result.has_value());
+  EXPECT_EQ(response->screenshot_result->status,
+            ScreenshotResult::Status::kErrorDisabled);
+  histogram_tester.ExpectUniqueSample(
+      "Glic.ExperimentalTriggering.IncomingMessageResult.SharingMessage",
+      GlicExperimentalTriggeringIncomingMessageResult::kLockedFullscreen, 1);
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
+       LockedFullscreen_RejectsSubmitConfirmation) {
+  coordinator_->set_is_any_browser_locked_fullscreen(true);
+
+  base::HistogramTester histogram_tester;
+  SubmitConfirmation confirmation;
+  confirmation.confirmation_response = {1, 2, 3};
+  auto response = SendRequest(CreateRequest(std::move(confirmation)));
+
+  ASSERT_TRUE(response.has_value());
+  ASSERT_TRUE(response->confirmation_result.has_value());
+  EXPECT_EQ(response->confirmation_result->status,
+            ConfirmationResult::Status::kErrorUnavailable);
+  histogram_tester.ExpectUniqueSample(
+      "Glic.ExperimentalTriggering.IncomingMessageResult.SharingMessage",
+      GlicExperimentalTriggeringIncomingMessageResult::kLockedFullscreen, 1);
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
+       LockedFullscreen_AllowsStopActuationRequest) {
+  auto trigger_response = SendRequest(
+      CreateRequest(TriggerActuationRequest{.initial_prompt = "hello"}));
+  ASSERT_TRUE(trigger_response.has_value());
+  EXPECT_EQ(trigger_response->task_update->state, TaskUpdate::State::kStarting);
+
+  coordinator_->set_is_any_browser_locked_fullscreen(true);
+
+  auto stop_response = SendRequest(CreateRequest(StopActuationRequest{}));
+  ASSERT_TRUE(stop_response.has_value());
+  ASSERT_TRUE(stop_response->task_update.has_value());
+  EXPECT_EQ(stop_response->task_update->state, TaskUpdate::State::kStopped);
+  EXPECT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 0u);
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
+       LockedFullscreen_ReportsUnavailableInDeviceCapabilities) {
+  coordinator_->set_is_any_browser_locked_fullscreen(true);
+
+  DeviceCapabilities capabilities = coordinator_->GetDeviceCapabilities();
+  EXPECT_EQ(capabilities.browser_window_available, false);
+  EXPECT_EQ(capabilities.can_show_opt_in_ui, false);
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
+       LockedFullscreen_CancelsActiveSessionOnLockEntry) {
+  GlicKeyedService* glic_service =
+      GlicKeyedServiceFactory::GetGlicKeyedService(profile_, /*create=*/false);
+  ASSERT_TRUE(glic_service);
+
+  base::test::TestFuture<ExperimentalTriggeringResponse> update_future;
+  auto trigger_response = SendRequestWithCallback(
+      CreateRequest(TriggerActuationRequest{.initial_prompt = "hello"}),
+      update_future.GetRepeatingCallback());
+  ASSERT_TRUE(trigger_response.has_value());
+  EXPECT_EQ(trigger_response->task_update->state, TaskUpdate::State::kStarting);
+  ASSERT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 1u);
+
+  coordinator_->set_is_any_browser_locked_fullscreen(true);
+  glic_service->CloseAllForLockedFullscreen();
+
+  ExperimentalTriggeringResponse update = update_future.Take();
+  ASSERT_TRUE(update.task_update.has_value());
+  EXPECT_EQ(update.task_update->state, TaskUpdate::State::kFailed);
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return coordinator_->GetUpdatesHandlerMapSizeForTesting() == 0u;
+  }));
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
+       LockedFullscreen_PreventsReconnectGraceOnDisconnect) {
+  base::test::TestFuture<ExperimentalTriggeringResponse> update_future;
+  auto trigger_response = SendRequestWithCallback(
+      CreateRequest(TriggerActuationRequest{.initial_prompt = "hello"}),
+      update_future.GetRepeatingCallback());
+  ASSERT_TRUE(trigger_response.has_value());
+  EXPECT_EQ(trigger_response->task_update->state, TaskUpdate::State::kStarting);
+
+  coordinator_->set_is_any_browser_locked_fullscreen(true);
+  test_triggering_manager_.ResetHandler();
+
+  // Disconnect while locked fullscreen must fail immediately rather than
+  // waiting in reconnect grace.
+  ExperimentalTriggeringResponse update = update_future.Take();
+  ASSERT_TRUE(update.task_update.has_value());
+  EXPECT_EQ(update.task_update->state, TaskUpdate::State::kFailed);
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return coordinator_->GetUpdatesHandlerMapSizeForTesting() == 0u;
+  }));
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
+       LockedFullscreen_CancelsInFlightExecuteActionsOnLockEntry) {
+  GlicKeyedService* glic_service =
+      GlicKeyedServiceFactory::GetGlicKeyedService(profile_, /*create=*/false);
+  ASSERT_TRUE(glic_service);
+
+  // NiceMock suppresses warnings for ActorUiStateManager calling GetWeakPtr()
+  // on the controller during tab registration (configured via ON_CALL in
+  // MockActorUiTabController's constructor).
+  testing::NiceMock<actor::ui::MockActorUiTabController> mock_tab_controller(
+      mock_tab_);
+  // Keep the script-tool execution in flight so locked fullscreen entry cancels
+  // it before completion or timeout.
+  EXPECT_CALL(mock_tab_controller, OnUiTabStateChange)
+      .WillRepeatedly(
+          [](const actor::ui::UiTabState&, actor::ui::UiResultCallback) {});
+
+  ExperimentalTriggeringRequest request = CreateExecuteScriptToolRequest(
+      mock_tab_.GetHandle().raw_value(),
+      base::UnguessableToken::Create().ToString());
+  request.task_metadata->task_id = "task_456";
+
+  base::test::TestFuture<ExperimentalTriggeringResponse> update_future;
+  ASSERT_FALSE(
+      coordinator_
+          ->OnRequest(
+              kTestContextId, request,
+              ScopedIncomingMessageResultLogger(
+                  GlicMetricReporter(profile_),
+                  ScopedIncomingMessageResultLogger::Channel::kSharingMessage),
+              update_future.GetRepeatingCallback(), &mock_tab_)
+          .has_value());
+  ASSERT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 1u);
+  ASSERT_FALSE(update_future.IsReady());
+
+  coordinator_->set_is_any_browser_locked_fullscreen(true);
+  glic_service->CloseAllForLockedFullscreen();
+
+  ASSERT_TRUE(update_future.IsReady());
+  ExperimentalTriggeringResponse response = update_future.Take();
+  EXPECT_EQ(response.context_id, kTestContextId);
+  ASSERT_TRUE(response.task_metadata.has_value());
+  EXPECT_EQ(response.task_metadata->conversation_id, kTestConversationId);
+  EXPECT_EQ(response.task_metadata->task_id, "task_456");
+  ASSERT_TRUE(response.execute_actions_response.has_value());
+  EXPECT_EQ(
+      response.execute_actions_response->actions_result.action_result(),
+      static_cast<int32_t>(actor::mojom::ActionResultCode::kTaskWentAway));
+  EXPECT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 0u);
+
+  // Verify the actions timeout timer was stopped and does not emit a duplicate
+  // response later (default timeout is 2 minutes).
+  task_environment_.FastForwardBy(base::Minutes(3));
+  EXPECT_FALSE(update_future.IsReady());
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
+       LockedFullscreen_CancelsActiveReconnectGraceOnLockEntry) {
+  auto* service = static_cast<MockGlicKeyedService*>(
+      GlicKeyedServiceFactory::GetGlicKeyedService(profile_, /*create=*/false));
+  ASSERT_TRUE(service);
+  EXPECT_CALL(*service,
+              InvokeWithAutoSubmit(testing::_, testing::_, testing::_))
+      .Times(1);
+
+  base::test::TestFuture<ExperimentalTriggeringResponse> update_future;
+  auto trigger_response = SendRequestWithCallback(
+      CreateRequest(TriggerActuationRequest{.initial_prompt = "hello"}),
+      update_future.GetRepeatingCallback());
+  ASSERT_TRUE(trigger_response.has_value());
+  EXPECT_EQ(trigger_response->task_update->state, TaskUpdate::State::kStarting);
+
+  // Disconnect while unlocked so the session enters reconnect grace.
+  test_triggering_manager_.set_is_client_bound(false);
+  test_triggering_manager_.ResetHandler();
+  task_environment_.FastForwardBy(base::Milliseconds(50));
+  ASSERT_FALSE(update_future.IsReady());
+  ASSERT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 1u);
+
+  // Entering locked fullscreen must cancel the grace timer, emit a terminal
+  // failure, and clean up the handler.
+  coordinator_->set_is_any_browser_locked_fullscreen(true);
+  service->CloseAllForLockedFullscreen();
+
+  ASSERT_TRUE(update_future.IsReady());
+  ExperimentalTriggeringResponse update = update_future.Take();
+  ASSERT_TRUE(update.task_update.has_value());
+  EXPECT_EQ(update.task_update->state, TaskUpdate::State::kFailed);
+  EXPECT_EQ(update.task_update->data,
+            "Browser entered locked fullscreen mode.");
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return coordinator_->GetUpdatesHandlerMapSizeForTesting() == 0u;
+  }));
+
+  // A subsequent client rebound or timer advance must not re-deliver or emit
+  // another update.
+  test_triggering_manager_.SimulateClientRebound();
+  task_environment_.FastForwardBy(base::Seconds(15));
+  EXPECT_FALSE(update_future.IsReady());
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorWithTabTest,
+       LockedFullscreen_FailsOnClientReboundWhileLocked) {
+  auto* service = static_cast<MockGlicKeyedService*>(
+      GlicKeyedServiceFactory::GetGlicKeyedService(profile_, /*create=*/false));
+  ASSERT_TRUE(service);
+  EXPECT_CALL(*service,
+              InvokeWithAutoSubmit(testing::_, testing::_, testing::_))
+      .Times(1);
+
+  base::test::TestFuture<ExperimentalTriggeringResponse> update_future;
+  auto trigger_response = SendRequestWithCallback(
+      CreateRequest(TriggerActuationRequest{.initial_prompt = "hello"}),
+      update_future.GetRepeatingCallback());
+  ASSERT_TRUE(trigger_response.has_value());
+  EXPECT_EQ(trigger_response->task_update->state, TaskUpdate::State::kStarting);
+
+  // Enter reconnect grace while unlocked.
+  test_triggering_manager_.set_is_client_bound(false);
+  test_triggering_manager_.ResetHandler();
+  task_environment_.FastForwardBy(base::Milliseconds(50));
+  ASSERT_FALSE(update_future.IsReady());
+  ASSERT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 1u);
+
+  // If locked fullscreen becomes active before the client rebinds, rebound
+  // handling must cancel for locked fullscreen rather than re-delivering the
+  // prompt or reporting an unexpected client disconnect.
+  base::HistogramTester histogram_tester;
+  coordinator_->set_is_any_browser_locked_fullscreen(true);
+  test_triggering_manager_.SimulateClientRebound();
+
+  ASSERT_TRUE(update_future.IsReady());
+  ExperimentalTriggeringResponse update = update_future.Take();
+  ASSERT_TRUE(update.task_update.has_value());
+  EXPECT_EQ(update.task_update->state, TaskUpdate::State::kFailed);
+  EXPECT_EQ(update.task_update->data,
+            "Browser entered locked fullscreen mode.");
+  EXPECT_THAT(
+      update.task_update->metadata,
+      testing::Not(testing::Contains(testing::Key("chrome_error_code"))));
+  histogram_tester.ExpectUniqueSample(
+      "Glic.ExperimentalTriggering.ExecutionOutcome",
+      GlicExperimentalTriggeringExecutionOutcome::kInvokeErrorOther, 1);
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return coordinator_->GetUpdatesHandlerMapSizeForTesting() == 0u;
+  }));
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorOptInTest,
+       LockedFullscreen_CancelsPendingDeviceOptInOnLockEntry) {
+  GlicKeyedService* glic_service =
+      GlicKeyedServiceFactory::GetGlicKeyedService(profile_, /*create=*/false);
+  ASSERT_TRUE(glic_service);
+  glic_service->enabling().SetExperimentalTriggeringEnabled(false);
+
+  base::test::TestFuture<ExperimentalTriggeringResponse> update_future;
+  ASSERT_FALSE(SendRequestWithCallback(CreateRequest(DeviceOptInRequest{}),
+                                       update_future.GetRepeatingCallback())
+                   .has_value());
+  ASSERT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 1u);
+  ASSERT_FALSE(update_future.IsReady());
+
+  // Entering locked fullscreen must cancel the pending device opt-in with
+  // kFailed before the posted OnUIClosed(false) dismissal callback runs.
+  coordinator_->set_is_any_browser_locked_fullscreen(true);
+  glic_service->CloseAllForLockedFullscreen();
+
+  ASSERT_TRUE(update_future.IsReady());
+  ExperimentalTriggeringResponse response = update_future.Take();
+  ASSERT_TRUE(response.device_opt_in_result.has_value());
+  EXPECT_EQ(*response.device_opt_in_result, DeviceOptInResult::kFailed);
+  EXPECT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 0u);
+
+  // Flush the posted OnUIClosed(false) task to confirm it is a no-op and does
+  // not emit a duplicate kDeclined response.
+  base::RunLoop run_loop;
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, run_loop.QuitClosure());
+  run_loop.Run();
+  EXPECT_FALSE(update_future.IsReady());
+}
+
+TEST_F(GlicExperimentalTriggeringCoordinatorOptInTest,
+       LockedFullscreen_CancelsPendingDeviceOptInAndActiveSessionOnLockEntry) {
+  GlicKeyedService* glic_service =
+      GlicKeyedServiceFactory::GetGlicKeyedService(profile_, /*create=*/false);
+  ASSERT_TRUE(glic_service);
+
+  StartActuationSession();
+  glic_service->enabling().SetExperimentalTriggeringEnabled(false);
+
+  std::vector<ExperimentalTriggeringResponse> responses;
+  auto record =
+      base::BindLambdaForTesting([&](ExperimentalTriggeringResponse response) {
+        responses.push_back(std::move(response));
+      });
+  ASSERT_FALSE(
+      SendRequestWithCallback(CreateRequest(DeviceOptInRequest{}), record)
+          .has_value());
+  ASSERT_EQ(coordinator_->GetUpdatesHandlerMapSizeForTesting(), 1u);
+  ASSERT_TRUE(responses.empty());
+
+  coordinator_->set_is_any_browser_locked_fullscreen(true);
+  glic_service->CloseAllForLockedFullscreen();
+
+  ASSERT_EQ(responses.size(), 2u);
+  ASSERT_TRUE(responses[0].device_opt_in_result.has_value());
+  EXPECT_EQ(*responses[0].device_opt_in_result, DeviceOptInResult::kFailed);
+  ASSERT_TRUE(responses[1].task_update.has_value());
+  EXPECT_EQ(responses[1].task_update->state, TaskUpdate::State::kFailed);
+  EXPECT_EQ(responses[1].task_update->data,
+            "Browser entered locked fullscreen mode.");
+
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return coordinator_->GetUpdatesHandlerMapSizeForTesting() == 0u;
+  }));
+  // Flush any remaining posted OnUIClosed(false) task to ensure no duplicate
+  // kDeclined response is sent.
+  base::RunLoop run_loop;
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, run_loop.QuitClosure());
+  run_loop.Run();
+  EXPECT_EQ(responses.size(), 2u);
 }
 
 }  // namespace

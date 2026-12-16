@@ -68,10 +68,6 @@
 #include "ui/base/data_transfer_policy/data_transfer_policy_controller.h"
 #include "url/gurl.h"
 
-#if BUILDFLAG(IS_CHROMEOS)
-#include "content/public/common/url_constants.h"
-#endif  // BUILDFLAG(IS_CHROMEOS)
-
 namespace content {
 
 namespace {
@@ -140,9 +136,9 @@ class FrameClipboardContext : public ClipboardHostImpl::Context {
   }
 
 #if BUILDFLAG(IS_CHROMEOS)
-  bool IncludeAllTypesWhenFilesPresent() override {
-    return render_frame_host_->GetMainFrame()->GetLastCommittedURL().SchemeIs(
-        kChromeUIScheme);
+  bool CanUseFileSystemCustomData() const override {
+    return GetContentClient()->browser()->CanUseFileSystemCustomData(
+        render_frame_host_->GetLastCommittedOrigin());
   }
 #endif
 
@@ -234,7 +230,7 @@ class ServiceWorkerClipboardContext : public ClipboardHostImpl::Context {
   void OnTextCopiedToClipboard(const std::u16string&) override {}
 
 #if BUILDFLAG(IS_CHROMEOS)
-  bool IncludeAllTypesWhenFilesPresent() override { return false; }
+  bool CanUseFileSystemCustomData() const override { return false; }
 #endif
 
  private:
@@ -461,7 +457,7 @@ void ClipboardHostImpl::OnGetAllAvailableFormatsForReadAvailableTypes(
 #if BUILDFLAG(IS_CHROMEOS)
   // ChromeOS FilesApp must include the custom 'fs/sources', etc data for
   // paste that it put on the clipboard during copy (crbug.com/271078230).
-  if (context_->IncludeAllTypesWhenFilesPresent()) {
+  if (context_->CanUseFileSystemCustomData()) {
     file_type_only = false;
   }
 #endif  // BUILDFLAG(IS_CHROMEOS)
@@ -753,7 +749,11 @@ void ClipboardHostImpl::OnReadPngWithText(
 
 void ClipboardHostImpl::ReadFiles(ui::ClipboardBuffer clipboard_buffer,
                                   ReadFilesCallback callback) {
-  if (!IsPasteAllowed()) {
+  // File paste and ChildProcessSecurityPolicy file read grants only apply to
+  // the standard copy/paste clipboard. Selection buffers (such as X11 PRIMARY
+  // on Linux) only support plain-text paste and must not grant file access.
+  if (!IsPasteAllowed() ||
+      clipboard_buffer != ui::ClipboardBuffer::kCopyPaste) {
     std::move(callback).Run(blink::mojom::ClipboardFiles::New());
     return;
   }
@@ -954,6 +954,22 @@ void ClipboardHostImpl::WriteDataTransferCustomData(
   }
   ClipboardPasteData clipboard_paste_data;
   clipboard_paste_data.custom_data = data;
+
+#if BUILDFLAG(IS_CHROMEOS)
+  // `fs/*` custom DataTransfer types are reserved for the ChromeOS Files app.
+  // Strip them unless the writing frame's origin is allowed to use them.
+  if (!context_->CanUseFileSystemCustomData()) {
+    if (base::EraseIf(clipboard_paste_data.custom_data,
+                      [](const auto& kv) {
+                        return base::StartsWith(
+                            kv.first, u"fs/",
+                            base::CompareCase::INSENSITIVE_ASCII);
+                      }) > 0 &&
+        clipboard_paste_data.custom_data.empty()) {
+      return;
+    }
+  }
+#endif  // BUILDFLAG(IS_CHROMEOS)
 
   ++pending_writes_;
   GetContentClient()->browser()->IsClipboardCopyAllowedByPolicy(
@@ -1226,6 +1242,18 @@ void ClipboardHostImpl::PasteIfPolicyAllowed(
     ui::ClipboardSequenceNumberToken seqno,
     ClipboardPasteData clipboard_paste_data,
     IsClipboardPasteAllowedCallback callback) {
+  // The read was allowed for the clipboard contents identified by `seqno`, but
+  // the platform read can run much later: ClipboardWin reads on a worker
+  // sequence, behind any earlier reads. If the clipboard changed meanwhile,
+  // `clipboard_paste_data` may hold contents written after the read was
+  // allowed, e.g. copied in another application after this document lost
+  // focus. There is no way to tell which contents were read, so return none.
+  if (ui::Clipboard::GetForCurrentThread()->GetSequenceNumber(
+          clipboard_buffer) != seqno) {
+    std::move(callback).Run(std::nullopt);
+    return;
+  }
+
   std::optional<size_t> data_size;
   if (clipboard_paste_data.file_paths.empty()) {
     data_size = clipboard_paste_data.size();

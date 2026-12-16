@@ -11,6 +11,8 @@
 
 #include "base/android/jni_string.h"
 #include "base/functional/callback_helpers.h"
+#include "base/strings/string_util.h"
+#include "base/test/bind.h"
 #include "base/test/scoped_feature_list.h"
 #include "chrome/browser/ui/android/exclusive_access/exclusive_access_context_android.h"
 #include "chrome/browser/ui/ui_features.h"
@@ -33,7 +35,10 @@ class MockBridge : public ExclusiveAccessBubbleAndroid::Bridge {
  public:
   MOCK_METHOD(void, Show, (), (override));
   MOCK_METHOD(void, Hide, (), (override));
-  MOCK_METHOD(void, Update, (const std::u16string& text), (override));
+  MOCK_METHOD(void,
+              Update,
+              (const std::u16string& text, bool is_browser_fullscreen_snackbar),
+              (override));
   MOCK_METHOD(bool, IsVisible, (), (const, override));
   MOCK_METHOD(bool, IsKeyboardConnected, (), (const, override));
   MOCK_METHOD(std::u16string,
@@ -53,7 +58,7 @@ TEST_F(ExclusiveAccessBubbleAndroidTest, UpdateEarlyOutsWhenAlreadyShown) {
 
   EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
   EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected()).WillOnce(Return(false));
-  EXPECT_CALL(*mock_bridge_ptr, Update(_)).Times(1);
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, false)).Times(1);
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
 
   ExclusiveAccessBubbleAndroid bubble(params, base::DoNothing(),
@@ -65,7 +70,7 @@ TEST_F(ExclusiveAccessBubbleAndroidTest, UpdateEarlyOutsWhenAlreadyShown) {
   EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(true));
 
   // Update with same params should early out because already_shown is true.
-  EXPECT_CALL(*mock_bridge_ptr, Update(_)).Times(0);
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, _)).Times(0);
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(0);
   bubble.Update(params, base::DoNothing());
 
@@ -81,7 +86,7 @@ TEST_F(ExclusiveAccessBubbleAndroidTest, WasShownFlagPreventsResurrection) {
 
   EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
   EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected()).WillOnce(Return(false));
-  EXPECT_CALL(*mock_bridge_ptr, Update(_)).Times(1);
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, false)).Times(1);
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
 
   ExclusiveAccessBubbleAndroid bubble(params, base::DoNothing(),
@@ -91,7 +96,7 @@ TEST_F(ExclusiveAccessBubbleAndroidTest, WasShownFlagPreventsResurrection) {
 
   // Second update with same params should early out because was_shown_ is true.
   EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
-  EXPECT_CALL(*mock_bridge_ptr, Update(_)).Times(0);
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, _)).Times(0);
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(0);
   bubble.Update(params, base::DoNothing());
 
@@ -99,7 +104,7 @@ TEST_F(ExclusiveAccessBubbleAndroidTest, WasShownFlagPreventsResurrection) {
 
   EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
   EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected()).WillOnce(Return(false));
-  EXPECT_CALL(*mock_bridge_ptr, Update(_)).Times(1);
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, false)).Times(1);
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
 
   params.force_update = true;
@@ -117,7 +122,7 @@ TEST_F(ExclusiveAccessBubbleAndroidTest, WasShownFlagPreventsResurrection) {
   params.force_update = false;
   EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
   EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected()).WillOnce(Return(false));
-  EXPECT_CALL(*mock_bridge_ptr, Update(_)).Times(1);
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, false)).Times(1);
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
   bubble.Update(params, base::DoNothing());
 
@@ -134,7 +139,7 @@ TEST_F(ExclusiveAccessBubbleAndroidTest, SnoozeResetForciblyReshowsNotice) {
   // Initial show on creation.
   EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
   EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected()).WillOnce(Return(false));
-  EXPECT_CALL(*mock_bridge_ptr, Update(_)).Times(1);
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, false)).Times(1);
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
 
   auto bubble = std::make_unique<ExclusiveAccessBubbleAndroid>(
@@ -157,7 +162,7 @@ TEST_F(ExclusiveAccessBubbleAndroidTest, SnoozeResetForciblyReshowsNotice) {
   // override the was_shown_ latch).
   EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
   EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected()).WillOnce(Return(false));
-  EXPECT_CALL(*mock_bridge_ptr, Update(_)).Times(1);
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, false)).Times(1);
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
 
   context.OnExclusiveAccessUserInput();
@@ -176,7 +181,7 @@ TEST_F(ExclusiveAccessBubbleAndroidTest,
 
   EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
   EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected()).WillOnce(Return(false));
-  EXPECT_CALL(*mock_bridge_ptr, Update(_)).Times(1);
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, false)).Times(1);
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
 
   ExclusiveAccessBubbleAndroid bubble(initial_params, base::DoNothing(),
@@ -194,7 +199,7 @@ TEST_F(ExclusiveAccessBubbleAndroidTest,
 
   EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
   EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected()).WillOnce(Return(false));
-  EXPECT_CALL(*mock_bridge_ptr, Update(_)).Times(1);
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, false)).Times(1);
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
 
   bubble.Update(update_params, base::DoNothing());
@@ -221,7 +226,7 @@ TEST_F(ExclusiveAccessBubbleAndroidTest,
   EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
   EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected())
       .WillRepeatedly(Return(true));
-  EXPECT_CALL(*mock_bridge_ptr, Update(_)).Times(1);
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, false)).Times(1);
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
 
   auto bubble = std::make_unique<ExclusiveAccessBubbleAndroid>(
@@ -237,7 +242,7 @@ TEST_F(ExclusiveAccessBubbleAndroidTest,
   EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
   EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected())
       .WillRepeatedly(Return(true));
-  EXPECT_CALL(*mock_bridge_ptr, Update(_)).Times(1);
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, false)).Times(1);
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
 
   bubble_ptr->Update(lock_params, base::DoNothing());
@@ -262,7 +267,8 @@ TEST_F(ExclusiveAccessBubbleAndroidTest,
           EXCLUSIVE_ACCESS_BUBBLE_TYPE_KEYBOARD_LOCK_EXIT_INSTRUCTION,
           l10n_util::GetStringUTF16(IDS_APP_ESC_KEY), std::nullopt,
           /*has_download=*/false, /*notify_overridden=*/false);
-  EXPECT_CALL(*mock_bridge_ptr, Update(expected_text)).Times(1);
+  base::RemoveChars(expected_text, u"|", &expected_text);
+  EXPECT_CALL(*mock_bridge_ptr, Update(expected_text, false)).Times(1);
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
 
   context.OnExclusiveAccessUserInput();
@@ -290,7 +296,7 @@ TEST_F(ExclusiveAccessBubbleAndroidTest,
       .WillRepeatedly(Return(false));
 
   EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
-  EXPECT_CALL(*mock_bridge_ptr, Update(format_text(false))).Times(1);
+  EXPECT_CALL(*mock_bridge_ptr, Update(format_text(false), false)).Times(1);
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
   ExclusiveAccessBubbleAndroid bubble(params, base::DoNothing(),
                                       std::move(mock_bridge));
@@ -302,7 +308,7 @@ TEST_F(ExclusiveAccessBubbleAndroidTest,
   params.has_download = true;
   params.force_update = true;
   EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(true));
-  EXPECT_CALL(*mock_bridge_ptr, Update(format_text(true))).Times(1);
+  EXPECT_CALL(*mock_bridge_ptr, Update(format_text(true), false)).Times(1);
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
   bubble.Update(params, base::DoNothing());
   EXPECT_TRUE(bubble.params().has_download);
@@ -314,7 +320,7 @@ TEST_F(ExclusiveAccessBubbleAndroidTest,
   params.has_download = false;
   params.force_update = false;
   EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(true));
-  EXPECT_CALL(*mock_bridge_ptr, Update(format_text(false))).Times(1);
+  EXPECT_CALL(*mock_bridge_ptr, Update(format_text(false), false)).Times(1);
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
   bubble.Update(params, base::DoNothing());
   EXPECT_FALSE(bubble.params().has_download);
@@ -340,7 +346,7 @@ TEST_F(ExclusiveAccessBubbleAndroidTest,
   std::u16string captured_text;
   EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
   EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected()).WillOnce(Return(true));
-  EXPECT_CALL(*mock_bridge_ptr, Update(_))
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, false))
       .WillOnce(testing::SaveArg<0>(&captured_text));
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
 
@@ -349,11 +355,14 @@ TEST_F(ExclusiveAccessBubbleAndroidTest,
   testing::Mock::VerifyAndClearExpectations(mock_bridge_ptr);
 
   const std::u16string esc = l10n_util::GetStringUTF16(IDS_APP_ESC_KEY);
-  EXPECT_EQ(captured_text,
-            exclusive_access_bubble::GetInstructionTextForType(
-                EXCLUSIVE_ACCESS_BUBBLE_TYPE_NONE, esc, std::nullopt,
-                /*has_download=*/true, /*notify_overridden=*/false));
+  std::u16string expected_text =
+      exclusive_access_bubble::GetInstructionTextForType(
+          EXCLUSIVE_ACCESS_BUBBLE_TYPE_NONE, esc, std::nullopt,
+          /*has_download=*/true, /*notify_overridden=*/false);
+  base::RemoveChars(expected_text, u"|", &expected_text);
+  EXPECT_EQ(captured_text, expected_text);
   EXPECT_NE(captured_text.find(esc), std::u16string::npos);
+  EXPECT_EQ(captured_text.find(u'|'), std::u16string::npos);
 }
 
 TEST(ExclusiveAccessBubbleAndroidOriginElisionTest, GetOriginString) {
@@ -449,7 +458,7 @@ TEST_F(ExclusiveAccessBubbleAndroidTest, LongOriginIsElidedInBubbleNotice) {
   std::u16string captured_text;
   EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
   EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected()).WillOnce(Return(true));
-  EXPECT_CALL(*mock_bridge_ptr, Update(_))
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, false))
       .WillOnce(testing::SaveArg<0>(&captured_text));
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
 
@@ -463,8 +472,10 @@ TEST_F(ExclusiveAccessBubbleAndroidTest, LongOriginIsElidedInBubbleNotice) {
           l10n_util::GetStringUTF16(IDS_APP_ESC_KEY),
           u"\u2026ice-check.signin-attempt-4.evil.example",
           /*has_download=*/false, /*notify_overridden=*/false);
+  base::RemoveChars(expected_text, u"|", &expected_text);
   EXPECT_EQ(captured_text, expected_text);
   EXPECT_EQ(captured_text.find(u"accounts.google.com"), std::u16string::npos);
+  EXPECT_EQ(captured_text.find(u'|'), std::u16string::npos);
 }
 
 TEST_F(ExclusiveAccessBubbleAndroidTest,
@@ -485,12 +496,228 @@ TEST_F(ExclusiveAccessBubbleAndroidTest,
               GetCustomFullscreenExitInstruction(
                   std::optional<std::u16string>(u"example.com")))
       .WillOnce(Return(gesture_nav_instruction));
-  EXPECT_CALL(*mock_bridge_ptr, Update(gesture_nav_instruction)).Times(1);
+  EXPECT_CALL(*mock_bridge_ptr, Update(gesture_nav_instruction, false))
+      .Times(1);
   EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
 
   ExclusiveAccessBubbleAndroid bubble(params, base::DoNothing(),
                                       std::move(mock_bridge));
   testing::Mock::VerifyAndClearExpectations(mock_bridge_ptr);
+
+  EXPECT_CALL(*mock_bridge_ptr, Hide()).Times(1);
+}
+
+TEST_F(ExclusiveAccessBubbleAndroidTest,
+       BrowserFullscreenSnackbarFlagAndDownloadOverride) {
+  ExclusiveAccessBubbleParams params;
+  params.type =
+      EXCLUSIVE_ACCESS_BUBBLE_TYPE_BROWSER_FULLSCREEN_EXIT_INSTRUCTION;
+
+  auto mock_bridge = std::make_unique<MockBridge>();
+  auto* mock_bridge_ptr = mock_bridge.get();
+
+  EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
+  EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected())
+      .WillRepeatedly(Return(true));
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, true)).Times(1);
+  EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
+
+  ExclusiveAccessBubbleAndroid bubble(params, base::DoNothing(),
+                                      std::move(mock_bridge));
+  testing::Mock::VerifyAndClearExpectations(mock_bridge_ptr);
+
+  // When a download notice overrides the browser fullscreen snackbar,
+  // is_browser_fullscreen_snackbar must be false so download notifications are
+  // not counted as browser fullscreen exit snackbars.
+  ExclusiveAccessBubbleParams download_params;
+  download_params.type = EXCLUSIVE_ACCESS_BUBBLE_TYPE_NONE;
+  download_params.has_download = true;
+  download_params.force_update = true;
+  EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(true));
+  EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected()).WillOnce(Return(true));
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, false)).Times(1);
+  EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
+
+  bubble.Update(download_params, base::DoNothing());
+  testing::Mock::VerifyAndClearExpectations(mock_bridge_ptr);
+
+  EXPECT_CALL(*mock_bridge_ptr, Hide()).Times(1);
+}
+
+TEST_F(ExclusiveAccessBubbleAndroidTest,
+       SuppressBubbleUpdatesSkipsNonEmptyUpdatesAndAllowsHide) {
+  ExclusiveAccessBubbleParams tab_params;
+  tab_params.type = EXCLUSIVE_ACCESS_BUBBLE_TYPE_FULLSCREEN_EXIT_INSTRUCTION;
+
+  auto mock_bridge = std::make_unique<MockBridge>();
+  auto* mock_bridge_ptr = mock_bridge.get();
+
+  EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
+  EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected())
+      .WillRepeatedly(Return(true));
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, false)).Times(1);
+  EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
+
+  auto bubble = std::make_unique<ExclusiveAccessBubbleAndroid>(
+      tab_params, base::DoNothing(), std::move(mock_bridge));
+  testing::Mock::VerifyAndClearExpectations(mock_bridge_ptr);
+
+  ExclusiveAccessContextAndroid context;
+  context.SetBubbleForTesting(std::move(bubble));
+
+  ExclusiveAccessBubbleParams browser_params;
+  browser_params.type =
+      EXCLUSIVE_ACCESS_BUBBLE_TYPE_BROWSER_FULLSCREEN_EXIT_INSTRUCTION;
+
+  {
+    base::AutoReset<bool> suppress = context.SuppressBubbleUpdates();
+
+    // Non-empty bubble updates are suppressed while AutoReset is active.
+    EXPECT_CALL(*mock_bridge_ptr, Update(_, _)).Times(0);
+    EXPECT_CALL(*mock_bridge_ptr, Show()).Times(0);
+    std::optional<ExclusiveAccessBubbleHideReason> hide_reason;
+    context.UpdateExclusiveAccessBubble(
+        browser_params,
+        base::BindLambdaForTesting([&](ExclusiveAccessBubbleHideReason reason) {
+          hide_reason = reason;
+        }));
+    EXPECT_EQ(hide_reason, ExclusiveAccessBubbleHideReason::kNotShown);
+    testing::Mock::VerifyAndClearExpectations(mock_bridge_ptr);
+
+    // Hiding via EXCLUSIVE_ACCESS_BUBBLE_TYPE_NONE still runs normally.
+    ExclusiveAccessBubbleParams none_params;
+    none_params.type = EXCLUSIVE_ACCESS_BUBBLE_TYPE_NONE;
+    EXPECT_CALL(*mock_bridge_ptr, Hide()).Times(1);
+    context.UpdateExclusiveAccessBubble(none_params, base::DoNothing());
+    testing::Mock::VerifyAndClearExpectations(mock_bridge_ptr);
+  }
+
+  // Once AutoReset goes out of scope, non-empty bubble updates resume normally.
+  EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
+  EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected()).WillOnce(Return(true));
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, true)).Times(1);
+  EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
+  context.UpdateExclusiveAccessBubble(browser_params, base::DoNothing());
+  testing::Mock::VerifyAndClearExpectations(mock_bridge_ptr);
+
+  EXPECT_CALL(*mock_bridge_ptr, Hide()).Times(1);
+}
+
+TEST_F(ExclusiveAccessBubbleAndroidTest,
+       KeyboardNoticeStripsKeyNameDelimiters) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndEnableFeature(
+      features::kPressAndHoldEscToExitBrowserFullscreen);
+
+  const std::u16string esc = l10n_util::GetStringUTF16(IDS_APP_ESC_KEY);
+  const std::u16string raw_text =
+      exclusive_access_bubble::GetInstructionTextForType(
+          EXCLUSIVE_ACCESS_BUBBLE_TYPE_BROWSER_FULLSCREEN_EXIT_INSTRUCTION, esc,
+          std::nullopt, /*has_download=*/false, /*notify_overridden=*/false);
+  ASSERT_NE(raw_text.find(u'|'), std::u16string::npos);
+
+  ExclusiveAccessBubbleParams params;
+  params.type =
+      EXCLUSIVE_ACCESS_BUBBLE_TYPE_BROWSER_FULLSCREEN_EXIT_INSTRUCTION;
+
+  auto mock_bridge = std::make_unique<MockBridge>();
+  auto* mock_bridge_ptr = mock_bridge.get();
+
+  std::u16string captured_text;
+  EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
+  EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected()).WillOnce(Return(true));
+  EXPECT_CALL(*mock_bridge_ptr,
+              Update(_, /*is_browser_fullscreen_snackbar=*/true))
+      .WillOnce(testing::SaveArg<0>(&captured_text));
+  EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
+
+  ExclusiveAccessBubbleAndroid bubble(params, base::DoNothing(),
+                                      std::move(mock_bridge));
+  testing::Mock::VerifyAndClearExpectations(mock_bridge_ptr);
+
+  std::u16string expected_text;
+  base::RemoveChars(raw_text, u"|", &expected_text);
+  EXPECT_EQ(captured_text, expected_text);
+  EXPECT_NE(captured_text.find(esc), std::u16string::npos);
+  EXPECT_EQ(captured_text.find(u'|'), std::u16string::npos);
+
+  EXPECT_CALL(*mock_bridge_ptr, Hide()).Times(1);
+}
+
+TEST_F(ExclusiveAccessBubbleAndroidTest, DownloadNotificationPreservesOrigin) {
+  const url::Origin origin = url::Origin::Create(GURL("https://example.com"));
+  ExclusiveAccessBubbleParams initial_params;
+  initial_params.origin = origin;
+  initial_params.type =
+      EXCLUSIVE_ACCESS_BUBBLE_TYPE_FULLSCREEN_EXIT_INSTRUCTION;
+
+  auto mock_bridge = std::make_unique<MockBridge>();
+  auto* mock_bridge_ptr = mock_bridge.get();
+
+  std::u16string last_text;
+  EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(false));
+  EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected()).WillOnce(Return(false));
+  EXPECT_CALL(*mock_bridge_ptr, GetCustomFullscreenExitInstruction(_))
+      .WillOnce(Return(std::u16string()));
+  EXPECT_CALL(*mock_bridge_ptr, Update(_, false))
+      .WillOnce(testing::SaveArg<0>(&last_text));
+  EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
+
+  ExclusiveAccessBubbleAndroid bubble(initial_params, base::DoNothing(),
+                                      std::move(mock_bridge));
+  EXPECT_TRUE(last_text.contains(u"example.com"));
+
+  auto update_download = [&](const ExclusiveAccessBubbleParams& params) {
+    testing::Mock::VerifyAndClearExpectations(mock_bridge_ptr);
+    EXPECT_CALL(*mock_bridge_ptr, IsVisible()).WillOnce(Return(true));
+    EXPECT_CALL(*mock_bridge_ptr, IsKeyboardConnected())
+        .WillOnce(Return(false));
+    EXPECT_CALL(*mock_bridge_ptr, Update(_, false))
+        .WillOnce(testing::SaveArg<0>(&last_text));
+    EXPECT_CALL(*mock_bridge_ptr, Show()).Times(1);
+    bubble.Update(params, base::DoNothing());
+  };
+
+  // Download update with NONE type preserves the active origin and type.
+  update_download({.has_download = true, .force_update = true});
+  EXPECT_EQ(bubble.params().origin, origin);
+  EXPECT_EQ(bubble.params().type,
+            EXCLUSIVE_ACCESS_BUBBLE_TYPE_FULLSCREEN_EXIT_INSTRUCTION);
+  EXPECT_TRUE(last_text.contains(u"example.com"));
+
+  // Download update with an explicit type replaces both origin and type.
+  const url::Origin other_origin =
+      url::Origin::Create(GURL("https://other.test"));
+  update_download(
+      {.origin = other_origin,
+       .type = EXCLUSIVE_ACCESS_BUBBLE_TYPE_KEYBOARD_LOCK_EXIT_INSTRUCTION,
+       .has_download = true,
+       .force_update = true});
+  EXPECT_EQ(bubble.params().origin, other_origin);
+  EXPECT_EQ(bubble.params().type,
+            EXCLUSIVE_ACCESS_BUBBLE_TYPE_KEYBOARD_LOCK_EXIT_INSTRUCTION);
+  EXPECT_TRUE(last_text.contains(u"other.test"));
+  EXPECT_FALSE(last_text.contains(u"example.com"));
+
+  // Download update with an explicit type and opaque origin clears the stale
+  // origin.
+  update_download(
+      {.type = EXCLUSIVE_ACCESS_BUBBLE_TYPE_FULLSCREEN_EXIT_INSTRUCTION,
+       .has_download = true,
+       .force_update = true});
+  EXPECT_TRUE(bubble.params().origin.opaque());
+  EXPECT_EQ(bubble.params().type,
+            EXCLUSIVE_ACCESS_BUBBLE_TYPE_FULLSCREEN_EXIT_INSTRUCTION);
+  EXPECT_FALSE(last_text.contains(u"other.test"));
+
+  // Download update with NONE type keeps the opaque origin even when incoming
+  // params carry an origin.
+  update_download(
+      {.origin = origin, .has_download = true, .force_update = true});
+  EXPECT_TRUE(bubble.params().origin.opaque());
+  EXPECT_EQ(bubble.params().type,
+            EXCLUSIVE_ACCESS_BUBBLE_TYPE_FULLSCREEN_EXIT_INSTRUCTION);
+  EXPECT_FALSE(last_text.contains(u"example.com"));
 
   EXPECT_CALL(*mock_bridge_ptr, Hide()).Times(1);
 }

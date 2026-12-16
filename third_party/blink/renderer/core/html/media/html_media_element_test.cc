@@ -4,24 +4,32 @@
 
 #include "third_party/blink/renderer/core/html/media/html_media_element.h"
 
+#include "base/functional/callback.h"
+#include "base/functional/function_ref.h"
 #include "base/memory/raw_ptr.h"
 #include "base/run_loop.h"
 #include "base/test/gtest_util.h"
 #include "base/time/time_override.h"
 #include "base/unguessable_token.h"
+#include "media/base/cdm_config.h"
 #include "media/base/media_content_type.h"
 #include "media/base/media_switches.h"
 #include "media/base/media_track.h"
 #include "media/mojo/mojom/media_player.mojom-blink.h"
 #include "partition_alloc/partition_alloc.h"
 #include "services/media_session/public/mojom/media_session.mojom-blink.h"
+#include "services/network/public/cpp/permissions_policy/permissions_policy.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/mojom/autoplay/autoplay.mojom-blink.h"
+#include "third_party/blink/public/mojom/page/page.mojom-blink.h"
 #include "third_party/blink/public/platform/scheduler/test/renderer_scheduler_test_support.h"
 #include "third_party/blink/public/platform/web_audio_source_provider_impl.h"
 #include "third_party/blink/public/platform/web_media_player.h"
 #include "third_party/blink/public/platform/web_media_player_source.h"
+#include "third_party/blink/public/web/web_navigation_params.h"
+#include "third_party/blink/renderer/bindings/core/v8/script_promise.h"
+#include "third_party/blink/renderer/bindings/core/v8/v8_binding_for_core.h"
 #include "third_party/blink/renderer/core/css/css_default_style_sheets.h"
 #include "third_party/blink/renderer/core/dom/dom_implementation.h"
 #include "third_party/blink/renderer/core/dom/element.h"
@@ -36,8 +44,10 @@
 #include "third_party/blink/renderer/core/html/html_source_element.h"
 #include "third_party/blink/renderer/core/html/media/html_audio_element.h"
 #include "third_party/blink/renderer/core/html/media/html_video_element.h"
+#include "third_party/blink/renderer/core/html/media/media_controls.h"
 #include "third_party/blink/renderer/core/html/media/media_error.h"
 #include "third_party/blink/renderer/core/html/media/media_source_attachment.h"
+#include "third_party/blink/renderer/core/html/media/media_source_handle.h"
 #include "third_party/blink/renderer/core/html/media/media_video_visibility_tracker.h"
 #include "third_party/blink/renderer/core/html/time_ranges.h"
 #include "third_party/blink/renderer/core/html/track/audio_track_list.h"
@@ -46,12 +56,15 @@
 #include "third_party/blink/renderer/core/html/track/video_track_list.h"
 #include "third_party/blink/renderer/core/intersection_observer/intersection_observer_entry.h"
 #include "third_party/blink/renderer/core/loader/empty_clients.h"
+#include "third_party/blink/renderer/core/loader/frame_loader.h"
 #include "third_party/blink/renderer/core/page/page.h"
 #include "third_party/blink/renderer/core/testing/dummy_page_holder.h"
 #include "third_party/blink/renderer/platform/audio/audio_bus.h"
 #include "third_party/blink/renderer/platform/audio/audio_source_provider_client.h"
 #include "third_party/blink/renderer/platform/bindings/exception_state.h"
+#include "third_party/blink/renderer/platform/bindings/trace_wrapper_v8_reference.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+#include "third_party/blink/renderer/platform/heap/thread_state.h"
 #include "third_party/blink/renderer/platform/heap/thread_state_scopes.h"
 #include "third_party/blink/renderer/platform/mediastream/media_stream_descriptor.h"
 #include "third_party/blink/renderer/platform/network/network_state_notifier.h"
@@ -65,6 +78,8 @@
 #include "third_party/blink/renderer/platform/wtf/text/format.h"
 #include "third_party/blink/renderer/platform/wtf/vector.h"
 #include "ui/gfx/geometry/size.h"
+#include "v8/include/v8-isolate.h"
+#include "v8/include/v8-promise.h"
 
 using ::testing::_;
 using ::testing::AnyNumber;
@@ -104,6 +119,56 @@ void SimulateRequestSeekTo(HTMLMediaElement* element,
       seek_time);
 }
 
+class EventCountingListener final : public NativeEventListener {
+ public:
+  void Invoke(ExecutionContext*, Event*) override { ++count_; }
+  int count() const { return count_; }
+
+ private:
+  int count_ = 0;
+};
+
+class PlayOnPrerenderActivation final : public NativeEventListener {
+ public:
+  PlayOnPrerenderActivation(HTMLMediaElement* media,
+                            ScriptState* script_state,
+                            bool should_pause_after_play)
+      : media_(media),
+        script_state_(script_state),
+        should_pause_after_play_(should_pause_after_play) {}
+
+  void Invoke(ExecutionContext*, Event*) override {
+    auto promise = media_->playForBindings(script_state_);
+    promise.MarkAsSilent();
+    EXPECT_EQ(v8::Promise::kPending, promise.V8Promise()->State());
+    EXPECT_TRUE(media_->paused());
+    promise_.Reset(script_state_->GetIsolate(), promise.V8Promise());
+    if (should_pause_after_play_) {
+      media_->pause();
+    }
+  }
+
+  bool HasPromise() const { return !promise_.IsEmpty(); }
+
+  ScriptPromise<IDLUndefined> GetPromise() const {
+    return ScriptPromise<IDLUndefined>::FromV8Promise(
+        script_state_->GetIsolate(), promise_.Get(script_state_->GetIsolate()));
+  }
+
+  void Trace(Visitor* visitor) const override {
+    visitor->Trace(media_);
+    visitor->Trace(script_state_);
+    visitor->Trace(promise_);
+    NativeEventListener::Trace(visitor);
+  }
+
+ private:
+  Member<HTMLMediaElement> media_;
+  Member<ScriptState> script_state_;
+  const bool should_pause_after_play_;
+  TraceWrapperV8Reference<v8::Promise> promise_;
+};
+
 enum class TestURLScheme {
   kHttp,
   kHttps,
@@ -139,13 +204,19 @@ class StubMediaSourceAttachment : public MediaSourceAttachment {
   void Unregister() override {}
   MediaSourceTracer* StartAttachingToMediaElement(HTMLMediaElement*,
                                                   bool* success) override {
+    ++start_count_;
     *success = true;
     return nullptr;
   }
   void CompleteAttachingToMediaElement(
       MediaSourceTracer* tracer,
       std::unique_ptr<WebMediaSource>) override {}
-  void Close(MediaSourceTracer* tracer) override {}
+  void Close(MediaSourceTracer* tracer) override {
+    ++close_count_;
+    if (on_close_) {
+      on_close_.Run();
+    }
+  }
   WebTimeRanges BufferedInternal(MediaSourceTracer* tracer) const override {
     return {};
   }
@@ -156,6 +227,78 @@ class StubMediaSourceAttachment : public MediaSourceAttachment {
   void OnElementTimeUpdate(double time) override {}
   void OnElementError() override {}
   void OnElementContextDestroyed() override {}
+
+  void SetOnClose(base::RepeatingClosure callback) {
+    on_close_ = std::move(callback);
+  }
+  int start_count() const { return start_count_; }
+  int close_count() const { return close_count_; }
+
+ private:
+  base::RepeatingClosure on_close_;
+  int start_count_ = 0;
+  int close_count_ = 0;
+};
+
+class StubMediaSourceHandle final
+    : public GarbageCollected<StubMediaSourceHandle>,
+      public MediaSourceHandle {
+ public:
+  explicit StubMediaSourceHandle(
+      scoped_refptr<MediaSourceAttachment> attachment,
+      String blob_url =
+          "blob:http://example.com/00000000-0000-0000-0000-000000000000")
+      : attachment_(std::move(attachment)), blob_url_(std::move(blob_url)) {}
+
+  scoped_refptr<MediaSourceAttachment> TakeAttachment() override {
+    mark_used();
+    return std::move(attachment_);
+  }
+
+  String GetInternalBlobURL() override { return blob_url_; }
+
+  void Trace(Visitor* visitor) const override {
+    MediaSourceHandle::Trace(visitor);
+  }
+
+ private:
+  scoped_refptr<MediaSourceAttachment> attachment_;
+  String blob_url_;
+};
+
+class ReentrantMediaControls final
+    : public GarbageCollected<ReentrantMediaControls>,
+      public MediaControls {
+ public:
+  explicit ReentrantMediaControls(HTMLMediaElement& media_element)
+      : MediaControls(media_element) {}
+
+  void SetOnNetworkStateChanged(base::RepeatingClosure callback) {
+    on_network_state_changed_ = std::move(callback);
+  }
+
+  void MaybeShow() override {}
+  void Hide() override {}
+  void Reset() override {}
+  void OnControlsListUpdated() override {}
+  void OnTrackElementFailedToLoad() override {}
+  void NetworkStateChanged() override {
+    if (on_network_state_changed_) {
+      on_network_state_changed_.Run();
+    }
+  }
+  LayoutObject* PanelLayoutObject() override { return nullptr; }
+  LayoutObject* TimelineLayoutObject() override { return nullptr; }
+  LayoutObject* ButtonPanelLayoutObject() override { return nullptr; }
+  LayoutObject* ContainerLayoutObject() override { return nullptr; }
+  void SetTestMode(bool) override {}
+  HTMLDivElement* PanelElement() override { return nullptr; }
+  void OnMediaControlsEnabledChange() override {}
+
+  void Trace(Visitor* visitor) const override { MediaControls::Trace(visitor); }
+
+ private:
+  base::RepeatingClosure on_network_state_changed_;
 };
 
 class MockWebMediaPlayer : public EmptyWebMediaPlayer {
@@ -164,6 +307,7 @@ class MockWebMediaPlayer : public EmptyWebMediaPlayer {
   MOCK_METHOD0(UnlockBackgroundPlayback, void());
   MOCK_METHOD1(Pause, void(PauseReason));
   MOCK_METHOD1(Seek, void(double));
+  MOCK_METHOD1(SetVolumeMultiplier, void(double));
   MOCK_METHOD0(OnTimeUpdate, void());
   MOCK_CONST_METHOD0(Paused, bool());
   MOCK_CONST_METHOD0(Seekable, WebTimeRanges());
@@ -360,6 +504,31 @@ class TestMediaPlayerObserver final
     received_video_frame_availability_.reset();
   }
 
+  void OnHasHardwareSecureVideoChanged(
+      bool has_hardware_secure_video) override {
+    received_has_hardware_secure_video_ = has_hardware_secure_video;
+    if (hardware_secure_video_run_loop_) {
+      hardware_secure_video_run_loop_->Quit();
+    }
+  }
+
+  void WaitForHasHardwareSecureVideo() {
+    if (received_has_hardware_secure_video_.has_value()) {
+      return;
+    }
+    hardware_secure_video_run_loop_ = std::make_unique<base::RunLoop>();
+    hardware_secure_video_run_loop_->Run();
+    hardware_secure_video_run_loop_.reset();
+  }
+
+  const std::optional<bool>& received_has_hardware_secure_video() const {
+    return received_has_hardware_secure_video_;
+  }
+
+  void ClearHasHardwareSecureVideo() {
+    received_has_hardware_secure_video_.reset();
+  }
+
   // Getters used from HTMLMediaElementTest.
   bool received_media_playing() const { return received_media_playing_; }
 
@@ -397,6 +566,8 @@ class TestMediaPlayerObserver final
   gfx::Size received_media_size_{0, 0};
   std::optional<bool> received_uses_audio_service_;
   std::optional<bool> received_video_frame_availability_;
+  std::optional<bool> received_has_hardware_secure_video_;
+  std::unique_ptr<base::RunLoop> hardware_secure_video_run_loop_;
   media_session::mojom::blink::RemotePlaybackMetadataPtr
       received_remote_playback_metadata_;
 };
@@ -432,6 +603,7 @@ enum class MediaTestParam { kAudio, kVideo };
 class HTMLMediaElementTestBase : public testing::Test {
  protected:
   virtual MediaTestParam GetMediaTestParam() const = 0;
+  virtual void ConfigurePage() {}
 
   void SetUp() override {
     // Sniff the media player pointer to facilitate mocking.
@@ -463,6 +635,7 @@ class HTMLMediaElementTestBase : public testing::Test {
         gfx::Size(), chrome_client_,
         MakeGarbageCollected<WebMediaStubLocalFrameClient>(
             std::move(mock_media_player)));
+    ConfigurePage();
 
     if (GetMediaTestParam() == MediaTestParam::kAudio) {
       media_ = MakeGarbageCollected<HTMLAudioElement>(
@@ -498,6 +671,8 @@ class HTMLMediaElementTestBase : public testing::Test {
   MockWebMediaPlayer* MockMediaPlayer() { return media_player_; }
 
   bool WasAutoplayInitiated() { return Media()->WasAutoplayInitiated(); }
+
+  bool WasAlwaysMuted() { return Media()->WasAlwaysMuted(); }
 
   bool HasAutoplayIntersectionObserver() const {
     return !!Media()->autoplay_policy_->autoplay_intersection_observer_;
@@ -573,6 +748,11 @@ class HTMLMediaElementTestBase : public testing::Test {
 
   bool MediaShouldBeOpaque() const { return Media()->MediaShouldBeOpaque(); }
 
+  void MediaLoadingFailed(WebMediaPlayer::NetworkState error,
+                          const String& message) {
+    Media()->MediaLoadingFailed(error, message);
+  }
+
   void SetError(MediaError* err) { Media()->MediaEngineError(err); }
 
   void SimulateHighMediaEngagement() {
@@ -616,6 +796,14 @@ class HTMLMediaElementTestBase : public testing::Test {
   void TimeChanged() { Media()->TimeChanged(); }
 
   void ContextDestroyed() { Media()->ContextDestroyed(); }
+
+  void OnFrameHidden() { Media()->OnFrameHidden(); }
+
+  void OnFrameShown() { Media()->OnFrameShown(); }
+
+  void ResetFrameVisibility() { Media()->is_frame_hidden_.reset(); }
+
+  bool CanPlayWhileHidden() const { return Media()->CanPlayWhileHidden(); }
 
   MediaVideoVisibilityTracker* VideoVisibilityTracker() {
     auto* video = DynamicTo<HTMLVideoElement>(Media());
@@ -668,6 +856,22 @@ class HTMLMediaElementTestBase : public testing::Test {
     Media()->media_source_attachment_ = std::move(attachment);
   }
 
+  void SetMediaControlsForTesting(MediaControls* controls) {
+    Media()->media_controls_ = controls;
+  }
+
+  void CallLoadResourceForTesting(const WebMediaPlayerSource& source,
+                                  const String& content_type) {
+    Media()->LoadResource(source, content_type);
+  }
+
+  void CallMediaSourceOpenedForTesting(
+      std::unique_ptr<WebMediaSource> web_media_source) {
+    Media()->MediaSourceOpened(std::move(web_media_source));
+  }
+
+  void TearDown() override { SetMediaControlsForTesting(nullptr); }
+
   void WrapAudioSourceProviderForTesting(
       scoped_refptr<WebAudioSourceProviderImpl> provider) {
     Media()->audio_source_provider_.Wrap(std::move(provider));
@@ -702,6 +906,10 @@ class HTMLMediaElementTestBase : public testing::Test {
   void NotifyMutedStatusChange(bool muted) {
     media_->DidPlayerMutedStatusChange(muted);
     media_player_observer().WaitUntilReceivedMessage();
+  }
+
+  void NotifyCdmAttached(const media::CdmConfig& cdm_config) {
+    media_->OnCdmAttached(cdm_config);
   }
 
   bool ReceivedMessageMutedStatusChange(bool muted) {
@@ -953,12 +1161,673 @@ class HTMLVideoElementAutoplayTest : public HTMLMediaElementTestBase {
   }
 };
 
+class HTMLMediaElementPrerenderTest : public HTMLMediaElementTest {
+ protected:
+  void ConfigurePage() override {
+    auto& page = dummy_page_holder_->GetPage();
+    page.SetIsPrerendering(true);
+    dummy_page_holder_->GetFrame().Loader().CommitNavigation(
+        WebNavigationParams::CreateWithEmptyHTMLForTesting(
+            KURL("https://example.com")),
+        /*extra_data=*/nullptr);
+    page.GetSettings().SetAutoplayPolicy(
+        AutoplayPolicy::Type::kNoUserGestureRequired);
+    page.SetInitialAutoplayRestrictionForTesting(true);
+  }
+
+  ScriptState* GetScriptState() {
+    return ToScriptStateForMainWorld(GetDomWindow()->GetFrame());
+  }
+
+  ScriptPromise<IDLUndefined> PlayForBindings() {
+    auto promise = Media()->playForBindings(GetScriptState());
+    promise.MarkAsSilent();
+    return promise;
+  }
+
+  void ActivatePage(DummyPageHolder& holder, bool release) {
+    if (release) {
+      holder.GetPage().SetInitialAutoplayRestrictionForTesting(false);
+    }
+    holder.GetPage().SetIsPrerendering(false);
+    auto params = mojom::blink::PrerenderPageActivationParams::New();
+    params->activation_start = base::TimeTicks::Now();
+    holder.GetDocument().ActivateForPrerendering(
+        *params, holder.GetPage().ShouldPauseJavaScriptExecutionOnPrerender());
+  }
+
+  void Activate(bool release) { ActivatePage(*dummy_page_holder_, release); }
+
+  std::unique_ptr<DummyPageHolder> CreatePage(bool prerendering,
+                                              bool restricted) {
+    auto holder = std::make_unique<DummyPageHolder>();
+    if (prerendering) {
+      holder->GetPage().SetIsPrerendering(true);
+      holder->GetFrame().Loader().CommitNavigation(
+          WebNavigationParams::CreateWithEmptyHTMLForTesting(
+              KURL("https://example.com/other")),
+          /*extra_data=*/nullptr);
+    }
+    holder->GetPage().GetSettings().SetAutoplayPolicy(
+        AutoplayPolicy::Type::kNoUserGestureRequired);
+    holder->GetPage().SetInitialAutoplayRestrictionForTesting(restricted);
+    return holder;
+  }
+
+  void AllowPlaybackToComplete() {
+    test::RunPendingTasks();
+    SetReadyState(HTMLMediaElement::kHaveEnoughData);
+    test::RunPendingTasks();
+    PerformMicrotaskCheckpoint();
+  }
+
+  void SetRequireFrameVisibilityPolicy(Document& document) {
+    auto* context = document.GetExecutionContext();
+    context->GetSecurityContext().SetPermissionsPolicy(
+        network::PermissionsPolicy::CreateFromParentPolicy(
+            nullptr,
+            {network::ParsedPermissionsPolicyDeclaration(
+                network::mojom::PermissionsPolicyFeature::
+                    kMediaPlaybackWhileNotVisible)},
+            {}, context->GetSecurityOrigin()->ToUrlOrigin()));
+  }
+
+  void RequireFrameVisibility() {
+    SetRequireFrameVisibilityPolicy(Media()->GetDocument());
+    ASSERT_FALSE(CanPlayWhileHidden());
+    ResetFrameVisibility();
+  }
+
+  void VerifyUnsupportedSourceAtActivation(bool release,
+                                           const char* expected_error) {
+    ScriptState::Scope scope(GetScriptState());
+    Media()->SetSrc(g_empty_atom);
+    auto promise = PlayForBindings();
+    test::RunPendingTasks();
+    ASSERT_TRUE(Media()->error());
+    ASSERT_EQ(MediaError::kMediaErrSrcNotSupported, Media()->error()->code());
+    EXPECT_EQ(v8::Promise::kPending, promise.V8Promise()->State());
+
+    Activate(release);
+    test::RunPendingTasks();
+    ExpectRejection(promise, expected_error);
+  }
+
+  void ExpectRejection(const ScriptPromise<IDLUndefined>& promise,
+                       const char* name,
+                       const char* message_substring = nullptr) {
+    ASSERT_EQ(v8::Promise::kRejected, promise.V8Promise()->State());
+    auto result = promise.V8Promise()->Result().As<v8::Object>();
+    auto exception_name =
+        result
+            ->Get(GetScriptState()->GetContext(),
+                  V8String(GetScriptState()->GetIsolate(), "name"))
+            .ToLocalChecked();
+    EXPECT_EQ(String(name), ToCoreString(GetScriptState()->GetIsolate(),
+                                         exception_name.As<v8::String>()));
+    if (message_substring) {
+      auto exception_message =
+          result
+              ->Get(GetScriptState()->GetContext(),
+                    V8String(GetScriptState()->GetIsolate(), "message"))
+              .ToLocalChecked();
+      EXPECT_THAT(ToCoreString(GetScriptState()->GetIsolate(),
+                               exception_message.As<v8::String>())
+                      .Utf8(),
+                  testing::HasSubstr(message_substring));
+    }
+  }
+};
+
 INSTANTIATE_TEST_SUITE_P(Audio,
                          HTMLMediaElementTest,
                          testing::Values(MediaTestParam::kAudio));
 INSTANTIATE_TEST_SUITE_P(Video,
                          HTMLMediaElementTest,
                          testing::Values(MediaTestParam::kVideo));
+INSTANTIATE_TEST_SUITE_P(All,
+                         HTMLMediaElementPrerenderTest,
+                         testing::Values(MediaTestParam::kAudio,
+                                         MediaTestParam::kVideo));
+
+TEST_P(HTMLMediaElementPrerenderTest, OriginalPlayUsesPolicyAtActivation) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  auto first = PlayForBindings();
+  auto second = PlayForBindings();
+  test::RunPendingTasks();
+  EXPECT_EQ(v8::Promise::kPending, first.V8Promise()->State());
+  EXPECT_EQ(v8::Promise::kPending, second.V8Promise()->State());
+  EXPECT_TRUE(Media()->paused());
+
+  Media()->GetDocument().GetPage()->SetInitialAutoplayRestrictionForTesting(
+      false);
+  auto third = PlayForBindings();
+  test::RunPendingTasks();
+  EXPECT_EQ(v8::Promise::kPending, first.V8Promise()->State());
+  EXPECT_EQ(v8::Promise::kPending, third.V8Promise()->State());
+  EXPECT_TRUE(Media()->paused());
+  Activate(/*release=*/false);
+  AllowPlaybackToComplete();
+  EXPECT_FALSE(Media()->paused());
+  EXPECT_EQ(v8::Promise::kFulfilled, first.V8Promise()->State());
+  EXPECT_EQ(v8::Promise::kFulfilled, second.V8Promise()->State());
+  EXPECT_EQ(v8::Promise::kFulfilled, third.V8Promise()->State());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest, UnrestrictedPrerenderDoesNotDeferPlay) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->GetDocument().GetPage()->SetInitialAutoplayRestrictionForTesting(
+      false);
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  auto promise = PlayForBindings();
+  EXPECT_FALSE(Media()->paused());
+  Activate(/*release=*/false);
+  AllowPlaybackToComplete();
+  EXPECT_EQ(v8::Promise::kFulfilled, promise.V8Promise()->State());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest, RestrictedActivationRejectsWithoutRetry) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  auto promise = PlayForBindings();
+  EXPECT_EQ(v8::Promise::kPending, promise.V8Promise()->State());
+  Activate(/*release=*/false);
+  ExpectRejection(promise, "NotAllowedError");
+  Media()->GetDocument().GetPage()->SetInitialAutoplayRestrictionForTesting(
+      false);
+  AllowPlaybackToComplete();
+  EXPECT_TRUE(Media()->paused());
+  ExpectRejection(promise, "NotAllowedError");
+}
+
+TEST_P(HTMLMediaElementPrerenderTest, ReleasedActivationPreservesNormalPolicy) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->GetDocument().GetSettings()->SetAutoplayPolicy(
+      AutoplayPolicy::Type::kDocumentUserActivationRequired);
+  auto promise = PlayForBindings();
+  EXPECT_EQ(v8::Promise::kPending, promise.V8Promise()->State());
+  Activate(/*release=*/true);
+  ExpectRejection(promise, "NotAllowedError");
+  EXPECT_TRUE(Media()->paused());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest, UnmutingBeforeActivationDoesNotLosePlay) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  Media()->setMuted(true);
+  auto promise = PlayForBindings();
+  Media()->setMuted(false);
+  test::RunPendingTasks();
+  EXPECT_EQ(v8::Promise::kPending, promise.V8Promise()->State());
+  Activate(/*release=*/true);
+  AllowPlaybackToComplete();
+  EXPECT_FALSE(Media()->paused());
+  EXPECT_EQ(v8::Promise::kFulfilled, promise.V8Promise()->State());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest, MutingBeforeActivationUsesCurrentPolicy) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  auto promise = PlayForBindings();
+  Media()->setMuted(true);
+  EXPECT_EQ(v8::Promise::kPending, promise.V8Promise()->State());
+  Activate(/*release=*/false);
+  AllowPlaybackToComplete();
+  if (GetParam() == MediaTestParam::kVideo) {
+    EXPECT_EQ(v8::Promise::kFulfilled, promise.V8Promise()->State());
+    EXPECT_FALSE(Media()->paused());
+  } else {
+    ExpectRejection(promise, "NotAllowedError");
+    EXPECT_TRUE(Media()->paused());
+  }
+}
+
+TEST_P(HTMLMediaElementPrerenderTest, PauseCancelsDeferredPlay) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  auto promise = PlayForBindings();
+  Media()->pause();
+  test::RunPendingTasks();
+  ExpectRejection(promise, "AbortError");
+  Activate(/*release=*/true);
+  AllowPlaybackToComplete();
+  EXPECT_TRUE(Media()->paused());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest, LoadAndSourceChangeCancelDeferredPlay) {
+  ScriptState::Scope scope(GetScriptState());
+  auto first = PlayForBindings();
+  Media()->load();
+  ExpectRejection(first, "AbortError");
+  auto second = PlayForBindings();
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  ExpectRejection(second, "AbortError");
+  Activate(/*release=*/true);
+  AllowPlaybackToComplete();
+  EXPECT_TRUE(Media()->paused());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest,
+       PauseAndReleaseDoesNotDeferSubsequentPlay) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  auto first = PlayForBindings();
+  Media()->pause();
+  Media()->GetDocument().GetPage()->SetInitialAutoplayRestrictionForTesting(
+      false);
+  auto second = PlayForBindings();
+  EXPECT_FALSE(Media()->paused());
+  AllowPlaybackToComplete();
+  ExpectRejection(first, "AbortError");
+  EXPECT_EQ(v8::Promise::kFulfilled, second.V8Promise()->State());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest,
+       UnrestrictedPrerenderVisibilityDeferralResolvesOnFrameShown) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->GetDocument().GetPage()->SetInitialAutoplayRestrictionForTesting(
+      false);
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  ASSERT_NO_FATAL_FAILURE(RequireFrameVisibility());
+  auto first = PlayForBindings();
+  auto second = PlayForBindings();
+  EXPECT_EQ(v8::Promise::kPending, first.V8Promise()->State());
+  EXPECT_EQ(v8::Promise::kPending, second.V8Promise()->State());
+  EXPECT_TRUE(Media()->paused());
+  OnFrameShown();
+  EXPECT_FALSE(Media()->paused());
+  AllowPlaybackToComplete();
+  EXPECT_EQ(v8::Promise::kFulfilled, first.V8Promise()->State());
+  EXPECT_EQ(v8::Promise::kFulfilled, second.V8Promise()->State());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest,
+       PlayInPrerenderingChangeStaysQueuedBehindDeferredPlay) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  auto first = PlayForBindings();
+  auto* listener = MakeGarbageCollected<PlayOnPrerenderActivation>(
+      Media(), GetScriptState(), /*should_pause_after_play=*/false);
+  Media()->GetDocument().addEventListener(event_type_names::kPrerenderingchange,
+                                          listener);
+  Activate(/*release=*/false);
+  AllowPlaybackToComplete();
+  ASSERT_TRUE(listener->HasPromise());
+  ExpectRejection(first, "NotAllowedError");
+  ExpectRejection(listener->GetPromise(), "NotAllowedError");
+  EXPECT_TRUE(Media()->paused());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest,
+       PlayAndPauseInPrerenderingChangeCancelsBoth) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  auto first = PlayForBindings();
+  auto* listener = MakeGarbageCollected<PlayOnPrerenderActivation>(
+      Media(), GetScriptState(), /*should_pause_after_play=*/true);
+  Media()->GetDocument().addEventListener(event_type_names::kPrerenderingchange,
+                                          listener);
+  Activate(/*release=*/true);
+  AllowPlaybackToComplete();
+  ASSERT_TRUE(listener->HasPromise());
+  ExpectRejection(first, "AbortError");
+  ExpectRejection(listener->GetPromise(), "AbortError");
+  EXPECT_TRUE(Media()->paused());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest,
+       DeferredPlayRejectionPreservesScheduledPauseRejection) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  auto first = PlayForBindings();
+  Media()->pause();
+  auto second = PlayForBindings();
+  Activate(/*release=*/false);
+  test::RunPendingTasks();
+  ExpectRejection(first, "AbortError", "pause()");
+  ExpectRejection(second, "NotAllowedError");
+  EXPECT_TRUE(Media()->paused());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest,
+       CrossDocumentAppendPreservesScheduledPauseRejection) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  test::RunPendingTasks();
+  auto first = PlayForBindings();
+  Media()->pause();
+  auto second = PlayForBindings();
+  auto new_page = std::make_unique<DummyPageHolder>();
+  new_page->GetDocument().body()->AppendChild(Media());
+  test::RunPendingTasks();
+  ExpectRejection(first, "AbortError", "pause()");
+  ExpectRejection(second, "AbortError", "new load request");
+  EXPECT_TRUE(Media()->paused());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest,
+       RepeatedPlayPauseBeforeActivationProcessesLatestPlay) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  auto first = PlayForBindings();
+  Media()->pause();
+  auto second = PlayForBindings();
+  Media()->pause();
+  auto third = PlayForBindings();
+  Activate(/*release=*/true);
+  AllowPlaybackToComplete();
+  ExpectRejection(first, "AbortError");
+  ExpectRejection(second, "AbortError");
+  EXPECT_EQ(v8::Promise::kFulfilled, third.V8Promise()->State());
+  EXPECT_FALSE(Media()->paused());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest, VisibilityDoesNotEndPrerenderDeferral) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  ASSERT_NO_FATAL_FAILURE(RequireFrameVisibility());
+  auto promise = PlayForBindings();
+  OnFrameShown();
+  EXPECT_EQ(v8::Promise::kPending, promise.V8Promise()->State());
+  EXPECT_TRUE(Media()->paused());
+  Activate(/*release=*/true);
+  AllowPlaybackToComplete();
+  EXPECT_EQ(v8::Promise::kFulfilled, promise.V8Promise()->State());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest, ActivationWaitsForRequiredVisibility) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  ASSERT_NO_FATAL_FAILURE(RequireFrameVisibility());
+  auto promise = PlayForBindings();
+  Activate(/*release=*/true);
+  EXPECT_EQ(v8::Promise::kPending, promise.V8Promise()->State());
+  EXPECT_TRUE(Media()->paused());
+  OnFrameShown();
+  AllowPlaybackToComplete();
+  EXPECT_EQ(v8::Promise::kFulfilled, promise.V8Promise()->State());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest,
+       RestrictedActivationDefersUntilVisibilityIsKnown) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  ASSERT_NO_FATAL_FAILURE(RequireFrameVisibility());
+  auto promise = PlayForBindings();
+  Activate(/*release=*/false);
+  EXPECT_EQ(v8::Promise::kPending, promise.V8Promise()->State());
+  OnFrameShown();
+  ExpectRejection(promise, "NotAllowedError");
+  EXPECT_TRUE(Media()->paused());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest, PauseWhileAwaitingVisibilityCancelsPlay) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  ASSERT_NO_FATAL_FAILURE(RequireFrameVisibility());
+  auto promise = PlayForBindings();
+  Activate(/*release=*/true);
+  EXPECT_EQ(v8::Promise::kPending, promise.V8Promise()->State());
+  Media()->pause();
+  OnFrameShown();
+  AllowPlaybackToComplete();
+  ExpectRejection(promise, "AbortError");
+  EXPECT_TRUE(Media()->paused());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest, HiddenAtActivationUsesVisibilityPolicy) {
+  ScriptState::Scope scope(GetScriptState());
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  ASSERT_NO_FATAL_FAILURE(RequireFrameVisibility());
+  auto promise = PlayForBindings();
+  OnFrameHidden();
+  EXPECT_EQ(v8::Promise::kPending, promise.V8Promise()->State());
+  Activate(/*release=*/true);
+  ExpectRejection(promise, "NotAllowedError");
+  OnFrameShown();
+  AllowPlaybackToComplete();
+  EXPECT_TRUE(Media()->paused());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest, DocumentMoveDoesNotUseOldActivation) {
+  ScriptState::Scope scope(GetScriptState());
+  auto promise = PlayForBindings();
+  EXPECT_EQ(v8::Promise::kPending, promise.V8Promise()->State());
+  auto new_page = CreatePage(/*prerendering=*/false, /*restricted=*/true);
+  new_page->GetDocument().adoptNode(Media(), ASSERT_NO_EXCEPTION);
+  test::RunPendingTasks();
+  ExpectRejection(promise, "NotAllowedError");
+  Activate(/*release=*/true);
+  EXPECT_TRUE(Media()->paused());
+}
+
+TEST_P(HTMLMediaElementPrerenderTest, DocumentMoveWaitsForNewPrerender) {
+  ScriptState::Scope scope(GetScriptState());
+  auto promise = PlayForBindings();
+  auto new_page = CreatePage(/*prerendering=*/true, /*restricted=*/true);
+  new_page->GetDocument().adoptNode(Media(), ASSERT_NO_EXCEPTION);
+  Activate(/*release=*/false);
+  EXPECT_EQ(v8::Promise::kPending, promise.V8Promise()->State());
+  EXPECT_TRUE(Media()->paused());
+  ActivatePage(*new_page, /*release=*/true);
+  EXPECT_FALSE(Media()->paused());
+  Media()->pause();
+}
+
+TEST_P(HTMLMediaElementPrerenderTest,
+       DocumentMoveToUnrestrictedPrerenderDoesNotWait) {
+  ScriptState::Scope scope(GetScriptState());
+  auto promise = PlayForBindings();
+  auto new_page = CreatePage(/*prerendering=*/true, /*restricted=*/false);
+  new_page->GetDocument().adoptNode(Media(), ASSERT_NO_EXCEPTION);
+  EXPECT_EQ(v8::Promise::kPending, promise.V8Promise()->State());
+  EXPECT_FALSE(Media()->paused());
+  Media()->pause();
+}
+
+TEST_P(HTMLMediaElementPrerenderTest,
+       DocumentMoveToVisibleDocWithVisibilityPolicyPlays) {
+  ScriptState::Scope scope(GetScriptState());
+  OnFrameHidden();
+  auto promise = PlayForBindings();
+  auto new_page = CreatePage(/*prerendering=*/false, /*restricted=*/false);
+  SetRequireFrameVisibilityPolicy(new_page->GetDocument());
+  new_page->GetFrame().OnFrameVisibilityChangedForMediaPlayback(
+      /*is_hidden=*/false);
+  new_page->GetDocument().body()->AppendChild(Media());
+  EXPECT_EQ(v8::Promise::kPending, promise.V8Promise()->State());
+  EXPECT_FALSE(Media()->paused());
+  Media()->pause();
+}
+
+TEST_P(HTMLMediaElementPrerenderTest, ContextDestructionDiscardsDeferredPlay) {
+  {
+    ScriptState::Scope scope(GetScriptState());
+    auto promise = PlayForBindings();
+    EXPECT_TRUE(Media()->HasPendingActivity());
+    ContextDestroyed();
+    EXPECT_FALSE(Media()->HasPendingActivity());
+    Activate(/*release=*/true);
+    test::RunPendingTasks();
+    EXPECT_TRUE(Media()->paused());
+    EXPECT_EQ(v8::Promise::kPending, promise.V8Promise()->State());
+  }
+  // Verify GCing the discarded resolver while its realm is still alive does not
+  // trigger the detach DCHECK in ScriptPromiseResolverBase::Dispose().
+  ASSERT_FALSE(
+      Media()->GetDocument().GetExecutionContext()->IsContextDestroyed());
+  ThreadState::Current()->CollectAllGarbageForTesting(
+      ThreadState::StackState::kNoHeapPointers);
+}
+
+TEST_P(HTMLMediaElementPrerenderTest,
+       UnsupportedSourceChecksPolicyAtRestrictedActivation) {
+  VerifyUnsupportedSourceAtActivation(/*release=*/false, "NotAllowedError");
+}
+
+TEST_P(HTMLMediaElementPrerenderTest,
+       UnsupportedSourceRejectsAtReleasedActivation) {
+  VerifyUnsupportedSourceAtActivation(/*release=*/true, "NotSupportedError");
+}
+
+TEST_P(HTMLMediaElementPrerenderTest,
+       AutoplayVisibilityPauseDoesNotCancelDeferredPlay) {
+  if (GetParam() != MediaTestParam::kVideo) {
+    return;
+  }
+  ScriptState::Scope scope(GetScriptState());
+  PrepareMutedAttributeAutoplay(AutoplayPolicy::Type::kNoUserGestureRequired);
+  Media()->setMuted(false);
+  auto promise = PlayForBindings();
+  EXPECT_EQ(v8::Promise::kPending, promise.V8Promise()->State());
+
+  UpdateAutoplayVisibility(false);
+  test::RunPendingTasks();
+  EXPECT_EQ(v8::Promise::kPending, promise.V8Promise()->State());
+
+  Activate(/*release=*/true);
+  AllowPlaybackToComplete();
+  EXPECT_FALSE(Media()->paused());
+  EXPECT_EQ(v8::Promise::kFulfilled, promise.V8Promise()->State());
+}
+
+TEST_P(HTMLMediaElementTest,
+       InitialAutoplayRestrictionDoesNotDeferOrdinaryHiddenPage) {
+  ScriptState* script_state =
+      ToScriptStateForMainWorld(GetDomWindow()->GetFrame());
+  ScriptState::Scope scope(script_state);
+  Media()->GetDocument().GetSettings()->SetAutoplayPolicy(
+      AutoplayPolicy::Type::kNoUserGestureRequired);
+  Media()->GetDocument().GetPage()->SetInitialAutoplayRestrictionForTesting(
+      true);
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  OnFrameHidden();
+  auto promise = Media()->playForBindings(script_state);
+  promise.MarkAsSilent();
+  ASSERT_EQ(v8::Promise::kRejected, promise.V8Promise()->State());
+
+  Media()->GetDocument().GetPage()->SetInitialAutoplayRestrictionForTesting(
+      false);
+  OnFrameShown();
+  test::RunPendingTasks();
+  SetReadyState(HTMLMediaElement::kHaveEnoughData);
+  test::RunPendingTasks();
+  EXPECT_TRUE(Media()->paused());
+  EXPECT_EQ(v8::Promise::kRejected, promise.V8Promise()->State());
+}
+
+TEST_P(HTMLMediaElementTest, ContentVisibilityMediaPlaybackDisabled) {
+  ScopedContentVisibilityMediaPlaybackForTest scoped_feature(false);
+  Media()->GetDocument().body()->AppendChild(Media());
+  WaitForPlayer();
+  UpdateLifecyclePhases();
+  testing::Mock::VerifyAndClearExpectations(MockMediaPlayer());
+
+  EXPECT_CALL(*MockMediaPlayer(), SetVolumeMultiplier(_)).Times(0);
+  Media()->GetDocument().body()->setAttribute(
+      html_names::kStyleAttr, AtomicString("content-visibility: hidden"));
+  UpdateLifecyclePhases();
+  testing::Mock::VerifyAndClearExpectations(MockMediaPlayer());
+
+  auto* listener = MakeGarbageCollected<EventCountingListener>();
+  Media()->addEventListener(event_type_names::kVolumechange, listener);
+  Media()->setVolume(0.5);
+  test::RunPendingTasks();
+  EXPECT_EQ(1, listener->count());
+}
+
+TEST_P(HTMLMediaElementTest,
+       MutedWithoutPausingWhileSkippedByContentVisibility) {
+  ScopedContentVisibilityMediaPlaybackForTest scoped_feature(true);
+  Media()->GetDocument().body()->AppendChild(Media());
+  WaitForPlayer();
+  UpdateLifecyclePhases();
+  testing::Mock::VerifyAndClearExpectations(MockMediaPlayer());
+
+  EXPECT_CALL(*MockMediaPlayer(), SetVolumeMultiplier(0));
+  EXPECT_CALL(*MockMediaPlayer(), Pause(_)).Times(0);
+  Media()->GetDocument().body()->setAttribute(
+      html_names::kStyleAttr, AtomicString("content-visibility: hidden"));
+  UpdateLifecyclePhases();
+  EXPECT_FALSE(Media()->muted());
+  EXPECT_FALSE(Media()->paused());
+
+  testing::Mock::VerifyAndClearExpectations(MockMediaPlayer());
+  EXPECT_CALL(*MockMediaPlayer(), SetVolumeMultiplier(1));
+  Media()->GetDocument().body()->setAttribute(
+      html_names::kStyleAttr, AtomicString("content-visibility: visible"));
+  UpdateLifecyclePhases();
+  EXPECT_FALSE(Media()->muted());
+}
+
+TEST_P(HTMLMediaElementTest, MutedWhenSelfSkippedByContentVisibility) {
+  if (GetParam() != MediaTestParam::kVideo) {
+    return;
+  }
+
+  ScopedContentVisibilityMediaPlaybackForTest scoped_feature(true);
+  Media()->GetDocument().body()->AppendChild(Media());
+  WaitForPlayer();
+  UpdateLifecyclePhases();
+  testing::Mock::VerifyAndClearExpectations(MockMediaPlayer());
+
+  EXPECT_CALL(*MockMediaPlayer(), SetVolumeMultiplier(0));
+  Media()->setAttribute(html_names::kStyleAttr,
+                        AtomicString("content-visibility: hidden"));
+  UpdateLifecyclePhases();
+  testing::Mock::VerifyAndClearExpectations(MockMediaPlayer());
+}
+
+TEST_P(HTMLMediaElementTest, DefersEventsWhileSkippedByContentVisibility) {
+  ScopedContentVisibilityMediaPlaybackForTest scoped_feature(true);
+  Media()->GetDocument().body()->AppendChild(Media());
+  WaitForPlayer();
+  UpdateLifecyclePhases();
+
+  Media()->GetDocument().body()->setAttribute(
+      html_names::kStyleAttr, AtomicString("content-visibility: hidden"));
+  UpdateLifecyclePhases();
+  test::RunPendingTasks();
+
+  auto* listener = MakeGarbageCollected<EventCountingListener>();
+  Media()->addEventListener(event_type_names::kVolumechange, listener);
+  Media()->setVolume(0.5);
+  Media()->setVolume(0.75);
+  test::RunPendingTasks();
+  EXPECT_EQ(listener->count(), 0);
+
+  Media()->GetDocument().body()->setAttribute(
+      html_names::kStyleAttr, AtomicString("content-visibility: visible"));
+  UpdateLifecyclePhases();
+  test::RunPendingTasks();
+  EXPECT_EQ(listener->count(), 2);
+}
+
+TEST_P(HTMLMediaElementTest, PictureInPictureStaysAudibleWhenSkipped) {
+  if (GetParam() != MediaTestParam::kVideo) {
+    return;
+  }
+
+  ScopedContentVisibilityMediaPlaybackForTest scoped_feature(true);
+  auto* video = To<HTMLVideoElement>(Media());
+  video->GetDocument().body()->AppendChild(video);
+  WaitForPlayer();
+  UpdateLifecyclePhases();
+  video->GetDocument().body()->setAttribute(
+      html_names::kStyleAttr, AtomicString("content-visibility: hidden"));
+  UpdateLifecyclePhases();
+  testing::Mock::VerifyAndClearExpectations(MockMediaPlayer());
+
+  EXPECT_CALL(*MockMediaPlayer(), SetVolumeMultiplier(1));
+  video->SetPersistentState(true);
+  EXPECT_FALSE(video->paused());
+
+  testing::Mock::VerifyAndClearExpectations(MockMediaPlayer());
+  EXPECT_CALL(*MockMediaPlayer(), SetVolumeMultiplier(0));
+  video->SetPersistentState(false);
+  testing::Mock::VerifyAndClearExpectations(MockMediaPlayer());
+}
 
 TEST_P(HTMLMediaElementTest, VideoFrameAvailability) {
   if (GetParam() != MediaTestParam::kVideo) {
@@ -1002,6 +1871,70 @@ TEST_P(HTMLMediaElementTest, VideoFrameAvailability) {
   media_player_observer().WaitForVideoFrameAvailability();
   EXPECT_FALSE(
       media_player_observer().received_video_frame_availability().value());
+}
+
+TEST_P(HTMLMediaElementTest, HardwareSecureVideo) {
+  if (GetParam() != MediaTestParam::kVideo) {
+    return;
+  }
+
+  WaitForPlayer();
+
+  auto* video = To<HTMLVideoElement>(Media());
+  auto* player = static_cast<MockWebMediaPlayer*>(video->GetWebMediaPlayer());
+  EXPECT_CALL(*player, HasVideo()).WillRepeatedly(Return(true));
+
+  // Software-secure (L3) encrypted playback should not report hardware-secure
+  // video.
+  NotifyMediaMetadataChanged(/*has_audio=*/true, /*has_video=*/true,
+                             media::AudioCodec::kAAC, media::VideoCodec::kH264,
+                             media::MediaContentType::kPersistent,
+                             /*is_encrypted_media=*/true);
+  media::CdmConfig sw_cdm_config;
+  sw_cdm_config.use_hw_secure_codecs = false;
+  NotifyCdmAttached(sw_cdm_config);
+  test::RunPendingTasks();
+  EXPECT_FALSE(
+      media_player_observer().received_has_hardware_secure_video().has_value());
+
+  // Attaching a hardware-secure (L1) CDM on encrypted video should notify true.
+  media::CdmConfig hw_cdm_config;
+  hw_cdm_config.use_hw_secure_codecs = true;
+  NotifyCdmAttached(hw_cdm_config);
+  media_player_observer().WaitForHasHardwareSecureVideo();
+  EXPECT_TRUE(
+      media_player_observer().received_has_hardware_secure_video().value());
+
+  // Switching to unencrypted metadata clears the hardware-secure video state.
+  media_player_observer().ClearHasHardwareSecureVideo();
+  NotifyMediaMetadataChanged(/*has_audio=*/true, /*has_video=*/true,
+                             media::AudioCodec::kAAC, media::VideoCodec::kH264,
+                             media::MediaContentType::kPersistent,
+                             /*is_encrypted_media=*/false);
+  media_player_observer().WaitForHasHardwareSecureVideo();
+  EXPECT_FALSE(
+      media_player_observer().received_has_hardware_secure_video().value());
+
+  // Switching back to encrypted metadata re-enables the hardware-secure state.
+  media_player_observer().ClearHasHardwareSecureVideo();
+  NotifyMediaMetadataChanged(/*has_audio=*/true, /*has_video=*/true,
+                             media::AudioCodec::kAAC, media::VideoCodec::kH264,
+                             media::MediaContentType::kPersistent,
+                             /*is_encrypted_media=*/true);
+  media_player_observer().WaitForHasHardwareSecureVideo();
+  EXPECT_TRUE(
+      media_player_observer().received_has_hardware_secure_video().value());
+
+  // Audio-only metadata (no video track) clears the hardware-secure state.
+  media_player_observer().ClearHasHardwareSecureVideo();
+  EXPECT_CALL(*player, HasVideo()).WillRepeatedly(Return(false));
+  NotifyMediaMetadataChanged(
+      /*has_audio=*/true, /*has_video=*/false, media::AudioCodec::kAAC,
+      media::VideoCodec::kUnknown, media::MediaContentType::kPersistent,
+      /*is_encrypted_media=*/true);
+  media_player_observer().WaitForHasHardwareSecureVideo();
+  EXPECT_FALSE(
+      media_player_observer().received_has_hardware_secure_video().value());
 }
 
 TEST_P(HTMLMediaElementTest, effectiveMediaVolume) {
@@ -2512,17 +3445,6 @@ TEST_P(HTMLMediaElementTest,
   EXPECT_NE(old_frame, Media()->LocalFrameForPlayer());
 }
 
-// Listener that counts how many times an event of the given type fires, used
-// by the document-move tests below to assert presence/absence of play/pause.
-class EventCountingListener final : public NativeEventListener {
- public:
-  void Invoke(ExecutionContext*, Event*) override { ++count_; }
-  int count() const { return count_; }
-
- private:
-  int count_ = 0;
-};
-
 // A document move that doesn't keep the player (same-origin without
 // kDocumentPictureInPictureAPI) re-runs the load algorithm. The HTML spec
 // does not treat a cross-document move as a pause trigger, so the element
@@ -2531,7 +3453,6 @@ class EventCountingListener final : public NativeEventListener {
 TEST_P(HTMLMediaElementTest,
        PseudoClassesAndPausedStatePreservedAfterDocumentMove) {
   ScopedDocumentPictureInPictureAPIForTest scoped_feature(false);
-  ScopedCSSMediaElementPseudosForTest scoped_pseudos(true);
 
   const char* origin = "https://a.com";
   SetSecurityOrigin(origin);
@@ -3675,8 +4596,6 @@ TEST_P(HTMLMediaElementTest, AddTrackCrash) {
 }
 
 TEST_P(HTMLMediaElementTest, PlayingAndPausedPseudo) {
-  ScopedCSSMediaElementPseudosForTest scoped_pseudos(true);
-
   // Initially paused.
   EXPECT_TRUE(Media()->matches(AtomicString(":paused")));
   EXPECT_FALSE(Media()->matches(AtomicString(":playing")));
@@ -3693,8 +4612,6 @@ TEST_P(HTMLMediaElementTest, PlayingAndPausedPseudo) {
 }
 
 TEST_P(HTMLMediaElementTest, SeekingPseudo) {
-  ScopedCSSMediaElementPseudosForTest scoped_pseudos(true);
-
   // Set the element up to be seekable to 0.5.
   Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
   test::RunPendingTasks();
@@ -3715,8 +4632,6 @@ TEST_P(HTMLMediaElementTest, SeekingPseudo) {
 }
 
 TEST_P(HTMLMediaElementTest, BufferingAndStalledPseudoTransitions) {
-  ScopedCSSMediaElementPseudosForTest scoped_pseudos(true);
-
   // Insert the element and some style so that there's a need to recalculate
   // style.
   Media()->GetDocument().body()->AppendChild(Media());
@@ -3852,8 +4767,6 @@ TEST_P(HTMLMediaElementTest, BufferingAndStalledPseudoTransitions) {
 }
 
 TEST_P(HTMLMediaElementTest, BufferingAndStalledPseudoClearedByLoad) {
-  ScopedCSSMediaElementPseudosForTest scoped_pseudos(true);
-
   // Insert the element and some style so that there's a need to recalculate
   // style.
   Media()->GetDocument().body()->AppendChild(Media());
@@ -3900,8 +4813,6 @@ TEST_P(HTMLMediaElementTest, BufferingAndStalledPseudoClearedByLoad) {
 }
 
 TEST_P(HTMLMediaElementTest, MutedPseudo) {
-  ScopedCSSMediaElementPseudosForTest scoped_pseudos(true);
-
   EXPECT_FALSE(Media()->matches(AtomicString(":muted")));
 
   Media()->setMuted(true);
@@ -3912,8 +4823,6 @@ TEST_P(HTMLMediaElementTest, MutedPseudo) {
 }
 
 TEST_P(HTMLMediaElementTest, VolumeLockedPseudo) {
-  ScopedCSSMediaElementPseudosForTest scoped_pseudos(true);
-
   // :volume-locked never matches so this test isn't very interesting:
   EXPECT_FALSE(Media()->matches(AtomicString(":volume-locked")));
 }
@@ -4104,6 +5013,478 @@ TEST_P(HTMLMediaElementTest, MutedAttributeWouldMuteNotCounted) {
   PerformMicrotaskCheckpoint();
   EXPECT_FALSE(document.IsUseCounted(
       WebFeature::kHTMLMediaElementMutedAttributeWouldMute));
+}
+
+namespace {
+
+class ScopedPromiseHookForTest {
+  STACK_ALLOCATED();
+
+ public:
+  using Callback =
+      base::FunctionRef<void(v8::PromiseHookType, v8::Local<v8::Promise>)>;
+
+  ScopedPromiseHookForTest(v8::Isolate* isolate, Callback callback)
+      : isolate_(isolate), callback_(callback) {
+    DCHECK(!current_callback_);
+    current_callback_ = &callback_;
+    isolate_->SetPromiseHook(&OnPromiseHook);
+  }
+
+  ~ScopedPromiseHookForTest() {
+    isolate_->SetPromiseHook(nullptr);
+    current_callback_ = nullptr;
+  }
+
+ private:
+  static void OnPromiseHook(v8::PromiseHookType type,
+                            v8::Local<v8::Promise> promise,
+                            v8::Local<v8::Value>) {
+    if (current_callback_) {
+      (*current_callback_)(type, promise);
+    }
+  }
+
+  v8::Isolate* isolate_;
+  Callback callback_;
+  static Callback* current_callback_;
+};
+
+ScopedPromiseHookForTest::Callback*
+    ScopedPromiseHookForTest::current_callback_ = nullptr;
+
+}  // namespace
+
+TEST_P(HTMLMediaElementTest, RejectPlayPromisesSafeUnderReentrantLoad) {
+  ScriptState* script_state =
+      ToScriptStateForMainWorld(GetDomWindow()->GetFrame());
+  ASSERT_TRUE(script_state);
+  ScriptState::Scope scope(script_state);
+  v8::Isolate* isolate = script_state->GetIsolate();
+
+  Media()->setMuted(true);
+  auto play_silent = [&]() {
+    ScriptPromise<IDLUndefined> promise =
+        Media()->playForBindings(script_state);
+    promise.MarkAsSilent();
+    return promise.V8Promise();
+  };
+
+  v8::Local<v8::Promise> p0 = play_silent();
+  v8::Local<v8::Promise> p1 = play_silent();
+  v8::Local<v8::Promise> p2 = play_silent();
+  v8::Global<v8::Promise> p3;
+
+  bool reentered = false;
+  auto hook = [&](v8::PromiseHookType type, v8::Local<v8::Promise> promise) {
+    if (type == v8::PromiseHookType::kResolve && !reentered && promise == p1) {
+      reentered = true;
+      p3.Reset(isolate, play_silent());
+      Media()->load();
+    }
+  };
+  {
+    ScopedPromiseHookForTest promise_hook(isolate, hook);
+    Media()->load();
+  }
+
+  EXPECT_TRUE(reentered);
+  ASSERT_FALSE(p3.IsEmpty());
+  EXPECT_EQ(p0->State(), v8::Promise::kRejected);
+  EXPECT_EQ(p1->State(), v8::Promise::kRejected);
+  EXPECT_EQ(p2->State(), v8::Promise::kRejected);
+  EXPECT_EQ(p3.Get(isolate)->State(), v8::Promise::kRejected);
+}
+
+TEST_P(HTMLMediaElementTest,
+       ResolveScheduledPlayPromisesSafeUnderReentrantPlay) {
+  ScriptState* script_state =
+      ToScriptStateForMainWorld(GetDomWindow()->GetFrame());
+  ASSERT_TRUE(script_state);
+  ScriptState::Scope scope(script_state);
+  v8::Isolate* isolate = script_state->GetIsolate();
+
+  WaitForPlayer();
+  ASSERT_TRUE(Media()->GetWebMediaPlayer());
+  SetReadyState(HTMLMediaElement::kHaveEnoughData);
+  test::RunPendingTasks();
+
+  v8::Local<v8::Promise> p0 =
+      Media()->playForBindings(script_state).V8Promise();
+  v8::Local<v8::Promise> p1 =
+      Media()->playForBindings(script_state).V8Promise();
+  v8::Local<v8::Promise> p2 =
+      Media()->playForBindings(script_state).V8Promise();
+  v8::Global<v8::Promise> p3;
+
+  bool reentered = false;
+  auto hook = [&](v8::PromiseHookType type, v8::Local<v8::Promise> promise) {
+    if (type == v8::PromiseHookType::kResolve && !reentered && promise == p1) {
+      reentered = true;
+      p3.Reset(isolate, Media()->playForBindings(script_state).V8Promise());
+    }
+  };
+  {
+    ScopedPromiseHookForTest promise_hook(isolate, hook);
+    test::RunPendingTasks();
+  }
+
+  EXPECT_TRUE(reentered);
+  ASSERT_FALSE(p3.IsEmpty());
+  EXPECT_EQ(p0->State(), v8::Promise::kFulfilled);
+  EXPECT_EQ(p1->State(), v8::Promise::kFulfilled);
+  EXPECT_EQ(p2->State(), v8::Promise::kFulfilled);
+  EXPECT_EQ(p3.Get(isolate)->State(), v8::Promise::kFulfilled);
+}
+
+TEST_P(HTMLMediaElementTest,
+       NestedLoadDuringLazyResumptionClosesActiveMediaSource) {
+  ScopedLazyLoadVideoAndAudioForTest scoped_feature(true);
+  SetSecurityOrigin("http://example.com");
+  Media()->GetDocument().GetSettings()->SetScriptEnabled(true);
+  Media()->GetDocument().body()->appendChild(Media());
+
+  auto attachment = base::MakeRefCounted<StubMediaSourceAttachment>();
+  auto* handle = MakeGarbageCollected<StubMediaSourceHandle>(attachment);
+
+  auto* controls = MakeGarbageCollected<ReentrantMediaControls>(*Media());
+  SetMediaControlsForTesting(controls);
+
+  Media()->setAttribute(html_names::kLoadingAttr, AtomicString("lazy"));
+  Media()->SetSrcObjectVariant(handle);
+  test::RunPendingTasks();
+  ASSERT_TRUE(Media()->IsLazyLoadDeferred());
+  EXPECT_EQ(attachment->start_count(), 0);
+
+  bool reentered = false;
+  controls->SetOnNetworkStateChanged(BindRepeating(
+      [](HTMLMediaElement* media, bool* reentered) {
+        if (*reentered ||
+            media->getNetworkState() != HTMLMediaElement::kNetworkLoading) {
+          return;
+        }
+        *reentered = true;
+        media->load();
+      },
+      WrapWeakPersistent(Media()), Unretained(&reentered)));
+
+  // Resume lazy loading via microtask. The re-entrant load() during
+  // SetNetworkState(kNetworkLoading) schedules a follow-up load_timer_; when
+  // that second LoadResource() runs against the spent single-use handle, it
+  // must close the active MediaSourceAttachment before overwriting it.
+  Media()->setAttribute(html_names::kLoadingAttr, AtomicString("eager"));
+  PerformMicrotaskCheckpoint();
+  EXPECT_TRUE(reentered);
+  EXPECT_EQ(attachment->start_count(), 1);
+  EXPECT_EQ(attachment->close_count(), 0);
+
+  test::RunPendingTasks();
+  EXPECT_EQ(attachment->start_count(), 1);
+  EXPECT_EQ(attachment->close_count(), 1);
+  EXPECT_FALSE(Media()->HasMediaSource());
+  EXPECT_FALSE(Media()->GetWebMediaPlayer());
+}
+
+TEST_P(HTMLMediaElementTest,
+       ReentrantSrcObjectClearDuringSelectMediaResourceIsSafe) {
+  SetSecurityOrigin("http://example.com");
+  Media()->GetDocument().body()->appendChild(Media());
+
+  auto attachment = base::MakeRefCounted<StubMediaSourceAttachment>();
+  auto* handle = MakeGarbageCollected<StubMediaSourceHandle>(attachment);
+
+  auto* controls = MakeGarbageCollected<ReentrantMediaControls>(*Media());
+  SetMediaControlsForTesting(controls);
+
+  bool reentered = false;
+  controls->SetOnNetworkStateChanged(BindRepeating(
+      [](HTMLMediaElement* media, bool* reentered) {
+        if (*reentered ||
+            media->getNetworkState() != HTMLMediaElement::kNetworkLoading) {
+          return;
+        }
+        *reentered = true;
+        media->SetSrcObjectVariant(
+            static_cast<MediaStreamDescriptor*>(nullptr));
+      },
+      WrapWeakPersistent(Media()), Unretained(&reentered)));
+
+  Media()->SetSrcObjectVariant(handle);
+  test::RunPendingTasks();
+
+  EXPECT_TRUE(reentered);
+  EXPECT_EQ(attachment->start_count(), 0);
+  EXPECT_EQ(attachment->close_count(), 0);
+  EXPECT_FALSE(Media()->HasMediaSource());
+  EXPECT_FALSE(Media()->GetWebMediaPlayer());
+}
+
+TEST_P(HTMLMediaElementTest,
+       LoadResourceClosesActiveMediaSourceBeforeReattaching) {
+  SetSecurityOrigin("http://example.com");
+
+  auto attachment = base::MakeRefCounted<StubMediaSourceAttachment>();
+  auto* handle = MakeGarbageCollected<StubMediaSourceHandle>(attachment);
+  Media()->SetSrcObjectVariant(handle);
+  test::RunPendingTasks();
+
+  ASSERT_EQ(attachment->start_count(), 1);
+  ASSERT_EQ(attachment->close_count(), 0);
+  ASSERT_TRUE(Media()->HasMediaSource());
+  ASSERT_TRUE(Media()->GetWebMediaPlayer());
+
+  // Re-entering LoadResource() while the single-use MediaSourceHandle is
+  // already spent must close the active attachment before attempting to attach
+  // again (so it cannot be overwritten and orphaned without Close()).
+  CallLoadResourceForTesting(
+      WebMediaPlayerSource(WebURL(KURL(SrcSchemeToURL(TestURLScheme::kBlob)))),
+      String());
+
+  EXPECT_EQ(attachment->close_count(), 1);
+  EXPECT_FALSE(Media()->HasMediaSource());
+  EXPECT_FALSE(Media()->GetWebMediaPlayer());
+}
+
+TEST_P(HTMLMediaElementTest, CloseMediaSourceDoesNotDoubleCloseOnReentrancy) {
+  SetSecurityOrigin("http://example.com");
+
+  auto attachment = base::MakeRefCounted<StubMediaSourceAttachment>();
+  attachment->SetOnClose(BindRepeating(
+      [](HTMLMediaElement* media) {
+        if (media) {
+          media->CloseMediaSource();
+        }
+      },
+      WrapWeakPersistent(Media())));
+  auto* handle = MakeGarbageCollected<StubMediaSourceHandle>(attachment);
+  Media()->SetSrcObjectVariant(handle);
+  test::RunPendingTasks();
+
+  ASSERT_TRUE(Media()->HasMediaSource());
+  Media()->CloseMediaSource();
+
+  EXPECT_EQ(attachment->close_count(), 1);
+  EXPECT_FALSE(Media()->HasMediaSource());
+}
+
+TEST_P(HTMLMediaElementTest, MediaSourceOpenedWithoutAttachmentIsIgnored) {
+  ASSERT_FALSE(Media()->HasMediaSource());
+  CallMediaSourceOpenedForTesting(nullptr);
+  EXPECT_FALSE(Media()->HasMediaSource());
+}
+
+TEST_P(HTMLMediaElementTest, LoadDeferredMediaCancelsPendingLoadTimer) {
+  ScopedLazyLoadVideoAndAudioForTest scoped_feature(true);
+  SetSecurityOrigin("http://example.com");
+  Media()->GetDocument().GetSettings()->SetScriptEnabled(true);
+  Media()->GetDocument().body()->appendChild(Media());
+
+  // Put the element into lazy-deferred state with NETWORK_EMPTY.
+  Media()->setAttribute(html_names::kLoadingAttr, AtomicString("lazy"));
+  SetLazyMediaLoadStateToDeferredForTesting();
+  ASSERT_EQ(Media()->getNetworkState(), HTMLMediaElement::kNetworkEmpty);
+
+  // Switching to eager queues LoadDeferredMediaIfNeededInternal() while
+  // appending <source> in the same turn arms load_timer_ via
+  // InvokeResourceSelectionAlgorithm().
+  Media()->setAttribute(html_names::kLoadingAttr, AtomicString("eager"));
+  auto* source =
+      Media()->GetDocument().CreateRawElement(html_names::kSourceTag);
+  source->setAttribute(html_names::kSrcAttr,
+                       SrcSchemeToURL(TestURLScheme::kHttp));
+  Media()->appendChild(source);
+
+  PerformMicrotaskCheckpoint();
+  ASSERT_TRUE(Media()->GetWebMediaPlayer());
+  ASSERT_EQ(Media()->getNetworkState(), HTMLMediaElement::kNetworkLoading);
+
+  // The pending load_timer_ must have been cancelled so a second selection pass
+  // does not run and transition the element to NETWORK_NO_SOURCE.
+  test::RunPendingTasks();
+  EXPECT_TRUE(Media()->GetWebMediaPlayer());
+  EXPECT_EQ(Media()->getNetworkState(), HTMLMediaElement::kNetworkLoading);
+}
+
+TEST_P(HTMLMediaElementTest, StartPlayerLoadHandlesPlayerClearedDuringLoad) {
+  SetSecurityOrigin("http://example.com");
+  Media()->GetDocument().body()->appendChild(Media());
+
+  // Simulate WebMediaPlayer::Load() synchronously clearing `web_media_player_`
+  // (e.g., via an immediate load failure that re-entrantly invokes load() or
+  // ClearMediaPlayer()). StartPlayerLoad() must return without dereferencing
+  // the cleared player.
+  EXPECT_CALL(*MockMediaPlayer(), Load(_, _, _, _))
+      .WillOnce([this](WebMediaPlayer::LoadType, const WebMediaPlayerSource&,
+                       WebMediaPlayer::CorsMode, bool) {
+        ClearMediaPlayer();
+        return WebMediaPlayer::LoadTiming::kImmediate;
+      });
+  EXPECT_CALL(*MockMediaPlayer(), SetLatencyHint(_)).Times(0);
+
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  test::RunPendingTasks();
+
+  EXPECT_FALSE(Media()->GetWebMediaPlayer());
+}
+
+TEST_P(HTMLMediaElementTest, TaintedMediaHidesErrorMessageAfterHaveMetadata) {
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  EXPECT_CALL(*MockMediaPlayer(), WouldTaintOrigin())
+      .WillRepeatedly(Return(true));
+  test::RunPendingTasks();
+  ASSERT_TRUE(Media()->GetWebMediaPlayer());
+
+  SetNetworkState(WebMediaPlayer::kNetworkStateLoading);
+  SetReadyState(HTMLMediaElement::kHaveMetadata);
+  EXPECT_FALSE(MediaShouldBeOpaque());
+
+  MediaLoadingFailed(WebMediaPlayer::kNetworkStateDecodeError,
+                     "Invalid top-level ISO BMFF box type GxKx");
+  ASSERT_TRUE(Media()->error());
+  EXPECT_EQ(Media()->error()->code(), MediaError::kMediaErrDecode);
+  EXPECT_TRUE(Media()->error()->message().empty());
+
+  MediaLoadingFailed(WebMediaPlayer::kNetworkStateNetworkError,
+                     "Network details");
+  ASSERT_TRUE(Media()->error());
+  EXPECT_EQ(Media()->error()->code(), MediaError::kMediaErrNetwork);
+  EXPECT_TRUE(Media()->error()->message().empty());
+}
+
+TEST_P(HTMLMediaElementTest,
+       TaintedMediaHidesFormatErrorMessageAfterHaveMetadata) {
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  EXPECT_CALL(*MockMediaPlayer(), WouldTaintOrigin())
+      .WillRepeatedly(Return(true));
+  test::RunPendingTasks();
+  ASSERT_TRUE(Media()->GetWebMediaPlayer());
+
+  SetNetworkState(WebMediaPlayer::kNetworkStateLoading);
+  SetReadyState(HTMLMediaElement::kHaveMetadata);
+  EXPECT_FALSE(MediaShouldBeOpaque());
+
+  MediaLoadingFailed(WebMediaPlayer::kNetworkStateFormatError,
+                     "Format details");
+  ASSERT_TRUE(Media()->error());
+  EXPECT_EQ(Media()->error()->code(), MediaError::kMediaErrSrcNotSupported);
+  EXPECT_TRUE(Media()->error()->message().empty());
+}
+
+TEST_P(HTMLMediaElementTest,
+       UntaintedMediaPreservesErrorMessageAfterHaveMetadata) {
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  EXPECT_CALL(*MockMediaPlayer(), WouldTaintOrigin())
+      .WillRepeatedly(Return(false));
+  test::RunPendingTasks();
+  ASSERT_TRUE(Media()->GetWebMediaPlayer());
+
+  SetNetworkState(WebMediaPlayer::kNetworkStateLoading);
+  SetReadyState(HTMLMediaElement::kHaveMetadata);
+  EXPECT_FALSE(MediaShouldBeOpaque());
+
+  MediaLoadingFailed(WebMediaPlayer::kNetworkStateDecodeError,
+                     "Decode details");
+  ASSERT_TRUE(Media()->error());
+  EXPECT_EQ(Media()->error()->code(), MediaError::kMediaErrDecode);
+  EXPECT_EQ(Media()->error()->message(), "Decode details");
+
+  EXPECT_CALL(*MockMediaPlayer(), GetNetworkState())
+      .WillRepeatedly(Return(WebMediaPlayer::kNetworkStateNetworkError));
+  MediaLoadingFailed(WebMediaPlayer::kNetworkStateNetworkError,
+                     "Network details");
+  ASSERT_TRUE(Media()->error());
+  EXPECT_EQ(Media()->error()->code(), MediaError::kMediaErrNetwork);
+  EXPECT_EQ(Media()->error()->message(), "Network details");
+}
+
+TEST_P(HTMLMediaElementTest, MseMediaPreservesErrorMessageAfterHaveMetadata) {
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  test::RunPendingTasks();
+  ASSERT_TRUE(Media()->GetWebMediaPlayer());
+
+  SetMediaSourceAttachment(base::MakeRefCounted<StubMediaSourceAttachment>());
+  EXPECT_CALL(*MockMediaPlayer(), WouldTaintOrigin())
+      .WillRepeatedly(Return(true));
+
+  SetNetworkState(WebMediaPlayer::kNetworkStateLoading);
+  SetReadyState(HTMLMediaElement::kHaveMetadata);
+
+  MediaLoadingFailed(WebMediaPlayer::kNetworkStateDecodeError,
+                     "MSE decode details");
+  ASSERT_TRUE(Media()->error());
+  EXPECT_EQ(Media()->error()->code(), MediaError::kMediaErrDecode);
+  EXPECT_EQ(Media()->error()->message(), "MSE decode details");
+}
+
+TEST_P(HTMLMediaElementTest, WasAlwaysMutedWithZeroVolume) {
+  Media()->SetSrc(SrcSchemeToURL(TestURLScheme::kHttp));
+  test::RunPendingTasks();
+
+  Media()->setMuted(false);
+  Media()->setVolume(0.0);
+  EXPECT_FALSE(Media()->muted());
+  EXPECT_EQ(0.0, Media()->EffectiveMediaVolume());
+  EXPECT_TRUE(WasAlwaysMuted());
+
+  Media()->Play();
+  SetReadyState(HTMLMediaElement::kHaveEnoughData);
+  test::RunPendingTasks();
+  EXPECT_FALSE(Media()->paused());
+  EXPECT_TRUE(WasAlwaysMuted());
+
+  Media()->setVolume(0.5);
+  EXPECT_FALSE(WasAlwaysMuted());
+}
+
+TEST_P(HTMLMediaElementTest,
+       AudioSourceUseCounterRecordedWhenCdmAttachedBeforeSourceNode) {
+  Document& document = Media()->GetDocument();
+  EXPECT_FALSE(document.IsUseCounted(
+      WebFeature::kMediaElementAudioSourceWithEncryptedMedia));
+
+  NotifyCdmAttached({});
+  EXPECT_FALSE(document.IsUseCounted(
+      WebFeature::kMediaElementAudioSourceWithEncryptedMedia));
+
+  auto* client = MakeGarbageCollected<MockAudioSourceProviderClient>();
+  Media()->SetAudioSourceNode(client);
+  EXPECT_TRUE(document.IsUseCounted(
+      WebFeature::kMediaElementAudioSourceWithEncryptedMedia));
+
+  Media()->SetAudioSourceNode(nullptr);
+}
+
+TEST_P(HTMLMediaElementTest,
+       AudioSourceUseCounterRecordedWhenSourceNodeAttachedBeforeCdm) {
+  Document& document = Media()->GetDocument();
+  EXPECT_FALSE(document.IsUseCounted(
+      WebFeature::kMediaElementAudioSourceWithEncryptedMedia));
+
+  auto* client = MakeGarbageCollected<MockAudioSourceProviderClient>();
+  Media()->SetAudioSourceNode(client);
+  EXPECT_FALSE(document.IsUseCounted(
+      WebFeature::kMediaElementAudioSourceWithEncryptedMedia));
+
+  NotifyCdmAttached({});
+  EXPECT_TRUE(document.IsUseCounted(
+      WebFeature::kMediaElementAudioSourceWithEncryptedMedia));
+
+  Media()->SetAudioSourceNode(nullptr);
+}
+
+TEST_P(HTMLMediaElementTest,
+       AudioSourceUseCounterNotRecordedAfterPlayerCleared) {
+  Document& document = Media()->GetDocument();
+
+  NotifyCdmAttached({});
+  ClearMediaPlayer();
+
+  auto* client = MakeGarbageCollected<MockAudioSourceProviderClient>();
+  Media()->SetAudioSourceNode(client);
+  EXPECT_FALSE(document.IsUseCounted(
+      WebFeature::kMediaElementAudioSourceWithEncryptedMedia));
+
+  Media()->SetAudioSourceNode(nullptr);
 }
 
 }  // namespace blink

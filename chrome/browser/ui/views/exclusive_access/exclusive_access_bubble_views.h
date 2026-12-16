@@ -6,6 +6,7 @@
 #define CHROME_BROWSER_UI_VIEWS_EXCLUSIVE_ACCESS_EXCLUSIVE_ACCESS_BUBBLE_VIEWS_H_
 
 #include <memory>
+#include <optional>
 
 #include "base/memory/raw_ptr.h"
 #include "chrome/browser/ui/exclusive_access/exclusive_access_bubble.h"
@@ -106,6 +107,7 @@ class ExclusiveAccessBubbleViews : public ExclusiveAccessBubble,
 
   void RunHideCallbackIfNeeded(ExclusiveAccessBubbleHideReason reason);
 
+  void RequestPresentationFeedback();
   void OnFirstPresentation(const viz::FrameTimingDetails& details);
 
   // Arms `presentation_watchdog_timer_` once the browser window is presented.
@@ -128,6 +130,9 @@ class ExclusiveAccessBubbleViews : public ExclusiveAccessBubble,
   raw_ptr<SubtleNotificationView> view_;
   std::u16string browser_fullscreen_exit_accelerator_;
 
+  // Invalidated when the notification parameters change.
+  std::optional<int> last_client_area_width_;
+
   // Whether the bubble was updated for a download while showing.
   bool notify_overridden_ = false;
 
@@ -148,6 +153,11 @@ class ExclusiveAccessBubbleViews : public ExclusiveAccessBubble,
   bool waiting_for_bubble_presentation_ = false;
 
   base::OneShotTimer presentation_watchdog_timer_;
+
+  // Invalidated on hide or re-show so superseded compositor presentation
+  // callbacks cannot arm `hide_timeout_` for a newer notice.
+  base::WeakPtrFactory<ExclusiveAccessBubbleViews> presentation_weak_factory_{
+      this};
 
   base::WeakPtrFactory<ExclusiveAccessBubbleViews> weak_ptr_factory_{this};
 };

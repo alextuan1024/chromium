@@ -269,6 +269,9 @@ try_.builder(
         ],
     ),
     ssd = True,
+    experiments = {
+        "chromium_rts.filter_file_analysis": 100,
+    },
 )
 
 try_.builder(
@@ -288,6 +291,7 @@ try_.builder(
             "official_optimize",
             # TODO(crbug.com/433988303): Swap to stable.
             "dev_channel",
+            "no_v8_builtins_optimization",
         ],
     ),
     cores = 32,
@@ -331,6 +335,7 @@ try_.builder(
             "official_optimize",
             # TODO(crbug.com/433988303): Swap to stable.
             "dev_channel",
+            "no_v8_builtins_optimization",
         ],
     ),
     cores = 32,

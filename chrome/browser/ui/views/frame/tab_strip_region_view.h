@@ -10,10 +10,15 @@
 
 #include "chrome/browser/ui/tabs/tab_data.h"
 #include "chrome/browser/ui/views/frame/browser_root_view.h"
+#include "chrome/browser/ui/views/tabs/hovercard/tab_hover_card_host.h"
 #include "components/tab_groups/tab_group_id.h"
 #include "components/tabs/public/tab_interface.h"
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/views/accessible_pane_view.h"
+
+namespace agents {
+class AgentToolbarButtonsContainer;
+}  // namespace agents
 
 namespace tabs {
 struct TabData;
@@ -48,17 +53,24 @@ enum class ExpandOnHoverLockType {
 // tabstrip-related functionality. This should only be owned by BrowserView and
 // backed by the View container responsible for managing the tabstrip.
 class TabStripRegionView : public views::AccessiblePaneView,
-                           public BrowserRootView::DropTarget {
+                           public BrowserRootView::DropTarget,
+                           public TabHoverCardHost {
   METADATA_HEADER(TabStripRegionView, views::AccessiblePaneView)
 
  public:
   ~TabStripRegionView() override = default;
+
+  // TabHoverCardHost:
+  views::Widget* GetHostWidget() override;
+  bool IsVisibleOnScreen() const override;
 
   // -- Life Time Management --
   virtual void InitializeTabStrip() = 0;
   virtual void ResetTabStrip() = 0;
 
   // -- View State Queries --
+  virtual agents::AgentToolbarButtonsContainer*
+  GetAgentToolbarButtonsContainer();
   virtual bool IsTabStripEditable() const = 0;
   virtual void DisableTabStripEditingForTesting() = 0;
   virtual bool IsTabStripCloseable() const = 0;

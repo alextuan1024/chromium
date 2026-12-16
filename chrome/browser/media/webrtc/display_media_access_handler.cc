@@ -16,7 +16,6 @@
 #include "build/build_config.h"
 #include "chrome/browser/bad_message.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
-#include "chrome/browser/glic/host/guest_util.h"
 #include "chrome/browser/media/capture_access_handler_base.h"
 #include "chrome/browser/media/webrtc/capture_policy_utils.h"
 #include "chrome/browser/media/webrtc/desktop_capture_devices_util.h"
@@ -29,13 +28,13 @@
 #include "chrome/common/pref_names.h"
 #include "components/content_settings/core/browser/host_content_settings_map.h"
 #include "components/prefs/pref_service.h"
-#include "components/safe_browsing/buildflags.h"
 #include "components/url_formatter/elide_url.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/desktop_media_id.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/common/bindings_policy.h"
 #include "content/public/common/url_constants.h"
 #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom.h"
 #include "third_party/blink/public/common/features.h"
@@ -47,17 +46,12 @@
 #endif  // defined(TOOLKIT_VIEWS)
 
 #if BUILDFLAG(IS_CHROMEOS)
-#include "chrome/browser/chromeos/policy/dlp/dlp_content_manager.h"
+#include "chrome/browser/ash/policy/dlp/dlp_content_manager.h"
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/media/webrtc/system_media_capture_permissions_mac.h"
 #endif  // BUILDFLAG(IS_MAC)
-
-#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
-#include "chrome/browser/safe_browsing/interstitials/user_interaction_observer.h"
-#endif
-
 
 namespace {
 using ::blink::mojom::MediaStreamRequestResult;
@@ -86,48 +80,45 @@ std::u16string GetApplicationTitle(WebContents* web_contents) {
   return url_identity.name;
 }
 
-#if !BUILDFLAG(IS_ANDROID)
-
-bool IsGlicWebUI(const WebContents* web_contents) {
-  return glic::IsGlicWebUI(web_contents);
+// Returns true if `rfh` is a committed chrome:// WebUI frame. Checking the
+// committed origin alone is insufficient because `blob:chrome://` /
+// `filesystem:chrome://` URLs or `chrome://` documents without a WebUI
+// controller can have a `chrome://` origin while intentionally lacking WebUI
+// bindings (per `WebUIConfigMap::GetConfig()`). Checking the full
+// `kWebUIBindingsPolicySet` (rather than only `kWebUi`) is required so
+// Mojo-based WebUIs (such as `MojoWebUIController` using `kMojoWebUi`) are
+// also recognized.
+bool IsWebUIFrame(RenderFrameHost& rfh) {
+  return rfh.GetLastCommittedOrigin().scheme() == content::kChromeUIScheme &&
+         rfh.GetEnabledBindings().HasAny(content::kWebUIBindingsPolicySet);
 }
+
+#if !BUILDFLAG(IS_ANDROID)
 
 // If bypassing the media selection dialog is allowed for this request, this
 // returns the `DesktopMediaId` to use. Returns a null ID otherwise.
 DesktopMediaID GetMediaForSelectionDialogBypass(
     const HostContentSettingsMap& content_settings,
     WebContents* web_contents,
+    RenderFrameHost& rfh,
     const content::MediaStreamRequest& request) {
-  // Only bypass for chrome:// URLs.
-  if (web_contents->GetLastCommittedURL().GetScheme() !=
-      content::kChromeUIScheme) {
+  // Only bypass when the primary main frame is a chrome:// WebUI.
+  if (!IsWebUIFrame(*web_contents->GetPrimaryMainFrame())) {
     return DesktopMediaID();
   }
 
-  const GURL& origin_url = web_contents->GetLastCommittedURL();
-  // Special behavior for chrome://glic: skip tab capture dialog.
-  if (request.video_type ==
-          blink::mojom::MediaStreamType::DISPLAY_VIDEO_CAPTURE_THIS_TAB &&
-      IsGlicWebUI(web_contents)) {
-    DesktopMediaID media_id(
-        DesktopMediaID::TYPE_WEB_CONTENTS, DesktopMediaID::kNullId,
-        WebContentsMediaCaptureId(
-            web_contents->GetPrimaryMainFrame()
-                ->GetProcess()
-                ->GetDeprecatedID(),
-            web_contents->GetPrimaryMainFrame()->GetRoutingID()));
-    media_id.audio_share =
-        request.audio_type != blink::mojom::MediaStreamType::NO_SERVICE;
-    return media_id;
-  } else if (request.video_type == blink::mojom::MediaStreamType::NO_SERVICE &&
-             request.audio_type != blink::mojom::MediaStreamType::NO_SERVICE &&
-             !request.exclude_system_audio &&
-             content_settings.GetContentSetting(
-                 origin_url, origin_url,
-                 ContentSettingsType::DISPLAY_MEDIA_SYSTEM_AUDIO) ==
-                 ContentSetting::CONTENT_SETTING_ALLOW) {
-    return DesktopMediaID(DesktopMediaID::TYPE_SCREEN, DesktopMediaID::kNullId,
-                          /*audio_share=*/true);
+  if (request.video_type == blink::mojom::MediaStreamType::NO_SERVICE &&
+      request.audio_type != blink::mojom::MediaStreamType::NO_SERVICE &&
+      !request.exclude_system_audio && IsWebUIFrame(rfh)) {
+    const GURL origin_url = rfh.GetLastCommittedOrigin().GetURL();
+    if (content_settings.GetContentSetting(
+            origin_url, origin_url,
+            ContentSettingsType::DISPLAY_MEDIA_SYSTEM_AUDIO) ==
+        ContentSetting::CONTENT_SETTING_ALLOW) {
+      return DesktopMediaID(DesktopMediaID::TYPE_SCREEN,
+                            DesktopMediaID::kNullId,
+                            /*audio_share=*/true);
+    }
   }
   return DesktopMediaID();
 }
@@ -202,23 +193,6 @@ void DisplayMediaAccessHandler::HandleRequest(
     return;
   }
 
-#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
-  // SafeBrowsing Delayed Warnings experiment can delay some SafeBrowsing
-  // warnings until user interaction. If the current page has a delayed warning,
-  // it'll have a user interaction observer attached. Show the warning
-  // immediately in that case.
-  safe_browsing::SafeBrowsingUserInteractionObserver* observer =
-      safe_browsing::SafeBrowsingUserInteractionObserver::FromWebContents(
-          web_contents);
-  if (observer) {
-    std::move(callback).Run(blink::mojom::StreamDevicesSet(),
-                            MediaStreamRequestResult::SAFE_BROWSING_OBSERVER,
-                            /*ui=*/nullptr);
-    observer->OnDesktopCaptureRequest();
-    return;
-  }
-#endif
-
 #if BUILDFLAG(IS_MAC)
   // Do not allow picker UI to be shown on a page that isn't in the foreground
   // in Mac, because the UI implementation in Mac pops a window over any content
@@ -241,6 +215,14 @@ void DisplayMediaAccessHandler::HandleRequest(
     return;
   }
 #endif  // BUILDFLAG(IS_MAC)
+
+  if (!capture_policy::IsActiveUserSessionOrNotRequired(web_contents)) {
+    std::move(callback).Run(
+        blink::mojom::StreamDevicesSet(),
+        MediaStreamRequestResult::PERMISSION_DENIED_BY_SYSTEM,
+        /*ui=*/nullptr);
+    return;
+  }
 
   if (request.request_type == blink::MEDIA_DEVICE_UPDATE) {
     CHECK(!request.requested_video_device_ids.empty());
@@ -290,7 +272,7 @@ void DisplayMediaAccessHandler::HandleRequest(
           web_contents->GetBrowserContext());
   CHECK(content_settings);
   DesktopMediaID media_id = GetMediaForSelectionDialogBypass(
-      *content_settings, web_contents, request);
+      *content_settings, web_contents, *rfh, request);
   if (!media_id.is_null()) {
     BypassMediaSelectionDialog(web_contents, request, media_id,
                                std::move(callback));
@@ -365,20 +347,10 @@ void DisplayMediaAccessHandler::ShowMediaSelectionDialog(
 
 bool DisplayMediaAccessHandler::IsRequestFirstInQueue(
     const RequestsQueue& queue,
-    const content::MediaStreamRequest& request) const {
+    const base::WeakPtr<PendingAccessRequest>& pending_request) const {
   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
-
-  if (queue.empty()) {
-    return false;
-  }
-  const PendingAccessRequest& first_pending_request = *queue.front();
-  // If requests are different, then this is a stale request.
-  return first_pending_request.request.render_process_id ==
-             request.render_process_id &&
-         first_pending_request.request.render_frame_id ==
-             request.render_frame_id &&
-         first_pending_request.request.page_request_id ==
-             request.page_request_id;
+  return pending_request && !queue.empty() &&
+         queue.front().get() == pending_request.get();
 }
 
 void DisplayMediaAccessHandler::BypassMediaSelectionDialog(
@@ -387,8 +359,7 @@ void DisplayMediaAccessHandler::BypassMediaSelectionDialog(
     const DesktopMediaID& media_id,
     content::MediaResponseCallback callback) {
   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
-  if (web_contents->GetLastCommittedURL().GetScheme() !=
-      content::kChromeUIScheme) {
+  if (!IsWebUIFrame(*web_contents->GetPrimaryMainFrame())) {
     std::move(callback).Run(blink::mojom::StreamDevicesSet(),
                             MediaStreamRequestResult::NOT_SUPPORTED,
                             /*ui=*/nullptr);
@@ -451,12 +422,16 @@ void DisplayMediaAccessHandler::ProcessChangeSourceRequest(
 }
 
 void DisplayMediaAccessHandler::ProcessQueuedAccessRequest(
-    const RequestsQueue& queue,
+    RequestsQueue& queue,
     WebContents* web_contents) {
   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
   CHECK(web_contents, base::NotFatalUntil::M161);
 
-  const PendingAccessRequest& pending_request = *queue.front();
+  PendingAccessRequest& pending_request = *queue.front();
+  if (pending_request.processing_started) {
+    return;
+  }
+  pending_request.processing_started = true;
 
   content::RenderFrameHost* const rfh = content::RenderFrameHost::FromID(
       pending_request.request.render_process_id,
@@ -470,6 +445,12 @@ void DisplayMediaAccessHandler::ProcessQueuedAccessRequest(
   if (rfh->GetLastCommittedOrigin() != pending_request.request.url_origin) {
     RejectRequest(web_contents,
                   blink::mojom::MediaStreamRequestResult::INVALID_STATE);
+    return;
+  }
+
+  if (!capture_policy::IsActiveUserSessionOrNotRequired(web_contents)) {
+    RejectRequest(web_contents,
+                  MediaStreamRequestResult::PERMISSION_DENIED_BY_SYSTEM);
     return;
   }
 
@@ -487,7 +468,7 @@ void DisplayMediaAccessHandler::ProcessQueuedAccessRequest(
   }
 
   if (pending_request.request.request_type == blink::MEDIA_DEVICE_UPDATE) {
-    ProcessQueuedChangeSourceRequest(pending_request.request, web_contents);
+    ProcessQueuedChangeSourceRequest(pending_request, web_contents);
   } else {
     ProcessQueuedPickerRequest(pending_request, web_contents, capture_level,
                                request_origin);
@@ -495,7 +476,7 @@ void DisplayMediaAccessHandler::ProcessQueuedAccessRequest(
 }
 
 void DisplayMediaAccessHandler::ProcessQueuedPickerRequest(
-    const PendingAccessRequest& pending_request,
+    PendingAccessRequest& pending_request,
     WebContents* web_contents,
     AllowedScreenCaptureLevel capture_level,
     const GURL& request_origin) {
@@ -576,7 +557,8 @@ void DisplayMediaAccessHandler::ProcessQueuedPickerRequest(
   // destroyed when the browser process terminates.
   DesktopMediaPicker::DoneCallback done_callback =
       base::BindOnce(&DisplayMediaAccessHandler::OnDisplaySurfaceSelected,
-                     base::Unretained(this), web_contents->GetWeakPtr());
+                     base::Unretained(this), web_contents->GetWeakPtr(),
+                     pending_request.GetWeakPtr());
   DesktopMediaPicker::Params picker_params(
       DesktopMediaPicker::Params::RequestSource::kGetDisplayMedia);
   picker_params.web_contents = ui_web_contents;
@@ -620,8 +602,9 @@ void DisplayMediaAccessHandler::ProcessQueuedPickerRequest(
 }
 
 void DisplayMediaAccessHandler::ProcessQueuedChangeSourceRequest(
-    const content::MediaStreamRequest& request,
+    PendingAccessRequest& pending_request,
     WebContents* web_contents) {
+  const content::MediaStreamRequest& request = pending_request.request;
   CHECK(web_contents, base::NotFatalUntil::M161);
   CHECK(!request.requested_video_device_ids.empty(), base::NotFatalUntil::M161);
 
@@ -636,7 +619,8 @@ void DisplayMediaAccessHandler::ProcessQueuedChangeSourceRequest(
                           DesktopMediaID::kNullId, web_contents_id);
   media_id.audio_share =
       request.audio_type != blink::mojom::MediaStreamType::NO_SERVICE;
-  OnDisplaySurfaceSelected(web_contents->GetWeakPtr(), media_id);
+  OnDisplaySurfaceSelected(web_contents->GetWeakPtr(),
+                           pending_request.GetWeakPtr(), media_id);
 }
 
 void DisplayMediaAccessHandler::RejectRequest(WebContents* web_contents,
@@ -695,13 +679,13 @@ void DisplayMediaAccessHandler::AcceptRequest(WebContents* web_contents,
       base::BindOnce(&DisplayMediaAccessHandler::
                          OnDesktopCaptureDevicesObtainedAfterAcceptRequest,
                      base::Unretained(this), web_contents->GetWeakPtr(),
-                     pending_request.request, media_id));
+                     pending_request.GetWeakPtr(), media_id));
 }
 
 void DisplayMediaAccessHandler::
     OnDesktopCaptureDevicesObtainedAfterAcceptRequest(
         base::WeakPtr<WebContents> web_contents,
-        content::MediaStreamRequest request,
+        base::WeakPtr<PendingAccessRequest> originating_request,
         const DesktopMediaID& media_id,
         blink::mojom::StreamDevices devices,
         std::unique_ptr<content::MediaStreamUI> ui) {
@@ -722,7 +706,7 @@ void DisplayMediaAccessHandler::
   }
 
   // Only do something if the request is still pending.
-  if (IsRequestFirstInQueue(queue, request)) {
+  if (IsRequestFirstInQueue(queue, originating_request)) {
     PendingAccessRequest& pending_request = *(queue.front());
     UpdateTarget(pending_request.request, media_id);
 
@@ -744,12 +728,24 @@ void DisplayMediaAccessHandler::
 
 void DisplayMediaAccessHandler::OnDisplaySurfaceSelected(
     base::WeakPtr<WebContents> web_contents,
+    base::WeakPtr<PendingAccessRequest> originating_request,
     base::expected<DesktopMediaID, MediaStreamRequestResult> result) {
   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
 
   if (!web_contents) {
     // WebContentsDestroyed() will evict the entry from `pending_requests_`,
     // which was associated with `web_contents` before it got null-out.
+    return;
+  }
+
+  auto it = pending_requests_.find(web_contents.get());
+  if (it == pending_requests_.end() || it->second.empty()) {
+    return;
+  }
+  RequestsQueue& queue = it->second;
+  if (!IsRequestFirstInQueue(queue, originating_request)) {
+    // The picker result belongs to a cancelled request, not its replacement.
+    ProcessQueuedAccessRequest(queue, web_contents.get());
     return;
   }
 
@@ -761,25 +757,23 @@ void DisplayMediaAccessHandler::OnDisplaySurfaceSelected(
   const DesktopMediaID media_id = result.value();
   CHECK(!media_id.is_null());
 
-  // If the media id is tied to a tab, check that it hasn't been destroyed.
-  if (media_id.type == DesktopMediaID::TYPE_WEB_CONTENTS &&
-      !WebContents::FromRenderFrameHost(content::RenderFrameHost::FromID(
-          media_id.web_contents_id.render_process_id,
-          media_id.web_contents_id.main_render_frame_id))) {
-    RejectRequest(web_contents.get(),
-                  MediaStreamRequestResult::CAPTURED_TAB_DESTROYED);
+  const PendingAccessRequest& pending_request = *queue.front();
+  const GURL& request_origin = pending_request.request.security_origin;
+  AllowedScreenCaptureLevel capture_level =
+      capture_policy::GetAllowedCaptureLevel(request_origin,
+                                             web_contents.get());
+
+  const MediaStreamRequestResult policy_result =
+      capture_policy::ValidateSelectedMediaId(
+          media_id, url::Origin::Create(request_origin), capture_level);
+  if (policy_result != MediaStreamRequestResult::OK) {
+    RejectRequest(web_contents.get(), policy_result);
     return;
   }
 
 #if BUILDFLAG(IS_MAC)
   // Check screen capture permissions on Mac if necessary.
-  // Do not check screen capture permissions when window_id is populated. The
-  // presence of the window_id indicates the window to be captured is a Chromium
-  // window which will be captured internally, the macOS screen capture APIs
-  // will not be used.
-  if (system_media_permissions::ScreenCaptureNeedsSystemLevelPermissions() &&
-      (media_id.type == DesktopMediaID::TYPE_SCREEN ||
-       (media_id.type == DesktopMediaID::TYPE_WINDOW && !media_id.window_id)) &&
+  if (system_media_permissions::NeedsSystemScreenCapturePermission(media_id) &&
       system_media_permissions::CheckSystemScreenCapturePermission() !=
           system_permission_settings::SystemPermission::kAllowed) {
     RejectRequest(web_contents.get(),
@@ -789,6 +783,12 @@ void DisplayMediaAccessHandler::OnDisplaySurfaceSelected(
 #endif  // BUILDFLAG(IS_MAC)
 
 #if BUILDFLAG(IS_CHROMEOS)
+  if (!capture_policy::IsActiveUserSessionOrNotRequired(web_contents.get())) {
+    RejectRequest(web_contents.get(),
+                  MediaStreamRequestResult::PERMISSION_DENIED_BY_SYSTEM);
+    return;
+  }
+
   // Check Data Leak Prevention restrictions on Chrome.
   // base::Unretained(this) is safe because DisplayMediaAccessHandler is owned
   // by MediaCaptureDevicesDispatcher, which is a lazy singleton which is
@@ -796,7 +796,8 @@ void DisplayMediaAccessHandler::OnDisplaySurfaceSelected(
   policy::DlpContentManager::Get()->CheckScreenShareRestriction(
       media_id, GetApplicationTitle(web_contents.get()),
       base::BindOnce(&DisplayMediaAccessHandler::OnDlpRestrictionChecked,
-                     base::Unretained(this), web_contents, media_id));
+                     base::Unretained(this), web_contents, originating_request,
+                     media_id));
 #else   // BUILDFLAG(IS_CHROMEOS)
   AcceptRequest(web_contents.get(), media_id);
 #endif  // BUILDFLAG(IS_CHROMEOS)
@@ -805,11 +806,30 @@ void DisplayMediaAccessHandler::OnDisplaySurfaceSelected(
 #if BUILDFLAG(IS_CHROMEOS)
 void DisplayMediaAccessHandler::OnDlpRestrictionChecked(
     base::WeakPtr<WebContents> web_contents,
+    base::WeakPtr<PendingAccessRequest> originating_request,
     const DesktopMediaID& media_id,
     bool is_dlp_allowed) {
   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
 
   if (!web_contents) {
+    return;
+  }
+
+  auto it = pending_requests_.find(web_contents.get());
+  if (it == pending_requests_.end() || it->second.empty()) {
+    return;
+  }
+  RequestsQueue& queue = it->second;
+  if (!IsRequestFirstInQueue(queue, originating_request)) {
+    // The originating request was cancelled. Discard its surface and DLP
+    // decision, and let the next request make its own selection.
+    ProcessQueuedAccessRequest(queue, web_contents.get());
+    return;
+  }
+
+  if (!capture_policy::IsActiveUserSessionOrNotRequired(web_contents.get())) {
+    RejectRequest(web_contents.get(),
+                  MediaStreamRequestResult::PERMISSION_DENIED_BY_SYSTEM);
     return;
   }
 

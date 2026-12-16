@@ -10,6 +10,15 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+import static org.chromium.ui.dragdrop.DropDataProviderImpl.CLEAR_CACHE_PARAM;
+import static org.chromium.ui.dragdrop.DropDataProviderImpl.SET_INTERVAL_METHOD_NAME;
 
 import android.app.Activity;
 import android.content.ClipData;
@@ -17,8 +26,13 @@ import android.content.ClipData.Item;
 import android.content.ClipDescription;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager.NameNotFoundException;
+import android.content.pm.ProviderInfo;
 import android.net.Uri;
+import android.os.Bundle;
+import android.os.Process;
 import android.view.DragAndDropPermissions;
 import android.view.DragEvent;
 
@@ -27,20 +41,27 @@ import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Captor;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
+import org.mockito.quality.Strictness;
 import org.robolectric.Robolectric;
+import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowContentResolver;
 
 import org.chromium.base.ContextUtils;
 import org.chromium.base.IntentUtils;
-import org.chromium.base.Token;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.Features;
+import org.chromium.base.test.util.Features.DisableFeatures;
+import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.chrome.browser.IntentHandler;
 import org.chromium.chrome.browser.app.tabwindow.TabWindowManagerSingleton;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
+import org.chromium.chrome.browser.intents.BrowserIntentUtils;
 import org.chromium.chrome.browser.multiwindow.MultiWindowTestUtils;
 import org.chromium.chrome.browser.price_tracking.PriceTrackingFeatures;
 import org.chromium.chrome.browser.profiles.Profile;
@@ -48,9 +69,13 @@ import org.chromium.chrome.browser.tab.MockTab;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tabmodel.TabGroupMetadata;
 import org.chromium.chrome.browser.tabwindow.TabWindowManager;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.content_public.common.ContentFeatures;
 import org.chromium.ui.base.MimeTypeUtils;
+import org.chromium.ui.base.UiAndroidFeatures;
 import org.chromium.ui.dragdrop.DragDropMetricUtils.UrlIntentSource;
+import org.chromium.ui.dragdrop.DropDataContentProvider;
+import org.chromium.ui.dragdrop.DropDataProviderImpl;
 import org.chromium.url.JUnitTestGURLs;
 
 import java.util.ArrayList;
@@ -63,6 +88,9 @@ import java.util.Map.Entry;
 @Features.EnableFeatures(ContentFeatures.TOUCH_DRAG_AND_CONTEXT_MENU)
 @Features.DisableFeatures(ChromeFeatureList.ANIMATED_IMAGE_DRAG_SHADOW)
 public class ChromeDragAndDropBrowserDelegateUnitTest {
+    private static final int CUSTOM_INTERVAL_MS = 10_000;
+    private static final TabGroupId TAB_GROUP_ID = TabGroupId.generateNew();
+
     /** An Activity that returns canned {@link DragAndDropPermissions}. */
     private static class TestDragAndDropActivity extends Activity {
         private DragAndDropPermissions mDragAndDropPermissions;
@@ -73,11 +101,14 @@ public class ChromeDragAndDropBrowserDelegateUnitTest {
         }
     }
 
-    @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
+    @Rule
+    public final MockitoRule mMockitoRule = MockitoJUnit.rule().strictness(Strictness.STRICT_STUBS);
 
     @Mock private DragEvent mDragEvent;
     @Mock private DragAndDropPermissions mDragAndDropPermissions;
     @Mock private Profile mProfile;
+    @Mock private DropDataProviderImpl mDropDataProviderImpl;
+    @Captor private ArgumentCaptor<Bundle> mBundleCaptor;
 
     private TestDragAndDropActivity mActivity;
     private Context mApplicationContext;
@@ -160,7 +191,7 @@ public class ChromeDragAndDropBrowserDelegateUnitTest {
                 intent.getCategories().contains(Intent.CATEGORY_BROWSABLE));
         assertTrue(
                 "preferNew extra should be true.",
-                intent.getBooleanExtra(IntentHandler.EXTRA_PREFER_NEW, false));
+                intent.getBooleanExtra(BrowserIntentUtils.EXTRA_PREFER_NEW, false));
         assertEquals(
                 "The intent should contain Uri data.",
                 Uri.parse(JUnitTestGURLs.EXAMPLE_URL.getSpec()),
@@ -258,6 +289,62 @@ public class ChromeDragAndDropBrowserDelegateUnitTest {
                 /* isGroupDrag= */ false,
                 /* allowDragToCreateNewInstance= */ true,
                 /* hasBrowserContent= */ true);
+    }
+
+    @Test
+    @DisableFeatures(UiAndroidFeatures.CLANK_STARTUP_OPTIMIZATIONS_UI_ANDROID)
+    @EnableFeatures(
+            ContentFeatures.TOUCH_DRAG_AND_CONTEXT_MENU
+                    + ":ClearCacheDelayedMs/"
+                    + CUSTOM_INTERVAL_MS)
+    public void testClearCachedDataInterval_flagDisabledAlwaysUpdates() {
+        setUpDropDataProvider();
+
+        new ChromeDragAndDropBrowserDelegate(() -> mActivity);
+        new ChromeDragAndDropBrowserDelegate(() -> mActivity);
+
+        verify(mDropDataProviderImpl, times(2))
+                .call(eq(SET_INTERVAL_METHOD_NAME), eq(""), mBundleCaptor.capture());
+        assertEquals(
+                CUSTOM_INTERVAL_MS, mBundleCaptor.getAllValues().get(0).getInt(CLEAR_CACHE_PARAM));
+        assertEquals(
+                CUSTOM_INTERVAL_MS, mBundleCaptor.getAllValues().get(1).getInt(CLEAR_CACHE_PARAM));
+    }
+
+    @Test
+    @EnableFeatures({
+        UiAndroidFeatures.CLANK_STARTUP_OPTIMIZATIONS_UI_ANDROID,
+        ContentFeatures.TOUCH_DRAG_AND_CONTEXT_MENU + ":ClearCacheDelayedMs/" + CUSTOM_INTERVAL_MS,
+    })
+    public void testClearCachedDataInterval_flagEnabledDeduplicatesAfterSuccess() {
+        setUpDropDataProvider();
+        ChromeDragAndDropBrowserDelegate.resetClearCachedDataIntervalForTesting();
+        when(mDropDataProviderImpl.call(eq(SET_INTERVAL_METHOD_NAME), eq(""), any()))
+                .thenThrow(new SecurityException("Simulated failure"))
+                .thenReturn(null);
+
+        new ChromeDragAndDropBrowserDelegate(() -> mActivity);
+        new ChromeDragAndDropBrowserDelegate(() -> mActivity);
+        new ChromeDragAndDropBrowserDelegate(() -> mActivity);
+
+        verify(mDropDataProviderImpl, times(2))
+                .call(eq(SET_INTERVAL_METHOD_NAME), eq(""), mBundleCaptor.capture());
+        assertEquals(
+                CUSTOM_INTERVAL_MS, mBundleCaptor.getAllValues().get(0).getInt(CLEAR_CACHE_PARAM));
+        assertEquals(
+                CUSTOM_INTERVAL_MS, mBundleCaptor.getAllValues().get(1).getInt(CLEAR_CACHE_PARAM));
+    }
+
+    @Test
+    @EnableFeatures(UiAndroidFeatures.CLANK_STARTUP_OPTIMIZATIONS_UI_ANDROID)
+    public void testClearCachedDataInterval_flagEnabledSkipsDefaultInterval() {
+        setUpDropDataProvider();
+        ChromeDragAndDropBrowserDelegate.resetClearCachedDataIntervalForTesting();
+
+        new ChromeDragAndDropBrowserDelegate(() -> mActivity);
+        new ChromeDragAndDropBrowserDelegate(() -> mActivity);
+
+        verifyNoInteractions(mDropDataProviderImpl);
     }
 
     private void testBuildClipData(boolean isGroupDrag) {
@@ -366,7 +453,6 @@ public class ChromeDragAndDropBrowserDelegateUnitTest {
     }
 
     private TabGroupMetadata buildTabGroupMetadata() {
-        Token tabGroupId = new Token(2L, 2L);
         String tabGroupTitle = "Regrouped tabs";
         ArrayList<Entry<Integer, String>> tabIdsToUrls =
                 new ArrayList<>(
@@ -378,12 +464,35 @@ public class ChromeDragAndDropBrowserDelegateUnitTest {
         return new TabGroupMetadata(
                 /* selectedTabId= */ 1,
                 /* sourceWindowId= */ TabWindowManager.INVALID_WINDOW_ID,
-                tabGroupId,
+                TAB_GROUP_ID,
                 tabIdsToUrls,
                 /* tabGroupColor= */ 0,
                 tabGroupTitle,
                 /* mhtmlTabTitle= */ null,
                 /* tabGroupCollapsed= */ false,
                 /* isIncognito= */ false);
+    }
+
+    private void setUpDropDataProvider() {
+        String authority = DropDataProviderImpl.FULL_AUTH_URI.getAuthority();
+        DropDataContentProvider provider = new DropDataContentProvider();
+        ProviderInfo providerInfo = new ProviderInfo();
+        providerInfo.authority = authority;
+        provider.attachInfo(mApplicationContext, providerInfo);
+        provider.setDropDataProviderImpl(mDropDataProviderImpl);
+        ShadowContentResolver.registerProviderInternal(authority, provider);
+
+        PackageInfo packageInfo = new PackageInfo();
+        packageInfo.packageName = mApplicationContext.getPackageName();
+        packageInfo.applicationInfo = new ApplicationInfo();
+        packageInfo.applicationInfo.packageName = packageInfo.packageName;
+        packageInfo.applicationInfo.uid = Process.myUid();
+        ProviderInfo ownedProviderInfo = new ProviderInfo();
+        ownedProviderInfo.authority = authority;
+        ownedProviderInfo.name = DropDataContentProvider.class.getName();
+        ownedProviderInfo.packageName = packageInfo.packageName;
+        ownedProviderInfo.applicationInfo = packageInfo.applicationInfo;
+        packageInfo.providers = new ProviderInfo[] {ownedProviderInfo};
+        Shadows.shadowOf(mApplicationContext.getPackageManager()).installPackage(packageInfo);
     }
 }

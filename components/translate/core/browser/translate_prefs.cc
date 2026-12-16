@@ -71,14 +71,9 @@ LanguageTag ResolveLanguagTag(const LanguageTag& language_tag) {
 // the same base as the input language.
 // For example: "en-US" and "en-UK" share the same base "en".
 bool ContainsSameBaseLanguage(const std::vector<base::i18n::LanguageTag>& list,
-                              std::string_view language_code) {
-  std::optional<base::i18n::LanguageTag> parsed_input =
-      GetLanguageTagFromString(language_code);
-  if (!parsed_input) {
-    return false;
-  }
+                              const base::i18n::LanguageTag& language_tag) {
   for (const auto& item : list) {
-    if (parsed_input->language_subtag() == item.language_subtag()) {
+    if (language_tag.language_subtag() == item.language_subtag()) {
       return true;
     }
   }
@@ -282,7 +277,7 @@ void TranslatePrefs::BlockLanguage(std::string_view input_language) {
 
   // If neither the translate or Chrome language is a possible accept
   // language skip adding to blocked language list.
-  if (!l10n_util::IsPossibleAcceptLanguage(translate_lang.tag_string())) {
+  if (!ui_l10n::GetAcceptLanguageMatcher().Match(translate_lang).has_value()) {
     return;
   }
 
@@ -353,8 +348,8 @@ void TranslatePrefs::AddToLanguageList(
   // We should block the language if the list does not already contain another
   // language with the same base language. Policy-forced languages aren't
   // counted as "blocking", so only user-selected languages are checked.
-  const bool should_block = !ContainsSameBaseLanguage(
-      user_selected_languages, language_tag.tag_string());
+  const bool should_block =
+      !ContainsSameBaseLanguage(user_selected_languages, language_tag);
 
   if (force_blocked || should_block) {
     BlockLanguage(language_tag.tag_string());
@@ -382,8 +377,7 @@ void TranslatePrefs::RemoveFromLanguageList(
 
     // We should unblock the language if this was the last one from the same
     // language family.
-    if (!ContainsSameBaseLanguage(GetLanguageList(),
-                                  language_tag.tag_string())) {
+    if (!ContainsSameBaseLanguage(GetLanguageList(), language_tag)) {
       UnblockLanguage(language_tag.tag_string());
       // If the recent translate target matches the last language of a family
       // being removed, reset the most recent target language so it will not be
@@ -481,8 +475,14 @@ void TranslatePrefs::RearrangeLanguage(
 
 void TranslatePrefs::SetLanguageOrder(
     const std::vector<std::string>& new_order) {
+  std::vector<base::i18n::LanguageTag> user_selected =
+      GetUserSelectedLanguageList();
   language_prefs_->SetUserSelectedLanguagesList(
-      base::i18n::GetLanguageTagListFromStringList(new_order));
+      base::i18n::GetLanguageTagListFromStringList(
+          new_order, [&](const base::i18n::LanguageTag& tag) {
+            return !language_prefs_->IsForcedLanguage(tag) ||
+                   std::ranges::contains(user_selected, tag);
+          }));
 }
 
 // static
@@ -828,6 +828,11 @@ std::vector<base::i18n::LanguageTag> TranslatePrefs::GetLanguageList() const {
 std::vector<base::i18n::LanguageTag>
 TranslatePrefs::GetUserSelectedLanguageList() const {
   return language_prefs_->GetUserSelectedLanguagesList();
+}
+
+std::vector<base::i18n::LanguageTag> TranslatePrefs::GetForcedLanguageList()
+    const {
+  return language_prefs_->GetForcedLanguagesList();
 }
 
 bool TranslatePrefs::ShouldForceTriggerTranslateOnEnglishPages() {

@@ -4,15 +4,20 @@
 
 #include "content/browser/webauth/webauth_request_security_checker_impl.h"
 
+#include <string>
 #include <string_view>
 
 #include "base/json/json_reader.h"
 #include "base/memory/raw_ptr.h"
+#include "base/strings/strcat.h"
 #include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/test/test_future.h"
 #include "base/values.h"
+#include "components/ukm/test_ukm_recorder.h"
 #include "components/webauthn/core/browser/remote_validation.h"
+#include "components/webauthn/core/browser/webauthn_security_utils.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
 #include "content/public/browser/web_authentication_delegate.h"
 #include "content/public/browser/web_contents.h"
@@ -23,11 +28,14 @@
 #include "content/public/test/test_renderer_host.h"
 #include "content/public/test/test_web_contents_factory.h"
 #include "device/fido/public/features.h"
+#include "net/base/net_errors.h"
+#include "services/metrics/public/cpp/ukm_builders.h"
 #include "services/network/public/cpp/content_security_policy/content_security_policy.h"
 #include "services/network/public/cpp/permissions_policy/permissions_policy_declaration.h"
 #include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
 #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-shared.h"
 #include "services/network/test/test_url_loader_factory.h"
+#include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom.h"
 #include "third_party/blink/public/mojom/webauthn/authenticator.mojom.h"
@@ -45,12 +53,18 @@ using ::testing::_;
 // (remoteClientDataJSON) RP ID validation path.
 class FakeWebAuthenticationDelegate : public WebAuthenticationDelegate {
  public:
+  bool IsWebAuthnAllowedForDocument(
+      RenderFrameHost& render_frame_host) override {
+    return webauthn_allowed_for_document;
+  }
+
   bool OriginMayUseRemoteDesktopClientOverride(
       BrowserContext* browser_context,
       const url::Origin& caller_origin) override {
     return authorized_origin.has_value() && caller_origin == *authorized_origin;
   }
 
+  bool webauthn_allowed_for_document = true;
   std::optional<url::Origin> authorized_origin;
 };
 
@@ -623,6 +637,53 @@ TEST_F(WebAuthRequestSecurityCheckerSingleFrameTest,
   SetBrowserClientForTesting(old_client);
 }
 
+// In a cross-origin iframe, remoteClientDataJSON is authorized by the calling
+// frame's origin, not the top-level origin.
+TEST_F(WebAuthRequestSecurityCheckerTest,
+       RemoteClientDataJsonAuthorizationInCrossOriginIframe) {
+  const url::Origin kTopOrigin = url::Origin::Create(GURL("https://top.com"));
+  const url::Origin kCallerOrigin =
+      url::Origin::Create(GURL("https://caller.com"));
+  RenderFrameHost* main_frame =
+      NavigationSimulator::NavigateAndCommitFromBrowser(web_contents(),
+                                                        kTopOrigin.GetURL());
+  RenderFrameHost* caller_frame =
+      RenderFrameHostTester::For(main_frame)->AppendChild("caller_frame");
+  caller_frame = NavigationSimulator::NavigateAndCommitFromDocument(
+      kCallerOrigin.GetURL(), caller_frame);
+  scoped_refptr<WebAuthRequestSecurityCheckerImpl> checker =
+      static_cast<RenderFrameHostImpl*>(caller_frame)
+          ->GetWebAuthRequestSecurityCheckerImpl();
+
+  MockWebAuthnContentBrowserClient mock_client;
+  ContentBrowserClient* old_client = SetBrowserClientForTesting(&mock_client);
+
+  const auto validate = [&] {
+    std::optional<blink::mojom::AuthenticatorStatus> result;
+    EXPECT_EQ(checker->ValidateDomainAndRelyingPartyID(
+                  kCallerOrigin, "remote.com",
+                  WebAuthRequestSecurityChecker::RequestType::kGetAssertion,
+                  WebAuthRequestSecurityChecker::RemoteDesktopParams{
+                      .origin = url::Origin::Create(GURL("https://remote.com")),
+                      .skip_rp_id_validation = true},
+                  base::BindLambdaForTesting(
+                      [&](blink::mojom::AuthenticatorStatus status) {
+                        result = status;
+                      })),
+              nullptr);
+    return result;
+  };
+
+  mock_client.web_authentication_delegate.authorized_origin = kCallerOrigin;
+  EXPECT_EQ(validate(), blink::mojom::AuthenticatorStatus::SUCCESS);
+
+  mock_client.web_authentication_delegate.authorized_origin = kTopOrigin;
+  EXPECT_EQ(validate(), blink::mojom::AuthenticatorStatus::
+                            REMOTE_DESKTOP_CLIENT_OVERRIDE_NOT_AUTHORIZED);
+
+  SetBrowserClientForTesting(old_client);
+}
+
 TEST_F(WebAuthRequestSecurityCheckerSingleFrameTest,
        ValidateCrossDeviceFallbackUrl) {
   base::test::ScopedFeatureList feature_list(
@@ -664,6 +725,192 @@ TEST_F(WebAuthRequestSecurityCheckerSingleFrameTest,
   // 5. RP ID mismatch.
   EXPECT_FALSE(checker->ValidateCrossDeviceFallbackUrl(
       "google.com", GURL("https://allowed.com/fallback")));
+}
+
+// Tests the handling of RP IDs that are not in canonical form.
+class WebAuthRequestSecurityCheckerNonCanonicalRpIdTest
+    : public RenderViewHostTestHarness {
+ protected:
+  using Outcome = WebAuthRequestSecurityCheckerImpl::NonCanonicalRpIdOutcome;
+
+  // "cigüeña.com", whose canonical (punycode) form is "xn--cigea-rta9e.com".
+  static constexpr char kOrigin[] = "https://xn--cigea-rta9e.com";
+  static constexpr char kCanonicalRpId[] = "xn--cigea-rta9e.com";
+  static constexpr char kUppercaseRpId[] = "XN--CIGEA-RTA9E.COM";
+  static constexpr char kUnicodeRpId[] = "cig\u00fce\u00f1a.com";
+  static constexpr char kWellKnownUrl[] =
+      "https://xn--cigea-rta9e.com/.well-known/webauthn";
+
+  void SetUp() override {
+    RenderViewHostTestHarness::SetUp();
+    NavigateAndCommit(GURL(kOrigin));
+    mock_client_.set_shared_url_loader_factory(
+        base::MakeRefCounted<network::WeakWrapperSharedURLLoaderFactory>(
+            &test_url_loader_factory_));
+    old_client_ = SetBrowserClientForTesting(&mock_client_);
+    WebAuthRequestSecurityCheckerImpl::
+        UseSystemSharedURLLoaderFactoryForTesting() = true;
+  }
+
+  void TearDown() override {
+    WebAuthRequestSecurityCheckerImpl::
+        UseSystemSharedURLLoaderFactoryForTesting() = false;
+    SetBrowserClientForTesting(old_client_);
+    RenderViewHostTestHarness::TearDown();
+  }
+
+  // Serves the caller's .well-known/webauthn, authorizing `origin`.
+  void ServeWellKnown(std::string_view origin) {
+    auto head = network::mojom::URLResponseHead::New();
+    head->mime_type = "application/json";
+    test_url_loader_factory_.AddResponse(
+        GURL(kWellKnownUrl), std::move(head),
+        base::StrCat({R"({"origins": [")", origin, R"("]})"}),
+        network::URLLoaderCompletionStatus(net::OK));
+  }
+
+  blink::mojom::AuthenticatorStatus Validate(std::string_view rp_id) {
+    scoped_refptr<WebAuthRequestSecurityCheckerImpl> checker =
+        static_cast<RenderFrameHostImpl*>(main_rfh())
+            ->GetWebAuthRequestSecurityCheckerImpl();
+    base::test::TestFuture<blink::mojom::AuthenticatorStatus> future;
+    auto validation = checker->ValidateDomainAndRelyingPartyID(
+        url::Origin::Create(GURL(kOrigin)), std::string(rp_id),
+        WebAuthRequestSecurityChecker::RequestType::kGetAssertion,
+        /*remote_desktop_client_override=*/std::nullopt, future.GetCallback());
+    return future.Get();
+  }
+
+  // Expects exactly one WebAuthn.NonCanonicalRpId UKM entry, for the page.
+  void ExpectSingleUkmEntry(webauthn::RpIdCanonicalForm form, Outcome outcome) {
+    auto entries = ukm_recorder_.GetEntriesByName(
+        ukm::builders::WebAuthn_NonCanonicalRpId::kEntryName);
+    ASSERT_EQ(entries.size(), 1u);
+    EXPECT_EQ(entries[0]->source_id, main_rfh()->GetPageUkmSourceId());
+    ukm_recorder_.ExpectEntryMetric(entries[0], "CanonicalForm",
+                                    static_cast<int64_t>(form));
+    ukm_recorder_.ExpectEntryMetric(entries[0], "Outcome",
+                                    static_cast<int64_t>(outcome));
+  }
+
+  base::HistogramTester histograms_;
+  network::TestURLLoaderFactory test_url_loader_factory_;
+  MockWebAuthnContentBrowserClient mock_client_;
+  raw_ptr<ContentBrowserClient> old_client_ = nullptr;
+  ukm::TestAutoSetUkmRecorder ukm_recorder_;
+};
+
+TEST_F(WebAuthRequestSecurityCheckerNonCanonicalRpIdTest, CanonicalRpId) {
+  EXPECT_EQ(Validate(kCanonicalRpId),
+            blink::mojom::AuthenticatorStatus::SUCCESS);
+  EXPECT_THAT(histograms_.GetTotalCountsForPrefix(
+                  "WebAuthentication.NonCanonicalRpIdOutcome."),
+              testing::IsEmpty());
+  EXPECT_TRUE(ukm_recorder_
+                  .GetEntriesByName(
+                      ukm::builders::WebAuthn_NonCanonicalRpId::kEntryName)
+                  .empty());
+}
+
+TEST_F(WebAuthRequestSecurityCheckerNonCanonicalRpIdTest, UppercaseRpId) {
+  ServeWellKnown(kOrigin);
+  EXPECT_EQ(Validate(kUppercaseRpId),
+            blink::mojom::AuthenticatorStatus::SUCCESS);
+  histograms_.ExpectUniqueSample(
+      "WebAuthentication.NonCanonicalRpIdOutcome.CaseOnly", Outcome::kAllowed,
+      1);
+  ExpectSingleUkmEntry(webauthn::RpIdCanonicalForm::kCanonicalAfterLowercasing,
+                       Outcome::kAllowed);
+}
+
+TEST_F(WebAuthRequestSecurityCheckerNonCanonicalRpIdTest, UnicodeRpId) {
+  ServeWellKnown(kOrigin);
+  EXPECT_EQ(Validate(kUnicodeRpId), blink::mojom::AuthenticatorStatus::SUCCESS);
+  histograms_.ExpectUniqueSample(
+      "WebAuthentication.NonCanonicalRpIdOutcome.Other", Outcome::kAllowed, 1);
+  ExpectSingleUkmEntry(webauthn::RpIdCanonicalForm::kNonCanonical,
+                       Outcome::kAllowed);
+}
+
+TEST_F(WebAuthRequestSecurityCheckerNonCanonicalRpIdTest,
+       UnicodeRpIdNotAuthorizedByWellKnown) {
+  ServeWellKnown("https://other.com");
+  EXPECT_EQ(
+      Validate(kUnicodeRpId),
+      blink::mojom::AuthenticatorStatus::BAD_RELYING_PARTY_ID_NO_JSON_MATCH);
+  histograms_.ExpectUniqueSample(
+      "WebAuthentication.NonCanonicalRpIdOutcome.Other", Outcome::kRejected, 1);
+  ExpectSingleUkmEntry(webauthn::RpIdCanonicalForm::kNonCanonical,
+                       Outcome::kRejected);
+}
+
+// Validating ancestor origins when the delegate disallows the document should
+// fail with NOT_ALLOWED_IN_FRAME_CONTEXT for create, get, and report requests.
+TEST_F(WebAuthRequestSecurityCheckerSingleFrameTest,
+       ValidateAncestorOriginsRejectsDisallowedDocument) {
+  MockWebAuthnContentBrowserClient mock_client;
+  ContentBrowserClient* old_client = SetBrowserClientForTesting(&mock_client);
+
+  auto navigation = NavigationSimulator::CreateBrowserInitiated(
+      GURL("https://example.com"), web_contents());
+  navigation->Commit();
+  RenderFrameHost* frame = web_contents()->GetPrimaryMainFrame();
+  const url::Origin origin = url::Origin::Create(GURL("https://example.com"));
+
+  scoped_refptr<WebAuthRequestSecurityCheckerImpl> checker =
+      static_cast<RenderFrameHostImpl*>(frame)
+          ->GetWebAuthRequestSecurityCheckerImpl();
+
+  mock_client.web_authentication_delegate.webauthn_allowed_for_document = false;
+  for (const auto request_type :
+       {WebAuthRequestSecurityChecker::RequestType::kMakeCredential,
+        WebAuthRequestSecurityChecker::RequestType::kGetAssertion,
+        WebAuthRequestSecurityChecker::RequestType::kReport}) {
+    bool is_cross_origin = false;
+    EXPECT_EQ(checker->ValidateAncestorOrigins(
+                  origin, request_type,
+                  /*uses_remote_client_data_json=*/false, &is_cross_origin),
+              blink::mojom::AuthenticatorStatus::NOT_ALLOWED_IN_FRAME_CONTEXT);
+  }
+
+  SetBrowserClientForTesting(old_client);
+}
+
+// Validating domain and RP ID when the delegate disallows the document should
+// fail with NOT_ALLOWED_IN_FRAME_CONTEXT (e.g., for SPC StorePaymentCredential,
+// which skips ValidateAncestorOrigins).
+TEST_F(WebAuthRequestSecurityCheckerSingleFrameTest,
+       ValidateDomainAndRelyingPartyIDRejectsDisallowedDocument) {
+  MockWebAuthnContentBrowserClient mock_client;
+  ContentBrowserClient* old_client = SetBrowserClientForTesting(&mock_client);
+
+  auto navigation = NavigationSimulator::CreateBrowserInitiated(
+      GURL("https://example.com"), web_contents());
+  navigation->Commit();
+  RenderFrameHost* frame = web_contents()->GetPrimaryMainFrame();
+  const url::Origin origin = url::Origin::Create(GURL("https://example.com"));
+
+  scoped_refptr<WebAuthRequestSecurityCheckerImpl> checker =
+      static_cast<RenderFrameHostImpl*>(frame)
+          ->GetWebAuthRequestSecurityCheckerImpl();
+
+  mock_client.web_authentication_delegate.webauthn_allowed_for_document = false;
+  blink::mojom::AuthenticatorStatus status =
+      blink::mojom::AuthenticatorStatus::SUCCESS;
+  EXPECT_EQ(
+      checker->ValidateDomainAndRelyingPartyID(
+          origin, "example.com",
+          WebAuthRequestSecurityChecker::RequestType::kMakePaymentCredential,
+          /*remote_desktop_client_override=*/std::nullopt,
+          base::BindLambdaForTesting(
+              [&status](blink::mojom::AuthenticatorStatus result) {
+                status = result;
+              })),
+      nullptr);
+  EXPECT_EQ(status,
+            blink::mojom::AuthenticatorStatus::NOT_ALLOWED_IN_FRAME_CONTEXT);
+
+  SetBrowserClientForTesting(old_client);
 }
 
 }  // namespace

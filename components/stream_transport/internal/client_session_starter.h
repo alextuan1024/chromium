@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -19,6 +20,7 @@
 #include "base/sequence_checker.h"
 #include "base/thread_annotations.h"
 #include "base/types/expected.h"
+#include "components/stream_transport/internal/proto/transport_messages.pb.h"
 #include "components/stream_transport/public/common.h"
 #include "components/stream_transport/public/transport_service.h"
 #include "components/stream_transport/public/transport_session.h"
@@ -73,8 +75,8 @@ class PendingTransportSessionImpl : public TransportSession {
   base::expected<void, SendUpstreamMessageError> SendUpstreamMessage(
       PayloadType payload_type,
       const google::protobuf::MessageLite& message) override;
-  void OnMessage(PayloadType payload_type,
-                 std::string_view serialized_payload) override;
+  void OnWakeMessage(PayloadType payload_type,
+                     std::string_view serialized_payload) override;
   void Close() override;
 
   // Marks this pending handle closed and drops any buffered messages so
@@ -138,6 +140,9 @@ class ClientSessionStarter {
     CoreAccountId account_id;
     std::unique_ptr<PendingTransportSessionImpl> pending_session;
     TransportService::StartClientSessionCallback callback;
+    // Retained seq 1 envelope seeded into the graduated session's replay buffer
+    // right after `CreateSession()`, before flushing buffered seqs 2..N.
+    std::optional<browser_actuator::ActuatorUpstreamMessage> initial_envelope;
     bool cancelled = false;
     bool aborted = false;
   };

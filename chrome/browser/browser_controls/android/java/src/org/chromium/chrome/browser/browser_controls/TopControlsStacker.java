@@ -180,6 +180,7 @@ public class TopControlsStacker implements BrowserControlsStateProvider.Observer
 
     private @Nullable PendingRequest mPendingRequest;
     private boolean mIsUpdatingLayers;
+    private boolean mIsDestroyed;
 
     /**
      * Constructs the top controls stacker, which is used to calculate heights and offsets for any
@@ -291,6 +292,7 @@ public class TopControlsStacker implements BrowserControlsStateProvider.Observer
      * @param requireAnimate Whether animate the browser controls size change.
      */
     public void requestLayerUpdatePost(boolean requireAnimate) {
+        if (mIsDestroyed) return;
         if (mPendingRequest != null) {
             mPendingRequest.requireAnimate |= requireAnimate;
         } else {
@@ -299,8 +301,22 @@ public class TopControlsStacker implements BrowserControlsStateProvider.Observer
         }
     }
 
+    /**
+     * Recalculates layer visibilities and sizes without mutating top controls height or actually
+     * repositioning layers. A call to this method must be followed by a call to {@link
+     * #requestLayerUpdateSync(boolean)} in the same stack frame to avoid inconsistency between
+     * TopControlsStacker's state and the state of individual layers. This is useful if you need to
+     * mutate browser controls height(s) *before* TopControlsStacker, e.g. animating a simultaneous
+     * top and bottom height change.
+     */
+    public void updateLayerVisibilitiesAndSizes() {
+        recalculateHeights();
+        recalculateLayerRestingOffsets();
+    }
+
     @VisibleForTesting
     void updateLayersInternally(boolean animate, boolean shouldUpdateOffsets) {
+        if (mIsDestroyed) return;
         if (mIsUpdatingLayers) {
             requestLayerUpdatePost(animate);
             return;
@@ -824,10 +840,15 @@ public class TopControlsStacker implements BrowserControlsStateProvider.Observer
                 BrowserControlsUtils.calculatePercentageOfWindowUsed(mMinHeight, windowHeight));
     }
 
-    /** Tear down |this| and clear all existing controls from the Map. */
+    /**
+     * Tear down |this| and clear all existing controls from the Map. Safe to call multiple times.
+     */
     public void destroy() {
+        if (mIsDestroyed) return;
+        mIsDestroyed = true;
         if (mPendingRequest != null) {
             mHandler.removeCallbacks(mPendingRequest);
+            mPendingRequest = null;
         }
         mControls.clear();
         mBrowserControlsVisibilityDelegate.removeObserver(mBrowserControlsStateCallback);

@@ -51,7 +51,6 @@
 #include "third_party/blink/renderer/core/workers/dedicated_worker_global_scope.h"
 #include "third_party/blink/renderer/platform/bindings/exception_state.h"
 #include "third_party/blink/renderer/platform/fonts/plain_text_painter.h"
-#include "third_party/blink/renderer/platform/graphics/canvas_resource.h"
 #include "third_party/blink/renderer/platform/graphics/canvas_resource_dispatcher.h"
 #include "third_party/blink/renderer/platform/graphics/exported_canvas_resource.h"
 #include "third_party/blink/renderer/platform/graphics/gpu/canvas_utils.h"
@@ -98,10 +97,12 @@ class OffscreenCanvasRegistry
       : Supplement<ExecutionContext>(*context) {}
   void Register(DOMNodeId id, OffscreenCanvas* canvas) {
     if (id != kInvalidDOMNodeId) {
+      CHECK(map_.IsValidKey(id));
       map_.Set(id, canvas);
     }
   }
   OffscreenCanvas* Get(DOMNodeId id) {
+    CHECK(map_.IsValidKey(id));
     auto it = map_.find(id);
     return it != map_.end() ? it->value.Get() : nullptr;
   }
@@ -424,6 +425,18 @@ scoped_refptr<Image> OffscreenCanvas::GetSourceImageForCanvas(
   *status = image ? kNormalSourceImageStatus : kInvalidSourceImageStatus;
 
   return image;
+}
+
+gfx::SizeF OffscreenCanvas::ElementSize(
+    const gfx::SizeF& default_object_size,
+    const RespectImageOrientationEnum) const {
+  if (IsImageBitmapRenderingContext()) {
+    scoped_refptr<Image> image = RenderingContext()->GetImage();
+    if (image) {
+      return gfx::SizeF(image->PreferredDisplaySize());
+    }
+  }
+  return gfx::SizeF(width(), height());
 }
 
 ScriptPromise<ImageBitmap> OffscreenCanvas::CreateImageBitmap(

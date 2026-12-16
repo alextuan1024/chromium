@@ -10,6 +10,7 @@ import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -17,6 +18,7 @@ import static org.mockito.ArgumentMatchers.anyFloat;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
@@ -32,7 +34,10 @@ import android.content.pm.ApplicationInfo;
 import android.graphics.Color;
 import android.graphics.Paint.FontMetrics;
 import android.graphics.Rect;
+import android.graphics.Typeface;
 import android.os.Build;
+import android.os.Bundle;
+import android.os.LocaleList;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.SpannableStringBuilder;
@@ -47,8 +52,8 @@ import android.view.KeyEvent;
 import android.view.LayoutInflater;
 import android.view.MotionEvent;
 import android.view.View;
-import android.view.View.MeasureSpec;
 import android.view.ViewStructure;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.widget.FrameLayout;
@@ -79,10 +84,12 @@ import org.robolectric.shadows.ShadowSystemClock;
 import org.chromium.base.Callback;
 import org.chromium.base.MathUtils;
 import org.chromium.base.SysUtils;
+import org.chromium.base.TimeUtils;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.RobolectricUtil;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
+import org.chromium.build.BuildConfig;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.omnibox.UrlBar.BoundsEllipsisSpan;
 import org.chromium.chrome.browser.omnibox.UrlBar.EllipsisSpan;
@@ -96,9 +103,14 @@ import org.chromium.components.omnibox.TextSelection;
 import org.chromium.ui.KeyboardVisibilityDelegate;
 import org.chromium.ui.base.Clipboard;
 import org.chromium.ui.base.ViewUtils;
+import org.chromium.ui.listmenu.ListMenuItemProperties;
+import org.chromium.ui.modelutil.MVCListAdapter.ModelList;
+import org.chromium.ui.modelutil.PropertyModel;
+import org.chromium.ui.util.KeyEventUtils;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -106,6 +118,11 @@ import java.util.List;
 @RunWith(BaseRobolectricTestRunner.class)
 @Config(qualifiers = "w100dp-h50dp")
 public class UrlBarUnitTest {
+    private static final String IME_OPT_IN_SUFFIX = ".sendImeActionKeyDown";
+    private static final String THIRD_PARTY_IME_COMMAND = "com.example.ime.IME_ACTION_KEY_DOWN";
+    private static final String GBOARD_COMMAND =
+            "com.google.android.inputmethod.latin.IME_ACTION_KEY_DOWN";
+
     // UrlBar has 4 px of padding on the left and right. Set this to url bar width + padding so
     // getVisibleMeasuredViewportWidth() returns 100. This ensures NUMBER_OF_VISIBLE_CHARACTERS
     // is accurate.
@@ -175,9 +192,24 @@ public class UrlBarUnitTest {
     private static class TestUrlBar extends UrlBarApi26 {
         TextPaint mCustomPaint;
         boolean mSuperOnKeyDownResult;
+        boolean mRequestLayoutOnSetSelection;
+        boolean mOverrideShowContextMenuResult;
+        boolean mShowContextMenuResult;
+        float mLastContextMenuX = Float.NaN;
+        float mLastContextMenuY = Float.NaN;
+        int mShowContextMenuCallCount;
 
         TestUrlBar(Context context, AttributeSet attrs) {
             super(context, attrs);
+        }
+
+        @Override
+        public boolean showContextMenu(float x, float y) {
+            mLastContextMenuX = x;
+            mLastContextMenuY = y;
+            mShowContextMenuCallCount++;
+            if (mOverrideShowContextMenuResult) return mShowContextMenuResult;
+            return super.showContextMenu(x, y);
         }
 
         @Override
@@ -188,6 +220,12 @@ public class UrlBarUnitTest {
         @Override
         public boolean super_onKeyDown(int keyCode, KeyEvent event) {
             return mSuperOnKeyDownResult;
+        }
+
+        @Override
+        public void setSelection(int index) {
+            super.setSelection(index);
+            if (mRequestLayoutOnSetSelection) requestLayout();
         }
     }
 
@@ -289,10 +327,7 @@ public class UrlBarUnitTest {
     private void measureAndLayoutUrlBarForSize(int width, int height) {
         // Measure and layout the Url bar.
         mUrlBar.setLayoutParams(new LayoutParams(width, height));
-        mUrlBar.measure(
-                MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
-                MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY));
-        mUrlBar.layout(0, 0, width, height);
+        RobolectricUtil.measureAndLayout(mUrlBar, width, height);
 
         // Confirmation check: new layout should be available.
         assertNotNull(mUrlBar.getLayout());
@@ -436,6 +471,8 @@ public class UrlBarUnitTest {
     }
 
     private void setUpCursorVisible() {
+        // Zero-sized views lose focus on layout.
+        measureAndLayoutUrlBar();
         focusUrlBar();
         mController.windowFocusChanged(true);
         mUrlBar.setSelected(true);
@@ -487,6 +524,86 @@ public class UrlBarUnitTest {
         assertEquals(
                 EditorInfoCompat.IME_FLAG_NO_PERSONALIZED_LEARNING,
                 info.imeOptions & EditorInfoCompat.IME_FLAG_NO_PERSONALIZED_LEARNING);
+    }
+
+    @Test
+    @EnableFeatures(OmniboxFeatureList.OMNIBOX_SEARCH_PREFETCH_ON_IME_ACTION_KEY_DOWN)
+    public void onCreateInputConnection_imeActionKeyDownOptIn() {
+        List<String> options = getPrivateImeOptions();
+        // The opt-in is prefixed with the host app package, not with any IME package.
+        assertTrue(options.contains(mUrlBar.getContext().getPackageName() + IME_OPT_IN_SUFFIX));
+        // Existing options are preserved.
+        assertTrue(options.contains("restrictDirectWritingArea=true"));
+    }
+
+    @Test
+    @EnableFeatures(OmniboxFeatureList.OMNIBOX_SEARCH_PREFETCH_ON_IME_ACTION_KEY_DOWN)
+    public void onCreateInputConnection_imeActionKeyDownOptIn_usesEditorInfoPackageName() {
+        var info = new EditorInfo();
+        info.packageName = "com.example.host";
+        createInputConnection(info);
+
+        assertTrue(
+                Arrays.asList(info.privateImeOptions.split(","))
+                        .contains("com.example.host" + IME_OPT_IN_SUFFIX));
+    }
+
+    @Test
+    @DisableFeatures(OmniboxFeatureList.OMNIBOX_SEARCH_PREFETCH_ON_IME_ACTION_KEY_DOWN)
+    public void onCreateInputConnection_imeActionKeyDownOptIn_featureDisabled() {
+        for (String option : getPrivateImeOptions()) {
+            assertFalse(option, option.endsWith(IME_OPT_IN_SUFFIX));
+        }
+    }
+
+    @Test
+    @EnableFeatures(OmniboxFeatureList.OMNIBOX_SEARCH_PREFETCH_ON_IME_ACTION_KEY_DOWN)
+    public void onPrivateIMECommand_imeActionKeyDown_anyImePackage() {
+        long downTimeMs = TimeUtils.uptimeMillis();
+        assertTrue(
+                mUrlBar.onPrivateIMECommand(
+                        THIRD_PARTY_IME_COMMAND, createDownTimeData(downTimeMs)));
+        assertTrue(mUrlBar.onPrivateIMECommand(GBOARD_COMMAND, createDownTimeData(downTimeMs)));
+        verify(mUrlBarDelegate, times(2)).onImeActionKeyDown(downTimeMs);
+    }
+
+    @Test
+    @EnableFeatures(OmniboxFeatureList.OMNIBOX_SEARCH_PREFETCH_ON_IME_ACTION_KEY_DOWN)
+    public void performPrivateCommand_imeActionKeyDown_reachesDelegate() {
+        InputConnection connection = createInputConnection(new EditorInfo());
+        long downTimeMs = TimeUtils.uptimeMillis();
+
+        assertTrue(
+                connection.performPrivateCommand(
+                        THIRD_PARTY_IME_COMMAND, createDownTimeData(downTimeMs)));
+        verify(mUrlBarDelegate).onImeActionKeyDown(downTimeMs);
+    }
+
+    @Test
+    @EnableFeatures(OmniboxFeatureList.OMNIBOX_SEARCH_PREFETCH_ON_IME_ACTION_KEY_DOWN)
+    public void onPrivateIMECommand_imeActionKeyDown_missingDownTime() {
+        assertTrue(mUrlBar.onPrivateIMECommand(THIRD_PARTY_IME_COMMAND, null));
+        verify(mUrlBarDelegate).onImeActionKeyDown(null);
+    }
+
+    @Test
+    @EnableFeatures(OmniboxFeatureList.OMNIBOX_SEARCH_PREFETCH_ON_IME_ACTION_KEY_DOWN)
+    public void onPrivateIMECommand_otherCommands() {
+        Bundle data = createDownTimeData(TimeUtils.uptimeMillis());
+        assertFalse(mUrlBar.onPrivateIMECommand("com.example.ime.OTHER_COMMAND", data));
+        assertFalse(mUrlBar.onPrivateIMECommand("IME_ACTION_KEY_DOWN", data));
+        assertFalse(mUrlBar.onPrivateIMECommand(".IME_ACTION_KEY_DOWN", data));
+        assertFalse(mUrlBar.onPrivateIMECommand(null, data));
+        verify(mUrlBarDelegate, never()).onImeActionKeyDown(nullable(Long.class));
+    }
+
+    @Test
+    @DisableFeatures(OmniboxFeatureList.OMNIBOX_SEARCH_PREFETCH_ON_IME_ACTION_KEY_DOWN)
+    public void onPrivateIMECommand_imeActionKeyDown_featureDisabled() {
+        assertFalse(
+                mUrlBar.onPrivateIMECommand(
+                        THIRD_PARTY_IME_COMMAND, createDownTimeData(TimeUtils.uptimeMillis())));
+        verify(mUrlBarDelegate, never()).onImeActionKeyDown(nullable(Long.class));
     }
 
     @Test
@@ -596,6 +713,30 @@ public class UrlBarUnitTest {
         assertEquals(0, spans.length);
 
         mUrlBar.setLayoutParams(previousLayoutParams);
+    }
+
+    @Test
+    public void testTruncation_RtlUrl() {
+        measureAndLayoutUrlBar();
+        String rtlUrl = SHORT_DOMAIN + SUPER_LONG_RTL_PATH;
+        mUrlBar.setTextWithTruncation(rtlUrl, ScrollType.SCROLL_TO_TLD, SHORT_DOMAIN.length());
+        Editable text = mUrlBar.getText();
+        assertEquals(rtlUrl, text.toString());
+        assertEquals(0, text.getSpans(0, text.length(), BoundsEllipsisSpan.class).length);
+    }
+
+    @Test
+    public void testTruncation_NullLayoutParams() {
+        TestUrlBar detachedUrlBar = new TestUrlBar(mActivity, null);
+        assertNull(detachedUrlBar.getLayoutParams());
+
+        String url = SHORT_DOMAIN + LONG_PATH;
+        detachedUrlBar.setTextWithTruncation(url, ScrollType.SCROLL_TO_TLD, SHORT_DOMAIN.length());
+
+        Editable text = detachedUrlBar.getText();
+        assertEquals(url, text.toString());
+        BoundsEllipsisSpan[] spans = text.getSpans(0, text.length(), BoundsEllipsisSpan.class);
+        assertEquals(0, spans.length);
     }
 
     @Test
@@ -1089,6 +1230,128 @@ public class UrlBarUnitTest {
     }
 
     @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void scrollToTLD_rtlOriginWiderThanViewport_keepsOriginEndVisible() {
+        // An origin whose final run is right-to-left and wider than the 100px viewport. Its
+        // logical end (the registrable domain) is drawn at the run's visual left edge.
+        String origin =
+                "\u0627\u0644\u0631\u0626\u064a\u0633\u064a\u0629.\u0645\u0635\u0631\u0641"
+                    + "\u0627\u0644\u0631\u0627\u062c\u062d\u064a.\u0627\u0644\u0633\u0639\u0648\u062f\u064a\u0629."
+                        + TextUtils.join("", Collections.nCopies(10, "\u0627"))
+                        + ".\u0634\u0628\u0643\u0629";
+        showUnfocusedUrlScrolledToTld(origin + "/path", origin.length());
+        int visibleWidth = VIEWPORT_WIDTH;
+        float runWidth = mUrlBar.getLayout().getPaint().measureText(origin, 0, origin.length());
+        assertTrue(
+                "Precondition: the RTL origin must overflow the viewport", runWidth > visibleWidth);
+
+        // In the LTR paragraph the RTL run is drawn right-to-left: the TLD label occupies the
+        // run's visual left end, from the caret before its first character (its right edge) down
+        // to the caret before the origin's last character. Both must be inside the viewport.
+        float tldRightEdgeX = viewportXOf(origin.lastIndexOf(".") + 1);
+        float lastCharX = viewportXOf(origin.length() - 1);
+        assertTrue("TLD right edge out of view: " + tldRightEdgeX, tldRightEdgeX >= 0);
+        assertTrue("TLD right edge out of view: " + tldRightEdgeX, tldRightEdgeX <= visibleWidth);
+        assertTrue("Origin end out of view: " + lastCharX, lastCharX >= 0);
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void scrollToTLD_rtlOriginWithDigitsWiderThanViewport_keepsOriginEndVisible() {
+        // Digits inside an RTL host (e.g. موقع24.مصر) resolve to an even bidi level (>= 2) and
+        // must not terminate the RTL run scan early, otherwise only ".مصر" is measured.
+        String origin =
+                "\u0627\u0644\u0631\u0626\u064a\u0633\u064a\u0629."
+                        + TextUtils.join("", Collections.nCopies(10, "\u0645"))
+                        + ".\u0645\u0648\u0642\u063924.\u0645\u0635\u0631";
+        showUnfocusedUrlScrolledToTld(origin + "/path", origin.length());
+        int visibleWidth = VIEWPORT_WIDTH;
+        float runWidth = mUrlBar.getLayout().getPaint().measureText(origin, 0, origin.length());
+        assertTrue(
+                "Precondition: the RTL origin must overflow the viewport", runWidth > visibleWidth);
+
+        float tldRightEdgeX = viewportXOf(origin.lastIndexOf(".") + 1);
+        float lastCharX = viewportXOf(origin.length() - 1);
+        assertTrue("TLD right edge out of view: " + tldRightEdgeX, tldRightEdgeX >= 0);
+        assertTrue("TLD right edge out of view: " + tldRightEdgeX, tldRightEdgeX <= visibleWidth);
+        assertTrue("Origin end out of view: " + lastCharX, lastCharX >= 0);
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void scrollToTLD_rtlOriginWithRtlPath_keepsOriginEndVisible() {
+        String origin =
+                "\u0627\u0644\u0631\u0626\u064a\u0633\u064a\u0629.\u0645\u0635\u0631\u0641"
+                    + "\u0627\u0644\u0631\u0627\u062c\u062d\u064a.\u0627\u0644\u0633\u0639\u0648\u062f\u064a\u0629."
+                        + TextUtils.join("", Collections.nCopies(10, "\u0627"))
+                        + ".\u0634\u0628\u0643\u0629";
+        String rtlPath = "/" + TextUtils.join("", Collections.nCopies(20, "\u0645"));
+        showUnfocusedUrlScrolledToTld(origin + rtlPath, origin.length());
+        int visibleWidth = VIEWPORT_WIDTH;
+        float tldRightEdgeX = viewportXOf(origin.lastIndexOf(".") + 1);
+        float lastCharX = viewportXOf(origin.length() - 1);
+        assertTrue("TLD right edge out of view: " + tldRightEdgeX, tldRightEdgeX >= 0);
+        assertTrue("TLD right edge out of view: " + tldRightEdgeX, tldRightEdgeX <= visibleWidth);
+        assertTrue("Origin end out of view: " + lastCharX, lastCharX >= 0);
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void scrollToTLD_rtlOriginWithPort_keepsHostEndVisible() {
+        String host =
+                "\u0627\u0644\u0631\u0626\u064a\u0633\u064a\u0629.\u0645\u0635\u0631\u0641"
+                    + "\u0627\u0644\u0631\u0627\u062c\u062d\u064a.\u0627\u0644\u0633\u0639\u0648\u062f\u064a\u0629."
+                        + TextUtils.join("", Collections.nCopies(10, "\u0627"))
+                        + ".\u0634\u0628\u0643\u0629";
+        String originWithPort = host + ":8080";
+        showUnfocusedUrlScrolledToTld(originWithPort + "/path", originWithPort.length());
+
+        float tldRightEdgeX = viewportXOf(host.lastIndexOf(".") + 1);
+        float lastHostCharX = viewportXOf(host.length() - 1);
+        assertTrue("TLD right edge out of view: " + tldRightEdgeX, tldRightEdgeX >= 0);
+        assertTrue("TLD right edge out of view: " + tldRightEdgeX, tldRightEdgeX <= VIEWPORT_WIDTH);
+        assertTrue("Host end out of view: " + lastHostCharX, lastHostCharX >= 0);
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @EnableFeatures(ChromeFeatureList.ANDROID_BOTTOM_BAR)
+    public void scrollToTLD_hostWithPort_prioritizesHostOverPort() {
+        String host = "https://attacker-facebook.com";
+        String originWithPort = host + ":55555";
+        showUnfocusedUrlScrolledToTld(originWithPort + "/spoofing", originWithPort.length());
+
+        Editable text = mUrlBar.getText();
+        assertEquals(host.length(), text.getSpanStart(BoundsEllipsisSpan.INSTANCE));
+        assertEquals(VIEWPORT_WIDTH, viewportXOf(host.length()), SCROLL_ROUNDING_TOLERANCE_PX);
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @EnableFeatures(ChromeFeatureList.ANDROID_BOTTOM_BAR)
+    public void scrollToTLD_ipv6HostWithPort_prioritizesHostOverPort() {
+        String host = "https://[2001:db8:85a3::8a2e:370:7334]";
+        String originWithPort = host + ":8080";
+        showUnfocusedUrlScrolledToTld(originWithPort + "/spoofing", originWithPort.length());
+
+        Editable text = mUrlBar.getText();
+        assertEquals(host.length(), text.getSpanStart(BoundsEllipsisSpan.INSTANCE));
+        assertEquals(VIEWPORT_WIDTH, viewportXOf(host.length()), SCROLL_ROUNDING_TOLERANCE_PX);
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @EnableFeatures(ChromeFeatureList.ANDROID_BOTTOM_BAR)
+    public void scrollToTLD_ipv6HostWithoutPort_keepsFullHostVisible() {
+        String host = "https://[2001:db8:85a3::8a2e:370:1]";
+        showUnfocusedUrlScrolledToTld(host + "/spoofing", host.length());
+
+        Editable text = mUrlBar.getText();
+        assertEquals(host.length(), text.getSpanStart(BoundsEllipsisSpan.INSTANCE));
+        assertEquals(VIEWPORT_WIDTH, viewportXOf(host.length()), SCROLL_ROUNDING_TOLERANCE_PX);
+    }
+
+    @Test
     public void scrollToBeginning_rtlText_accountsForPadding() {
         String rtlText = "ابحث في Google أو اكتب عنوان URL";
         mUrlBar.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
@@ -1169,6 +1432,22 @@ public class UrlBarUnitTest {
         // Case 3: Selection exists.
         mUrlBar.setSelection(1, 3);
         mUrlBar.scrollDisplayText(ScrollType.SCROLL_TO_BEGINNING, /* originChanged= */ false);
+        assertEquals(0, mUrlBar.getSelectionStart());
+        assertEquals(0, mUrlBar.getSelectionEnd());
+    }
+
+    @Test
+    public void scrollDisplayText_duringLayout_allowsRequestLayoutFromSetSelection() {
+        mUrlBar.setText(SHORT_DOMAIN);
+        mUrlBar.setSelection(5);
+        mUrlBar.requestLayout();
+        mUrlBar.scrollDisplayText(ScrollType.SCROLL_TO_BEGINNING, /* originChanged= */ false);
+        assertTrue(mUrlBar.hasPendingDisplayTextScrollForTesting());
+
+        mUrlBar.mRequestLayoutOnSetSelection = true;
+        mUrlBar.setLayoutParams(new LayoutParams(URL_BAR_WIDTH, URL_BAR_HEIGHT));
+        RobolectricUtil.measureAndLayout(mUrlBar, URL_BAR_WIDTH, URL_BAR_HEIGHT);
+
         assertEquals(0, mUrlBar.getSelectionStart());
         assertEquals(0, mUrlBar.getSelectionEnd());
     }
@@ -1675,25 +1954,12 @@ public class UrlBarUnitTest {
     }
 
     @Test
-    @EnableFeatures(OmniboxFeatureList.URL_BAR_WITHOUT_LIGATURES)
-    public void testUrlBarWithoutLigaturesEnabled() {
+    public void testUrlBarWithoutLigatures() {
         assertEquals("liga=0, clig=0, calt=0, dlig=0", mUrlBar.getFontFeatureSettings());
     }
 
     @Test
-    @DisableFeatures(OmniboxFeatureList.URL_BAR_WITHOUT_LIGATURES)
-    public void testUrlBarWithoutLigaturesDisabled() {
-        // With the feature off the UrlBar does not set any font features of its own, but it still
-        // inherits the UI-wide defaults from the root TextAppearance style, which disables the
-        // "liga" and "calt" features for all Chrome Android UI text.
-        assertEquals(
-                mActivity.getString(R.string.default_font_feature_settings),
-                mUrlBar.getFontFeatureSettings());
-    }
-
-    @Test
     @Config(sdk = Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    @EnableFeatures(OmniboxFeatureList.URL_BAR_NO_HANDWRITING_BOUNDS_ABOVE)
     public void handwritingBounds_doNotExtendAboveUrlBar() {
         // The platform applies a non-zero vertical offset by default; we only drop the top one.
         float platformVerticalOffset = mUrlBar.getHandwritingBoundsOffsetBottom();
@@ -1703,18 +1969,6 @@ public class UrlBarUnitTest {
 
     @Test
     @Config(sdk = Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    @DisableFeatures(OmniboxFeatureList.URL_BAR_NO_HANDWRITING_BOUNDS_ABOVE)
-    public void handwritingBounds_killSwitchRestoresPlatformTopOffset() {
-        assertTrue(mUrlBar.getHandwritingBoundsOffsetTop() > 0);
-        assertEquals(
-                mUrlBar.getHandwritingBoundsOffsetBottom(),
-                mUrlBar.getHandwritingBoundsOffsetTop(),
-                0f);
-    }
-
-    @Test
-    @Config(sdk = Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    @EnableFeatures(OmniboxFeatureList.URL_BAR_NO_HANDWRITING_BOUNDS_ABOVE)
     public void setHandwritingBoundsExtendBelow_togglesOnlyBottomOffset() {
         float platformVerticalOffset = mUrlBar.getHandwritingBoundsOffsetBottom();
         float left = mUrlBar.getHandwritingBoundsOffsetLeft();
@@ -2353,6 +2607,7 @@ public class UrlBarUnitTest {
 
     @Test
     public void testCursorVisibility_WindowFocusChanges() {
+        measureAndLayoutUrlBar();
         focusUrlBar();
 
         // Window gains focus
@@ -2382,6 +2637,7 @@ public class UrlBarUnitTest {
 
     @Test
     public void testCursorVisibility_SetVisible_NoWindowFocus() {
+        measureAndLayoutUrlBar();
         focusUrlBar();
         mController.windowFocusChanged(false);
 
@@ -2630,8 +2886,7 @@ public class UrlBarUnitTest {
                 /* focused= */ true, /* direction= */ 0, /* previouslyFocusedRect= */ null);
         mUrlBar.setText(SUPER_LONG_URL);
         Editable textBefore = mUrlBar.getText();
-        assertEquals(
-                1, textBefore.getSpans(0, textBefore.length(), EllipsisSpan.class).length);
+        assertEquals(1, textBefore.getSpans(0, textBefore.length(), EllipsisSpan.class).length);
 
         mUrlBar.setTextWithTruncation(
                 SUPER_LONG_URL, ScrollType.SCROLL_TO_TLD, SHORT_DOMAIN.length());
@@ -2849,5 +3104,353 @@ public class UrlBarUnitTest {
                 EditorInfo.TYPE_TEXT_VARIATION_URI,
                 urlInfo.inputType & EditorInfo.TYPE_TEXT_VARIATION_URI);
         assertEquals(0, urlInfo.inputType & EditorInfo.TYPE_TEXT_FLAG_AUTO_CORRECT);
+    }
+
+    private static class MeasuringPaint extends TextPaint {
+        float mWidth;
+        int mMeasureCount;
+
+        @Override
+        public float measureText(String text) {
+            assertEquals(EllipsisSpan.ELLIPSIS, text);
+            mMeasureCount++;
+            return mWidth;
+        }
+    }
+
+    @Test
+    public void testEllipsisSpan_cachesMeasuredWidthByTextSize() {
+        EllipsisSpan span = new EllipsisSpan();
+        MeasuringPaint paint = new MeasuringPaint();
+        paint.setTextSize(16f);
+        paint.mWidth = 12.3f;
+
+        assertEquals(13, span.getSize(paint, "text", 0, 1, null));
+        assertEquals(13, span.getSize(paint, "text", 0, 1, null));
+        assertEquals(1, paint.mMeasureCount);
+
+        paint.setTextSize(24f);
+        paint.mWidth = 18.1f;
+        assertEquals(19, span.getSize(paint, "text", 0, 1, null));
+        assertEquals(19, span.getSize(paint, "text", 0, 1, null));
+        assertEquals(2, paint.mMeasureCount);
+
+        paint.setTextSize(16f);
+        assertEquals(13, span.getSize(paint, "text", 0, 1, null));
+        assertEquals(2, paint.mMeasureCount);
+    }
+
+    @Test
+    public void testEllipsisSpan_invalidatesCacheOnTypefaceChange() {
+        EllipsisSpan span = new EllipsisSpan();
+        MeasuringPaint paint = new MeasuringPaint();
+        paint.setTextSize(16f);
+        paint.mWidth = 12.3f;
+        assertEquals(13, span.getSize(paint, "text", 0, 1, null));
+
+        paint.setTextSize(24f);
+        paint.mWidth = 18.1f;
+        assertEquals(19, span.getSize(paint, "text", 0, 1, null));
+        assertEquals(2, paint.mMeasureCount);
+
+        paint.setTypeface(Typeface.MONOSPACE);
+        paint.mWidth = 15.0f;
+        assertEquals(15, span.getSize(paint, "text", 0, 1, null));
+        assertEquals(3, paint.mMeasureCount);
+
+        paint.setTextSize(16f);
+        paint.mWidth = 14.0f;
+        assertEquals(14, span.getSize(paint, "text", 0, 1, null));
+        assertEquals(4, paint.mMeasureCount);
+
+        paint.setTypeface(null);
+        paint.mWidth = 12.3f;
+        assertEquals(13, span.getSize(paint, "text", 0, 1, null));
+        assertEquals(5, paint.mMeasureCount);
+    }
+
+    @Test
+    public void testEllipsisSpan_invalidatesCacheOnTextLocaleChange() {
+        EllipsisSpan span = new EllipsisSpan();
+        MeasuringPaint paint = new MeasuringPaint();
+        paint.setTextSize(16f);
+        paint.mWidth = 12.3f;
+        assertEquals(13, span.getSize(paint, "text", 0, 1, null));
+        assertEquals(1, paint.mMeasureCount);
+
+        paint.setTextLocales(LocaleList.forLanguageTags("ar"));
+        paint.mWidth = 14.5f;
+        assertEquals(15, span.getSize(paint, "text", 0, 1, null));
+        assertEquals(15, span.getSize(paint, "text", 0, 1, null));
+        assertEquals(2, paint.mMeasureCount);
+    }
+
+    @Test
+    public void testSetEllipsize_rejectsDisallowedTruncation() {
+        for (TextUtils.TruncateAt disallowed :
+                new TextUtils.TruncateAt[] {
+                    TextUtils.TruncateAt.START,
+                    TextUtils.TruncateAt.MIDDLE,
+                    TextUtils.TruncateAt.MARQUEE
+                }) {
+            if (BuildConfig.ENABLE_ASSERTS) {
+                assertThrows(AssertionError.class, () -> mUrlBar.setEllipsize(disallowed));
+            } else {
+                mUrlBar.setEllipsize(disallowed);
+                assertEquals(TextUtils.TruncateAt.END, mUrlBar.getEllipsize());
+            }
+        }
+        mUrlBar.setEllipsize(TextUtils.TruncateAt.END);
+        assertEquals(TextUtils.TruncateAt.END, mUrlBar.getEllipsize());
+        mUrlBar.setEllipsize(null);
+        assertNull(mUrlBar.getEllipsize());
+    }
+
+    @Test
+    public void testAccessibilityNodeInfo_usesFallbackHintWhenVisualHintEmpty() {
+        mUrlBar.setText("");
+        mUrlBar.setHint("");
+        mUrlBar.setAccessibilityHintText("Search DuckDuckGo or type URL");
+
+        AccessibilityNodeInfo info = mUrlBar.createAccessibilityNodeInfo();
+
+        assertEquals("", mUrlBar.getHint());
+        assertTrue(TextUtils.isEmpty(info.getText()));
+        assertEquals("Search DuckDuckGo or type URL", info.getHintText());
+        assertFalse(info.isShowingHintText());
+    }
+
+    @Test
+    public void testAccessibilityNodeInfo_usesFallbackHintWhenVisualHintNullWithText() {
+        mUrlBar.setText("https://example.com");
+        mUrlBar.setHint(null);
+        mUrlBar.setAccessibilityHintText("Search DuckDuckGo or type URL");
+
+        AccessibilityNodeInfo info = mUrlBar.createAccessibilityNodeInfo();
+
+        assertEquals("https://example.com", info.getText().toString());
+        assertEquals("Search DuckDuckGo or type URL", info.getHintText());
+        assertFalse(info.isShowingHintText());
+    }
+
+    @Test
+    public void testAccessibilityNodeInfo_preservesNonEmptyVisualHint() {
+        mUrlBar.setText("");
+        mUrlBar.setHint("Visual hint");
+        mUrlBar.setAccessibilityHintText("Fallback hint");
+
+        AccessibilityNodeInfo info = mUrlBar.createAccessibilityNodeInfo();
+
+        assertEquals("Visual hint", info.getHintText());
+        assertTrue(info.isShowingHintText());
+    }
+
+    @Test
+    public void testAccessibilityNodeInfo_clearsFallbackHintWhenNull() {
+        mUrlBar.setText("");
+        mUrlBar.setHint("");
+        mUrlBar.setAccessibilityHintText("Search DuckDuckGo or type URL");
+        mUrlBar.setAccessibilityHintText(null);
+
+        AccessibilityNodeInfo info = mUrlBar.createAccessibilityNodeInfo();
+
+        assertTrue(TextUtils.isEmpty(info.getHintText()));
+    }
+
+    @Test
+    public void keyEvents_shiftF10OpensContextMenuWithAiMode() {
+        enableAiModeContextMenuItem();
+
+        KeyEvent event = createKeyDownEvent(KeyEvent.KEYCODE_F10, KeyEvent.META_SHIFT_ON);
+        assertTrue(mUrlBar.onKeyDown(KeyEvent.KEYCODE_F10, event));
+        assertEquals(1, mUrlBar.mShowContextMenuCallCount);
+        assertTrue(hasContextMenuItem(R.id.url_bar_always_show_ai_mode));
+    }
+
+    @Test
+    public void keyEvents_menuKeyFromAlphabeticKeyboardOpensContextMenu() {
+        KeyEventUtils.setIsFromAlphabeticKeyboardForTesting(true);
+        enableAiModeContextMenuItem();
+
+        KeyEvent event = createKeyDownEvent(KeyEvent.KEYCODE_MENU);
+        assertTrue(mUrlBar.onKeyDown(KeyEvent.KEYCODE_MENU, event));
+        assertEquals(1, mUrlBar.mShowContextMenuCallCount);
+        assertTrue(hasContextMenuItem(R.id.url_bar_always_show_ai_mode));
+    }
+
+    @Test
+    public void keyEvents_ignoredContextMenuShortcutsDoNotOpenMenu() {
+        enableAiModeContextMenuItem();
+
+        assertFalse(
+                mUrlBar.onKeyDown(KeyEvent.KEYCODE_F10, createKeyDownEvent(KeyEvent.KEYCODE_F10)));
+        assertFalse(
+                mUrlBar.onKeyDown(
+                        KeyEvent.KEYCODE_F10,
+                        createKeyDownEvent(
+                                KeyEvent.KEYCODE_F10,
+                                KeyEvent.META_SHIFT_ON | KeyEvent.META_CTRL_ON)));
+        assertFalse(
+                mUrlBar.onKeyDown(
+                        KeyEvent.KEYCODE_F10,
+                        createKeyDownEvent(
+                                KeyEvent.KEYCODE_F10, KeyEvent.META_SHIFT_ON, /* repeat= */ 1)));
+
+        KeyEventUtils.setIsFromAlphabeticKeyboardForTesting(false);
+        assertFalse(
+                mUrlBar.onKeyDown(
+                        KeyEvent.KEYCODE_MENU, createKeyDownEvent(KeyEvent.KEYCODE_MENU)));
+        KeyEventUtils.setIsFromAlphabeticKeyboardForTesting(true);
+        assertFalse(
+                mUrlBar.onKeyDown(
+                        KeyEvent.KEYCODE_MENU,
+                        createKeyDownEvent(KeyEvent.KEYCODE_MENU, KeyEvent.META_CTRL_ON)));
+        assertFalse(
+                mUrlBar.onKeyDown(
+                        KeyEvent.KEYCODE_MENU,
+                        createKeyDownEvent(
+                                KeyEvent.KEYCODE_MENU, /* metaState= */ 0, /* repeat= */ 1)));
+        assertEquals(0, mUrlBar.mShowContextMenuCallCount);
+    }
+
+    @Test
+    public void keyEvents_shiftF10NotConsumedWhenMenuNotShownOrDisabledOrDetached() {
+        KeyEvent event = createKeyDownEvent(KeyEvent.KEYCODE_F10, KeyEvent.META_SHIFT_ON);
+
+        // When showContextMenu returns false, onKeyDown does not consume the key.
+        mUrlBar.mOverrideShowContextMenuResult = true;
+        mUrlBar.mShowContextMenuResult = false;
+        assertFalse(mUrlBar.onKeyDown(KeyEvent.KEYCODE_F10, event));
+        assertEquals(1, mUrlBar.mShowContextMenuCallCount);
+        mUrlBar.mOverrideShowContextMenuResult = false;
+
+        // Disabled UrlBar does not attempt to show the context menu.
+        enableAiModeContextMenuItem();
+        mUrlBar.setEnabled(false);
+        assertFalse(mUrlBar.onKeyDown(KeyEvent.KEYCODE_F10, event));
+        assertEquals(1, mUrlBar.mShowContextMenuCallCount);
+
+        // Detached UrlBar does not attempt to show the context menu (avoids parent NPE).
+        mUrlBar.setEnabled(true);
+        ((FrameLayout) mUrlBar.getParent()).removeView(mUrlBar);
+        assertFalse(mUrlBar.onKeyDown(KeyEvent.KEYCODE_F10, event));
+        assertEquals(1, mUrlBar.mShowContextMenuCallCount);
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void keyEvents_shiftF10AnchorsAtCaretAndPreservesSelection() {
+        enableAiModeContextMenuItem();
+        mUrlBar.mCustomPaint = null;
+        mUrlBar.setText("example.com");
+        measureAndLayoutUrlBar();
+        mUrlBar.setSelection(6);
+
+        KeyEvent event = createKeyDownEvent(KeyEvent.KEYCODE_F10, KeyEvent.META_SHIFT_ON);
+        assertTrue(mUrlBar.onKeyDown(KeyEvent.KEYCODE_F10, event));
+        assertEquals(6, mUrlBar.getSelectionStart());
+        assertEquals(6, mUrlBar.getSelectionEnd());
+        float caret6X = mUrlBar.mLastContextMenuX;
+        assertTrue(
+                mUrlBar.mLastContextMenuY >= 0 && mUrlBar.mLastContextMenuY <= mUrlBar.getHeight());
+
+        // Forward selection [0, 2] anchors at the active end (offset 2, left of offset 6) and
+        // preserves selection and selection actions.
+        mUrlBar.setSelection(0, 2);
+        assertTrue(mUrlBar.onKeyDown(KeyEvent.KEYCODE_F10, event));
+        assertTrue(mUrlBar.mLastContextMenuX < caret6X);
+        assertEquals(0, mUrlBar.getSelectionStart());
+        assertEquals(2, mUrlBar.getSelectionEnd());
+        assertTrue(hasContextMenuItem(android.R.id.copy));
+
+        // Backward selection [2, 0] anchors at the active end (offset 0, left of offset 2) and
+        // preserves selection direction and selection actions.
+        float offset2X = mUrlBar.mLastContextMenuX;
+        mUrlBar.setSelection(2, 0);
+        assertTrue(mUrlBar.onKeyDown(KeyEvent.KEYCODE_F10, event));
+        assertTrue(mUrlBar.mLastContextMenuX < offset2X);
+        assertEquals(2, mUrlBar.getSelectionStart());
+        assertEquals(0, mUrlBar.getSelectionEnd());
+        assertTrue(hasContextMenuItem(android.R.id.copy));
+    }
+
+    @Test
+    public void showContextMenu_returnsTrueOnlyWhenListMenuShown() {
+        assertFalse(mUrlBar.showContextMenu(10f, 10f));
+        assertFalse(mUrlBar.showContextMenu());
+
+        enableAiModeContextMenuItem();
+
+        assertTrue(mUrlBar.showContextMenu(10f, 10f));
+        assertTrue(mUrlBar.showContextMenu());
+    }
+
+    @Test
+    public void performLongClick_doesNotShowUrlBarContextMenu() {
+        enableAiModeContextMenuItem();
+        mUrlBar.setManageSearchEnginesCallback(mRunnable);
+
+        mUrlBar.performLongClick();
+        assertFalse(hasContextMenuItem(R.id.url_bar_always_show_ai_mode));
+        assertFalse(hasContextMenuItem(R.id.url_bar_manage_search_engines));
+    }
+
+    private void enableAiModeContextMenuItem() {
+        mUrlBar.setShowAiMode(true);
+        mUrlBar.setShowAiModeLabel("Always show AI Mode");
+        mUrlBar.setShowAiModeCallback(_ -> {});
+    }
+
+    private static KeyEvent createKeyDownEvent(int keyCode) {
+        return createKeyDownEvent(keyCode, /* metaState= */ 0, /* repeat= */ 0);
+    }
+
+    private static KeyEvent createKeyDownEvent(int keyCode, int metaState) {
+        return createKeyDownEvent(keyCode, metaState, /* repeat= */ 0);
+    }
+
+    private static KeyEvent createKeyDownEvent(int keyCode, int metaState, int repeat) {
+        return new KeyEvent(
+                /* downTime= */ 0,
+                /* eventTime= */ 0,
+                KeyEvent.ACTION_DOWN,
+                keyCode,
+                repeat,
+                metaState);
+    }
+
+    private boolean hasContextMenuItem(int itemId) {
+        UrlBarContextMenuHelper helper = mUrlBar.getContextMenuHelperForTesting();
+        assertNotNull(helper);
+        ModelList items = helper.getModelListForTesting();
+        for (int i = 0; i < items.size(); i++) {
+            PropertyModel model = items.get(i).model;
+            if (model.containsKey(ListMenuItemProperties.MENU_ITEM_ID)
+                    && model.get(ListMenuItemProperties.MENU_ITEM_ID) == itemId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private InputConnection createInputConnection(EditorInfo info) {
+        mUrlBar.onFocusChanged(
+                /* focused= */ true, /* direction= */ 0, /* previouslyFocusedRect= */ null);
+        InputConnection connection = mUrlBar.onCreateInputConnection(info);
+        assertNotNull(connection);
+        return connection;
+    }
+
+    private List<String> getPrivateImeOptions() {
+        var info = new EditorInfo();
+        createInputConnection(info);
+        if (TextUtils.isEmpty(info.privateImeOptions)) return Collections.emptyList();
+        return Arrays.asList(info.privateImeOptions.split(","));
+    }
+
+    private static Bundle createDownTimeData(long downTimeMs) {
+        var data = new Bundle();
+        data.putLong(ImeActionKeyDownSignal.EXTRA_DOWN_TIME_MS, downTimeMs);
+        return data;
     }
 }

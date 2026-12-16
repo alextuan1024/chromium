@@ -99,7 +99,6 @@ android_library("java") {
     "java/src/org/chromium/components/browser_ui/widget/highlight/ViewHighlighter.java",
     "java/src/org/chromium/components/browser_ui/widget/image_tiles/ImageTile.java",
     "java/src/org/chromium/components/browser_ui/widget/image_tiles/ImageTileCoordinator.java",
-    "java/src/org/chromium/components/browser_ui/widget/image_tiles/ImageTileCoordinatorFactory.java",
     "java/src/org/chromium/components/browser_ui/widget/image_tiles/TileConfig.java",
     "java/src/org/chromium/components/browser_ui/widget/image_tiles/TileCoordinatorImpl.java",
     "java/src/org/chromium/components/browser_ui/widget/image_tiles/TileListModel.java",
@@ -144,7 +143,6 @@ android_library("java") {
     "java/src/org/chromium/components/browser_ui/widget/selectable_list/SelectableListToolbar.java",
     "java/src/org/chromium/components/browser_ui/widget/selectable_list/SelectableListUtils.java",
     "java/src/org/chromium/components/browser_ui/widget/selectable_list/SelectionDelegate.java",
-    "java/src/org/chromium/components/browser_ui/widget/text/AccessibleTextView.java",
     "java/src/org/chromium/components/browser_ui/widget/text/AlertDialogEditText.java",
     "java/src/org/chromium/components/browser_ui/widget/text/TemplatePreservingTextView.java",
     "java/src/org/chromium/components/browser_ui/widget/text/TextViewWithCompoundDrawables.java",
@@ -154,8 +152,6 @@ android_library("java") {
     "java/src/org/chromium/components/browser_ui/widget/textbubble/TextBubbleBackPressHandler.java",
     "java/src/org/chromium/components/browser_ui/widget/tile/TileView.java",
     "java/src/org/chromium/components/browser_ui/widget/tile/TileViewBinder.java",
-    "java/src/org/chromium/components/browser_ui/widget/tile/TileViewCoordinator.java",
-    "java/src/org/chromium/components/browser_ui/widget/tile/TileViewMediator.java",
     "java/src/org/chromium/components/browser_ui/widget/tile/TileViewProperties.java",
   ]
 
@@ -276,7 +272,6 @@ android_resources("java_resources") {
     "java/res/drawable/ic_cancel_fill_24dp.xml",
     "java/res/drawable/ic_check_googblue_24dp_animated.xml",
     "java/res/drawable/ic_custom_radio_unchecked.xml",
-    "java/res/drawable/ic_north_west_24dp.xml",
     "java/res/drawable/incognito_card_bg.xml",
     "java/res/drawable/list_item_icon_modern_bg.xml",
     "java/res/drawable/list_item_rounded_background_selector.xml",
@@ -397,6 +392,7 @@ android_library("test_support_java") {
 
   sources = [
     "test/java/src/org/chromium/components/browser_ui/widget/RecyclerViewTestUtils.java",
+    "test/java/src/org/chromium/components/browser_ui/widget/TestRecyclerViewAdapter.java",
     "test/java/src/org/chromium/components/browser_ui/widget/highlight/ViewHighlighterTestUtils.java",
     "test/java/src/org/chromium/components/browser_ui/widget/list_view/FakeListViewTouchTracker.java",
   ]
@@ -512,6 +508,7 @@ android_resources("java_test_resources") {
     "test/java/res/layout/touch_tracking_list_view_test_item.xml",
     "test/java/res/layout/two_line_chip_view_test_item.xml",
     "test/java/res/values/strings.xml",
+    "test/java/res/xml/floating_pill_test_attrs.xml",
     "test/java/res/xml/test_settings_custom_preference_screen.xml",
   ]
   deps = [
@@ -587,7 +584,6 @@ robolectric_library("junit") {
     "//third_party/androidx:androidx_preference_preference_java",
     "//third_party/androidx:androidx_recyclerview_recyclerview_java",
     "//third_party/androidx:androidx_test_core_java",
-    "//third_party/androidx:androidx_test_ext_junit_java",
     "//third_party/google-truth:google_truth_java",
     "//third_party/hamcrest:hamcrest_core_java",
     "//third_party/hamcrest:hamcrest_library_java",

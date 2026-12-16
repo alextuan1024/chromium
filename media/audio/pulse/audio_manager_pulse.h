@@ -6,6 +6,7 @@
 #define MEDIA_AUDIO_PULSE_AUDIO_MANAGER_PULSE_H_
 
 #include <pulse/pulseaudio.h>
+#include <stddef.h>
 
 #include <memory>
 #include <string>
@@ -57,11 +58,11 @@ class MEDIA_EXPORT AudioManagerPulse : public AudioManagerBase {
       const AudioParameters& params,
       const std::string& device_id,
       const LogCallback& log_callback) override;
-  AudioInputStream* MakeLinearInputStream(
+  std::unique_ptr<AudioInputStream> MakeLinearInputStream(
       const AudioParameters& params,
       const std::string& device_id,
       const LogCallback& log_callback) override;
-  AudioInputStream* MakeLowLatencyInputStream(
+  std::unique_ptr<AudioInputStream> MakeLowLatencyInputStream(
       const AudioParameters& params,
       const std::string& device_id,
       const LogCallback& log_callback) override;
@@ -76,6 +77,7 @@ class MEDIA_EXPORT AudioManagerPulse : public AudioManagerBase {
   // Disconnects from the sound server, as if the server had gone away.
   void DisconnectForTesting();
   void SetTickClockForTesting(const base::TickClock* tick_clock);
+  size_t GetLoopbackStreamCountForTesting() const;
 
  protected:
   void ShutdownOnAudioThread() override;
@@ -113,9 +115,10 @@ class MEDIA_EXPORT AudioManagerPulse : public AudioManagerBase {
                                       LogCallback log_callback);
 
   // Called by MakeLinearInputStream and MakeLowLatencyInputStream.
-  AudioInputStream* MakeInputStream(const AudioParameters& params,
-                                    const std::string& device_id,
-                                    LogCallback log_callback);
+  std::unique_ptr<AudioInputStream> MakeInputStream(
+      const AudioParameters& params,
+      const std::string& device_id,
+      LogCallback log_callback);
 
   // Updates |native_input_sample_rate_| and |native_channel_count_|.
   void UpdateNativeAudioHardwareInfo();

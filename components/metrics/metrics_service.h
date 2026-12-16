@@ -19,6 +19,7 @@
 #include "base/functional/callback_helpers.h"
 #include "base/gtest_prod_util.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/metrics/field_trial.h"
 #include "base/metrics/histogram.h"
@@ -44,6 +45,10 @@ FORWARD_DECLARE_TEST(ChromeMetricsServiceClientTest,
                      TestRegisterMetricsServiceProviders);
 FORWARD_DECLARE_TEST(IOSChromeMetricsServiceClientTest,
                      TestRegisterMetricsServiceProviders);
+
+namespace base {
+class SequencedTaskRunner;
+}  // namespace base
 
 namespace first_run {
 class FirstRunCoordinatorMetricsHelper;
@@ -238,11 +243,14 @@ class MetricsService {
   // should not be called more than once.
   void CheckForClonedInstall();
 
-  // Checks if the cloned install detector says that client ids should be reset.
-  bool ShouldResetClientIdsOnClonedInstall();
-
   // Clears the stability metrics that are saved in local state.
   void ClearSavedStabilityMetrics();
+
+  // Clears the persisted log record ID, finalized log record ID, and session ID
+  // prefs so a subsequent opt-in or client ID reset starts fresh from session 0
+  // and record ID 1.
+  static void ClearLogRecordAndSessionIdPrefs(PrefService* local_state);
+  void ClearLogRecordAndSessionIdPrefs();
 
   // Marks current histograms as reported by snapshotting them, without
   // actually saving the deltas. At a higher level, this is used to throw
@@ -344,6 +352,13 @@ class MetricsService {
     return logs_event_observer_.get();
   }
 
+  // Returns whether debug data (e.g. for chrome://metrics-internals) is allowed
+  // to be exposed.
+  bool IsDebugDataAllowed() const;
+
+  // Notifies log event observers that logs have been cleared.
+  void NotifyLogsCleared();
+
   MetricsReportingService* reporting_service() { return &reporting_service_; }
 
   // Creates a new MetricsLog instance with the given |log_type|.
@@ -371,6 +386,17 @@ class MetricsService {
       MetricsLog* log,
       PrefService* local_state,
       DelegatingProvider* delegating_provider);
+
+  // Records the current environment (system profile) in |log|, persists the
+  // results in prefs and GlobalPersistentSystemProfile, and notifies the client
+  // with UMA client and session identifiers stripped. If
+  // `flush_persistent_system_profile` is true and
+  // `features::kFlushPersistentSystemProfileOnWrite` is enabled, schedules a
+  // background flush of the persistent memory allocator.
+  // Exposed for testing.
+  void RecordCurrentEnvironment(MetricsLog* log,
+                                bool complete,
+                                bool flush_persistent_system_profile = true);
 
   // The MetricsService has a lifecycle that is stored as a state.
   // See metrics_service.cc for description of this lifecycle.
@@ -586,13 +612,11 @@ class MetricsService {
   // Creates a new MetricsLog instance with the given |log_type|.
   std::unique_ptr<MetricsLog> CreateLog(MetricsLog::LogType log_type);
 
-  // Records the current environment (system profile) in |log|, and persists
-  // the results in prefs and GlobalPersistentSystemProfile.
-  void RecordCurrentEnvironment(MetricsLog* log, bool complete);
-
   // Handle completion of PrepareProviderMetricsLog which is run as a
-  // background task.
+  // background task. |generation| is compared against |recording_generation_|
+  // so logs from before a stop or purge are discarded.
   void PrepareProviderMetricsLogDone(
+      uint64_t generation,
       std::unique_ptr<IndependentMetricsLoader> loader,
       bool success);
 
@@ -675,14 +699,19 @@ class MetricsService {
   // the last time a transmission was sent.
   bool idle_since_last_transmission_;
 
-  // A number that identifies the how many times the app has been launched.
-  int session_id_;
-
   // The scheduler for determining when log rotations should happen.
   std::unique_ptr<MetricsRotationScheduler> rotation_scheduler_;
 
   // Indicates if loading of independent metrics is currently active.
   bool independent_loader_active_ = false;
+
+  // Indicates whether PrepareProviderMetricsTask() is currently scheduled.
+  bool provider_metrics_task_scheduled_ = false;
+
+  // Monotonically incremented on DisableRecording() and Purge() so in-flight
+  // independent logs from before a stop or purge are discarded even if
+  // recording is re-enabled before they finish.
+  uint64_t recording_generation_ = 0;
 
   // Indicates whether or not there is currently a periodic ongoing log being
   // finalized (or is scheduled to be finalized).
@@ -703,6 +732,11 @@ class MetricsService {
   // Subscription for a callback that runs if this install is detected as
   // cloned.
   base::CallbackListSubscription cloned_install_subscription_;
+
+  // Lazily created sequenced task runner for flushing the persistent system
+  // profile to disk, ensuring flushes execute in submission order.
+  scoped_refptr<base::SequencedTaskRunner>
+      persistent_system_profile_flush_task_runner_;
 
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
   // Indicates whether OnAppEnterForeground() (true) or OnAppEnterBackground

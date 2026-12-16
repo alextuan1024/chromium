@@ -108,7 +108,6 @@ suite('OrganizerListSectionHeaderTest', () => {
 
     assertTrue(header.expanded);
     assertTrue(expandButton.expanded);
-    assertEquals('cr:keyboard-arrow-up', expandIcon.ironIcon);
     assertEquals('true', expandIcon.getAttribute('aria-expanded'));
 
     let whenExpandedChanged = eventToPromise<CustomEvent<{value: boolean}>>(
@@ -120,7 +119,6 @@ suite('OrganizerListSectionHeaderTest', () => {
     assertFalse(event.detail.value);
     assertFalse(header.expanded);
     assertFalse(expandButton.expanded);
-    assertEquals('cr:keyboard-arrow-down', expandIcon.ironIcon);
     assertEquals('false', expandIcon.getAttribute('aria-expanded'));
 
     whenExpandedChanged = eventToPromise<CustomEvent<{value: boolean}>>(
@@ -132,7 +130,6 @@ suite('OrganizerListSectionHeaderTest', () => {
     assertTrue(event.detail.value);
     assertTrue(header.expanded);
     assertTrue(expandButton.expanded);
-    assertEquals('cr:keyboard-arrow-up', expandIcon.ironIcon);
     assertEquals('true', expandIcon.getAttribute('aria-expanded'));
   });
 
@@ -294,6 +291,40 @@ suite('OrganizerListSectionHeaderTest', () => {
         await microtasksFinished();
         assertFalse(header.expanded);
       });
+
+  test('ignores arrow keys when modifier keys are held', async () => {
+    header.expanded = true;
+    await microtasksFinished();
+
+    const collapseEvent = new KeyboardEvent('keydown', {
+      key: 'ArrowLeft',
+      altKey: true,
+      metaKey: true,
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    header.$.expandButton.dispatchEvent(collapseEvent);
+    await microtasksFinished();
+    assertFalse(collapseEvent.defaultPrevented);
+    assertTrue(header.expanded);
+
+    header.expanded = false;
+    await microtasksFinished();
+
+    const expandEvent = new KeyboardEvent('keydown', {
+      key: 'ArrowRight',
+      altKey: true,
+      metaKey: true,
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    header.$.expandButton.dispatchEvent(expandEvent);
+    await microtasksFinished();
+    assertFalse(expandEvent.defaultPrevented);
+    assertFalse(header.expanded);
+  });
 
   test('tab navigation on expand button', async () => {
     header.expanded = true;

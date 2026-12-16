@@ -5,9 +5,9 @@
 import 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
 
 import type {LineFocusListener} from 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
-import {LineFocusController, LineFocusModel, LineFocusMovement, LineFocusStyle, LineFocusType, ReadAloudNode} from 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
+import {LineFocus, LineFocusController, LineFocusModel, LineFocusMovement, LineFocusStyle, LineFocusType, ReadAloudNode} from 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
 import type {SpeechController} from 'chrome-untrusted://read-anything-side-panel.top-chrome/read_anything.js';
-import {assertEquals, assertFalse, assertLT, assertNotEquals, assertTrue} from 'chrome-untrusted://webui-test/chai_assert.js';
+import {assertArrayEquals, assertEquals, assertFalse, assertLT, assertNotEquals, assertTrue} from 'chrome-untrusted://webui-test/chai_assert.js';
 
 import {applyContainerStyles, createShortContainer, setupTestEnvironment} from './common.js';
 import type {TestMetricsBrowserProxy} from './test_metrics_browser_proxy.js';
@@ -149,14 +149,14 @@ suite('LineFocusController', () => {
     lineFocusController.onStyleChange(
         LineFocusStyle.UNDERLINE, defaultContainer, defaultHeight);
     assertEquals(
-        visualBrowserProxy.lineFocusCursorLine,
+        LineFocus.kLineCursor,
         (await visualBrowserProxy.whenCalled('onLineFocusChanged'))[1]);
 
     visualBrowserProxy.reset();
     lineFocusController.onStyleChange(
         LineFocusStyle.LARGE_WINDOW, defaultContainer, defaultHeight);
     assertEquals(
-        visualBrowserProxy.lineFocusLargeCursorWindow,
+        LineFocus.kLargeCursorWindow,
         (await visualBrowserProxy.whenCalled('onLineFocusChanged'))[1]);
   });
 
@@ -168,14 +168,14 @@ suite('LineFocusController', () => {
     lineFocusController.onMovementChange(
         LineFocusMovement.CURSOR, defaultContainer, defaultHeight);
     assertEquals(
-        visualBrowserProxy.lineFocusSmallCursorWindow,
+        LineFocus.kSmallCursorWindow,
         (await visualBrowserProxy.whenCalled('onLineFocusChanged'))[1]);
 
     visualBrowserProxy.reset();
     lineFocusController.onMovementChange(
         LineFocusMovement.STATIC, defaultContainer, defaultHeight);
     assertEquals(
-        visualBrowserProxy.lineFocusSmallStaticWindow,
+        LineFocus.kSmallStaticWindow,
         (await visualBrowserProxy.whenCalled('onLineFocusChanged'))[1]);
   });
 
@@ -243,8 +243,8 @@ suite('LineFocusController', () => {
 
   test('restoreFromPrefs extracts style and movement', () => {
     lineFocusController.restoreFromPrefs(
-        visualBrowserProxy.lineFocusMediumCursorWindow, /*isOn=*/ true,
-        defaultContainer, defaultHeight);
+        LineFocus.kMediumCursorWindow, /*isOn=*/ true, defaultContainer,
+        defaultHeight);
     assertEquals(
         LineFocusStyle.MEDIUM_WINDOW,
         lineFocusController.getCurrentLineFocusStyle());
@@ -253,8 +253,8 @@ suite('LineFocusController', () => {
         lineFocusController.getCurrentLineFocusMovement());
 
     lineFocusController.restoreFromPrefs(
-        visualBrowserProxy.lineFocusSmallStaticWindow, /*isOn=*/ true,
-        defaultContainer, defaultHeight);
+        LineFocus.kSmallStaticWindow, /*isOn=*/ true, defaultContainer,
+        defaultHeight);
     assertEquals(
         LineFocusStyle.SMALL_WINDOW,
         lineFocusController.getCurrentLineFocusStyle());
@@ -263,8 +263,7 @@ suite('LineFocusController', () => {
         lineFocusController.getCurrentLineFocusMovement());
 
     lineFocusController.restoreFromPrefs(
-        visualBrowserProxy.lineFocusCursorLine, /*isOn=*/ true,
-        defaultContainer, defaultHeight);
+        LineFocus.kLineCursor, /*isOn=*/ true, defaultContainer, defaultHeight);
     assertEquals(
         LineFocusStyle.UNDERLINE,
         lineFocusController.getCurrentLineFocusStyle());
@@ -275,21 +274,20 @@ suite('LineFocusController', () => {
 
   test('restoreFromPrefs sets enabled', () => {
     lineFocusController.restoreFromPrefs(
-        visualBrowserProxy.lineFocusCursorLine, /*isOn=*/ true,
-        defaultContainer, defaultHeight);
+        LineFocus.kLineCursor, /*isOn=*/ true, defaultContainer, defaultHeight);
     assertTrue(lineFocusController.isEnabled());
     assertEquals(1, metrics.getCallCount('startLineFocusSession'));
 
     lineFocusController.restoreFromPrefs(
-        visualBrowserProxy.lineFocusCursorLine, /*isOn=*/ false,
-        defaultContainer, defaultHeight);
+        LineFocus.kLineCursor, /*isOn=*/ false, defaultContainer,
+        defaultHeight);
     assertFalse(lineFocusController.isEnabled());
   });
 
   test('restoreFromPrefs sets last used line focus mode', () => {
     lineFocusController.restoreFromPrefs(
-        visualBrowserProxy.lineFocusLargeCursorWindow, /*isOn=*/ false,
-        defaultContainer, defaultHeight);
+        LineFocus.kLargeCursorWindow, /*isOn=*/ false, defaultContainer,
+        defaultHeight);
     lineFocusController.onKeyDown(toggleKey(), defaultContainer, defaultHeight);
 
     assertEquals(
@@ -302,10 +300,22 @@ suite('LineFocusController', () => {
 
   test('restoreFromPrefs notifies of mode change', () => {
     lineFocusController.restoreFromPrefs(
-        visualBrowserProxy.lineFocusLargeCursorWindow, /*isOn=*/ false,
-        defaultContainer, defaultHeight);
+        LineFocus.kLargeCursorWindow, /*isOn=*/ false, defaultContainer,
+        defaultHeight);
 
     assertTrue(lineFocusModesChanged);
+  });
+
+  test('restoreFromPrefs does not propagate line focus mode', () => {
+    visualBrowserProxy.reset();
+    lineFocusController.restoreFromPrefs(
+        LineFocus.kLineCursor, /*isOn=*/ true, defaultContainer, defaultHeight);
+    assertEquals(0, visualBrowserProxy.getCallCount('onLineFocusChanged'));
+
+    lineFocusController.restoreFromPrefs(
+        LineFocus.kLargeCursorWindow, /*isOn=*/ false, defaultContainer,
+        defaultHeight);
+    assertEquals(0, visualBrowserProxy.getCallCount('onLineFocusChanged'));
   });
 
   test('onScrollEnd initiated by line focus, recalculates window', () => {
@@ -356,6 +366,18 @@ suite('LineFocusController', () => {
     metrics.reset();
     lineFocusController.onKeyDown(toggleKey(), container, defaultHeight);
     assertFalse(await metrics.whenCalled('recordLineFocusToggled'));
+  });
+
+  test('repeated toggle key is ignored', () => {
+    const container = createShortContainer();
+    lineFocusController.toggle(false, container, defaultHeight);
+    metrics.reset();
+
+    assertFalse(lineFocusController.onKeyDown(
+        new KeyboardEvent('keydown', {key: 'l', altKey: true, repeat: true}),
+        container, defaultHeight));
+    assertFalse(lineFocusController.isEnabled());
+    assertEquals(0, metrics.getCallCount('recordLineFocusToggled'));
   });
 
   test('onMouseMove does nothing when speech active', () => {
@@ -421,8 +443,10 @@ suite('LineFocusController', () => {
     speechController.onPlayPauseToggle(container);
     lineFocusContentPositionChanged = false;
 
-    lineFocusController.onKeyDown(downKey(), container, defaultHeight);
-    lineFocusController.onKeyDown(upKey(), container, defaultHeight);
+    assertFalse(
+        lineFocusController.onKeyDown(downKey(), container, defaultHeight));
+    assertFalse(
+        lineFocusController.onKeyDown(upKey(), container, defaultHeight));
 
     assertFalse(lineFocusContentPositionChanged);
   });
@@ -460,6 +484,61 @@ suite('LineFocusController', () => {
 
         assertFalse(lineFocusContentPositionChanged);
       });
+
+  function enableCursorLineFocus(): HTMLElement {
+    const container = createLongContainer();
+    lineFocusController.onStyleChange(
+        LineFocusStyle.UNDERLINE, container, defaultHeight);
+    lineFocusController.onMovementChange(
+        LineFocusMovement.CURSOR, container, defaultHeight);
+    lineFocusController.toggle(true, container, defaultHeight);
+    assertEquals(0, model.getCurrentLineIndex());
+    lineFocusContentPositionChanged = false;
+    return container;
+  }
+
+  test(
+      'onKeyDown arrows moves down on ArrowDown and up on ArrowUp in rtl',
+      () => {
+        const container = enableCursorLineFocus();
+        const startingTop = model.getTop();
+
+        document.documentElement.dir = 'rtl';
+        try {
+          assertTrue(lineFocusController.onKeyDown(
+              downKey(), container, defaultHeight));
+          assertEquals(1, model.getCurrentLineIndex());
+          assertLT(startingTop, model.getTop());
+
+          assertTrue(
+              lineFocusController.onKeyDown(upKey(), container, defaultHeight));
+          assertEquals(0, model.getCurrentLineIndex());
+          assertEquals(startingTop, model.getTop());
+        } finally {
+          document.documentElement.dir = '';
+        }
+      });
+
+  test('onKeyDown arrows ignores events with modifiers', () => {
+    const container = enableCursorLineFocus();
+
+    const modifiers = [
+      {shiftKey: true},
+      {ctrlKey: true},
+      {altKey: true},
+      {metaKey: true},
+    ];
+    for (const modifier of modifiers) {
+      assertFalse(lineFocusController.onKeyDown(
+          new KeyboardEvent('keydown', {key: 'ArrowDown', ...modifier}),
+          container, defaultHeight));
+      assertFalse(lineFocusController.onKeyDown(
+          new KeyboardEvent('keydown', {key: 'ArrowUp', ...modifier}),
+          container, defaultHeight));
+    }
+    assertFalse(lineFocusContentPositionChanged);
+    assertEquals(0, model.getCurrentLineIndex());
+  });
 
   suite('toggle', () => {
     test('first (true) enables line focus', () => {
@@ -582,6 +661,26 @@ suite('LineFocusController', () => {
       lineFocusController.toggle(true, defaultContainer, defaultHeight);
 
       assertFalse(lineFocusModesChanged);
+    });
+
+    test('propagates line focus mode', async () => {
+      visualBrowserProxy.reset();
+      lineFocusController.toggle(true, defaultContainer, defaultHeight);
+      assertArrayEquals(
+          [
+            LineFocus.kMediumStaticWindow,
+            LineFocus.kMediumStaticWindow,
+          ],
+          await visualBrowserProxy.whenCalled('onLineFocusChanged'));
+
+      visualBrowserProxy.reset();
+      lineFocusController.toggle(false, defaultContainer, defaultHeight);
+      assertArrayEquals(
+          [
+            LineFocus.kOff,
+            LineFocus.kMediumStaticWindow,
+          ],
+          await visualBrowserProxy.whenCalled('onLineFocusChanged'));
     });
   });
 });

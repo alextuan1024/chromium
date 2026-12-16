@@ -236,12 +236,10 @@ void BoundSessionRefreshCookieFetcherImpl::StartRefreshRequest(
   cookie_observers_.Add(this, remote.InitWithNewPipeAndPassReceiver());
   request->trusted_params->cookie_observer = std::move(remote);
 
-  url_loader_ =
-      variations::CreateSimpleURLLoaderWithVariationsHeaderUnknownSignedIn(
-          std::move(request),
-          is_off_the_record_profile_ ? variations::InIncognito::kYes
-                                     : variations::InIncognito::kNo,
-          kTrafficAnnotation);
+  url_loader_ = variations::CreateSimpleURLLoaderWithVariationsHeader(
+      std::move(request),
+      variations::InIncognitoFromBool(is_off_the_record_profile_),
+      variations::SignedIn::kUnknown, kTrafficAnnotation);
   url_loader_->SetRetryOptions(
       3, network::SimpleURLLoader::RETRY_ON_NETWORK_CHANGE);
   // TODO(b/273920907): Download the response body to support in refresh DBSC
@@ -339,7 +337,7 @@ void BoundSessionRefreshCookieFetcherImpl::ReportRefreshResult() {
   reported_cookies_notified_timer_.Stop();
   CHECK(cookie_refresh_completed_);
   if (result_ == Result::kSuccess && !non_refreshed_cookie_names_.empty()) {
-    result_ = Result::kServerUnexepectedResponse;
+    result_ = Result::kServerUnexpectedResponse;
   }
   TRACE_EVENT("browser",
               "BoundSessionRefreshCookieFetcherImpl::ReportRefreshResult",

@@ -13,7 +13,6 @@
 #include "base/metrics/field_trial_params.h"
 #include "build/build_config.h"
 #include "partition_alloc/buildflags.h"
-#include "partition_alloc/partition_root.h"
 
 namespace base::features {
 
@@ -170,12 +169,8 @@ BASE_EXPORT BASE_DECLARE_FEATURE(kAsanBrpInstantiationCheck);
 BASE_EXPORT BASE_DECLARE_FEATURE_PARAM(BucketDistributionMode,
                                        kPartitionAllocBucketDistributionParam);
 
-BASE_EXPORT BASE_DECLARE_FEATURE(kLowerPAMemoryLimitForNonMainRenderers);
 BASE_EXPORT BASE_DECLARE_FEATURE(kPartitionAllocUseDenserDistribution);
 
-BASE_EXPORT BASE_DECLARE_FEATURE(kPartitionAllocMemoryReclaimer);
-BASE_EXPORT BASE_DECLARE_FEATURE_PARAM(TimeDelta,
-                                       kPartitionAllocMemoryReclaimerInterval);
 BASE_EXPORT BASE_DECLARE_FEATURE(kPartitionAllocAdaptiveMemoryReclaimInterval);
 BASE_EXPORT BASE_DECLARE_FEATURE_PARAM(
     TimeDelta,
@@ -189,12 +184,6 @@ BASE_EXPORT BASE_DECLARE_FEATURE_PARAM(
 BASE_EXPORT BASE_DECLARE_FEATURE_PARAM(
     int,
     kPartitionAllocAdaptiveMemoryReclaimMinDecommittableBytes);
-BASE_EXPORT BASE_DECLARE_FEATURE(
-    kPartitionAllocStraightenLargerSlotSpanFreeLists);
-BASE_EXPORT BASE_DECLARE_FEATURE_PARAM(
-    partition_alloc::StraightenLargerSlotSpanFreeListsMode,
-    kPartitionAllocStraightenLargerSlotSpanFreeListsMode);
-BASE_EXPORT BASE_DECLARE_FEATURE(kPartitionAllocSortSmallerSlotSpanFreeLists);
 BASE_EXPORT BASE_DECLARE_FEATURE(kPartitionAllocSortActiveSlotSpans);
 
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS)
@@ -213,11 +202,27 @@ BASE_EXPORT BASE_DECLARE_FEATURE_PARAM(
     int,
     kPartitionAllocBackgroundEmptySlotSpanRingSize);
 
+// Returns true when partitions should adjust empty slot span ring sizes on
+// foreground/background transitions. On Android, requires a 64-bit process on
+// an 8GB+ device before consulting `kPartitionAllocAdjustSizeWhenInForeground`.
+BASE_EXPORT bool ShouldAdjustPartitionAllocSizeWhenInForeground();
+
 #if PA_BUILDFLAG(ENABLE_PARTITION_LOCK_PRIORITY_INHERITANCE)
 BASE_EXPORT BASE_DECLARE_FEATURE(kPartitionAllocUsePriorityInheritanceLocks);
 #endif  // PA_BUILDFLAG(ENABLE_PARTITION_LOCK_PRIORITY_INHERITANCE)
 
 BASE_EXPORT BASE_DECLARE_FEATURE(kPartitionAllocMemoryPressureMonitor);
+
+// TODO(crbug.com/572999423): Remove once high BRP refcounts are investigated.
+// Kill switch for capturing a one-shot DumpWithoutCrashing() report when a
+// BackupRefPtr slot's refcount reaches a high threshold.
+BASE_EXPORT BASE_DECLARE_FEATURE(kPartitionAllocDumpOnHighBrpRefCount);
+
+#if BUILDFLAG(IS_ANDROID)
+// Enables reading PartitionAlloc's per-thread TLS pointer directly from
+// Bionic's TLS_SLOT_APP in Chrome-owned processes (not WebView host processes).
+BASE_EXPORT BASE_DECLARE_FEATURE(kPartitionAllocAndroidFastTls);
+#endif  // BUILDFLAG(IS_ANDROID)
 
 }  // namespace base::features
 

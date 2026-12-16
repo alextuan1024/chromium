@@ -4,6 +4,7 @@
 
 #include "content/public/renderer/content_renderer_client.h"
 
+#include <optional>
 #include <string_view>
 
 #include "base/command_line.h"
@@ -12,6 +13,7 @@
 #include "build/build_config.h"
 #include "build/chromecast_buildflags.h"
 #include "content/public/common/content_switches.h"
+#include "content/public/renderer/key_system_support_client.h"
 #include "media/base/demuxer.h"
 #include "media/base/renderer_factory.h"
 #include "third_party/blink/public/common/security/protocol_handler_security_level.h"
@@ -115,6 +117,11 @@ bool ContentRendererClient::ShouldUseCodeCacheWithHashing(
   return true;
 }
 
+std::optional<int> ContentRendererClient::GetWebUIBundledCodeCacheResourceId(
+    const GURL& webui_resource_url) const {
+  return std::nullopt;
+}
+
 void ContentRendererClient::PostIOThreadCreated(
     base::SingleThreadTaskRunner* io_thread_task_runner) {}
 
@@ -195,7 +202,7 @@ ContentRendererClient::CreatePrescientNetworking(RenderFrame* render_frame) {
   return nullptr;
 }
 
-std::unique_ptr<media::KeySystemSupportRegistration>
+std::unique_ptr<KeySystemSupportClient>
 ContentRendererClient::GetSupportedKeySystems(
     RenderFrame* render_frame,
     media::GetSupportedKeySystemsCB cb) {

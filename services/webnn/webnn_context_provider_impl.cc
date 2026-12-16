@@ -27,6 +27,7 @@
 #include "services/webnn/error.h"
 #include "services/webnn/gpu_task_scheduler.h"
 #include "services/webnn/public/cpp/context_properties.h"
+#include "services/webnn/public/cpp/webnn_features.h"
 #include "services/webnn/public/cpp/webnn_trace.h"
 #include "services/webnn/public/mojom/features.mojom.h"
 #include "services/webnn/public/mojom/webnn_context_provider.mojom.h"
@@ -212,9 +213,11 @@ WebNNContextProviderImpl::WebNNContextProviderImpl(
   CHECK(webnn_browser_host_.is_bound());
 
 #if defined(ADDRESS_SANITIZER)
-  LOG(ERROR) << "WebMachineLearningNeuralNetwork is an unsafe feature.";
-  base::debug::AsanService::GetInstance()->AddErrorCallback(
-      AsanUnsafeFeatureWarning);
+  if (IsWebNNUnsafe()) {
+    LOG(ERROR) << "WebMachineLearningNeuralNetwork is an unsafe feature.";
+    base::debug::AsanService::GetInstance()->AddErrorCallback(
+        AsanUnsafeFeatureWarning);
+  }
 #endif
 }
 
@@ -424,11 +427,15 @@ void WebNNContextProviderImpl::CreateWebNNContext(
   bool use_main_thread = (g_backend_for_testing != nullptr);
 
 #if BUILDFLAG(IS_APPLE)
+  // Skip Core ML in Incognito mode (because Core ML writes compiled model
+  // artifacts to disk) and when third-party cookies are blocked (so backend
+  // differences between Core ML and LiteRT cannot be used to detect Incognito
+  // mode).
   bool should_create_coreml_context = false;
   if (__builtin_available(macOS 14.4, *)) {
     should_create_coreml_context =
         base::FeatureList::IsEnabled(mojom::features::kWebNNCoreML) &&
-        !params.is_incognito
+        !params.is_incognito && !params.are_third_party_cookies_blocked
 #if BUILDFLAG(IS_MAC)
         && base::mac::GetCPUType() == base::mac::CPUType::kArm
 #endif  // BUILDFLAG(IS_MAC)

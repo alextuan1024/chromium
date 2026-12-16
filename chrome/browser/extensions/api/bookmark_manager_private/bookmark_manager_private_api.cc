@@ -18,6 +18,7 @@
 #include "base/lazy_instance.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/notreached.h"
 #include "base/path_service.h"
 #include "base/strings/string_number_conversions.h"
@@ -50,15 +51,16 @@
 #include "chrome/browser/ui/navigator/browser_navigator.h"
 #include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/browser/ui/select_file_policy/chrome_select_file_policy.h"
+#include "chrome/browser/ui/tabs/pick_up_cuj_controller.h"
 #include "chrome/browser/ui/tabs/split_tab_metrics.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/window_sizer/window_sizer.h"
-#include "chrome/browser/undo/bookmark_undo_service_factory.h"
 #include "chrome/common/chrome_paths.h"
 #include "chrome/common/extensions/api/bookmark_manager_private.h"
 #include "chrome/common/extensions/extension_constants.h"
 #include "chrome/grit/generated_resources.h"
 #include "components/bookmarks/browser/bookmark_model.h"
+#include "components/bookmarks/browser/bookmark_node.h"
 #include "components/bookmarks/browser/bookmark_node_data.h"
 #include "components/bookmarks/browser/bookmark_utils.h"
 #include "components/bookmarks/browser/scoped_group_bookmark_actions.h"
@@ -67,7 +69,6 @@
 #include "components/bookmarks/managed/managed_bookmark_service.h"
 #include "components/prefs/pref_service.h"
 #include "components/strings/grit/components_strings.h"
-#include "components/undo/bookmark_undo_service.h"
 #include "components/user_prefs/user_prefs.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_view_host.h"
@@ -133,7 +134,7 @@ const BookmarkNode* GetNodeFromString(BookmarkModel* model,
   if (!base::StringToInt64(id_string, &id)) {
     return nullptr;
   }
-  return bookmarks::GetBookmarkNodeByID(model, id);
+  return model->GetNodeById(id);
 }
 
 // Gets a vector of bookmark nodes from the argument list of IDs.
@@ -174,7 +175,7 @@ CreateNodeDataElementFromBookmarkNode(const BookmarkNode& node) {
   }
 
   element.title = base::UTF16ToUTF8(node.GetTitle());
-  for (const auto& child : node.children()) {
+  for (const BookmarkNode* child : node.children()) {
     element.children.push_back(CreateNodeDataElementFromBookmarkNode(*child));
   }
 
@@ -290,8 +291,7 @@ void BookmarkManagerPrivateEventRouter::BookmarkModelBeingDeleted() {
 
 BookmarkManagerPrivateAPI::BookmarkManagerPrivateAPI(
     content::BrowserContext* browser_context)
-    : browser_context_(browser_context) {
-}
+    : browser_context_(browser_context) {}
 
 BookmarkManagerPrivateAPI::~BookmarkManagerPrivateAPI() = default;
 
@@ -783,28 +783,6 @@ BookmarkManagerPrivateRemoveTreesFunction::RunOnReady() {
 }
 
 ExtensionFunction::ResponseAction
-BookmarkManagerPrivateUndoFunction::RunOnReady() {
-  if (!EditBookmarksEnabled()) {
-    return RespondNow(Error(bookmarks_errors::kEditBookmarksDisabled));
-  }
-
-  BookmarkUndoServiceFactory::GetForProfile(GetProfile())->undo_manager()->
-      Undo();
-  return RespondNow(NoArguments());
-}
-
-ExtensionFunction::ResponseAction
-BookmarkManagerPrivateRedoFunction::RunOnReady() {
-  if (!EditBookmarksEnabled()) {
-    return RespondNow(Error(bookmarks_errors::kEditBookmarksDisabled));
-  }
-
-  BookmarkUndoServiceFactory::GetForProfile(GetProfile())->undo_manager()->
-      Redo();
-  return RespondNow(NoArguments());
-}
-
-ExtensionFunction::ResponseAction
 BookmarkManagerPrivateOpenInNewTabFunction::RunOnReady() {
   std::optional<OpenInNewTab::Params> params =
       OpenInNewTab::Params::Create(args());
@@ -850,6 +828,8 @@ BookmarkManagerPrivateOpenInNewTabFunction::RunOnReady() {
   }
 
   content::WebContents* new_contents = result.value();
+  base::WeakPtr<content::WebContents> weak_new_contents =
+      new_contents->GetWeakPtr();
 
   if (params->params && params->params->split) {
     BrowserWindowInterface* browser =
@@ -859,15 +839,17 @@ BookmarkManagerPrivateOpenInNewTabFunction::RunOnReady() {
       const int new_tab_index = tab_strip->GetIndexOfWebContents(new_contents);
       // Handle the situation where the bookmark is opened in a different window
       // (happens when opening certain internal pages in incognito mode)
-      if (new_tab_index == TabStripModel::kNoTab ||
-          new_tab_index == tab_strip->active_index()) {
-        return RespondNow(NoArguments());
+      if (new_tab_index != TabStripModel::kNoTab &&
+          new_tab_index != tab_strip->active_index()) {
+        tab_strip->AddToNewSplit(
+            {new_tab_index}, split_tabs::SplitTabVisualData(),
+            split_tabs::SplitTabCreatedSource::kExtensionsApi);
       }
-      tab_strip->AddToNewSplit(
-          {new_tab_index}, split_tabs::SplitTabVisualData(),
-          split_tabs::SplitTabCreatedSource::kExtensionsApi);
     }
   }
+
+  PickUpCujController::NotifyRevisit(PickUpCujController::EntryPoint::kBookmark,
+                                     weak_new_contents.get());
 
   return RespondNow(NoArguments());
 }
@@ -941,6 +923,7 @@ BookmarkManagerPrivateOpenInNewWindowFunction::RunOnReady() {
           : calling_profile;
 
   bool first_tab = true;
+  base::WeakPtr<content::WebContents> last_opened_contents;
   for (auto& url_and_id : url_and_ids) {
     NavigateParams navigate_params(window_profile, url_and_id.url,
                                    ui::PAGE_TRANSITION_LINK);
@@ -958,10 +941,16 @@ BookmarkManagerPrivateOpenInNewWindowFunction::RunOnReady() {
       ChromeNavigationUIData* ui_data =
           static_cast<ChromeNavigationUIData*>(handle->GetNavigationUIData());
       ui_data->set_bookmark_id(url_and_id.id);
+      if (content::WebContents* contents = handle->GetWebContents()) {
+        last_opened_contents = contents->GetWeakPtr();
+      }
     }
 
     first_tab = false;
   }
+
+  PickUpCujController::NotifyRevisit(PickUpCujController::EntryPoint::kBookmark,
+                                     last_opened_contents.get());
 
   return RespondNow(NoArguments());
 }
@@ -1012,7 +1001,7 @@ BookmarkManagerPrivateOpenInNewTabGroupFunction::RunOnReady() {
         return RespondNow(Error(std::move(*error)));
       }
     } else {
-      for (const auto& child : node->children()) {
+      for (const BookmarkNode* child : node->children()) {
         if (child->is_url()) {
           if (auto error = check_url(child->url())) {
             return RespondNow(Error(std::move(*error)));
@@ -1022,8 +1011,10 @@ BookmarkManagerPrivateOpenInNewTabGroupFunction::RunOnReady() {
     }
   }
 
+  std::vector<const bookmarks::BookmarkNode*> open_nodes(nodes.begin(),
+                                                         nodes.end());
   bookmarks::OpenAllIfAllowed(
-      browser, nodes, ui::mojom::WindowOpenDisposition::kNewBackgroundTab,
+      browser, open_nodes, ui::mojom::WindowOpenDisposition::kNewBackgroundTab,
       bookmarks::OpenAllBookmarksContext::kInGroup);
 
   return RespondNow(NoArguments());

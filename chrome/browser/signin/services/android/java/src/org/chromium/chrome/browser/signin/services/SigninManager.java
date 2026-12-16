@@ -11,8 +11,10 @@ import org.chromium.base.CallbackUtils;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.components.signin.base.CoreAccountInfo;
 import org.chromium.components.signin.identitymanager.IdentityManager;
+import org.chromium.components.signin.identitymanager.PrimaryAccountEligibility;
 import org.chromium.components.signin.metrics.SigninAccessPoint;
 import org.chromium.components.signin.metrics.SignoutReason;
+import org.chromium.google_apis.gaia.CoreAccountId;
 
 /**
  * Android wrapper of the SigninManager which provides access from the Java layer.
@@ -41,6 +43,13 @@ public interface SigninManager {
 
         /** Notifies observers when {@link #isSignOutAllowed()} value changes. */
         default void onSignOutAllowedChanged() {}
+
+        /**
+         * Notifies observers when the results of {@link
+         * #getPrimaryAccountEligibility(CoreAccountId)} and {@link
+         * #isPrimaryAccountEligibilityRestrictedByPolicy()} may have changed.
+         */
+        default void onPrimaryAccountEligibilityChanged() {}
     }
 
     /** Callbacks for the sign-in flow. */
@@ -70,27 +79,56 @@ public interface SigninManager {
      * Returns true if sign in flow can be started right away, meaning that:
      *
      * <p>1. No sign-in is in progress; 2. No account is already signed-in; 3. Sign-in is not
-     * disabled manually via the settings toggle; 4. Sign-in is not disabled by policy; 5. Google
-     * Play Services are available.
+     * disabled manually via the settings toggle; 4. Sign-in is not disabled by policy; 5. Sign-in
+     * is supported, see {@link #isSigninSupported(boolean)}.
      */
+    @MainThread
     boolean isSigninAllowed();
 
     /**
      * Returns whether the user can sign-in (maybe after an update to Google Play services).
      *
+     * <p>Returns false also when the device has no accounts and {@link #canAddAccount()} is false,
+     * if sign-in isn't forced by policy. While the account list is loading, and after a failed
+     * fetch, this case counts as supported.
+     *
      * @param requireUpdatedPlayServices Indicates whether an updated version of play services is
      *     required or not.
      */
+    @MainThread
     boolean isSigninSupported(boolean requireUpdatedPlayServices);
 
     /**
      * Returns true if switching to the given account is allowed, meaning that:
      *
      * <p>1. No sign-in is in progress; 2. Sign-in is not disabled manually via the settings toggle;
-     * 3. Sign-in is not disabled by policy; 4. Google Play Services are available; 5. Sign out is
-     * allowed.
+     * 3. Sign-in is not disabled by policy; 4. Sign-in is supported, see {@link
+     * #isSigninSupported(boolean)}; 5. Sign out is allowed.
      */
+    @MainThread
     boolean isSwitchAccountAllowed();
+
+    /**
+     * Returns whether the account with {@code accountId} can become Chrome's primary account.
+     *
+     * <p>This checks only the {@code RestrictSigninToPattern} policy, which restricts individual
+     * accounts. It doesn't check whether sign-in is allowed at all, see {@link #isSigninAllowed()}.
+     *
+     * <p>If the account isn't known to {@link IdentityManager} (or has an empty email) and a policy
+     * restricts primary accounts, returns {@link PrimaryAccountEligibility#NOT_ALLOWED_BY_POLICY}.
+     */
+    @MainThread
+    @PrimaryAccountEligibility
+    int getPrimaryAccountEligibility(CoreAccountId accountId);
+
+    /**
+     * Returns whether the {@code RestrictSigninToPattern} policy restricts which accounts can
+     * become Chrome's primary account. When this returns false, {@link
+     * #getPrimaryAccountEligibility(CoreAccountId)} doesn't return {@link
+     * PrimaryAccountEligibility#NOT_ALLOWED_BY_POLICY} for any account.
+     */
+    @MainThread
+    boolean isPrimaryAccountEligibilityRestrictedByPolicy();
 
     /**
      * Adds a {@link SignInStateObserver} to be notified when the user signs in or out of Chrome.
@@ -109,6 +147,10 @@ public interface SigninManager {
      *
      * <p>- Wait for accounts to be seeded. - Complete sign-in with the native IdentityManager. -
      * Call the callback if provided.
+     *
+     * <p>Throws if another sign-in is in progress. If sign-in isn't allowed for another reason (see
+     * {@link #isSigninAllowed()}), the sign-in is aborted, and {@link
+     * SignInCallback#onSignInAborted()} may be called before this method returns.
      *
      * @param coreAccountInfo The {@link CoreAccountInfo} to sign in to.
      * @param accessPoint {@link SigninAccessPoint} that initiated the sign-in flow.
@@ -201,4 +243,11 @@ public interface SigninManager {
 
     /** Returns whether fetching the list of accounts from the device eventually succeeded. */
     boolean didAccountsFetchSucceed();
+
+    /**
+     * Returns whether an account can be added to the device. Returns false when the device doesn't
+     * allow adding accounts and the DisableAddAccountWhenRestricted feature is enabled. While that
+     * feature is disabled, returns true also on such a device.
+     */
+    boolean canAddAccount();
 }

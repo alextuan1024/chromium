@@ -8,8 +8,12 @@
 #include "third_party/blink/renderer/core/animation/document_animations.h"
 #include "third_party/blink/renderer/core/animation/element_animations.h"
 #include "third_party/blink/renderer/core/css/style_engine.h"
+#include "third_party/blink/renderer/core/css/style_recalc_change.h"
+#include "third_party/blink/renderer/core/display_lock/display_lock_context.h"
+#include "third_party/blink/renderer/core/display_lock/display_lock_utilities.h"
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/element.h"
+#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 
 namespace blink {
 
@@ -74,7 +78,7 @@ bool PostStyleUpdateScope::ApplyPseudo() {
 
 void PostStyleUpdateScope::ApplyAnimations() {
   StyleEngine::InApplyAnimationUpdateScope in_apply_animation_update_scope(
-      document_.GetStyleEngine());
+      document_.GetStyleEngine(), /*element=*/nullptr);
 
   HeapHashSet<Member<Element>> pending;
   std::swap(pending, animation_data_.elements_with_pending_updates_);
@@ -84,9 +88,25 @@ void PostStyleUpdateScope::ApplyAnimations() {
     if (!element_animations) {
       continue;
     }
+    CSSAnimations& css_animations = element_animations->CssAnimations();
+    if (RuntimeEnabledFeatures::DisplayLockLayoutObjectEligibilityEnabled() &&
+        (!css_animations.PendingUpdate().IsEmpty() ||
+         css_animations.HasPreviousActiveInterpolationsForAnimations())) {
+      if (Element* locked_ancestor =
+              DisplayLockUtilities::LockedAncestorPreventingStyle(*element)) {
+        // An ancestor may have locked during a containment validation retry
+        // after `*element` was styled; drop the pending update and defer
+        // restyle until that lock unlocks.
+        css_animations.ClearPendingUpdate();
+        locked_ancestor->GetDisplayLockContext()
+            ->NotifyChildStyleRecalcWasBlocked(
+                StyleRecalcChange().ForceRecalcDescendants());
+        continue;
+      }
+    }
     StyleEngine::InApplyAnimationUpdateScope element_apply_scope(
-        element->GetDocument().GetStyleEngine());
-    element_animations->CssAnimations().MaybeApplyPendingUpdate(element.Get());
+        element->GetDocument().GetStyleEngine(), element.Get());
+    css_animations.MaybeApplyPendingUpdate(element.Get());
   }
 
   // NOTE: We avoid performing the trigger attachments if we know we still need

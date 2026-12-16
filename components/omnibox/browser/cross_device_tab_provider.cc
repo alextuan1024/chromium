@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "base/feature_list.h"
-#include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/strings/strcat.h"
@@ -71,6 +70,7 @@ AutocompleteMatch CreateCrossDeviceTabMatch(
     const sessions::SerializedNavigationEntry& navigation,
     base::Time tab_last_active_time) {
   CHECK(provider);
+  CHECK(navigation.virtual_url().SchemeIsHTTPOrHTTPS());
 
   AutocompleteMatch match(
       provider, omnibox::kCrossDeviceTabZeroSuggestRelevance,
@@ -145,12 +145,10 @@ CrossDeviceTabProvider::QueryResult CrossDeviceTabProvider::GetMostRecentTab() {
     return base::unexpected(Eligibility::kNoOpenTabsDelegate);
   }
 
-  std::vector<raw_ptr<const sync_sessions::SyncedSession, DanglingUntriaged>>
-      sessions;
-  if (!delegate->GetAllForeignSessions(
-          &sessions, sync_sessions::OpenTabsUIDelegate::ForeignSessionFilter::
-                         kPresentable) ||
-      sessions.empty()) {
+  std::vector<const sync_sessions::SyncedSession*> sessions =
+      delegate->GetAllForeignSessions(sync_sessions::OpenTabsUIDelegate::
+                                          ForeignSessionFilter::kPresentable);
+  if (sessions.empty()) {
     return base::unexpected(Eligibility::kNoForeignSessions);
   }
 
@@ -177,9 +175,7 @@ CrossDeviceTabProvider::QueryResult CrossDeviceTabProvider::GetMostRecentTab() {
           most_recent_tab->normalized_navigation_index());
 
   const GURL& url = most_recent_navigation.virtual_url();
-  // TODO(crbug.com/508162292): Investigate if `ShouldSyncURL()` should be used
-  //   here.
-  if (!url.is_valid()) {
+  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
     return base::unexpected(Eligibility::kInvalidUrl);
   }
 

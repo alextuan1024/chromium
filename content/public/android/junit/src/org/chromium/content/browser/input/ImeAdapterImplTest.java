@@ -7,7 +7,9 @@ package org.chromium.content.browser.input;
 import static android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE;
 
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -22,6 +24,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import android.app.Activity;
+import android.content.res.Configuration;
 import android.graphics.Rect;
 import android.os.Build;
 import android.os.SystemClock;
@@ -32,6 +35,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.inputmethod.CorrectionInfo;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
 
@@ -78,6 +82,9 @@ import org.chromium.ui.mojom.VirtualKeyboardPolicy;
 import org.chromium.ui.mojom.VirtualKeyboardVisibilityRequest;
 import org.chromium.ui.test.util.TestViewAndroidDelegate;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /** Unit tests for {@link ImeAdapterImpl}. */
 @RunWith(BaseRobolectricTestRunner.class)
 @DisableFeatures({
@@ -96,9 +103,30 @@ public class ImeAdapterImplTest {
         boolean mLastRequestRectangleOnScreenImmediate;
         int mLastRequestRectangleOnScreenSource;
         @Nullable Rect mWindowVisibleDisplayFrame;
+        boolean mHasWindowFocus = true;
+        final List<Runnable> mPostedRunnables = new ArrayList<>();
 
         TestContainerView() {
             super(ApplicationProvider.getApplicationContext());
+        }
+
+        @Override
+        public boolean hasWindowFocus() {
+            return mHasWindowFocus;
+        }
+
+        @Override
+        public boolean post(Runnable action) {
+            mPostedRunnables.add(action);
+            return true;
+        }
+
+        void runPostedRunnables() {
+            List<Runnable> runnables = new ArrayList<>(mPostedRunnables);
+            mPostedRunnables.clear();
+            for (Runnable runnable : runnables) {
+                runnable.run();
+            }
         }
 
         @Override
@@ -134,8 +162,11 @@ public class ImeAdapterImplTest {
     @Mock private EventForwarder mEventForwarder;
     @Mock private RenderFrameHost mRenderFrameHost;
     @Mock private RenderCoordinatesImpl mRenderCoordinatesImpl;
+    @Mock private ChromiumBaseInputConnection mInputConnection;
+    @Mock private ChromiumBaseInputConnection.Factory mInputConnectionFactory;
 
     private final TestContainerView mContainerView = new TestContainerView();
+    private TestViewAndroidDelegate mViewAndroidDelegate;
 
     @Before
     public void setUp() {
@@ -150,8 +181,8 @@ public class ImeAdapterImplTest {
                 .when(mWebContentsImpl)
                 .getOrSetUserData(any(), any());
 
-        when(mWebContentsImpl.getViewAndroidDelegate())
-                .thenReturn(new TestViewAndroidDelegate(mContainerView));
+        mViewAndroidDelegate = new TestViewAndroidDelegate(mContainerView);
+        when(mWebContentsImpl.getViewAndroidDelegate()).thenReturn(mViewAndroidDelegate);
         when(mWebContentsImpl.getEventForwarder()).thenReturn(mEventForwarder);
     }
 
@@ -181,6 +212,150 @@ public class ImeAdapterImplTest {
         adapter.resetAndHideKeyboard();
         verify(mImeEventObserver).onNodeAttributeUpdated(eq(false), eq(false));
         reset(mImeEventObserver);
+    }
+
+    @Test
+    public void testOnUpdateContainerViewReleasesInputConnection() {
+        ImeAdapterImpl adapter = new ImeAdapterImpl(mWebContentsImpl);
+        adapter.setInputMethodManagerWrapper(mInputMethodManagerWrapper);
+        adapter.setInputConnectionFactory(mInputConnectionFactory);
+        adapter.onConnectedToRenderProcess();
+        when(mInputConnectionFactory.initializeAndGet(
+                        any(), any(), anyInt(), anyInt(), anyInt(), anyInt(), anyInt(), anyInt(),
+                        any(), any()))
+                .thenReturn(mInputConnection);
+        updateTextInputType(adapter, TextInputType.TEXT);
+        adapter.onCreateInputConnection(new EditorInfo(), /* allowKeyboardLearning= */ true);
+        assertNotNull(adapter.getInputConnectionForTest());
+
+        // Swapping the container view drops the input connection and notifies the factory.
+        mViewAndroidDelegate.setContainerView(new TestContainerView());
+        assertNull(adapter.getInputConnectionForTest());
+        verify(mInputConnection).unblockOnUiThread();
+        verify(mInputConnectionFactory).onUpdateContainerView();
+    }
+
+    @Test
+    public void testOnUpdateContainerViewWithRealFactoryCreatesNewInputConnection() {
+        ImeAdapterImpl adapter = new ImeAdapterImpl(mWebContentsImpl);
+        adapter.setInputMethodManagerWrapper(mInputMethodManagerWrapper);
+        adapter.onConnectedToRenderProcess();
+        updateTextInputType(adapter, TextInputType.TEXT);
+        InputConnection firstConnection =
+                adapter.onCreateInputConnection(
+                        new EditorInfo(), /* allowKeyboardLearning= */ true);
+        assertNotNull(firstConnection);
+
+        // Even without a preceding onDetachedFromWindow(), swapping the container view must drop
+        // both ImeAdapterImpl's reference and ThreadedInputConnectionFactory's cached connection.
+        mViewAndroidDelegate.setContainerView(new TestContainerView());
+        assertNull(adapter.getInputConnectionForTest());
+
+        InputConnection secondConnection =
+                adapter.onCreateInputConnection(
+                        new EditorInfo(), /* allowKeyboardLearning= */ true);
+        assertNotNull(secondConnection);
+        assertNotSame(firstConnection, secondConnection);
+    }
+
+    @Test
+    public void testOnUpdateContainerViewAfterDetachWhenImmNotActive() {
+        ImeAdapterImpl adapter = new ImeAdapterImpl(mWebContentsImpl);
+        adapter.setInputMethodManagerWrapper(mInputMethodManagerWrapper);
+        adapter.onConnectedToRenderProcess();
+        when(mInputMethodManagerWrapper.isActive(mContainerView)).thenReturn(false);
+        updateTextInputType(adapter, TextInputType.TEXT);
+        InputConnection firstConnection =
+                adapter.onCreateInputConnection(
+                        new EditorInfo(), /* allowKeyboardLearning= */ true);
+        assertNotNull(firstConnection);
+
+        // Detaching while IMM is not serving this view leaves mInputConnection set.
+        adapter.onDetachedFromWindow();
+        assertSame(firstConnection, adapter.getInputConnectionForTest());
+
+        // Moving to a new container view drops the stale connection.
+        mViewAndroidDelegate.setContainerView(new TestContainerView());
+        assertNull(adapter.getInputConnectionForTest());
+    }
+
+    @Test
+    public void testOnUpdateContainerViewWithSameViewKeepsInputConnection() {
+        ImeAdapterImpl adapter = new ImeAdapterImpl(mWebContentsImpl);
+        adapter.setInputMethodManagerWrapper(mInputMethodManagerWrapper);
+        adapter.setInputConnectionFactory(mInputConnectionFactory);
+        adapter.onConnectedToRenderProcess();
+        when(mInputConnectionFactory.initializeAndGet(
+                        any(), any(), anyInt(), anyInt(), anyInt(), anyInt(), anyInt(), anyInt(),
+                        any(), any()))
+                .thenReturn(mInputConnection);
+        updateTextInputType(adapter, TextInputType.TEXT);
+        adapter.onCreateInputConnection(new EditorInfo(), /* allowKeyboardLearning= */ true);
+        assertSame(mInputConnection, adapter.getInputConnectionForTest());
+
+        // Re-setting the already-current container view must not disrupt the active connection.
+        mViewAndroidDelegate.setContainerView(mContainerView);
+        assertSame(mInputConnection, adapter.getInputConnectionForTest());
+        verify(mInputConnection, never()).unblockOnUiThread();
+        verify(mInputConnectionFactory, never()).onUpdateContainerView();
+    }
+
+    @Test
+    public void testOnUpdateContainerViewWithNullDropsInputConnection() {
+        ImeAdapterImpl adapter = new ImeAdapterImpl(mWebContentsImpl);
+        adapter.setInputMethodManagerWrapper(mInputMethodManagerWrapper);
+        adapter.setInputConnectionFactory(mInputConnectionFactory);
+        adapter.onConnectedToRenderProcess();
+        when(mInputConnectionFactory.initializeAndGet(
+                        any(), any(), anyInt(), anyInt(), anyInt(), anyInt(), anyInt(), anyInt(),
+                        any(), any()))
+                .thenReturn(mInputConnection);
+        updateTextInputType(adapter, TextInputType.TEXT);
+        adapter.onCreateInputConnection(new EditorInfo(), /* allowKeyboardLearning= */ true);
+
+        mViewAndroidDelegate.setContainerView(null);
+        assertNull(adapter.getInputConnectionForTest());
+        verify(mInputConnection).unblockOnUiThread();
+        verify(mInputConnectionFactory).onUpdateContainerView();
+    }
+
+    @Test
+    public void testRebindsViewAndroidDelegateOnWindowChangeAndRemovesObserverOnDestroy() {
+        TestViewAndroidDelegate firstDelegate = mViewAndroidDelegate;
+        ImeAdapterImpl adapter = new ImeAdapterImpl(mWebContentsImpl);
+        adapter.setInputMethodManagerWrapper(mInputMethodManagerWrapper);
+        adapter.setInputConnectionFactory(mInputConnectionFactory);
+        adapter.onConnectedToRenderProcess();
+        when(mInputConnectionFactory.initializeAndGet(
+                        any(), any(), anyInt(), anyInt(), anyInt(), anyInt(), anyInt(), anyInt(),
+                        any(), any()))
+                .thenReturn(mInputConnection);
+        updateTextInputType(adapter, TextInputType.TEXT);
+        adapter.onCreateInputConnection(new EditorInfo(), /* allowKeyboardLearning= */ true);
+
+        // Simulate WebContents#setDelegates() replacing the ViewAndroidDelegate.
+        TestViewAndroidDelegate secondDelegate =
+                new TestViewAndroidDelegate(new TestContainerView());
+        when(mWebContentsImpl.getViewAndroidDelegate()).thenReturn(secondDelegate);
+        adapter.onWindowAndroidChanged(null);
+        assertNull(adapter.getInputConnectionForTest());
+        verify(mInputConnection).unblockOnUiThread();
+        verify(mInputConnectionFactory).onUpdateContainerView();
+        reset(mInputConnection, mInputConnectionFactory);
+
+        // Old delegate is no longer observed.
+        firstDelegate.setContainerView(new TestContainerView());
+        verify(mInputConnectionFactory, never()).onUpdateContainerView();
+
+        // New delegate is observed.
+        secondDelegate.setContainerView(new TestContainerView());
+        verify(mInputConnectionFactory).onUpdateContainerView();
+        reset(mInputConnectionFactory);
+
+        // destroyFromNative() removes the observer so subsequent changes are ignored.
+        adapter.destroyFromNative();
+        secondDelegate.setContainerView(new TestContainerView());
+        verify(mInputConnectionFactory, never()).onUpdateContainerView();
     }
 
     private void updateTextInputType(ImeAdapterImpl adapter, @TextInputType int textInputType) {
@@ -604,16 +779,6 @@ public class ImeAdapterImplTest {
         verify(mImeAdapterImplJni).requestTextInputStateUpdate(anyLong());
     }
 
-    @Test
-    @EnableFeatures(ContentFeatureList.ANDROID_FORCE_TEXT_INPUT_STATE_UPDATE_UPON_FOCUS)
-    public void testOnWindowFocusChangedGainedCallsRequestTextInputStateUpdate() {
-        ImeAdapterImpl adapter = new ImeAdapterImpl(mWebContentsImpl);
-        adapter.onConnectedToRenderProcess();
-
-        adapter.onWindowFocusChanged(/* gainFocus= */ true);
-        verify(mImeAdapterImplJni).requestTextInputStateUpdate(anyLong());
-    }
-
     private void updateTextInputState(
             ImeAdapterImpl adapter, @TextInputType int textInputType, int nodeId) {
         adapter.updateState(
@@ -636,63 +801,144 @@ public class ImeAdapterImplTest {
     }
 
     @Test
-    @EnableFeatures(ContentFeatureList.ANDROID_FORCE_TEXT_INPUT_STATE_UPDATE_UPON_FOCUS)
-    public void testOnWindowFocusChangedLostResetsWithoutHidingKeyboard() {
+    @EnableFeatures({
+        ContentFeatureList.ANDROID_FORCE_TEXT_INPUT_STATE_UPDATE_UPON_FOCUS,
+        ContentFeatures.ANDROID_FORCE_TEXT_INPUT_STATE_UPDATE_UPON_WINDOW_FOCUS
+    })
+    public void testOnWindowFocusChangedLostPreservesEditableStateWithoutHidingKeyboard() {
         ImeAdapterImpl adapter = new ImeAdapterImpl(mWebContentsImpl);
         adapter.setInputMethodManagerWrapper(mInputMethodManagerWrapper);
+        adapter.addEventObserver(mImeEventObserver);
         adapter.onConnectedToRenderProcess();
 
         // Focus an editable text field.
         adapter.focusedNodeChanged(/* isEditable= */ true, 0, 0, 100, 100);
         updateTextInputState(adapter, TextInputType.TEXT, /* nodeId= */ 42);
         reset(mInputMethodManagerWrapper);
+        reset(mImeEventObserver);
 
-        // Window focus is lost (e.g. IME picker dialog, notification shade, power menu).
+        // Window focus is lost (e.g. IME picker dialog, notification shade, overlays).
         adapter.onWindowFocusChanged(/* gainFocus= */ false);
 
-        // Verify that the soft keyboard is NOT hidden and input is reset.
+        // Verify that editable state is preserved, the keyboard is NOT hidden, and observers are
+        // not notified of a spurious editable->non-editable transition.
+        Assert.assertTrue(adapter.focusedNodeEditable());
+        Assert.assertTrue(adapter.onCheckIsTextEditor());
         verify(mInputMethodManagerWrapper, never()).hideSoftInputFromWindow(any(), anyInt(), any());
+        verify(mInputMethodManagerWrapper, never()).restartInput(any());
+        verify(mImeEventObserver, never()).onNodeAttributeUpdated(anyBoolean(), anyBoolean());
+    }
+
+    @Test
+    @EnableFeatures({
+        ContentFeatureList.ANDROID_FORCE_TEXT_INPUT_STATE_UPDATE_UPON_FOCUS,
+        ContentFeatures.ANDROID_FORCE_TEXT_INPUT_STATE_UPDATE_UPON_WINDOW_FOCUS
+    })
+    public void testOnWindowFocusChangedGainedDoesNotShowKeyboardWithoutHardwareKeyboard() {
+        ImeAdapterImpl adapter = new ImeAdapterImpl(mWebContentsImpl);
+        adapter.setInputMethodManagerWrapper(mInputMethodManagerWrapper);
+        adapter.onConnectedToRenderProcess();
+
+        // Focus an editable text field on a touch-only device (KEYBOARD_NOKEYS).
+        adapter.focusedNodeChanged(/* isEditable= */ true, 0, 0, 100, 100);
+        updateTextInputState(adapter, TextInputType.TEXT, /* nodeId= */ 42);
+        reset(mInputMethodManagerWrapper);
+
+        adapter.onWindowFocusChanged(/* gainFocus= */ false);
+        adapter.onWindowFocusChanged(/* gainFocus= */ true);
+        Assert.assertTrue(mContainerView.mPostedRunnables.isEmpty());
+        mContainerView.runPostedRunnables();
+
+        verify(mImeAdapterImplJni, never()).requestTextInputStateUpdate(anyLong());
+        verify(mInputMethodManagerWrapper, never()).showSoftInput(any(), anyInt(), any());
         verify(mInputMethodManagerWrapper, never()).restartInput(any());
     }
 
     @Test
-    @EnableFeatures(ContentFeatureList.ANDROID_FORCE_TEXT_INPUT_STATE_UPDATE_UPON_FOCUS)
-    public void testOnWindowFocusChangedGainedRestartsInputOnNextStateUpdateWhenTextInputActive() {
+    @EnableFeatures({
+        ContentFeatureList.ANDROID_FORCE_TEXT_INPUT_STATE_UPDATE_UPON_FOCUS,
+        ContentFeatures.ANDROID_FORCE_TEXT_INPUT_STATE_UPDATE_UPON_WINDOW_FOCUS
+    })
+    public void testOnWindowFocusChangedGainedPostsShowSoftKeyboardWhenHardwareKeyboardAttached() {
         ImeAdapterImpl adapter = new ImeAdapterImpl(mWebContentsImpl);
         adapter.setInputMethodManagerWrapper(mInputMethodManagerWrapper);
         adapter.onConnectedToRenderProcess();
+
+        Configuration config = new Configuration();
+        config.keyboard = Configuration.KEYBOARD_QWERTY;
+        adapter.onConfigurationChanged(config);
 
         // Initial focus on node 42.
         adapter.focusedNodeChanged(/* isEditable= */ true, 0, 0, 100, 100);
         updateTextInputState(adapter, TextInputType.TEXT, /* nodeId= */ 42);
-        verify(mInputMethodManagerWrapper, times(1)).restartInput(mContainerView);
         reset(mInputMethodManagerWrapper);
 
-        // Window loses focus then gains focus.
+        mContainerView.mHasWindowFocus = false;
         adapter.onWindowFocusChanged(/* gainFocus= */ false);
-        verify(mInputMethodManagerWrapper, never()).restartInput(any());
+        verify(mInputMethodManagerWrapper, never()).showSoftInput(any(), anyInt(), any());
 
+        mContainerView.mHasWindowFocus = true;
         adapter.onWindowFocusChanged(/* gainFocus= */ true);
-        verify(mImeAdapterImplJni).requestTextInputStateUpdate(anyLong());
+        // Deferred until after InputMethodManager.onPostWindowFocus() completes.
+        verify(mInputMethodManagerWrapper, never()).showSoftInput(any(), anyInt(), any());
+        Assert.assertEquals(1, mContainerView.mPostedRunnables.size());
 
-        // Subsequent updateState for the same node 42 should restart input.
-        updateTextInputState(adapter, TextInputType.TEXT, /* nodeId= */ 42);
-        verify(mInputMethodManagerWrapper, times(1)).restartInput(mContainerView);
+        mContainerView.runPostedRunnables();
+        verify(mInputMethodManagerWrapper, times(1))
+                .showSoftInput(eq(mContainerView), eq(0), any());
+        verify(mInputMethodManagerWrapper, never()).restartInput(any());
+        verify(mImeAdapterImplJni, never()).requestTextInputStateUpdate(anyLong());
     }
 
     @Test
-    @EnableFeatures(ContentFeatureList.ANDROID_FORCE_TEXT_INPUT_STATE_UPDATE_UPON_FOCUS)
-    public void testOnWindowFocusChangedGainedDoesNotRestartInputWhenNoActiveTextInput() {
+    @EnableFeatures({
+        ContentFeatureList.ANDROID_FORCE_TEXT_INPUT_STATE_UPDATE_UPON_FOCUS,
+        ContentFeatures.ANDROID_FORCE_TEXT_INPUT_STATE_UPDATE_UPON_WINDOW_FOCUS
+    })
+    public void testOnWindowFocusChangedGainedSkipsPostedShowIfWindowFocusLostAgain() {
         ImeAdapterImpl adapter = new ImeAdapterImpl(mWebContentsImpl);
         adapter.setInputMethodManagerWrapper(mInputMethodManagerWrapper);
         adapter.onConnectedToRenderProcess();
 
-        adapter.onWindowFocusChanged(/* gainFocus= */ true);
-        verify(mImeAdapterImplJni).requestTextInputStateUpdate(anyLong());
+        Configuration config = new Configuration();
+        config.keyboard = Configuration.KEYBOARD_QWERTY;
+        adapter.onConfigurationChanged(config);
 
-        // Subsequent updateState for TextInputType.NONE does not restart input.
-        updateTextInputState(adapter, TextInputType.NONE, /* nodeId= */ 0);
-        verify(mInputMethodManagerWrapper, never()).restartInput(any());
+        adapter.focusedNodeChanged(/* isEditable= */ true, 0, 0, 100, 100);
+        updateTextInputState(adapter, TextInputType.TEXT, /* nodeId= */ 42);
+        reset(mInputMethodManagerWrapper);
+
+        mContainerView.mHasWindowFocus = true;
+        adapter.onWindowFocusChanged(/* gainFocus= */ true);
+        Assert.assertEquals(1, mContainerView.mPostedRunnables.size());
+
+        // Window loses focus again before the posted runnable executes.
+        mContainerView.mHasWindowFocus = false;
+        adapter.onWindowFocusChanged(/* gainFocus= */ false);
+        mContainerView.runPostedRunnables();
+
+        verify(mInputMethodManagerWrapper, never()).showSoftInput(any(), anyInt(), any());
+    }
+
+    @Test
+    @EnableFeatures({
+        ContentFeatureList.ANDROID_FORCE_TEXT_INPUT_STATE_UPDATE_UPON_FOCUS,
+        ContentFeatures.ANDROID_FORCE_TEXT_INPUT_STATE_UPDATE_UPON_WINDOW_FOCUS
+    })
+    public void testOnWindowFocusChangedGainedDoesNotPostShowWhenNoActiveTextInput() {
+        ImeAdapterImpl adapter = new ImeAdapterImpl(mWebContentsImpl);
+        adapter.setInputMethodManagerWrapper(mInputMethodManagerWrapper);
+        adapter.onConnectedToRenderProcess();
+
+        Configuration config = new Configuration();
+        config.keyboard = Configuration.KEYBOARD_QWERTY;
+        adapter.onConfigurationChanged(config);
+
+        adapter.onWindowFocusChanged(/* gainFocus= */ true);
+        Assert.assertTrue(mContainerView.mPostedRunnables.isEmpty());
+
+        verify(mImeAdapterImplJni, never()).requestTextInputStateUpdate(anyLong());
+        verify(mInputMethodManagerWrapper, never()).showSoftInput(any(), anyInt(), any());
     }
 
     private void updateTextInputStateWithVisibility(

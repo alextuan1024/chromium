@@ -8,6 +8,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -15,14 +16,13 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
-import static org.chromium.components.browser_ui.widget.ListItemBuilder.buildSimpleMenuItem;
-
 import android.app.Activity;
 import android.content.pm.ApplicationInfo;
 import android.graphics.Bitmap;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.text.TextUtils;
+import android.util.Pair;
 import android.view.View;
 import android.view.View.MeasureSpec;
 import android.view.ViewGroup;
@@ -47,6 +47,7 @@ import org.mockito.junit.MockitoRule;
 
 import org.chromium.base.Callback;
 import org.chromium.base.supplier.LazyOneshotSupplier;
+import org.chromium.base.supplier.LazyOneshotSupplierImpl;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.RobolectricUtil;
 import org.chromium.base.test.util.Features.DisableFeatures;
@@ -55,15 +56,9 @@ import org.chromium.chrome.R;
 import org.chromium.chrome.browser.bookmarks.ImprovedBookmarkRow.Location;
 import org.chromium.chrome.browser.bookmarks.ImprovedBookmarkRowProperties.ImageVisibility;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
-import org.chromium.components.browser_ui.widget.BrowserUiListMenuUtils;
 import org.chromium.ui.base.TestActivity;
-import org.chromium.ui.listmenu.BasicListMenu;
-import org.chromium.ui.listmenu.ListMenu;
 import org.chromium.ui.listmenu.ListMenuDelegate;
-import org.chromium.ui.listmenu.ListMenuItemProperties;
-import org.chromium.ui.modelutil.MVCListAdapter.ListItem;
-import org.chromium.ui.modelutil.MVCListAdapter.ModelList;
-import org.chromium.ui.modelutil.ModelListAdapter;
+import org.chromium.ui.modelutil.PropertyKey;
 import org.chromium.ui.modelutil.PropertyModel;
 import org.chromium.ui.modelutil.PropertyModelChangeProcessor;
 
@@ -139,18 +134,6 @@ public class ImprovedBookmarkRowTest {
         mModel.set(ImprovedBookmarkRowProperties.SELECTION_ACTIVE, true);
         mModel.set(ImprovedBookmarkRowProperties.SELECTED, false);
         mModel.set(ImprovedBookmarkRowProperties.SELECTION_ACTIVE, false);
-    }
-
-    private ListMenu buildListMenu() {
-        ModelList listItems = new ModelList();
-        listItems.add(buildSimpleMenuItem(R.string.bookmark_item_select));
-        listItems.add(buildSimpleMenuItem(R.string.bookmark_item_delete));
-        listItems.add(buildSimpleMenuItem(R.string.bookmark_item_edit));
-        listItems.add(buildSimpleMenuItem(R.string.bookmark_item_copy_link));
-        listItems.add(buildSimpleMenuItem(R.string.bookmark_item_move));
-
-        ListMenu.Delegate delegate = (item, view) -> {};
-        return BrowserUiListMenuUtils.getBasicListMenu(mActivity, listItems, delegate);
     }
 
     @Test
@@ -269,23 +252,6 @@ public class ImprovedBookmarkRowTest {
     }
 
     @Test
-    public void testListMenuIncludesCopyLink() {
-        ListMenu menu = buildListMenu();
-        assertTrue(menu instanceof BasicListMenu);
-        ModelListAdapter adapter = ((BasicListMenu) menu).getContentAdapter();
-        boolean found = false;
-        for (int i = 0; i < adapter.getCount(); i++) {
-            ListItem item = (ListItem) adapter.getItem(i);
-            if (item.model.get(ListMenuItemProperties.TITLE_ID)
-                    == R.string.bookmark_item_copy_link) {
-                found = true;
-                break;
-            }
-        }
-        assertTrue(found);
-    }
-
-    @Test
     public void testNotEditableButMenuVisibility() {
         mModel.set(ImprovedBookmarkRowProperties.END_IMAGE_VISIBILITY, ImageVisibility.MENU);
         mModel.set(ImprovedBookmarkRowProperties.EDITABLE, false);
@@ -398,8 +364,7 @@ public class ImprovedBookmarkRowTest {
 
         assertFalse(
                 "ClipToOutline should be false to allow shadow drawing.", row.getClipToOutline());
-        assertNotNull(
-                "OutlineProvider should be set when feature is enabled.", row.getOutlineProvider());
+        assertNotNull("OutlineProvider should be set.", row.getOutlineProvider());
     }
 
     @Test
@@ -412,13 +377,6 @@ public class ImprovedBookmarkRowTest {
 
     @Test
     public void testDragHandleVisibility() {
-        // Create a new View object to re-run onFinishInflate when the flag is enabled.
-        mImprovedBookmarkRow = ImprovedBookmarkRow.buildView(mActivity, /* isVisual= */ true);
-
-        // Re-bind the binder to use the new View object.
-        PropertyModelChangeProcessor.create(
-                mModel, mImprovedBookmarkRow, ImprovedBookmarkRowViewBinder::bind);
-
         View dragHandle = mImprovedBookmarkRow.findViewById(R.id.drag_handle);
 
         assertNotNull("Drag handle should be inflated.", dragHandle);
@@ -469,28 +427,6 @@ public class ImprovedBookmarkRowTest {
 
         AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain();
         mImprovedBookmarkRow.onInitializeAccessibilityNodeInfo(info);
-        assertTrue(info.isCheckable());
-        assertTrue(info.isChecked());
-    }
-
-    @Test
-    public void testAccessibilityNodeInfo_visualRow() {
-        ImprovedBookmarkRow visualRow =
-                ImprovedBookmarkRow.buildView(mActivity, /* isVisual= */ true);
-        PropertyModel model =
-                new PropertyModel.Builder(ImprovedBookmarkRowProperties.ALL_KEYS).build();
-        PropertyModelChangeProcessor.create(model, visualRow, ImprovedBookmarkRowViewBinder::bind);
-
-        model.set(ImprovedBookmarkRowProperties.SELECTION_ACTIVE, false);
-        AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain();
-        visualRow.onInitializeAccessibilityNodeInfo(info);
-        assertFalse(info.isCheckable());
-        assertFalse(info.isChecked());
-
-        model.set(ImprovedBookmarkRowProperties.SELECTION_ACTIVE, true);
-        model.set(ImprovedBookmarkRowProperties.SELECTED, true);
-        info = AccessibilityNodeInfo.obtain();
-        visualRow.onInitializeAccessibilityNodeInfo(info);
         assertTrue(info.isCheckable());
         assertTrue(info.isChecked());
     }
@@ -672,5 +608,276 @@ public class ImprovedBookmarkRowTest {
 
         mModel.set(ImprovedBookmarkRowProperties.SELECTED, /* value= */ false);
         assertSame(topBackground, container.getBackground());
+    }
+
+    private static LazyOneshotSupplierImpl<Pair<Drawable, Drawable>>
+            createPendingFolderDrawablesSupplier() {
+        return new LazyOneshotSupplierImpl<>() {
+            @Override
+            public void doSet() {}
+        };
+    }
+
+    private static LazyOneshotSupplierImpl<Drawable> createPendingStartIconSupplier() {
+        return new LazyOneshotSupplierImpl<>() {
+            @Override
+            public void doSet() {}
+        };
+    }
+
+    private BitmapDrawable createBitmapDrawable() {
+        return new BitmapDrawable(
+                mActivity.getResources(),
+                Bitmap.createBitmap(/* width= */ 100, /* height= */ 100, Bitmap.Config.ARGB_8888));
+    }
+
+    @Test
+    public void testSetFolderStartImageDrawables_syncSupplierAppliesImmediately() {
+        ImprovedBookmarkRow row = ImprovedBookmarkRow.buildView(mActivity, /* isVisual= */ true);
+        PropertyModel model = new PropertyModel(ImprovedBookmarkRowProperties.ALL_KEYS);
+        PropertyModelChangeProcessor.create(model, row, ImprovedBookmarkRowViewBinder::bind);
+
+        ImprovedBookmarkFolderView folderView = row.findViewById(R.id.folder_view);
+        ImageView primaryImage = folderView.findViewById(R.id.primary_image);
+        ImageView secondaryImage = folderView.findViewById(R.id.secondary_image);
+        View secondaryImageContainer = folderView.findViewById(R.id.secondary_image_container);
+        View noImagePlaceholder = folderView.findViewById(R.id.no_image_placeholder_background);
+        BitmapDrawable secondDrawable = createBitmapDrawable();
+
+        model.set(
+                ImprovedBookmarkRowProperties.START_IMAGE_VISIBILITY,
+                ImageVisibility.FOLDER_DRAWABLE);
+        model.set(
+                ImprovedBookmarkRowProperties.FOLDER_START_IMAGE_FOLDER_DRAWABLES,
+                LazyOneshotSupplier.fromSupplier(() -> new Pair<>(mDrawable, secondDrawable)));
+
+        assertEquals(View.VISIBLE, primaryImage.getVisibility());
+        assertSame(mDrawable, primaryImage.getDrawable());
+        assertEquals(View.VISIBLE, secondaryImageContainer.getVisibility());
+        assertSame(secondDrawable, secondaryImage.getDrawable());
+        assertEquals(View.GONE, noImagePlaceholder.getVisibility());
+    }
+
+    @Test
+    public void testSetFolderStartImageDrawables_fulfilledRebindDoesNotFlashPlaceholder() {
+        ImprovedBookmarkRow row = ImprovedBookmarkRow.buildView(mActivity, /* isVisual= */ true);
+        PropertyModel model = new PropertyModel(ImprovedBookmarkRowProperties.ALL_KEYS);
+        PropertyModelChangeProcessor.create(model, row, ImprovedBookmarkRowViewBinder::bind);
+
+        ImprovedBookmarkFolderView folderView = row.findViewById(R.id.folder_view);
+        ImageView primaryImage = folderView.findViewById(R.id.primary_image);
+        View secondaryImageContainer = folderView.findViewById(R.id.secondary_image_container);
+        View noImagePlaceholder = folderView.findViewById(R.id.no_image_placeholder_background);
+        BitmapDrawable secondDrawable = createBitmapDrawable();
+
+        model.set(
+                ImprovedBookmarkRowProperties.START_IMAGE_VISIBILITY,
+                ImageVisibility.FOLDER_DRAWABLE);
+        model.set(
+                ImprovedBookmarkRowProperties.FOLDER_START_IMAGE_FOLDER_DRAWABLES,
+                LazyOneshotSupplier.fromValue(new Pair<>(mDrawable, secondDrawable)));
+
+        // Clear the placeholder's layout flag so any transient GONE -> VISIBLE transition sets
+        // isLayoutRequested().
+        noImagePlaceholder.measure(
+                MeasureSpec.makeMeasureSpec(/* size= */ 0, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(/* size= */ 0, MeasureSpec.EXACTLY));
+        noImagePlaceholder.layout(/* l= */ 0, /* t= */ 0, /* r= */ 0, /* b= */ 0);
+        assertFalse(noImagePlaceholder.isLayoutRequested());
+
+        LazyOneshotSupplier<Pair<Drawable, Drawable>> fulfilledSupplier =
+                LazyOneshotSupplier.fromValue(new Pair<>(secondDrawable, /* second= */ null));
+        fulfilledSupplier.get();
+        assertTrue(fulfilledSupplier.hasValue());
+
+        model.set(
+                ImprovedBookmarkRowProperties.FOLDER_START_IMAGE_FOLDER_DRAWABLES,
+                fulfilledSupplier);
+        assertFalse(noImagePlaceholder.isLayoutRequested());
+        assertEquals(View.VISIBLE, primaryImage.getVisibility());
+        assertSame(secondDrawable, primaryImage.getDrawable());
+        assertEquals(View.GONE, secondaryImageContainer.getVisibility());
+        assertEquals(View.GONE, noImagePlaceholder.getVisibility());
+    }
+
+    @Test
+    public void testSetFolderStartImageDrawables_staleCallbackIgnoredAfterRecycleToNonFolder() {
+        ImprovedBookmarkRow row = ImprovedBookmarkRow.buildView(mActivity, /* isVisual= */ true);
+        PropertyModel model = new PropertyModel(ImprovedBookmarkRowProperties.ALL_KEYS);
+        PropertyModelChangeProcessor<PropertyModel, View, PropertyKey> mcp =
+                PropertyModelChangeProcessor.create(
+                        model, row, ImprovedBookmarkRowViewBinder::bind);
+
+        ImprovedBookmarkFolderView folderView = row.findViewById(R.id.folder_view);
+        ImageView primaryImage = folderView.findViewById(R.id.primary_image);
+        View secondaryImageContainer = folderView.findViewById(R.id.secondary_image_container);
+        View noImagePlaceholder = folderView.findViewById(R.id.no_image_placeholder_background);
+
+        LazyOneshotSupplierImpl<Pair<Drawable, Drawable>> staleSupplier =
+                createPendingFolderDrawablesSupplier();
+        model.set(
+                ImprovedBookmarkRowProperties.START_IMAGE_VISIBILITY,
+                ImageVisibility.FOLDER_DRAWABLE);
+        model.set(ImprovedBookmarkRowProperties.FOLDER_START_IMAGE_FOLDER_DRAWABLES, staleSupplier);
+        assertEquals(View.VISIBLE, noImagePlaceholder.getVisibility());
+        assertEquals(View.GONE, primaryImage.getVisibility());
+
+        mcp.destroy();
+        PropertyModel nonFolderModel = new PropertyModel(ImprovedBookmarkRowProperties.ALL_KEYS);
+        nonFolderModel.set(
+                ImprovedBookmarkRowProperties.START_IMAGE_VISIBILITY, ImageVisibility.DRAWABLE);
+        PropertyModelChangeProcessor.create(
+                nonFolderModel, row, ImprovedBookmarkRowViewBinder::bind);
+        assertEquals(View.GONE, folderView.getVisibility());
+
+        staleSupplier.set(new Pair<>(mDrawable, mDrawable));
+        RobolectricUtil.runAllBackgroundAndUi();
+        assertEquals(View.VISIBLE, noImagePlaceholder.getVisibility());
+        assertEquals(View.GONE, primaryImage.getVisibility());
+        assertEquals(View.GONE, secondaryImageContainer.getVisibility());
+        assertNull(primaryImage.getDrawable());
+    }
+
+    @Test
+    public void testSetFolderStartImageDrawables_staleCallbackIgnoredAfterRecycleToFolder() {
+        ImprovedBookmarkRow row = ImprovedBookmarkRow.buildView(mActivity, /* isVisual= */ true);
+        ImprovedBookmarkFolderView folderView = row.findViewById(R.id.folder_view);
+        ImageView primaryImage = folderView.findViewById(R.id.primary_image);
+        View secondaryImageContainer = folderView.findViewById(R.id.secondary_image_container);
+        View noImagePlaceholder = folderView.findViewById(R.id.no_image_placeholder_background);
+        BitmapDrawable secondDrawable = createBitmapDrawable();
+
+        LazyOneshotSupplierImpl<Pair<Drawable, Drawable>> staleSupplier =
+                createPendingFolderDrawablesSupplier();
+        PropertyModel pendingFolderModel =
+                new PropertyModel(ImprovedBookmarkRowProperties.ALL_KEYS);
+        pendingFolderModel.set(
+                ImprovedBookmarkRowProperties.START_IMAGE_VISIBILITY,
+                ImageVisibility.FOLDER_DRAWABLE);
+        pendingFolderModel.set(
+                ImprovedBookmarkRowProperties.FOLDER_START_IMAGE_FOLDER_DRAWABLES, staleSupplier);
+        PropertyModelChangeProcessor<PropertyModel, View, PropertyKey> pendingMcp =
+                PropertyModelChangeProcessor.create(
+                        pendingFolderModel, row, ImprovedBookmarkRowViewBinder::bind);
+
+        pendingMcp.destroy();
+        PropertyModel recycledModel = new PropertyModel(ImprovedBookmarkRowProperties.ALL_KEYS);
+        recycledModel.set(
+                ImprovedBookmarkRowProperties.START_IMAGE_VISIBILITY,
+                ImageVisibility.FOLDER_DRAWABLE);
+        recycledModel.set(
+                ImprovedBookmarkRowProperties.FOLDER_START_IMAGE_FOLDER_DRAWABLES,
+                LazyOneshotSupplier.fromValue(new Pair<>(secondDrawable, /* second= */ null)));
+        PropertyModelChangeProcessor.create(
+                recycledModel, row, ImprovedBookmarkRowViewBinder::bind);
+        assertEquals(View.VISIBLE, primaryImage.getVisibility());
+        assertSame(secondDrawable, primaryImage.getDrawable());
+        assertEquals(View.GONE, secondaryImageContainer.getVisibility());
+        assertEquals(View.GONE, noImagePlaceholder.getVisibility());
+
+        staleSupplier.set(new Pair<>(mDrawable, mDrawable));
+        RobolectricUtil.runAllBackgroundAndUi();
+        assertSame(secondDrawable, primaryImage.getDrawable());
+        assertEquals(View.GONE, secondaryImageContainer.getVisibility());
+    }
+
+    @Test
+    public void testSetFolderStartImageDrawables_pendingAsyncSupplierAppliesOnFulfillment() {
+        ImprovedBookmarkRow row = ImprovedBookmarkRow.buildView(mActivity, /* isVisual= */ true);
+        PropertyModel model = new PropertyModel(ImprovedBookmarkRowProperties.ALL_KEYS);
+        PropertyModelChangeProcessor.create(model, row, ImprovedBookmarkRowViewBinder::bind);
+
+        ImprovedBookmarkFolderView folderView = row.findViewById(R.id.folder_view);
+        ImageView primaryImage = folderView.findViewById(R.id.primary_image);
+        ImageView secondaryImage = folderView.findViewById(R.id.secondary_image);
+        View secondaryImageContainer = folderView.findViewById(R.id.secondary_image_container);
+        View noImagePlaceholder = folderView.findViewById(R.id.no_image_placeholder_background);
+        BitmapDrawable secondDrawable = createBitmapDrawable();
+
+        LazyOneshotSupplierImpl<Pair<Drawable, Drawable>> pendingSupplier =
+                createPendingFolderDrawablesSupplier();
+        model.set(
+                ImprovedBookmarkRowProperties.START_IMAGE_VISIBILITY,
+                ImageVisibility.FOLDER_DRAWABLE);
+        model.set(
+                ImprovedBookmarkRowProperties.FOLDER_START_IMAGE_FOLDER_DRAWABLES, pendingSupplier);
+        assertEquals(View.VISIBLE, noImagePlaceholder.getVisibility());
+        assertEquals(View.GONE, primaryImage.getVisibility());
+
+        pendingSupplier.set(new Pair<>(mDrawable, secondDrawable));
+        RobolectricUtil.runAllBackgroundAndUi();
+        assertEquals(View.VISIBLE, primaryImage.getVisibility());
+        assertSame(mDrawable, primaryImage.getDrawable());
+        assertEquals(View.VISIBLE, secondaryImageContainer.getVisibility());
+        assertSame(secondDrawable, secondaryImage.getDrawable());
+        assertEquals(View.GONE, noImagePlaceholder.getVisibility());
+    }
+
+    @Test
+    public void testSetStartIconDrawable_syncSupplierAppliesImmediately() {
+        ImageView startImage = mImprovedBookmarkRow.findViewById(R.id.start_image);
+        mModel.set(
+                ImprovedBookmarkRowProperties.START_ICON_DRAWABLE,
+                LazyOneshotSupplier.fromSupplier(() -> mDrawable));
+        assertSame(mDrawable, startImage.getDrawable());
+    }
+
+    @Test
+    public void testSetStartIconDrawable_staleCallbackIgnoredAfterRecycle() {
+        ImageView startImage = mImprovedBookmarkRow.findViewById(R.id.start_image);
+        LazyOneshotSupplierImpl<Drawable> staleSupplier = createPendingStartIconSupplier();
+        mModel.set(ImprovedBookmarkRowProperties.START_IMAGE_VISIBILITY, ImageVisibility.DRAWABLE);
+        mModel.set(ImprovedBookmarkRowProperties.START_ICON_DRAWABLE, staleSupplier);
+        assertNull(startImage.getDrawable());
+
+        // Recycle to a folder row (non-drawable visibility) and fulfill stale supplier.
+        mModel.set(
+                ImprovedBookmarkRowProperties.START_IMAGE_VISIBILITY,
+                ImageVisibility.FOLDER_DRAWABLE);
+        staleSupplier.set(mDrawable);
+        RobolectricUtil.runAllBackgroundAndUi();
+        assertNull(startImage.getDrawable());
+
+        // Pending supplier superseded by a new drawable supplier also ignores stale completion.
+        LazyOneshotSupplierImpl<Drawable> supersededSupplier = createPendingStartIconSupplier();
+        BitmapDrawable activeDrawable = createBitmapDrawable();
+        mModel.set(ImprovedBookmarkRowProperties.START_IMAGE_VISIBILITY, ImageVisibility.DRAWABLE);
+        mModel.set(ImprovedBookmarkRowProperties.START_ICON_DRAWABLE, supersededSupplier);
+        mModel.set(
+                ImprovedBookmarkRowProperties.START_ICON_DRAWABLE,
+                LazyOneshotSupplier.fromValue(activeDrawable));
+        assertSame(activeDrawable, startImage.getDrawable());
+
+        supersededSupplier.set(mDrawable);
+        RobolectricUtil.runAllBackgroundAndUi();
+        assertSame(activeDrawable, startImage.getDrawable());
+
+        // Pending supplier superseded by another unfulfilled supplier keeps identity check active.
+        LazyOneshotSupplierImpl<Drawable> firstPendingSupplier = createPendingStartIconSupplier();
+        LazyOneshotSupplierImpl<Drawable> secondPendingSupplier = createPendingStartIconSupplier();
+        BitmapDrawable secondDrawable = createBitmapDrawable();
+        mModel.set(ImprovedBookmarkRowProperties.START_ICON_DRAWABLE, firstPendingSupplier);
+        mModel.set(ImprovedBookmarkRowProperties.START_ICON_DRAWABLE, secondPendingSupplier);
+        assertNull(startImage.getDrawable());
+
+        firstPendingSupplier.set(mDrawable);
+        RobolectricUtil.runAllBackgroundAndUi();
+        assertNull(startImage.getDrawable());
+
+        secondPendingSupplier.set(secondDrawable);
+        RobolectricUtil.runAllBackgroundAndUi();
+        assertSame(secondDrawable, startImage.getDrawable());
+    }
+
+    @Test
+    public void testSetStartIconDrawable_pendingAsyncSupplierAppliesOnFulfillment() {
+        ImageView startImage = mImprovedBookmarkRow.findViewById(R.id.start_image);
+        LazyOneshotSupplierImpl<Drawable> pendingSupplier = createPendingStartIconSupplier();
+        mModel.set(ImprovedBookmarkRowProperties.START_ICON_DRAWABLE, pendingSupplier);
+        assertNull(startImage.getDrawable());
+
+        pendingSupplier.set(mDrawable);
+        RobolectricUtil.runAllBackgroundAndUi();
+        assertSame(mDrawable, startImage.getDrawable());
     }
 }

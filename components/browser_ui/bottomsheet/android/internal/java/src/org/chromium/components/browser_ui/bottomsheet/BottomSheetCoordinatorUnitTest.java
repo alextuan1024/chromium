@@ -120,10 +120,8 @@ public class BottomSheetCoordinatorUnitTest {
         mBottomSheet = inflateAndAttachSheet(/* isLargeFormFactor= */ false);
 
         // Measure and layout the container so it has a size.
-        mSheetContainer.measure(
-                View.MeasureSpec.makeMeasureSpec(SHEET_CONTAINER_WIDTH, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(SHEET_CONTAINER_HEIGHT, View.MeasureSpec.EXACTLY));
-        mSheetContainer.layout(0, 0, SHEET_CONTAINER_WIDTH, SHEET_CONTAINER_HEIGHT);
+        RobolectricUtil.measureAndLayout(
+                mSheetContainer, SHEET_CONTAINER_WIDTH, SHEET_CONTAINER_HEIGHT);
 
         // Stub the mocks before they are installed, so that init() observes them fully configured.
         mKeyboardInsetSupplier = ObservableSuppliers.createNonNull(0);
@@ -204,10 +202,7 @@ public class BottomSheetCoordinatorUnitTest {
     }
 
     private void measureAndLayoutContainer(int width, int height) {
-        mSheetContainer.measure(
-                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
-        mSheetContainer.layout(0, 0, width, height);
+        RobolectricUtil.measureAndLayout(mSheetContainer, width, height);
     }
 
     /**
@@ -1053,6 +1048,112 @@ public class BottomSheetCoordinatorUnitTest {
     }
 
     @Test
+    public void testKeyboardOnPrepareDuringSettleAnimation_RestoresTargetState() {
+        setupBottomSheetForKeyboardTest();
+        InsetObserver.WindowInsetsAnimationListener listener =
+                mInsetsAnimationListenerCaptor.getValue();
+
+        mBottomSheet.setSheetState(SheetState.PEEK, false);
+        mBottomSheet.setSheetState(SheetState.HALF, /* animate= */ true);
+        assertEquals(SheetState.SCROLLING, mBottomSheet.getSheetState());
+        assertEquals(SheetState.HALF, mBottomSheet.getTargetSheetState());
+
+        WindowInsetsAnimationCompat imeAnimation =
+                new WindowInsetsAnimationCompat(WindowInsetsCompat.Type.ime(), null, 50);
+        listener.onPrepare(imeAnimation);
+
+        assertEquals(SheetState.HALF, mBottomSheet.getStateBeforeKeyboardShownForTesting());
+        assertTrue(mBottomSheet.hasKeyboardTokenForTesting());
+
+        mKeyboardInsetSupplier.set(150);
+        BottomSheetCoordinator.setSmallScreenForTesting(true);
+        mSheetContainer.layout(0, 0, SHEET_CONTAINER_WIDTH, 50);
+        mBottomSheet.endAnimations();
+        assertEquals(SheetState.FULL, mBottomSheet.getSheetState());
+
+        BottomSheetCoordinator.setSmallScreenForTesting(false);
+        mKeyboardInsetSupplier.set(0);
+        listener.onEnd(imeAnimation);
+        mSheetContainer.layout(0, 0, SHEET_CONTAINER_WIDTH, SHEET_CONTAINER_HEIGHT);
+
+        assertEquals(SheetState.HALF, mBottomSheet.getSheetState());
+        assertEquals(SheetState.NONE, mBottomSheet.getStateBeforeKeyboardShownForTesting());
+        assertFalse(mBottomSheet.hasKeyboardTokenForTesting());
+    }
+
+    @Test
+    public void testKeyboardOnPrepareDuringUserDrag_DoesNotCacheScrolling() {
+        setupBottomSheetForKeyboardTest();
+        InsetObserver.WindowInsetsAnimationListener listener =
+                mInsetsAnimationListenerCaptor.getValue();
+
+        mBottomSheet.setSheetOffset(100f, /* shouldAnimate= */ false);
+        assertEquals(SheetState.SCROLLING, mBottomSheet.getSheetState());
+        assertEquals(SheetState.NONE, mBottomSheet.getTargetSheetState());
+
+        WindowInsetsAnimationCompat imeAnimation =
+                new WindowInsetsAnimationCompat(WindowInsetsCompat.Type.ime(), null, 50);
+        listener.onPrepare(imeAnimation);
+
+        assertEquals(SheetState.NONE, mBottomSheet.getStateBeforeKeyboardShownForTesting());
+        assertFalse(mBottomSheet.hasKeyboardTokenForTesting());
+
+        mKeyboardInsetSupplier.set(150);
+        listener.onStart(imeAnimation, null);
+        mBottomSheet.setSheetState(SheetState.FULL, false);
+
+        mKeyboardInsetSupplier.set(0);
+        listener.onEnd(imeAnimation);
+        mSheetContainer.layout(0, 0, SHEET_CONTAINER_WIDTH, SHEET_CONTAINER_HEIGHT);
+
+        assertEquals(SheetState.FULL, mBottomSheet.getSheetState());
+        assertEquals(SheetState.NONE, mBottomSheet.getStateBeforeKeyboardShownForTesting());
+        assertFalse(mBottomSheet.hasKeyboardTokenForTesting());
+    }
+
+    @Test
+    public void testKeyboardOnPrepare_DragInterruptingSettleSkipsCaching() {
+        setupBottomSheetForKeyboardTest();
+        InsetObserver.WindowInsetsAnimationListener listener =
+                mInsetsAnimationListenerCaptor.getValue();
+
+        mBottomSheet.setSheetState(SheetState.PEEK, false);
+        mBottomSheet.setSheetState(SheetState.HALF, /* animate= */ true);
+        assertEquals(SheetState.SCROLLING, mBottomSheet.getSheetState());
+        assertEquals(SheetState.HALF, mBottomSheet.getTargetSheetState());
+
+        BottomSheetSwipeDetector swipeDetector = mock(BottomSheetSwipeDetector.class);
+        when(swipeDetector.isScrolling()).thenReturn(true);
+        mBottomSheet.getMediatorForTesting().setSwipeDetectorForTesting(swipeDetector);
+
+        // Interrupting the settle animation with a drag cancels the animator while leaving
+        // mTargetState as HALF.
+        mBottomSheet.setSheetOffset(100f, /* shouldAnimate= */ false);
+        assertEquals(SheetState.SCROLLING, mBottomSheet.getSheetState());
+        assertEquals(SheetState.HALF, mBottomSheet.getTargetSheetState());
+
+        WindowInsetsAnimationCompat imeAnimation =
+                new WindowInsetsAnimationCompat(WindowInsetsCompat.Type.ime(), null, 50);
+        listener.onPrepare(imeAnimation);
+
+        assertEquals(SheetState.NONE, mBottomSheet.getStateBeforeKeyboardShownForTesting());
+        assertFalse(mBottomSheet.hasKeyboardTokenForTesting());
+
+        mKeyboardInsetSupplier.set(150);
+        listener.onStart(imeAnimation, null);
+        when(swipeDetector.isScrolling()).thenReturn(false);
+        mBottomSheet.setSheetState(SheetState.FULL, false);
+
+        mKeyboardInsetSupplier.set(0);
+        listener.onEnd(imeAnimation);
+        mSheetContainer.layout(0, 0, SHEET_CONTAINER_WIDTH, SHEET_CONTAINER_HEIGHT);
+
+        assertEquals(SheetState.FULL, mBottomSheet.getSheetState());
+        assertEquals(SheetState.NONE, mBottomSheet.getStateBeforeKeyboardShownForTesting());
+        assertFalse(mBottomSheet.hasKeyboardTokenForTesting());
+    }
+
+    @Test
     public void testCancelRevertStateDueToHeightChange() {
         setupBottomSheetForKeyboardTest();
         InsetObserver.WindowInsetsAnimationListener listener =
@@ -1318,10 +1419,8 @@ public class BottomSheetCoordinatorUnitTest {
         BottomSheetCoordinator sheet = inflateAndAttachSheet(/* isLargeFormFactor= */ true);
 
         // Remeasure the container to a small size
-        mSheetContainer.measure(
-                View.MeasureSpec.makeMeasureSpec(narrowContainerWidth, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(shortContainerHeight, View.MeasureSpec.EXACTLY));
-        mSheetContainer.layout(0, 0, narrowContainerWidth, shortContainerHeight);
+        RobolectricUtil.measureAndLayout(
+                mSheetContainer, narrowContainerWidth, shortContainerHeight);
 
         initSheet(sheet, /* isLargeFormFactor= */ true);
 
@@ -2343,6 +2442,48 @@ public class BottomSheetCoordinatorUnitTest {
                 contentContainer.getPaddingBottom());
     }
 
+    @Test
+    public void testSetBottomMargin_AppliesEdgeToEdgePaddingImmediately() {
+        mActivity.getWindow().getDecorView().layout(0, 0, 1080, 2000);
+        measureAndLayoutContainer(1080, 2000);
+        mBottomSheet.setEdgeToEdgeBottomInsetSupplierForTesting(() -> 24);
+        int edgeToEdgeBottomInset = ViewUtils.dpToPx(mActivity, 24);
+        TouchRestrictingFrameLayout contentContainer =
+                mBottomSheet.getView().findViewById(R.id.bottom_sheet_content);
+
+        // The margin equals the inset here, as when the bottom controls are only the edge-to-edge
+        // chin, but only whether it is 0 matters. A non-zero margin keeps the sheet above the
+        // bottom controls, so getEdgeToEdgeBottomInset() returns 0 and no padding is needed. No
+        // content is showing yet, so this call has nothing to update.
+        mBottomSheet.setBottomMargin(edgeToEdgeBottomInset);
+        mBottomSheet.showContent(
+                buildContent(
+                        /* supportsLargeFormFactor= */ false,
+                        HeightMode.DISABLED,
+                        HeightMode.WRAP_CONTENT));
+        mBottomSheet.setSheetState(SheetState.FULL, false);
+        assertEquals(
+                "The edge-to-edge inset does not apply while the container has a bottom margin.",
+                0,
+                contentContainer.getPaddingBottom());
+
+        // With no margin the sheet reaches the bottom of the screen, so the inset applies. The
+        // padding must be updated by this call, before the next layout pass.
+        mBottomSheet.setBottomMargin(0);
+        assertEquals(
+                "Removing the bottom margin must apply the edge-to-edge padding before the"
+                        + " container is laid out again.",
+                edgeToEdgeBottomInset,
+                contentContainer.getPaddingBottom());
+
+        // A non-zero margin again: the inset no longer applies, so the padding is removed.
+        mBottomSheet.setBottomMargin(edgeToEdgeBottomInset);
+        assertEquals(
+                "Restoring the bottom margin must remove the edge-to-edge padding right away.",
+                0,
+                contentContainer.getPaddingBottom());
+    }
+
     /**
      * Verifies that when the shared {@link BottomSheetCoordinator} instance on a large-form-factor
      * device switches from a sheet with desktop UI ({@code supportsLargeFormFactor() == true},
@@ -2744,10 +2885,8 @@ public class BottomSheetCoordinatorUnitTest {
         // translation change (100f -> 76f) and dispatches onSheetOffsetChanged.
         mBottomSheet.setEdgeToEdgeBottomInsetSupplierForTesting(() -> 24);
         mSheetContainer.requestLayout();
-        mSheetContainer.measure(
-                View.MeasureSpec.makeMeasureSpec(SHEET_CONTAINER_WIDTH, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(SHEET_CONTAINER_HEIGHT, View.MeasureSpec.EXACTLY));
-        mSheetContainer.layout(0, 0, SHEET_CONTAINER_WIDTH, SHEET_CONTAINER_HEIGHT);
+        RobolectricUtil.measureAndLayout(
+                mSheetContainer, SHEET_CONTAINER_WIDTH, SHEET_CONTAINER_HEIGHT);
 
         assertEquals(76f, mBottomSheet.getView().getTranslationY(), 0.0f);
         verify(mBottomSheetObserver).onSheetOffsetChanged(0.5f, 100f);
@@ -2930,10 +3069,8 @@ public class BottomSheetCoordinatorUnitTest {
 
         mBottomSheet.setEdgeToEdgeBottomInsetSupplierForTesting(() -> 48);
         mSheetContainer.requestLayout();
-        mSheetContainer.measure(
-                View.MeasureSpec.makeMeasureSpec(SHEET_CONTAINER_WIDTH, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(SHEET_CONTAINER_HEIGHT, View.MeasureSpec.EXACTLY));
-        mSheetContainer.layout(0, 0, SHEET_CONTAINER_WIDTH, SHEET_CONTAINER_HEIGHT);
+        RobolectricUtil.measureAndLayout(
+                mSheetContainer, SHEET_CONTAINER_WIDTH, SHEET_CONTAINER_HEIGHT);
         assertEquals(48, mobileContentContainer.getPaddingBottom());
 
         // 2. On LFF DESKTOP_POPUP in SheetState.FULL, translationY equals mDesktopBottomMargin
@@ -3766,8 +3903,7 @@ public class BottomSheetCoordinatorUnitTest {
         assertEquals(935, mBottomSheet.getProjectedContentHeightForIme());
         when(content.getMaxResizeContentHeightRatio()).thenReturn(MAX_HEIGHT_RATIO);
 
-        // 3. handlebarHeight > 0 in RESIZE_CONTENT vs non-RESIZE_CONTENT
-        // For RESIZE_CONTENT, handlebar height is NOT subtracted.
+        // 3. No handlebar vs handlebar > 0 in non-RESIZE_CONTENT.
         assertEquals(1100, mBottomSheet.getProjectedContentHeightForIme());
 
         // For non-RESIZE_CONTENT, handlebar height IS subtracted.
@@ -3805,9 +3941,11 @@ public class BottomSheetCoordinatorUnitTest {
 
     @Test
     public void
-            testGetProjectedContentHeightForIme_ResizeContentWithHandlebar_DoesNotSubtractHandlebar() {
+            testGetProjectedContentHeightForIme_ResizeContentWithHandlebar_SubtractsHandlebar() {
         mActivity.getWindow().getDecorView().layout(0, 0, 1080, 2000);
         measureAndLayoutContainer(1080, 2000);
+        when(mInsetObserver.getLastRawWindowInsets())
+                .thenReturn(new WindowInsetsCompat.Builder().build());
 
         BottomSheetContent content =
                 buildContent(/* supportsLargeFormFactor= */ false, 0.5f, HeightMode.RESIZE_CONTENT);
@@ -3815,14 +3953,29 @@ public class BottomSheetCoordinatorUnitTest {
         mBottomSheet.showContent(content);
         mBottomSheet.setSheetState(SheetState.FULL, false);
 
+        ImageView handlebar = mBottomSheet.getView().getHandlebarForTesting();
+        int expectedPaddingTop =
+                mActivity
+                        .getResources()
+                        .getDimensionPixelSize(R.dimen.bottom_sheet_handlebar_padding_top);
+        assertEquals(expectedPaddingTop, handlebar.getPaddingTop());
+        assertEquals(0, handlebar.getPaddingBottom());
+        int handlebarHeight = handlebar.getMeasuredHeight();
+        assertTrue(handlebarHeight > 0);
+
+        TouchRestrictingFrameLayout contentContainer =
+                mBottomSheet.getView().findViewById(R.id.bottom_sheet_content);
+        MarginLayoutParams contentParams = (MarginLayoutParams) contentContainer.getLayoutParams();
+        assertEquals(handlebarHeight, contentParams.topMargin);
+        assertEquals(2000 - handlebarHeight, contentParams.height);
         WindowInsetsCompat insets =
                 new WindowInsetsCompat.Builder()
                         .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, 800))
                         .build();
         when(mInsetObserver.getLastRawWindowInsets()).thenReturn(insets);
 
-        // In RESIZE_CONTENT mode, container height is not reduced by handlebar height.
-        assertEquals(1200, mBottomSheet.getProjectedContentHeightForIme());
+        // In RESIZE_CONTENT mode, handlebar height is subtracted to match CONTENT_TOP_MARGIN.
+        assertEquals(1200 - handlebarHeight, mBottomSheet.getProjectedContentHeightForIme());
     }
 
     @Test
@@ -3848,5 +4001,63 @@ public class BottomSheetCoordinatorUnitTest {
         // In HALF state, target height = 1952 * 0.5f = 976px.
         int expectedHeight = Math.round((2000 - 2 * lffSheet.getContainerBottomMargin()) * 0.5f);
         assertEquals(expectedHeight, lffSheet.getProjectedContentHeightForIme());
+    }
+
+    @Test
+    public void testGetProjectedContentHeightForIme_AttachedContainer_NonConsumedTopInset() {
+        int contentTop = setUpAttachedContainerHalfSheet(/* rootPaddingTop= */ 100);
+
+        // Container height = 2000 - contentTop - 100 (root padding) - 800 (IME).
+        int expected = Math.round(0.7f * (2000 - contentTop - 100 - 800));
+        assertEquals(expected, mBottomSheet.getProjectedContentHeightForIme());
+    }
+
+    @Test
+    public void
+            testGetProjectedContentHeightForIme_AttachedContainer_PendingTopInsetBeforeLayout() {
+        int contentTop = setUpAttachedContainerHalfSheet(/* rootPaddingTop= */ 0);
+
+        // Omit a follow-up layout pass so containerLoc[1] - decorLoc[1] stays at contentTop and
+        // Math.max(containerLoc[1] - decorLoc[1], mTopInset) picks the pending mTopInset floor.
+        mBottomSheet.onTopInsetChanged(contentTop + 100);
+
+        int expected = Math.round(0.7f * (2000 - contentTop - 100 - 800));
+        assertEquals(expected, mBottomSheet.getProjectedContentHeightForIme());
+    }
+
+    @Test
+    public void testGetProjectedContentHeightForIme_AttachedContainer_ConsumedTopInsetZeroMargin() {
+        int contentTop = setUpAttachedContainerHalfSheet(/* rootPaddingTop= */ 0);
+
+        // When root padding and topMargin are both 0, statusBars().top is not subtracted.
+        int expected = Math.round(0.7f * (2000 - contentTop - 800));
+        assertEquals(expected, mBottomSheet.getProjectedContentHeightForIme());
+    }
+
+    private int setUpAttachedContainerHalfSheet(int rootPaddingTop) {
+        ((ViewGroup) mSheetContainer.getParent()).removeView(mSheetContainer);
+        FrameLayout root = new FrameLayout(mActivity);
+        root.setPadding(0, rootPaddingTop, 0, 0);
+        mSheetContainer.setLayoutParams(
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(mSheetContainer);
+        mActivity.setContentView(root);
+
+        View decorView = mActivity.getWindow().getDecorView();
+        RobolectricUtil.measureAndLayout(decorView, 1080, 2000);
+
+        BottomSheetContent content =
+                buildContent(/* supportsLargeFormFactor= */ false, 0.7f, HeightMode.RESIZE_CONTENT);
+        mBottomSheet.showContent(content);
+        mBottomSheet.setSheetState(SheetState.HALF, false);
+
+        WindowInsetsCompat insets =
+                new WindowInsetsCompat.Builder()
+                        .setInsets(WindowInsetsCompat.Type.statusBars(), Insets.of(0, 100, 0, 0))
+                        .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, 800))
+                        .build();
+        when(mInsetObserver.getLastRawWindowInsets()).thenReturn(insets);
+        return ((View) root.getParent()).getTop();
     }
 }

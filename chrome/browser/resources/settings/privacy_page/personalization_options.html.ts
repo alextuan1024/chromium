@@ -6,8 +6,6 @@ import {html} from '//resources/lit/v3_0/lit.rollup.js';
 // <if expr="not is_chromeos">
 import {ChromeSigninUserChoice} from '/shared/settings/people_page/sync_browser_proxy.js';
 
-import {RestartType} from '../relaunch_mixin_lit.js';
-
 // </if>
 
 import type {SettingsPersonalizationOptionsElement} from './personalization_options.js';
@@ -120,7 +118,7 @@ ${!this.shouldUseMetricsConsentRestructure_ ? html`
 </cr-link-row>
 </if><!-- chromeos -->
 </if><!-- _google_chrome -->
-${this.showSearchSuggestToggle_() ? html`
+${this.showSearchSuggestToggle_ ? html`
   <settings-toggle-button id="searchSuggestToggle" class="hr"
       pref-key="search.suggest_enabled" label="$i18n{searchSuggestPref}"
       sub-label="$i18n{searchSuggestPrefDesc}">
@@ -159,8 +157,7 @@ ${this.showSignoutDialog_ ? html`
 </cr-toast>
 
 ${this.shouldShowRelaunchDialog ? html`
-  <relaunch-confirmation-dialog .restartType="${RestartType.RESTART}"
-      @close="${this.onRelaunchDialogClose}">
+  <relaunch-confirmation-dialog @close="${this.onRelaunchDialogClose}">
   </relaunch-confirmation-dialog>
 ` : ''}
 <cr-toast id="chromeSigninUserChoiceToast" duration="5000">

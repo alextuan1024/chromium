@@ -8,6 +8,7 @@
 #include <map>
 #include <utility>
 
+#include "ash/display/window_tree_host_manager.h"
 #include "ash/metrics/post_login_event_observer.h"
 #include "ash/metrics/post_login_metrics_recorder.h"
 #include "ash/public/cpp/metrics_util.h"
@@ -386,7 +387,7 @@ void LoginUnlockThroughputRecorder::ScheduleWaitForShelfAnimationEndIfNeeded() {
   scoped_throughput_reporter_blocker_.reset();
 
   // TotalAnimationThroughputReporter (login_animation_throughput_reporter_)
-  // reports only on next non-animated frame. Ensure there is one.
+  // reports on the next frame after tracking stops. Ensure there is one.
   aura::Window* shelf_container =
       Shell::Get()->GetPrimaryRootWindowController()->GetContainer(
           kShellWindowId_ShelfContainer);

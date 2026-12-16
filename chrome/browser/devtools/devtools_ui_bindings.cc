@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -27,6 +28,7 @@
 #include "base/notimplemented.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/strings/escape.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
@@ -620,6 +622,46 @@ bool IsLocalDevToolsFrontendURL(const GURL& url) {
          base::StartsWith(path, chrome::kChromeUIDevToolsBlankPath);
 }
 
+bool IsBundledDevToolsDebuggingFrontendURL(const GURL& url) {
+  if (!url.is_valid() || !url.SchemeIs(content::kChromeDevToolsScheme) ||
+      url.host() != chrome::kChromeUIDevToolsHost) {
+    return false;
+  }
+  const std::string bundled_prefix =
+      base::StrCat({"/", chrome::kChromeUIDevToolsBundledPath, "/"});
+  if (!base::StartsWith(url.path(), bundled_prefix)) {
+    return false;
+  }
+  std::string debug_frontend;
+  return net::GetValueForKeyInQuery(url, "debugFrontend", &debug_frontend) &&
+         debug_frontend == "true";
+}
+
+std::optional<url::Origin> GetAllowedAutomaticFileSystemOrigin(
+    const content::WebContents* inspected_web_contents) {
+  if (!inspected_web_contents) {
+    return std::nullopt;
+  }
+  const content::RenderFrameHost* main_frame =
+      inspected_web_contents->GetPrimaryMainFrame();
+  if (!main_frame) {
+    return std::nullopt;
+  }
+  const url::Origin& inspected_origin = main_frame->GetLastCommittedOrigin();
+  if (inspected_origin.opaque()) {
+    return std::nullopt;
+  }
+  if (IsBundledDevToolsDebuggingFrontendURL(
+          main_frame->GetLastCommittedURL())) {
+    return inspected_origin;
+  }
+  const GURL origin_url = inspected_origin.GetURL();
+  if (origin_url.SchemeIsHTTPOrHTTPS() && net::IsLocalhost(origin_url)) {
+    return inspected_origin;
+  }
+  return std::nullopt;
+}
+
 }  // namespace
 
 class DevToolsUIBindings::NetworkResourceLoader
@@ -775,6 +817,11 @@ class DevToolsUIBindings::FrontendWebContentsObserver
       content::NavigationHandle* navigation_handle) override;
   void DocumentOnLoadCompletedInPrimaryMainFrame() override;
   void PrimaryPageChanged(content::Page& page) override;
+#if BUILDFLAG(IS_ANDROID)
+  // On desktop, theme changes arrive via
+  // ThemeServiceObserver::OnThemeChanged().
+  void OnColorProviderChanged() override;
+#endif
 
   raw_ptr<DevToolsUIBindings> devtools_bindings_;
 };
@@ -800,8 +847,7 @@ GURL DevToolsUIBindings::SanitizeFrontendURL(const GURL& url) {
 // static
 bool DevToolsUIBindings::IsValidFrontendURL(const GURL& url) {
   if (url.SchemeIs(content::kChromeUIScheme) &&
-      url.GetHost() == content::kChromeUITracingHost && !url.has_query() &&
-      !url.has_ref()) {
+      url.GetHost() == content::kChromeUITracesHost && !url.has_ref()) {
     return true;
   }
 
@@ -860,6 +906,12 @@ void DevToolsUIBindings::FrontendWebContentsObserver::PrimaryPageChanged(
     content::Page&) {
   devtools_bindings_->PrimaryPageChanged();
 }
+
+#if BUILDFLAG(IS_ANDROID)
+void DevToolsUIBindings::FrontendWebContentsObserver::OnColorProviderChanged() {
+  devtools_bindings_->OnColorProviderChanged();
+}
+#endif
 
 // DevToolsUIBindings ---------------------------------------------------------
 
@@ -941,6 +993,8 @@ DevToolsUIBindings::DevToolsUIBindings(content::WebContents* web_contents)
   is_local_frontend_ =
       (!previous_bindings || previous_bindings->is_local_frontend_) &&
       !HasUntrustedOpenerChain(web_contents_);
+  is_privileged_inspected_target_ =
+      previous_bindings && previous_bindings->is_privileged_inspected_target_;
   has_previous_frontend_host_ =
       previous_bindings && (previous_bindings->frontend_host_ ||
                             previous_bindings->has_previous_frontend_host_);
@@ -1511,22 +1565,34 @@ void DevToolsUIBindings::SaveToFile(const std::string& url,
                                     const std::string& content,
                                     bool save_as,
                                     bool is_base64) {
-  if (!is_local_frontend_) {
-    CanceledFileSaveAs(url);
-    return;
+  const bool is_remote = !is_local_frontend_;
+  if (is_remote) {
+    if (pending_remote_save_dialog_) {
+      CanceledFileSaveAs(url, /*is_remote=*/false);
+      return;
+    }
+    // Remote frontends may only write to files the user picks in a Save As
+    // dialog shown for this save.
+    file_helper_.RestrictToUserMediatedSaves();
+    pending_remote_save_dialog_ = true;
   }
   file_helper_.Save(
       url, content, save_as, is_base64,
       base::BindOnce(&DevToolsSelectFileDialog::SelectFile, web_contents_,
                      ui::SelectFileDialog::SELECT_SAVEAS_FILE),
       base::BindOnce(&DevToolsUIBindings::FileSavedAs,
-                     weak_factory_.GetWeakPtr(), url),
+                     weak_factory_.GetWeakPtr(), url, is_remote),
       base::BindOnce(&DevToolsUIBindings::CanceledFileSaveAs,
-                     weak_factory_.GetWeakPtr(), url));
+                     weak_factory_.GetWeakPtr(), url, is_remote));
 }
 
 void DevToolsUIBindings::AppendToFile(const std::string& url,
                                       const std::string& content) {
+  if (!is_local_frontend_) {
+    // Drops files saved while the frontend was still local, so that a remote
+    // frontend can only append to files the user picked for it.
+    file_helper_.RestrictToUserMediatedSaves();
+  }
   file_helper_.Append(url, content,
                       base::BindOnce(&DevToolsUIBindings::AppendedTo,
                                      weak_factory_.GetWeakPtr(), url));
@@ -1597,10 +1663,26 @@ void DevToolsUIBindings::ConnectAutomaticFileSystem(
     return;
   }
 
+  // Connecting is asynchronous, so the frontend or inspected page can navigate
+  // mid-flight; a different page must not inherit the connection.
+  auto can_connect_callback = base::BindRepeating(
+      [](base::WeakPtr<DevToolsUIBindings> bindings,
+         const std::optional<url::Origin>& expected_origin) {
+        return bindings && expected_origin &&
+               bindings->IsTrustedLocalFrontend() &&
+               GetAllowedAutomaticFileSystemOrigin(
+                   bindings->delegate_->GetInspectedWebContents()) ==
+                   expected_origin;
+      },
+      weak_factory_.GetWeakPtr(),
+      GetAllowedAutomaticFileSystemOrigin(
+          delegate_->GetInspectedWebContents()));
+
   file_helper_.ConnectAutomaticFileSystem(
       file_system_path, uuid, add_if_missing,
       BindRepeating(&DevToolsUIBindings::HandleDirectoryPermissions,
                     weak_factory_.GetWeakPtr()),
+      std::move(can_connect_callback),
       BindOnce(&DevToolsUIBindings::ConnectAutomaticFileSystemDone,
                weak_factory_.GetWeakPtr(), std::move(callback)));
 }
@@ -2401,6 +2483,18 @@ base::DictValue DevToolsUIBindings::GetHostConfigDictionary(Profile* profile) {
           "enabled", base::FeatureList::IsEnabled(
                          ::features::kDevToolsAiNaturalLanguageInterface)));
 
+  response_dict.Set(
+      "devToolsAiAssistanceFirstPromptConsent",
+      base::DictValue().Set(
+          "enabled", base::FeatureList::IsEnabled(
+                         ::features::kDevToolsAiAssistanceFirstPromptConsent)));
+
+  response_dict.Set(
+      "devToolsAiAssistanceWebMcp",
+      base::DictValue().Set("enabled",
+                            base::FeatureList::IsEnabled(
+                                ::features::kDevToolsAiAssistanceWebMcp)));
+
   return response_dict;
 }
 
@@ -2598,7 +2692,7 @@ void DevToolsUIBindings::SetChromeFlag(const std::string& flag_name,
 }
 
 void DevToolsUIBindings::RequestRestart() {
-  chrome::AttemptRestart();
+  chrome::AttemptRestart(chrome::RestartReason::kConfigurationChanged);
 }
 
 void DevToolsUIBindings::MaybeStartLogging() {
@@ -2607,7 +2701,7 @@ void DevToolsUIBindings::MaybeStartLogging() {
     session_start_time_ = base::TimeTicks::Now();
     base::DictValue sync_info = GetSyncInformationForProfile(profile_);
     int64_t session_tags = 0;
-    bool is_signed_in = sync_info.FindBool("accountEmail").has_value() &&
+    bool is_signed_in = sync_info.FindStr("accountEmail").has_value() &&
                         !sync_info.FindBool("isSyncPaused").value_or(false);
     if (is_signed_in) {
       session_tags |= SessionTags::kUserSignedIn;
@@ -2766,12 +2860,21 @@ void DevToolsUIBindings::DevicesUpdated(const std::string& source,
 }
 
 void DevToolsUIBindings::FileSavedAs(const std::string& url,
+                                     bool is_remote,
                                      const std::string& file_system_path) {
+  if (is_remote) {
+    pending_remote_save_dialog_ = false;
+  }
+  // Do not expose local filesystem paths to remote frontends.
   CallClientMethod("DevToolsAPI", "savedURL", base::Value(url),
-                   base::Value(file_system_path));
+                   base::Value(is_local_frontend_ ? file_system_path : ""));
 }
 
-void DevToolsUIBindings::CanceledFileSaveAs(const std::string& url) {
+void DevToolsUIBindings::CanceledFileSaveAs(const std::string& url,
+                                            bool is_remote) {
+  if (is_remote) {
+    pending_remote_save_dialog_ = false;
+  }
   CallClientMethod("DevToolsAPI", "canceledSaveURL", base::Value(url));
 }
 
@@ -2976,10 +3079,55 @@ void DevToolsUIBindings::OnPermissionDialogResult(
   std::move(callback).Run(result == permissions::PermissionAction::GRANTED);
 }
 
+void DevToolsUIBindings::UpdateIsPrivilegedInspectedTarget(
+    content::DevToolsAgentHost* target) {
+  if (is_privileged_inspected_target_) {
+    return;
+  }
+  auto is_privileged_web_contents = [](content::WebContents* wc) {
+    return wc && (wc->IsPrivileged() ||
+                  wc->GetOutermostWebContents()->IsPrivileged());
+  };
+  auto is_privileged_agent_host = [&](content::DevToolsAgentHost* host) {
+    if (!host) {
+      return false;
+    }
+    if (is_privileged_web_contents(host->GetWebContents())) {
+      return true;
+    }
+    content::RenderProcessHost* process_host = host->GetProcessHost();
+    return process_host && process_host->IsPrivileged();
+  };
+
+  if (is_privileged_web_contents(delegate_->GetInspectedWebContents()) ||
+      is_privileged_agent_host(target ? target : agent_host_.get())) {
+    is_privileged_inspected_target_ = true;
+    return;
+  }
+  if (!initial_target_id_.empty()) {
+    scoped_refptr<content::DevToolsAgentHost> initial_target =
+        content::DevToolsAgentHost::GetForId(initial_target_id_);
+    if (is_privileged_agent_host(initial_target.get())) {
+      is_privileged_inspected_target_ = true;
+    }
+  }
+}
+
+bool DevToolsUIBindings::IsInspectingPrivilegedTarget() {
+  UpdateIsPrivilegedInspectedTarget();
+  return is_privileged_inspected_target_;
+}
+
 void DevToolsUIBindings::AddDevToolsExtensionsToClient() {
   // Remote frontends are untrusted: do not expose the installed extension
   // inventory/policies or grant extension origins to their process.
   if (!is_local_frontend_) {
+    return;
+  }
+  // Privileged WebContents (and frames/workers hosted in their processes) must
+  // be invisible to extensions, matching the invariant in
+  // chrome/browser/extensions/api/debugger/debugger_api.cc.
+  if (IsInspectingPrivilegedTarget()) {
     return;
   }
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
@@ -3050,7 +3198,7 @@ void DevToolsUIBindings::AddDevToolsExtensionsToClient() {
 }
 
 void DevToolsUIBindings::UpdateOriginsForbiddenForExtensions() {
-  if (!is_local_frontend_) {
+  if (!is_local_frontend_ || IsInspectingPrivilegedTarget()) {
     return;
   }
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
@@ -3117,7 +3265,7 @@ void DevToolsUIBindings::OnShutdown(extensions::ExtensionRegistry* registry) {
 
 void DevToolsUIBindings::RegisterExtensionsAPI(const std::string& origin,
                                                const std::string& script) {
-  if (!is_local_frontend_) {
+  if (!is_local_frontend_ || IsInspectingPrivilegedTarget()) {
     return;
   }
   extensions_api_[origin + "/"] = script;
@@ -3219,11 +3367,14 @@ void DevToolsUIBindings::RegisterAidaClientEvent(DispatchCallback callback,
 
 void DevToolsUIBindings::SetDelegate(Delegate* delegate) {
   delegate_.reset(delegate);
+  UpdateIsPrivilegedInspectedTarget();
   MaybeStartLogging();
 }
 
 void DevToolsUIBindings::TransferDelegate(DevToolsUIBindings& other) {
   std::swap(delegate_, other.delegate_);
+  other.is_privileged_inspected_target_ |= is_privileged_inspected_target_;
+  other.UpdateIsPrivilegedInspectedTarget();
   if (auto agent_host = agent_host_) {
     Detach();
     other.AttachTo(agent_host);
@@ -3236,6 +3387,7 @@ void DevToolsUIBindings::AttachTo(
     Detach();
   }
   agent_host_ = agent_host;
+  UpdateIsPrivilegedInspectedTarget(agent_host_.get());
   InnerAttach();
 }
 
@@ -3244,6 +3396,7 @@ void DevToolsUIBindings::AttachViaBrowserTarget(
   CHECK(!agent_host_ ||
             agent_host->GetType() == content::DevToolsAgentHost::kTypeBrowser,
         base::NotFatalUntil::M161);
+  UpdateIsPrivilegedInspectedTarget(agent_host.get());
   if (!agent_host_) {
     agent_host_ = content::DevToolsAgentHost::CreateForBrowser(
         nullptr /* tethering_task_runner */,
@@ -3392,7 +3545,8 @@ void DevToolsUIBindings::ReadyToCommitNavigation(
     return;
   }
 
-  if (!frontend_host_ || !is_local_frontend_) {
+  if (!frontend_host_ || !is_local_frontend_ ||
+      IsInspectingPrivilegedTarget()) {
     return;
   }
 
@@ -3423,6 +3577,13 @@ void DevToolsUIBindings::PrimaryPageChanged() {
     SetDevicesUpdatesEnabled(false);
   }
 }
+
+#if BUILDFLAG(IS_ANDROID)
+void DevToolsUIBindings::OnColorProviderChanged() {
+  CallClientMethod("DevToolsAPI", "colorThemeChanged",
+                   base::Value(GetUserColorSource(profile_)));
+}
+#endif
 
 void DevToolsUIBindings::FrontendLoaded() {
   if (frontend_loaded_) {

@@ -17,7 +17,6 @@
 #import "ios/chrome/browser/lens/ui_bundled/lens_coordinator.h"
 #import "ios/chrome/browser/lens_overlay/coordinator/lens_overlay_presentation_environment.h"
 #import "ios/chrome/browser/main/ui/browser_layout_consumer.h"
-#import "ios/chrome/browser/omnibox/ui/omnibox_focus_delegate.h"
 #import "ios/chrome/browser/omnibox/ui/popup/omnibox_popup_presenter.h"
 #import "ios/chrome/browser/shared/coordinator/scene/state/lens_overlay_state_notifier.h"
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_list.h"
@@ -28,10 +27,9 @@
 @class BookmarksCoordinator;
 @class BrowserContentViewController;
 @protocol BrowserCoordinatorCommands;
-@protocol DefaultPromoNonModalPresentationDelegate;
+@class BrowserLayoutState;
 @protocol FindInPageCommands;
 class FullscreenBrowserAgent;
-class FullscreenController;
 @protocol GeminiCommands;
 @protocol HelpCommands;
 @protocol IncognitoReauthCommands;
@@ -52,6 +50,7 @@ class TabUsageRecorderBrowserAgent;
 @protocol ToolbarCommands;
 class UrlLoadingBrowserAgent;
 @protocol VoiceSearchController;
+enum class VoiceSearchEntryPoint;
 
 struct BrowserViewControllerDependencies {
   ToolbarAccessoryPresenter* toolbarAccessoryPresenter;
@@ -61,7 +60,6 @@ struct BrowserViewControllerDependencies {
   SideSwipeCoordinator* sideSwipeCoordinator;
   BookmarksCoordinator* bookmarksCoordinator;
   raw_ptr<FullscreenBrowserAgent> fullscreenBrowserAgent;
-  raw_ptr<FullscreenController> fullscreenController;
   id<BrowserCoordinatorCommands> browserCoordinatorHandler;
   id<TextZoomCommands> textZoomHandler;
   id<HelpCommands> helpHandler;
@@ -78,6 +76,7 @@ struct BrowserViewControllerDependencies {
   raw_ptr<SnapshotBrowserAgent> snapshotBrowserAgent;
   base::WeakPtr<WebStateList> webStateList;
   SafeAreaProvider* safeAreaProvider;
+  BrowserLayoutState* browserLayoutState;
 };
 
 // The top-level view controller for the browser UI. Manages other controllers
@@ -89,7 +88,6 @@ struct BrowserViewControllerDependencies {
                                           LensPresentationDelegate,
                                           LensOverlayPresentationEnvironment,
                                           LensOverlayStateNotifierObserver,
-                                          OmniboxFocusDelegate,
                                           OmniboxPopupPresenterDelegate,
                                           TabConsumer,
                                           ToolbarHeightDelegate,
@@ -119,10 +117,6 @@ struct BrowserViewControllerDependencies {
 // Whether web usage is enabled for the WebStates in `self.browser`.
 @property(nonatomic) BOOL webUsageEnabled;
 
-// Presentation delegate for the non-modal default browser promo.
-@property(nonatomic, weak) id<DefaultPromoNonModalPresentationDelegate>
-    nonModalPromoPresentationDelegate;
-
 // Command handler for Gemini commands.
 @property(nonatomic, weak) id<GeminiCommands> geminiHandler;
 
@@ -136,6 +130,11 @@ struct BrowserViewControllerDependencies {
 @property(nonatomic, assign) const BrowserViewVisibilityStateChangedCallback&
     browserViewVisibilityStateChangedCallback;
 
+// Left and right insets of the vertical sidebar (iPhone Duo folded), which the
+// web content spans while laying its pages out beside it. Zero unless the
+// sidebar is active.
+@property(nonatomic, readonly) UIEdgeInsets verticalSidebarInsets;
+
 // Opens a new tab as if originating from `originPoint` and `focusOmnibox`.
 - (void)openNewTabFromOriginPoint:(CGPoint)originPoint
                      focusOmnibox:(BOOL)focusOmnibox
@@ -146,9 +145,14 @@ struct BrowserViewControllerDependencies {
 // with.
 - (void)appendTabAddedCompletion:(ProceduralBlock)tabAddedCompletion;
 
-// Shows the legacy Voice Search UI.
+// Shows the legacy Voice Search UI, attributed to `entryPoint`. If a new tab
+// animation is in progress, Voice Search starts once it finishes.
 // TODO(crbug.com/549858749): Remove once the legacy Voice Search UI is removed.
-- (void)startVoiceSearch;
+- (void)startVoiceSearchFromEntryPoint:(VoiceSearchEntryPoint)entryPoint;
+
+// Stops the legacy Voice Search spoken result playback, if playing.
+// TODO(crbug.com/549858749): Remove once the legacy Voice Search UI is removed.
+- (void)stopLegacyVoiceSearchAudio;
 
 // Dismisses all presented views, excluding the omnibox if `dismissOmnibox` is
 // NO, then calls `completion`. if `dismissPresentedViewController` is NO, the

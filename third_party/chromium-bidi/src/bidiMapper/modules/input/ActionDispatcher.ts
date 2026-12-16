@@ -55,6 +55,14 @@ const IS_MAC_DECL = (() => {
   return navigator.platform.toLowerCase().includes('mac');
 }).toString();
 
+// Blink's `WebKeyboardEvent::text` and `unmodified_text` are fixed-size
+// null-terminated UTF-16 buffers (`kTextLengthCap = 4`), so CDP
+// `Input.dispatchKeyEvent` rejects `text` or `unmodifiedText` with >= 4
+// UTF-16 code units (e.g. flag, skin-tone, or ZWJ emoji graphemes).
+// See `third_party/blink/public/common/input/web_keyboard_event.h` and
+// `content/browser/devtools/protocol/input_handler.cc`.
+const MAX_CDP_KEY_EVENT_TEXT_LENGTH = 3;
+
 /** Resolves on the next animation frame of a visible document. */
 const WAIT_FOR_ANIMATION_FRAME_DECL = (() => {
   return new Promise<void>((resolve) => {
@@ -509,7 +517,7 @@ export class ActionDispatcher {
             tiltX,
             tiltY,
             twist,
-            force: pressure,
+            force: pressure ?? 0.5,
           },
         );
         break;
@@ -573,6 +581,7 @@ export class ActionDispatcher {
             buttons: source.buttons,
             clickCount: source.getClickCount(button),
             pointerType,
+            force: source.pressed.size === 0 ? 0 : 0.5,
           },
         );
       case Input.PointerType.Touch:
@@ -674,7 +683,7 @@ export class ActionDispatcher {
                     tiltX,
                     tiltY,
                     twist,
-                    force: pressure,
+                    force: pressure ?? 0,
                   },
                 ),
               );
@@ -699,7 +708,7 @@ export class ActionDispatcher {
                   tiltX,
                   tiltY,
                   twist,
-                  force: pressure,
+                  force: pressure ?? (source.pressed.size === 0 ? 0 : 0.5),
                 },
               );
             }
@@ -948,6 +957,7 @@ export class ActionDispatcher {
     // --- Platform-specific code begins here ---
     // The spread is a little hack so JS gives us an array of unicode characters
     // to measure.
+    const eventKey = getKeyEventKey(key, source, isGrapheme);
     const unmodifiedText = getKeyEventUnmodifiedText(key, source, isGrapheme);
     const text = getKeyEventText(code ?? '', source) ?? unmodifiedText;
     let command: string | undefined;
@@ -977,34 +987,55 @@ export class ActionDispatcher {
         // Intentionally empty.
       }
     }
-    const promises = [
-      this.#context.cdpTarget.cdpClient.sendCommand('Input.dispatchKeyEvent', {
-        type: text ? 'keyDown' : 'rawKeyDown',
+    const insertText =
+      text !== undefined && text.length > MAX_CDP_KEY_EVENT_TEXT_LENGTH
+        ? text
+        : undefined;
+    const cdpText = insertText ? undefined : text;
+    const cdpUnmodifiedText =
+      unmodifiedText !== undefined &&
+      unmodifiedText.length > MAX_CDP_KEY_EVENT_TEXT_LENGTH
+        ? undefined
+        : unmodifiedText;
+    const keyDownPromise = this.#context.cdpTarget.cdpClient.sendCommand(
+      'Input.dispatchKeyEvent',
+      {
+        type: cdpText ? 'keyDown' : 'rawKeyDown',
         windowsVirtualKeyCode: KeyToKeyCode[key],
-        key,
+        key: eventKey,
         code,
-        text,
-        unmodifiedText,
+        text: cdpText,
+        unmodifiedText: cdpUnmodifiedText,
         autoRepeat: repeat,
         isSystemKey: source.alt || undefined,
         location: location < 3 ? location : undefined,
         isKeypad: location === 3,
         modifiers,
         commands: command ? [command] : undefined,
-      }),
-    ];
-    // Drag cancelling happens on escape.
-    if (key === 'Escape') {
-      if (
-        !source.alt &&
-        ((isMacOS && !source.ctrl && !source.meta) || !isMacOS)
-      ) {
-        promises.push(
-          this.#context.cdpTarget.cdpClient.sendCommand('Input.cancelDragging'),
-        );
+      },
+    );
+    if (insertText) {
+      await keyDownPromise;
+      await this.#context.cdpTarget.cdpClient.sendCommand('Input.insertText', {
+        text: insertText,
+      });
+    } else {
+      const promises: Promise<unknown>[] = [keyDownPromise];
+      // Drag cancelling happens on escape.
+      if (key === 'Escape') {
+        if (
+          !source.alt &&
+          ((isMacOS && !source.ctrl && !source.meta) || !isMacOS)
+        ) {
+          promises.push(
+            this.#context.cdpTarget.cdpClient.sendCommand(
+              'Input.cancelDragging',
+            ),
+          );
+        }
       }
+      await Promise.all(promises);
     }
-    await Promise.all(promises);
     // --- Platform-specific code ends here ---
   }
 
@@ -1042,17 +1073,27 @@ export class ActionDispatcher {
     // --- Platform-specific code begins here ---
     // The spread is a little hack so JS gives us an array of unicode characters
     // to measure.
+    const eventKey = getKeyEventKey(key, source, isGrapheme);
     const unmodifiedText = getKeyEventUnmodifiedText(key, source, isGrapheme);
     const text = getKeyEventText(code ?? '', source) ?? unmodifiedText;
+    const cdpText =
+      text !== undefined && text.length > MAX_CDP_KEY_EVENT_TEXT_LENGTH
+        ? undefined
+        : text;
+    const cdpUnmodifiedText =
+      unmodifiedText !== undefined &&
+      unmodifiedText.length > MAX_CDP_KEY_EVENT_TEXT_LENGTH
+        ? undefined
+        : unmodifiedText;
     return this.#context.cdpTarget.cdpClient.sendCommand(
       'Input.dispatchKeyEvent',
       {
         type: 'keyUp',
         windowsVirtualKeyCode: KeyToKeyCode[key],
-        key,
+        key: eventKey,
         code,
-        text,
-        unmodifiedText,
+        text: cdpText,
+        unmodifiedText: cdpUnmodifiedText,
         location: location < 3 ? location : undefined,
         isSystemKey: source.alt || undefined,
         isKeypad: location === 3,
@@ -1062,6 +1103,20 @@ export class ActionDispatcher {
     // --- Platform-specific code ends here ---
   }
 }
+
+const getKeyEventKey = (
+  key: string,
+  source: KeySource,
+  isGrapheme: boolean,
+): string => {
+  if (!isGrapheme && [...key].length === 1 && source.shift) {
+    const shifted = key.toLocaleUpperCase('en-US');
+    if ([...shifted].length === 1) {
+      return shifted;
+    }
+  }
+  return key;
+};
 
 /**
  * Translates a non-grapheme key to either an `undefined` for a special keys, or a single
@@ -1084,9 +1139,7 @@ const getKeyEventUnmodifiedText = (
   // If key is not a single character, it is a normalized key value, and should be
   // presented as key, not text in the CDP command.
   return [...key].length === 1
-    ? source.shift
-      ? key.toLocaleUpperCase('en-US')
-      : key
+    ? getKeyEventKey(key, source, isGrapheme)
     : undefined;
 };
 

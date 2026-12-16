@@ -268,6 +268,7 @@ class LayerTreeHostTestScrollTimingBuffer : public LayerTreeHostTest {
     EXPECT_THAT(snapshot.records,
                 testing::ElementsAre(ScrollTimingInfo{
                     .start_time = start_time_,
+                    .first_frame_time = presentation_time,
                     .end_time = presentation_time,
                     .input_type = ui::ScrollInputType::kTouchscreen,
                     .element_id = ElementId(11),
@@ -8896,7 +8897,6 @@ class LayerTreeHostTestSubmitFrameMetadata : public LayerTreeHostTest {
     EXPECT_EQ(1, ++num_swaps_);
 
     EXPECT_EQ(drawn_viewport_, frame.render_pass_list.back()->output_rect);
-    EXPECT_EQ(0.5f, frame.metadata.min_page_scale_factor);
     EXPECT_EQ(0u, frame.resource_list.size());
     EXPECT_EQ(1u, frame.render_pass_list.size());
 
@@ -9047,10 +9047,9 @@ class LayerTreeHostTestQueueImageDecode : public LayerTreeHostTest {
       return;
     first_ = false;
 
-    image_ =
-        DrawImage(CreateDiscardablePaintImage(gfx::Size(400, 400)), false,
-                  SkIRect::MakeWH(400, 400), PaintFlags::FilterQuality::kNone,
-                  SkM44(), PaintImage::kDefaultFrameIndex, TargetColorParams());
+    image_ = DrawImage(CreateDiscardablePaintImage(gfx::Size(400, 400)), false,
+                       SkIRect::MakeWH(400, 400),
+                       PaintFlags::FilterQuality::kNone, SkM44());
     auto callback = base::BindRepeating(
         &LayerTreeHostTestQueueImageDecode::ImageDecodeFinished,
         base::Unretained(this));
@@ -9066,14 +9065,18 @@ class LayerTreeHostTestQueueImageDecode : public LayerTreeHostTest {
       return;
     EXPECT_FALSE(
         impl->tile_manager()->checker_image_tracker().ShouldCheckerImage(
-            image_, WhichTree::PENDING_TREE));
+            DrawImageWithTarget(image_, 1.f, PaintImage::kDefaultFrameIndex,
+                                TargetColorParams()),
+            WhichTree::PENDING_TREE));
   }
 
   void CommitCompleteOnThread(LayerTreeHostImpl* impl) override {
     one_commit_done_ = true;
     EXPECT_FALSE(
         impl->tile_manager()->checker_image_tracker().ShouldCheckerImage(
-            image_, WhichTree::PENDING_TREE));
+            DrawImageWithTarget(image_, 1.f, PaintImage::kDefaultFrameIndex,
+                                TargetColorParams()),
+            WhichTree::PENDING_TREE));
   }
 
   void ImageDecodeFinished(bool decode_succeeded) {
@@ -12209,6 +12212,16 @@ class LayerTreeHostTestDetachInputDelegateAndRenderFrameObserver
     EndTest();
   }
 
+ protected:
+  void AssertDestroyedOnImpl(CompletionEvent* event) {
+    EXPECT_TRUE(did_shutdown_input_handler_);
+    EXPECT_TRUE(did_shutdown_render_frame_observer_);
+    event->Signal();
+  }
+
+  // Can be accessed on both threads.
+  scoped_refptr<base::SingleThreadTaskRunner> impl_task_runner_;
+
  private:
   class FakeRenderFrameMetadataObserver : public RenderFrameMetadataObserver {
    public:
@@ -12257,20 +12270,49 @@ class LayerTreeHostTestDetachInputDelegateAndRenderFrameObserver
     event->Signal();
   }
 
-  void AssertDestroyedOnImpl(CompletionEvent* event) {
-    EXPECT_TRUE(did_shutdown_input_handler_);
-    EXPECT_TRUE(did_shutdown_render_frame_observer_);
-    event->Signal();
-  }
-
-  // Can be accessed on both threads.
-  scoped_refptr<base::SingleThreadTaskRunner> impl_task_runner_;
-
   // Accessed only on the impl thread.
   bool did_shutdown_input_handler_ = false;
   bool did_shutdown_render_frame_observer_ = false;
 };
 MULTI_THREAD_TEST_F(LayerTreeHostTestDetachInputDelegateAndRenderFrameObserver);
+
+class LayerTreeHostTestDetachInputDelegateAndRenderFrameObserverAsync
+    : public LayerTreeHostTestDetachInputDelegateAndRenderFrameObserver {
+ public:
+  void DidCommit() override {
+    // Pause the impl thread before starting async detach so we verify the
+    // main thread returns without deadlocking behind a busy impl thread.
+    CompletionEvent impl_paused;
+    CompletionEvent release_impl;
+    impl_task_runner_->PostTask(
+        FROM_HERE,
+        base::BindOnce(
+            [](CompletionEvent* paused, CompletionEvent* release) {
+              paused->Signal();
+              release->Wait();
+            },
+            base::Unretained(&impl_paused), base::Unretained(&release_impl)));
+    impl_paused.Wait();
+
+    layer_tree_host()->DetachInputDelegateAndRenderFrameObserver(
+        /*wait_for_completion=*/false);
+
+    // Unblock the impl thread and queue a FIFO barrier to verify the async
+    // detach task completed teardown on the impl thread.
+    release_impl.Signal();
+    CompletionEvent event;
+    impl_task_runner_->PostTask(
+        FROM_HERE,
+        base::BindOnce(
+            &LayerTreeHostTestDetachInputDelegateAndRenderFrameObserverAsync::
+                AssertDestroyedOnImpl,
+            base::Unretained(this), base::Unretained(&event)));
+    event.Wait();
+    EndTest();
+  }
+};
+MULTI_THREAD_TEST_F(
+    LayerTreeHostTestDetachInputDelegateAndRenderFrameObserverAsync);
 
 class LayerTreeHostTestSetMaxSafeAreaInsets : public LayerTreeHostTest {
  public:
@@ -12938,6 +12980,56 @@ class LayerTreeHostTestResizeCoalescesProxyMainCommitRequests
 };
 
 MULTI_THREAD_TEST_F(LayerTreeHostTestResizeCoalescesProxyMainCommitRequests);
+
+class LayerTreeHostTestLowLatencyMetadata : public LayerTreeHostTest {
+ public:
+  void BeginTest() override {
+    armed_deadline_ = base::TimeTicks::Now() + base::Seconds(10);
+    layer_tree_host()->SetLowLatencyUntil(armed_deadline_);
+    observed_armed_deadline_ =
+        layer_tree_host()->GetLowLatencyUntilForTesting();
+    PostSetNeedsCommitToMainThread();
+  }
+
+  void DidCommitAndDrawFrame() override {
+    if (!cleared_) {
+      cleared_ = true;
+      layer_tree_host()->SetLowLatencyUntil(base::TimeTicks());
+      observed_cleared_deadline_ =
+          layer_tree_host()->GetLowLatencyUntilForTesting();
+      layer_tree_host()->SetNeedsCommitWithForcedRedraw();
+    }
+  }
+
+  void DisplayReceivedCompositorFrameOnThread(
+      const viz::CompositorFrame& frame) override {
+    ++num_swaps_;
+    if (num_swaps_ == 1) {
+      first_frame_prefers_low_latency_ = frame.metadata.prefers_low_latency;
+      return;
+    }
+    second_frame_prefers_low_latency_ = frame.metadata.prefers_low_latency;
+    EndTest();
+  }
+
+  void AfterTest() override {
+    EXPECT_EQ(observed_armed_deadline_, armed_deadline_);
+    EXPECT_TRUE(observed_cleared_deadline_.is_null());
+    EXPECT_TRUE(first_frame_prefers_low_latency_);
+    EXPECT_FALSE(second_frame_prefers_low_latency_);
+  }
+
+ private:
+  base::TimeTicks armed_deadline_;
+  base::TimeTicks observed_armed_deadline_;
+  base::TimeTicks observed_cleared_deadline_;
+  bool cleared_ = false;
+  int num_swaps_ = 0;
+  bool first_frame_prefers_low_latency_ = false;
+  bool second_frame_prefers_low_latency_ = true;
+};
+
+SINGLE_AND_MULTI_THREAD_TEST_F(LayerTreeHostTestLowLatencyMetadata);
 
 }  // namespace
 }  // namespace cc

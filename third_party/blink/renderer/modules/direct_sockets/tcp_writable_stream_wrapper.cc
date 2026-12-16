@@ -8,9 +8,11 @@
 
 #include "base/metrics/histogram_functions.h"
 #include "base/notreached.h"
+#include "base/task/single_thread_task_runner.h"
 #include "mojo/public/cpp/system/handle_signals_state.h"
 #include "mojo/public/cpp/system/simple_watcher.h"
 #include "net/base/net_errors.h"
+#include "third_party/blink/public/platform/task_type.h"
 #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_throw_dom_exception.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_typedefs.h"
@@ -43,8 +45,14 @@ TCPWritableStreamWrapper::TCPWritableStreamWrapper(
     : WritableStreamWrapper(script_state),
       on_close_(std::move(on_close)),
       data_pipe_(std::move(handle)),
-      write_watcher_(FROM_HERE, mojo::SimpleWatcher::ArmingPolicy::MANUAL),
-      close_watcher_(FROM_HERE, mojo::SimpleWatcher::ArmingPolicy::AUTOMATIC),
+      write_watcher_(FROM_HERE,
+                     mojo::SimpleWatcher::ArmingPolicy::MANUAL,
+                     ExecutionContext::From(script_state)
+                         ->GetTaskRunner(TaskType::kNetworking)),
+      close_watcher_(FROM_HERE,
+                     mojo::SimpleWatcher::ArmingPolicy::AUTOMATIC,
+                     ExecutionContext::From(script_state)
+                         ->GetTaskRunner(TaskType::kNetworking)),
       inspector_id_(inspector_id) {
   write_watcher_.Watch(data_pipe_.get(), MOJO_HANDLE_SIGNAL_WRITABLE,
                        MOJO_TRIGGER_CONDITION_SIGNALS_SATISFIED,
@@ -176,8 +184,10 @@ size_t TCPWritableStreamWrapper::WriteDataSynchronously(
 
   switch (result) {
     case MOJO_RESULT_OK:
-    case MOJO_RESULT_SHOULD_WAIT:
       return actually_written_bytes;
+
+    case MOJO_RESULT_SHOULD_WAIT:
+      return 0;
 
     case MOJO_RESULT_FAILED_PRECONDITION:
       // Will be handled by |close_watcher_|.
@@ -246,7 +256,7 @@ void TCPWritableStreamWrapper::ErrorStream(int32_t error_code) {
   // ScriptValue.
   ScriptState::Scope scope{script_state};
 
-  auto exception = V8ThrowDOMException::CreateOrDie(
+  auto exception = V8ThrowDOMException::CreateOrEmpty(
       script_state->GetIsolate(), DOMExceptionCode::kNetworkError, message);
 
   // Can be already reset due to HandlePipeClosed() called previously.
@@ -255,9 +265,13 @@ void TCPWritableStreamWrapper::ErrorStream(int32_t error_code) {
   }
 
   if (write_promise_resolver_) {
-    write_promise_resolver_->Reject(exception);
+    if (exception.IsEmpty()) {
+      write_promise_resolver_->Detach();
+    } else {
+      write_promise_resolver_->Reject(exception);
+    }
     write_promise_resolver_ = nullptr;
-  } else {
+  } else if (!exception.IsEmpty()) {
     Controller()->error(script_state,
                         ScriptValue(script_state->GetIsolate(), exception));
   }

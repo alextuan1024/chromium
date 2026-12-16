@@ -14,9 +14,11 @@
 #include "base/barrier_callback.h"
 #include "base/check_deref.h"
 #include "base/feature_list.h"
+#include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/logging.h"
+#include "base/task/bind_post_task.h"
 #include "base/types/pass_key.h"
 #include "components/autofill/content/browser/bad_message.h"
 #include "components/autofill/content/browser/content_autofill_driver_factory.h"
@@ -28,12 +30,15 @@
 #include "components/autofill/core/common/autofill_debug_features.h"
 #include "components/autofill/core/common/autofill_features.h"
 #include "components/autofill/core/common/autofill_util.h"
+#include "components/autofill/core/common/email_verification_params.h"
 #include "components/autofill/core/common/form_data_predictions.h"
+#include "components/autofill/core/common/mojom/autofill_types.mojom-shared.h"
 #include "components/autofill/core/common/signatures.h"
 #include "components/autofill/core/common/unique_ids.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/web_contents.h"
+#include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "mojo/public/cpp/bindings/message.h"
 #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-shared.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
@@ -376,6 +381,10 @@ void ContentAutofillDriver::TriggerFormExtractionInAllFrames(
   std::erase_if(drivers, [](const autofill::AutofillDriver* driver) {
     return !driver->IsActive();
   });
+  // Post `form_extraction_finished_callback` because the default-invoke
+  // wrapper below can run synchronously from `~ContentAutofillDriver()` when
+  // a frame detaches during
+  // `ContentAutofillDriverFactory::RenderFrameDeleted()`.
   auto barrier_callback = base::BarrierCallback<bool>(
       drivers.size(),
       base::BindOnce(
@@ -385,11 +394,15 @@ void ContentAutofillDriver::TriggerFormExtractionInAllFrames(
             std::move(form_extraction_finished_callback)
                 .Run(std::ranges::all_of(successes, std::identity()));
           },
-          std::move(form_extraction_finished_callback)));
+          base::BindPostTaskToCurrentDefault(
+              std::move(form_extraction_finished_callback))));
   for (autofill::AutofillDriver* driver : drivers) {
     static_cast<ContentAutofillDriver*>(driver)
         ->GetAutofillAgent()
-        ->TriggerFormExtractionWithResponse(force, barrier_callback);
+        ->TriggerFormExtractionWithResponse(
+            force, mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+                       base::OnceCallback<void(bool)>(barrier_callback),
+                       /*success=*/false));
   }
 }
 
@@ -436,12 +449,16 @@ void ContentAutofillDriver::ExtractLabeledTextNodeValue(
 }
 
 void ContentAutofillDriver::LoadCustomFormControlScript(
-    const std::string& script) {
+    const std::string& script,
+    base::OnceCallback<void(mojom::CustomFormControlOperationResult)>
+        callback) {
   if (!IsActive()) {
+    std::move(callback).Run(
+        mojom::CustomFormControlOperationResult::kDocumentGone);
     return;
   }
   GetCustomFormControlAgent()->LoadUnsafeScript(
-      render_frame_host_->GetDocumentToken(), script, base::DoNothing());
+      render_frame_host_->GetDocumentToken(), script, std::move(callback));
 }
 
 // static
@@ -459,6 +476,10 @@ ContentAutofillDriver* ContentAutofillDriver::GetForRenderFrameHost(
 void ContentAutofillDriver::BindPendingReceiver(
     mojo::PendingAssociatedReceiver<mojom::AutofillDriver> pending_receiver,
     base::PassKey<ContentAutofillDriverFactory> pass_key) {
+  if (receiver_.is_bound()) {
+    mojo::ReportBadMessage("AutofillDriver is already bound.");
+    return;
+  }
   receiver_.Bind(std::move(pending_receiver));
 }
 
@@ -472,6 +493,10 @@ ContentAutofillDriver* ContentAutofillDriver::GetParent() {
     return nullptr;
   }
   return GetForRenderFrameHost(parent_rfh);
+}
+
+bool ContentAutofillDriver::IsMain() const {
+  return render_frame_host_->GetParent() == nullptr;
 }
 
 bool ContentAutofillDriver::IsActive() const {
@@ -540,10 +565,6 @@ bool ContentAutofillDriver::CanShowAutofillUi() const {
   // ignore the calls from inactive RFH as the renderer is not expecting a reply
   // and it doesn't lead to browser-renderer consistency issues.
   return render_frame_host_->IsActive();
-}
-
-bool ContentAutofillDriver::DocumentUsedWebOtp() const {
-  return render_frame_host_->DocumentUsedWebOTP();
 }
 
 std::optional<net::IsolationInfo> ContentAutofillDriver::GetIsolationInfo() {
@@ -653,11 +674,12 @@ void ContentAutofillDriver::RendererShouldSetSuggestionAvailability(
                suggestion_availability);
 }
 
-void ContentAutofillDriver::GetNonceForEmailVerification(
+void ContentAutofillDriver::GetEmailVerificationParams(
     FieldGlobalId email_field_id,
-    base::OnceCallback<void(const std::optional<std::string>&)> callback) {
-  RouteToAgent(router(), &AutofillDriverRouter::GetNonceForEmailVerification,
-               &mojom::AutofillAgent::GetNonceForEmailVerification,
+    base::OnceCallback<void(const std::optional<EmailVerificationParams>&)>
+        callback) {
+  RouteToAgent(router(), &AutofillDriverRouter::GetEmailVerificationParams,
+               &mojom::AutofillAgent::GetEmailVerificationParams,
                email_field_id, std::move(callback));
 }
 
@@ -699,12 +721,6 @@ void ContentAutofillDriver::TextFieldValueChanged(const FormData& form,
   RouteToManager(*this, router(), &AutofillDriverRouter::TextFieldValueChanged,
                  &AutofillManager::OnTextFieldValueChanged, form, field_id,
                  timestamp);
-}
-
-void ContentAutofillDriver::TextFieldDidScroll(const FormData& form,
-                                               FieldRendererId field_id) {
-  RouteToManager(*this, router(), &AutofillDriverRouter::TextFieldDidScroll,
-                 &AutofillManager::OnTextFieldDidScroll, form, field_id);
 }
 
 void ContentAutofillDriver::SelectControlSelectionChanged(

@@ -191,6 +191,7 @@ _builder(
 _builder(
     name = "win-asan-rel",
     os = os.WINDOWS_DEFAULT,
+    ssd = None,
     contact_team_email = "chrome-sanitizer-builder-owners@google.com",
     mirror_of = "ci/Win ASan Release",
 )
@@ -198,6 +199,7 @@ _builder(
 _builder(
     name = "win-asan-media-rel",
     os = os.WINDOWS_DEFAULT,
+    ssd = None,
     contact_team_email = "chrome-sanitizer-builder-owners@google.com",
     mirror_of = "ci/Win ASan Release Media",
 )
@@ -216,7 +218,7 @@ def _test_builder(**kwargs):
             ],
         ),
         experiments = {
-            "luci.buildbucket.run_in_turboci.grpc_client": 50,
+            "luci.buildbucket.run_in_turboci.grpc_client": 100,
             "luci.buildbucket.run_in_turboci": 100,
         },
         **kwargs
@@ -244,6 +246,7 @@ _test_builder(
 _test_builder(
     name = "win-x64-libfuzzer-asan-rel-tests",
     os = os.WINDOWS_DEFAULT,
+    ssd = None,
 )
 
 _test_builder(name = "linux-x64-centipede-asan-rel-tests")

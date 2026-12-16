@@ -22,7 +22,6 @@
 #include "chrome/browser/ui/views/tabs/tab/alert_indicator_button.h"
 #include "chrome/browser/ui/views/tabs/tab/tab_context_menu_controller.h"
 #include "chrome/common/buildflags.h"
-#include "components/performance_manager/public/freezing/freezing.h"
 #include "components/tabs/public/tab_interface.h"
 #include "third_party/skia/include/core/SkScalar.h"
 #include "ui/base/metadata/metadata_header_macros.h"
@@ -35,6 +34,7 @@
 
 class GlowHoverController;
 class SplitTabView;
+class TabAgentActivityPainter;
 class TabCloseButton;
 class TabCollectionNode;
 class TabIcon;
@@ -89,12 +89,6 @@ class TabView : public views::View,
 
   void StepLoadingAnimation(const base::TimeDelta& elapsed_time);
 
-  void CreateFreezingVote(FreezingVoteReason reason);
-  void ReleaseFreezingVote(FreezingVoteReason reason);
-  bool HasFreezingVote(FreezingVoteReason reason) const;
-  bool HasFreezingVote() const;
-  void UpdateFocusFreezing();
-
   void UpdateHovered(bool hovered);
   void ShowHover(TabStyle::ShowHoverStyle style);
   void HideHover(TabStyle::HideHoverStyle style);
@@ -114,6 +108,8 @@ class TabView : public views::View,
   bool IsClosing() const { return !collection_node_; }
   bool split() const { return split_; }
   bool pinned() const { return pinned_; }
+  bool HasAgentActivityEffect() const;
+  tabs::TabInterface* GetTabInterface();
   const tabs::TabInterface* GetTabInterface() const;
 
   GlowHoverController* GetHoverControllerForTesting() {
@@ -198,6 +194,7 @@ class TabView : public views::View,
 
   void UpdateHoverCard(HoverCardAnchorTarget* target,
                        HoverCardUpdateType hover_card_update_type);
+  void UpdateHoverCardForTabDataChanged();
   void OnHoverStateChanged();
 
   double GetHoverAnimationValue() const;
@@ -221,6 +218,9 @@ class TabView : public views::View,
   void UpdateLayerRoundedCorners();
 
   void UpdateZOrder();
+  void UpdateAgentActivityEffect();
+  void OnAgentActivityFadeOutComplete();
+  void PaintAgentActivityEffect(gfx::Canvas* canvas) const;
 
   TabView::LayoutManager* layout_manager();
 
@@ -234,6 +234,7 @@ class TabView : public views::View,
   const raw_ptr<AlertIndicatorButton> alert_indicator_;
   const raw_ptr<TabCloseButton> close_button_;
   raw_ptr<glic::TabUnderlineView> glic_tab_underline_view_ = nullptr;
+  std::unique_ptr<TabAgentActivityPainter> agent_activity_painter_;
 
   base::CallbackListSubscription node_destroyed_subscription_;
   base::CallbackListSubscription tab_state_changed_subscription_;
@@ -256,16 +257,6 @@ class TabView : public views::View,
   float hover_opacity_min_;
   float hover_opacity_max_;
   float radial_highlight_opacity_;
-
-  std::optional<performance_manager::freezing::FreezingVote>& GetFreezingVote(
-      FreezingVoteReason reason);
-
-  // Freezing vote held while the tab's group is collapsed.
-  std::optional<performance_manager::freezing::FreezingVote>
-      collapsed_freezing_vote_;
-  // Freezing vote held while another group is focused in focus mode.
-  std::optional<performance_manager::freezing::FreezingVote>
-      focus_mode_freezing_vote_;
 
   std::unique_ptr<tabs::TabDataObserver> tab_data_observer_;
 

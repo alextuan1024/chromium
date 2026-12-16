@@ -99,21 +99,39 @@ const base::FeatureParam<std::string> kCsdClipboardCopyApiLoaders{
     &kClientSideDetectionClipboardCopyApi, "Loaders",
     /*default_value=*/
     "curl,wget,invoke-webrequest,iwr,invoke-restmethod,irm,certutil,"
-    "bitsadmin,echo,cat,finger,gc"};
+    "bitsadmin,echo,cat,finger,gc,nslookup"};
 const base::FeatureParam<std::string> kCsdClipboardCopyApiRunners{
     &kClientSideDetectionClipboardCopyApi, "Runners",
     /*default_value=*/
     "powershell,cmd,invoke-expression,iex,bash,python,python3,perl,php,"
-    "conhost,ssh,sftp,wt,zsh,%comspec%,[scriptblock]"};
+    "conhost,ssh,sftp,wt,zsh,%comspec%,[scriptblock],pwsh,rundll32"};
 const base::FeatureParam<std::string> kCsdClipboardCopyApiRemoteRunners{
     &kClientSideDetectionClipboardCopyApi, "RemoteRunners",
     /*default_value=*/"mshta,[scriptblock]"};
 const base::FeatureParam<std::string> kCsdClipboardCopyApiDecoders{
     &kClientSideDetectionClipboardCopyApi, "Decoders",
-    /*default_value=*/"base64,base32,[convert]"};
+    /*default_value=*/"base64,base32,[convert],tr,-encodedcommand,-enc,-ec"};
 const base::FeatureParam<bool> kCSDClipboardCopyApiSuspiciousTokenFilter{
     &kClientSideDetectionClipboardCopyApi, "SuspiciousTokenFilter",
     /*default_value=*/true};
+
+BASE_FEATURE(kClientSideDetectionClipboardObfuscationSignals,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+constexpr base::FeatureParam<std::string>
+    kCsdClipboardCopyApiAdditionalDelimiters{
+        &kClientSideDetectionClipboardObfuscationSignals,
+        "AdditionalDelimiters", /*default_value=*/"='&"};
+constexpr base::FeatureParam<std::string> kCsdClipboardCopyApiLocators{
+    &kClientSideDetectionClipboardObfuscationSignals, "Locators",
+    /*default_value=*/"where,which"};
+constexpr base::FeatureParam<int>
+    kCsdClipboardCopyApiSubstringExpansionThreshold{
+        &kClientSideDetectionClipboardObfuscationSignals,
+        "SubstringExpansionThreshold", /*default_value=*/3};
+constexpr base::FeatureParam<int>
+    kCsdClipboardCopyApiVariableExpansionThreshold{
+        &kClientSideDetectionClipboardObfuscationSignals,
+        "VariableExpansionThreshold", /*default_value=*/3};
 
 BASE_FEATURE(kClientSideDetectionCopyFromSurface,
              base::FEATURE_DISABLED_BY_DEFAULT);
@@ -221,19 +239,15 @@ BASE_FEATURE(kClientSideDetectionScamDetectionRequestWithUrl,
 
 BASE_FEATURE(kClientSideDetectionScamScore, base::FEATURE_ENABLED_BY_DEFAULT);
 
+#if !BUILDFLAG(IS_IOS)
 BASE_FEATURE(kClientSideDetectionSecondForceRequestWithDelay,
              base::FEATURE_DISABLED_BY_DEFAULT);
 constexpr base::FeatureParam<int> kCsdForceRequestDelayMs{
     &kClientSideDetectionSecondForceRequestWithDelay, "RequestDelayMs", 2000};
-
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
-BASE_FEATURE(kClientSideDetectionServerModelForScamDetectionDesktop,
-             base::FEATURE_ENABLED_BY_DEFAULT);
-constexpr base::FeatureParam<int>
-    kClientSideDetectionServerModelMaxScansPerDayDesktop{
-        &kClientSideDetectionServerModelForScamDetectionDesktop,
-        "MaxIntelligentScansPerDayDesktop",
-        /*default_value=*/5};
+constexpr base::FeatureParam<bool>
+    kCsdForceRequestSkipSecondPingIfInnerTextUnchanged{
+        &kClientSideDetectionSecondForceRequestWithDelay,
+        "SkipIfInnerTextUnchanged", true};
 #endif
 
 #if BUILDFLAG(IS_IOS)
@@ -302,16 +316,6 @@ BASE_FEATURE(kCreateNotificationsAcceptedClientSafeBrowsingReports,
 
 BASE_FEATURE(kCreateWarningShownClientSafeBrowsingReports,
              base::FEATURE_ENABLED_BY_DEFAULT);
-
-BASE_FEATURE(kDelayedWarnings,
-             "SafeBrowsingDelayedWarnings",
-             base::FEATURE_DISABLED_BY_DEFAULT);
-// If true, a delayed warning will be shown when the user clicks on the page.
-// If false, the warning won't be shown, but a metric will be recorded on the
-// first click.
-constexpr base::FeatureParam<bool> kDelayedWarningsEnableMouseClicks{
-    &kDelayedWarnings, "mouse",
-    /*default_value=*/false};
 
 BASE_FEATURE(kDlpRegionalizedEndpoints, base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -452,25 +456,7 @@ constexpr base::FeatureParam<int> kHashPrefixRealTimeLookupsSampleRate{
 
 BASE_FEATURE(kLocalListsUseSBv5,
              "SafeBrowsingLocalListsUseSBv5",
-             base::FEATURE_DISABLED_BY_DEFAULT);
-
-#if BUILDFLAG(IS_ANDROID)
-BASE_FEATURE(kMaliciousApkDownloadCheck, base::FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE_PARAM(bool,
-                   kMaliciousApkDownloadCheckTelemetryOnly,
-                   &kMaliciousApkDownloadCheck,
-                   "telemetry_only",
-                   /*default_value=*/false);
-BASE_FEATURE_PARAM(int,
-                   kMaliciousApkDownloadCheckSamplePercentage,
-                   &kMaliciousApkDownloadCheck,
-                   "sample_percentage",
-                   /*default_value=*/100);
-constexpr base::FeatureParam<std::string>
-    kMaliciousApkDownloadCheckServiceUrlOverride{&kMaliciousApkDownloadCheck,
-                                                 "service_url_override",
-                                                 /*default_value=*/""};
-#endif
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kMigrateToBlockV8OptimizerOnUnfamiliarSites,
              base::FEATURE_DISABLED_BY_DEFAULT);
@@ -535,7 +521,7 @@ constexpr base::FeatureParam<int> kReportNotificationContentDetectionDataRate{
     "ReportNotificationContentDetectionDataRate",
     /*default_value=*/100};
 
-BASE_FEATURE(kRustPhishingModelSetter, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kRustPhishingModelSetter, base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kSafeBrowsingDailyPhishingReportsLimit,
              base::FEATURE_ENABLED_BY_DEFAULT);
@@ -592,10 +578,13 @@ constexpr base::FeatureParam<bool>
         /*default_value=*/false};
 
 BASE_FEATURE(kSkipImageClassificationScoringForNonPageLoadTriggers,
-             base::FEATURE_DISABLED_BY_DEFAULT);
+             base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kSuspiciousSiteTriggerQuotaFeature,
              "SafeBrowsingSuspiciousSiteTriggerQuota",
+             base::FEATURE_ENABLED_BY_DEFAULT);
+
+BASE_FEATURE(kSuspiciousSiteWarningPersistOnNonHttpNavigation,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kSuspiciousSiteWarningSurvey, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -646,6 +635,7 @@ base::ListValue GetFeatureStatusList() {
       &kBundledSecuritySettings,
       &kBundledSecuritySettingsAskBeforeHttp,
       &kClientSideDetectionClipboardCopyApi,
+      &kClientSideDetectionClipboardObfuscationSignals,
       &kClientSideDetectionCopyFromSurface,
       &kClientSideDetectionEnabledIos,
       &kClientSideDetectionForcedLlamaRedirectChainKillswitch,
@@ -656,9 +646,7 @@ base::ListValue GetFeatureStatusList() {
       &kClientSideDetectionKillswitch,
       &kClientSideDetectionLocalResourceCheckFix,
       &kClientSideDetectionRedirectChainKillswitch,
-      &kClientSideDetectionSecondForceRequestWithDelay,
       &kCreateNotificationsAcceptedClientSafeBrowsingReports,
-      &kDelayedWarnings,
       &kDlpRegionalizedEndpoints,
       &kEnhancedFieldsForSecOps,
       &kEnhancedSafeBrowsingPromo,
@@ -696,6 +684,13 @@ base::ListValue GetFeatureStatusList() {
       param_list.Append("Disabled");
     }
   }
+#if !BUILDFLAG(IS_IOS)
+  param_list.Append(kClientSideDetectionSecondForceRequestWithDelay.name);
+  param_list.Append(base::FeatureList::IsEnabled(
+                        kClientSideDetectionSecondForceRequestWithDelay)
+                        ? "Enabled"
+                        : "Disabled");
+#endif
 
   // Manually add experimental features that we want param values for.
   param_list.Append(kCsdEnforceIos.Get());

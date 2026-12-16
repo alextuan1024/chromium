@@ -7,7 +7,6 @@ package org.chromium.chrome.browser.tabwindow;
 import android.app.Activity;
 import android.util.Pair;
 
-import org.chromium.base.Token;
 import org.chromium.base.supplier.OneshotSupplier;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
@@ -22,6 +21,7 @@ import org.chromium.chrome.browser.tabmodel.SupportedProfileType;
 import org.chromium.chrome.browser.tabmodel.TabCreatorManager;
 import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.ui.base.WindowAndroid;
 import org.chromium.ui.modaldialog.ModalDialogManager;
 
@@ -85,6 +85,13 @@ public interface TabWindowManager {
          * new selectors.
          */
         default void onAllTabModelStateInitialized() {}
+
+        /**
+         * Called when all activities have been destroyed (after any recreation grace period) and
+         * loaded tab model state is reset, as well as when the manager itself is destroyed via
+         * {@code TabWindowManagerImpl#destroy()}.
+         */
+        default void onAllWindowsDestroyed() {}
     }
 
     /** Add an observer. */
@@ -164,7 +171,13 @@ public interface TabWindowManager {
     @Nullable TabModel getTabModelForTab(Tab tab);
 
     /**
-     * Use {@link #getTabById(int, int)} preferably and when possible for a more efficient lookup.
+     * Finds a {@link Tab} by ID across all tab sources. Prefer {@link
+     * ProfileTabWindowLookup#getTabById(int, int)} when the window ID is known for a more
+     * efficient, profile-scoped lookup, or {@link ProfileTabWindowLookup#getTabById(int)} for a
+     * profile-scoped lookup across all sources.
+     *
+     * <p>TODO(crbug.com/587895944): Remove once all callers migrate to {@link
+     * ProfileTabWindowLookup}.
      *
      * @param tabId The ID of the tab in question.
      * @return Specified {@link Tab} or {@code null} if the {@link Tab} is not found.
@@ -172,6 +185,11 @@ public interface TabWindowManager {
     @Nullable Tab getTabById(@TabId int tabId);
 
     /**
+     * Finds a {@link Tab} by ID in the specified window.
+     *
+     * <p>TODO(crbug.com/587895944): Remove once all callers migrate to {@link
+     * ProfileTabWindowLookup}.
+     *
      * @param tabId The ID of the tab in question.
      * @param windowId The ID of the window that holds the tab.
      * @return Specified {@link Tab} or {@code null} if the {@link Tab} is not found.
@@ -195,7 +213,7 @@ public interface TabWindowManager {
      *     found.
      */
     @Nullable List<Tab> getGroupedTabsByWindow(
-            @WindowId int windowId, Token tabGroupId, boolean isIncognito);
+            @WindowId int windowId, TabGroupId tabGroupId, boolean isIncognito);
 
     /**
      * Finds the {@link TabModelSelector} bound to an Activity instance of a given id.
@@ -220,49 +238,73 @@ public interface TabWindowManager {
      */
     Collection<TabModelSelector> getAllTabModelSelectors();
 
-    /** Returns whether the tab with the given id can safely be deleted. */
-    boolean canTabStateBeDeleted(@TabId int tabId);
+    /**
+     * Returns a read-only {@link ProfileTabWindowLookup} scoped to {@code profile}.
+     *
+     * @param profile The {@link Profile} to scope queries to.
+     */
+    ProfileTabWindowLookup forProfile(Profile profile);
 
-    /** Returns whether the tab with the given id can safely be deleted. */
+    /**
+     * Returns whether the tab state file for the tab with the given id can safely be deleted.
+     *
+     * @param tabId The ID of the tab in question.
+     * @param isIncognito Whether the tab state file is for an incognito tab.
+     */
+    boolean canTabStateBeDeleted(@TabId int tabId, boolean isIncognito);
+
+    /** Returns whether the thumbnail for the tab with the given id can safely be deleted. */
     boolean canTabThumbnailBeDeleted(@TabId int tabId);
 
-    /** Sets the given archived {@link TabModelSelector} singleton instance. */
+    /**
+     * Returns whether tab state and thumbnail cleanup can safely run (archived tab state known via
+     * an initialized archived selector or teardown snapshot, and no window recreation or reload
+     * pending).
+     */
+    boolean isCleanupReady();
+
+    /**
+     * Sets the given archived {@link TabModelSelector} singleton instance and clears any stored
+     * teardown snapshot. Teardown callers should use {@link #onArchivedTabModelSelectorDestroyed}
+     * instead of passing {@code null} here.
+     */
     void setArchivedTabModelSelector(@Nullable TabModelSelector archivedTabModelSelector);
+
+    /**
+     * Notifies this manager that the archived {@link TabModelSelector} is being destroyed,
+     * optionally handing off a snapshot of archived tab IDs so cleanup checks can continue without
+     * retaining or re-instantiating the selector.
+     *
+     * @param selector The archived {@link TabModelSelector} being destroyed; if it does not match
+     *     the currently registered archived selector, this call is a no-op.
+     * @param archivedTabIdSnapshot Snapshot of all tab IDs in the archived selector at teardown, or
+     *     {@code null} if the archived state could not be safely snapshotted.
+     */
+    void onArchivedTabModelSelectorDestroyed(
+            TabModelSelector selector, @Nullable Set<@TabId Integer> archivedTabIdSnapshot);
+
+    /**
+     * Returns an unmodifiable snapshot of archived tab IDs saved on teardown when no archived
+     * {@link TabModelSelector} is currently attached, or {@code null} if unavailable.
+     */
+    @Nullable Set<@TabId Integer> getArchivedTabIdSnapshot();
 
     /**
      * Starts to initialize tab models for all windows with data. Some may be headless.
      *
      * @param windowIds Set of persisted, usable window ids.
      * @param profile Used to scope access.
-     * @param selector The current selector for the caller, used as a fallback when window
-     *     information is not available.
      */
-    void keepAllTabModelsLoaded(Set<Integer> windowIds, Profile profile, TabModelSelector selector);
+    void keepAllTabModelsLoaded(Set<Integer> windowIds, Profile profile);
 
     /**
-     * Tries to discern the correct window id that contains a tab group. This may be a like activity
-     * or in a headless tab model. If the requested tab group cannot be found, then
-     * INVALID_WINDOW_ID is returned.
+     * Notifies this manager that a registered {@link Activity} is being destroyed for {@link
+     * Activity#recreate()}, so loaded-model teardown can be deferred across the transient
+     * destruction gap.
      *
-     * @param tabGroupId The group to look for.
-     * @return The window id that holds the given tab group.
+     * @param activity The {@link Activity} being recreated.
      */
-    default @WindowId int findWindowIdForTabGroup(Token tabGroupId) {
-        return findWindowIdForTabGroup(tabGroupId, /* includeClosingGroups= */ false);
-    }
-
-    /**
-     * Tries to discern the correct window id that contains a tab group. This may be a live activity
-     * or in a headless tab model. If {@code includeClosingGroups} is true, also checks for groups
-     * pending closure in each model's comprehensive tab list.
-     *
-     * @param tabGroupId The group to look for.
-     * @param includeClosingGroups Whether to include groups pending closure.
-     * @return The window id that holds the given tab group, or {@link #INVALID_WINDOW_ID} if not
-     *     found.
-     */
-    @WindowId
-    int findWindowIdForTabGroup(Token tabGroupId, boolean includeClosingGroups);
+    default void notifyActivityRecreating(Activity activity) {}
 
     /**
      * Registers a {@link TabModelSelector} for a Custom Tab.

@@ -11,26 +11,31 @@
 #include "base/check_deref.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory_coordinator/scoped_memory_pressure_level_override.h"
 #include "base/path_service.h"
 #include "base/process/process.h"
+#include "base/run_loop.h"
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
 #include "base/strings/to_string.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/single_thread_task_runner.h"
 #include "base/test/bind.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
 #include "base/test/test_switches.h"
 #include "base/test/values_test_util.h"
 #include "base/threading/thread_restrictions.h"
+#include "base/time/time.h"
 #include "base/values.h"
 #include "build/build_config.h"
 #include "chrome/browser/apps/app_service/app_service_proxy.h"
 #include "chrome/browser/apps/app_service/app_service_proxy_factory.h"
 #include "chrome/browser/apps/app_service/browser_app_launcher.h"
+#include "chrome/browser/browser_process.h"
 #include "chrome/browser/custom_handlers/protocol_handler_registry_factory.h"
 #include "chrome/browser/data_saver/data_saver.h"
 #include "chrome/browser/devtools/devtools_window.h"
@@ -60,6 +65,9 @@
 #include "components/search_engines/template_url_data.h"
 #include "components/search_engines/template_url_service.h"
 #include "components/services/app_service/public/cpp/app_launch_params.h"
+#include "components/subresource_filter/content/browser/test_ruleset_publisher.h"
+#include "components/subresource_filter/core/common/common_features.h"
+#include "components/subresource_filter/core/common/test_ruleset_creator.h"
 #include "content/public/browser/btm_redirect.h"
 #include "content/public/browser/btm_service.h"
 #include "content/public/browser/cookie_access_details.h"
@@ -96,6 +104,7 @@
 #include "ui/base/page_transition_types.h"
 #include "ui/gfx/codec/png_codec.h"
 #include "url/origin.h"
+#include "url/url_constants.h"
 
 #if BUILDFLAG(IS_ANDROID)
 #include "base/android/android_info.h"
@@ -109,9 +118,11 @@
 #endif
 
 #if !BUILDFLAG(IS_ANDROID)
-#include "base/functional/callback_helpers.h"
+#include "base/files/file_util.h"
 #include "base/task/sequenced_task_runner.h"
+#include "base/test/test_file_util.h"
 #include "chrome/browser/devtools/chrome_devtools_manager_delegate.h"
+#include "chrome/browser/file_system_access/file_system_access_permission_request_manager.h"
 #include "chrome/browser/prefs/session_startup_pref.h"
 #include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
 #include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
@@ -128,17 +139,24 @@
 #include "chrome/browser/web_applications/isolated_web_apps/isolated_web_app_url_info.h"
 #include "chrome/browser/web_applications/isolated_web_apps/test/isolated_web_app_builder.h"
 #include "chrome/test/base/mixin_based_in_process_browser_test.h"
+#include "chrome/test/base/profile_destruction_waiter.h"
 #include "chrome/test/base/ui_test_utils.h"
 #include "components/guest_view/browser/guest_view_base.h"
 #include "components/guest_view/browser/guest_view_manager_delegate.h"
 #include "components/guest_view/browser/test_guest_view_manager.h"
 #include "components/keep_alive_registry/keep_alive_types.h"
 #include "components/keep_alive_registry/scoped_keep_alive.h"
+#include "components/media_router/browser/media_router_dialog_controller.h"
+#include "components/media_router/browser/presentation/controller_presentation_service_delegate_impl.h"
 #include "components/permissions/permission_request_manager.h"
+#include "components/permissions/permission_uma_constants.h"
 #include "components/tab_groups/tab_group_id.h"
 #include "content/public/browser/devtools_agent_host_client.h"
 #include "content/public/browser/devtools_manager_delegate.h"
+#include "content/public/browser/presentation_request.h"
 #include "content/public/test/browser_test_utils.h"
+#include "content/public/test/file_system_chooser_test_helpers.h"
+#include "content/public/test/test_utils.h"
 #endif  // !BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
@@ -212,6 +230,29 @@ IN_PROC_BROWSER_TEST_F(DevToolsProtocolTest, CreateDeleteContext) {
     params.Set("browserContextId", context_id);
     SendCommandSync("Target.disposeBrowserContext", std::move(params));
   }
+}
+
+IN_PROC_BROWSER_TEST_F(DevToolsProtocolTest,
+                       SetWindowBoundsRejectsInvalidWindowState) {
+  AttachToBrowserTarget();
+  const base::DictValue* window_result = SendCommandSync(
+      "Browser.getWindowForTarget",
+      base::DictValue().Set(
+          "targetId",
+          content::DevToolsAgentHost::GetOrCreateFor(web_contents())->GetId()));
+  ASSERT_TRUE(window_result);
+  const std::optional<int> window_id = window_result->FindInt("windowId");
+  ASSERT_TRUE(window_id.has_value());
+
+  EXPECT_FALSE(SendCommandSync(
+      "Browser.setWindowBounds",
+      base::DictValue()
+          .Set("windowId", *window_id)
+          .Set("bounds",
+               base::DictValue().Set("windowState", "invalid-window-state"))));
+  ASSERT_TRUE(error());
+  EXPECT_THAT(error()->FindInt("code"),
+              testing::Optional(-32602));  // INVALID_PARAMS
 }
 
 IN_PROC_BROWSER_TEST_F(
@@ -644,75 +685,98 @@ IN_PROC_BROWSER_TEST_F(DevToolsProtocolTest, MAYBE_AutoAttachToUnloadedTab) {
   // Verify that two attachedToTarget tab target events are received.
   base::DictValue attached_tab1_notif = WaitForMatchingNotification(
       "Target.attachedToTarget", base::BindRepeating(is_tab_target));
-  const std::string& session_id1 =
+  base::DictValue attached_tab2_notif = WaitForMatchingNotification(
+      "Target.attachedToTarget", base::BindRepeating(is_tab_target));
+
+  // Ensure `attached_tab1_notif` is the unloaded background tab and
+  // `attached_tab2_notif` is the active tab.
+  if (const std::string* url =
+          attached_tab1_notif.FindStringByDottedPath("targetInfo.url");
+      url && *url == url2.spec()) {
+    std::swap(attached_tab1_notif, attached_tab2_notif);
+  }
+
+  const std::string session_id1 =
       *attached_tab1_notif.FindStringByDottedPath("sessionId");
   ASSERT_EQ("tab",
             *attached_tab1_notif.FindStringByDottedPath("targetInfo.type"));
+  // A tab that session restore did not load yet is unloaded.
+  EXPECT_THAT(attached_tab1_notif.FindStringByDottedPath("targetInfo.subtype"),
+              testing::Pointee(std::string("unloaded")));
+  EXPECT_THAT(attached_tab1_notif.FindStringByDottedPath("targetInfo.url"),
+              testing::Pointee(url1.spec()));
+
+  const std::string session_id2 =
+      *attached_tab2_notif.FindStringByDottedPath("sessionId");
+  ASSERT_EQ("tab",
+            *attached_tab2_notif.FindStringByDottedPath("targetInfo.type"));
+  EXPECT_EQ(nullptr,
+            attached_tab2_notif.FindStringByDottedPath("targetInfo.subtype"));
+  EXPECT_THAT(attached_tab2_notif.FindStringByDottedPath("targetInfo.url"),
+              testing::Pointee(url2.spec()));
+
+  // Attaching to the tab targets should not force the background tab to load.
+  EXPECT_FALSE(background_tab->GetPrimaryMainFrame()->IsRenderFrameLive());
 
   base::DictValue set_auto_attach_params_for_tab;
   set_auto_attach_params_for_tab.Set("autoAttach", true);
   set_auto_attach_params_for_tab.Set("waitForDebuggerOnStart", false);
   set_auto_attach_params_for_tab.Set("flatten", true);
   SendSessionCommand("Target.setAutoAttach",
-                     set_auto_attach_params_for_tab.Clone(), session_id1,
-                     false);
-
-  base::DictValue attached_tab2_notif = WaitForMatchingNotification(
-      "Target.attachedToTarget", base::BindRepeating(is_tab_target));
-  const std::string& session_id2 =
-      *attached_tab2_notif.FindStringByDottedPath("sessionId");
-  ASSERT_EQ("tab",
-            *attached_tab2_notif.FindStringByDottedPath("targetInfo.type"));
-
+                     set_auto_attach_params_for_tab.Clone(), session_id1, true);
   SendSessionCommand("Target.setAutoAttach",
                      std::move(set_auto_attach_params_for_tab), session_id2,
-                     false);
+                     true);
 
   auto is_page_target = [](const base::DictValue& params) {
     const std::string* type = params.FindStringByDottedPath("targetInfo.type");
     return type && *type == "page";
   };
 
-  // Verify two attachedToTarget events for page targets are received.
-  base::DictValue attached_page1_notif = WaitForMatchingNotification(
-      "Target.attachedToTarget", base::BindRepeating(is_page_target));
+  // Only the active tab should auto-attach a page target while the background
+  // tab remains unloaded.
   base::DictValue attached_page2_notif = WaitForMatchingNotification(
       "Target.attachedToTarget", base::BindRepeating(is_page_target));
-
-  // The notifications can arrive in any order. The active tab is eagerly
-  // loaded, so it should have a URL. The background tab may not.
-  if (const std::string* url =
-          attached_page1_notif.FindStringByDottedPath("targetInfo.url");
-      url && *url == url2.spec()) {
-    std::swap(attached_page1_notif, attached_page2_notif);
-  }
-  // The background tab's URL may not be available yet.
   ASSERT_THAT(attached_page2_notif.FindStringByDottedPath("targetInfo.url"),
               testing::Pointee(url2.spec()));
-
-  const std::string& page_session_id1 =
-      *attached_page1_notif.FindStringByDottedPath("sessionId");
-  ASSERT_EQ("page",
-            *attached_page1_notif.FindStringByDottedPath("targetInfo.type"));
-
-  const std::string& page_session_id2 =
+  const std::string page_session_id2 =
       *attached_page2_notif.FindStringByDottedPath("sessionId");
   ASSERT_EQ("page",
             *attached_page2_notif.FindStringByDottedPath("targetInfo.type"));
 
+  EXPECT_FALSE(background_tab->GetPrimaryMainFrame()->IsRenderFrameLive());
+  EXPECT_FALSE(
+      HasExistingNotificationMatching([&](const base::DictValue& notification) {
+        const std::string* method = notification.FindString("method");
+        const base::DictValue* params = notification.FindDict("params");
+        return method && *method == "Target.attachedToTarget" && params &&
+               is_page_target(*params);
+      }));
+
+  // Load the background tab and verify that it auto-attaches its page target.
+  background_tab->GetController().LoadIfNecessary();
+  ASSERT_TRUE(content::WaitForLoadStop(background_tab));
+  EXPECT_TRUE(background_tab->GetPrimaryMainFrame()->IsRenderFrameLive());
+
+  base::DictValue attached_page1_notif = WaitForMatchingNotification(
+      "Target.attachedToTarget", base::BindRepeating(is_page_target));
+  const std::string page_session_id1 =
+      *attached_page1_notif.FindStringByDottedPath("sessionId");
+  ASSERT_EQ("page",
+            *attached_page1_notif.FindStringByDottedPath("targetInfo.type"));
+
   // Send Runtime.evaluate to both page targets and verify script result is
   // received for both.
-  EXPECT_TRUE(background_tab->GetPrimaryMainFrame()->IsRenderFrameLive());
-  EXPECT_TRUE(active_tab->GetPrimaryMainFrame()->IsRenderFrameLive());
-
   base::DictValue evaluate_params;
   evaluate_params.Set("expression", "1 + 2");
   const base::DictValue* evaluate_result1 = SendSessionCommand(
       "Runtime.evaluate", evaluate_params.Clone(), page_session_id1, true);
+  ASSERT_TRUE(evaluate_result1);
   ASSERT_EQ(3, evaluate_result1->FindIntByDottedPath("result.value"));
 
   const base::DictValue* evaluate_result2 = SendSessionCommand(
       "Runtime.evaluate", std::move(evaluate_params), page_session_id2, true);
+  ASSERT_TRUE(evaluate_result2);
   ASSERT_EQ(3, evaluate_result2->FindIntByDottedPath("result.value"));
 }
 
@@ -896,11 +960,74 @@ IN_PROC_BROWSER_TEST_F(DevToolsProtocolTest,
   EXPECT_FALSE(agent_host->GetWebContents());
 }
 
-// TODO(https://crbug.com/580985658): Re-enable after fixing OwningTestTabModel
-// outliving the disposed OTR Profile.
+IN_PROC_BROWSER_TEST_F(DevToolsProtocolTest,
+                       CreateTargetOnPageSessionUsesPageBrowserContext) {
+  AttachToBrowserTarget();
+  const std::string default_context_id =
+      chrome_test_utils::GetProfile(this)->UniqueId();
+
+  const base::DictValue* create_context_result =
+      SendCommandSync("Target.createBrowserContext");
+  ASSERT_TRUE(create_context_result);
+  const std::string* isolated_context_id_ptr =
+      create_context_result->FindString("browserContextId");
+  ASSERT_TRUE(isolated_context_id_ptr);
+  const std::string isolated_context_id = *isolated_context_id_ptr;
+
+  const base::DictValue* create_page_result = SendCommandSync(
+      "Target.createTarget", base::DictValue()
+                                 .Set("url", "about:blank")
+                                 .Set("newWindow", true)
+                                 .Set("browserContextId", isolated_context_id));
+  ASSERT_TRUE(create_page_result);
+  const std::string* page_target_id_ptr =
+      create_page_result->FindString("targetId");
+  ASSERT_TRUE(page_target_id_ptr);
+  const std::string page_target_id = *page_target_id_ptr;
+
+  const base::DictValue* attach_result = SendCommandSync(
+      "Target.attachToTarget",
+      base::DictValue().Set("targetId", page_target_id).Set("flatten", true));
+  ASSERT_TRUE(attach_result);
+  const std::string* page_session_id_ptr =
+      attach_result->FindString("sessionId");
+  ASSERT_TRUE(page_session_id_ptr);
+  const std::string page_session_id = *page_session_id_ptr;
+
+  // Calling Target.createTarget without browserContextId on a page session
+  // creates the new target in that page's BrowserContext, not the default one.
+  const base::DictValue* new_target_result = SendSessionCommand(
+      "Target.createTarget", base::DictValue().Set("url", "about:blank"),
+      page_session_id, /*wait=*/true);
+  ASSERT_TRUE(new_target_result);
+  const std::string* new_target_id = new_target_result->FindString("targetId");
+  ASSERT_TRUE(new_target_id);
+  scoped_refptr<content::DevToolsAgentHost> new_target_host =
+      content::DevToolsAgentHost::GetForId(*new_target_id);
+  ASSERT_TRUE(new_target_host);
+  ASSERT_TRUE(new_target_host->GetBrowserContext());
+  EXPECT_EQ(isolated_context_id,
+            new_target_host->GetBrowserContext()->UniqueId());
+
+  // Passing browserContextId on a non-Browser session is rejected.
+  EXPECT_FALSE(
+      SendSessionCommand("Target.createTarget",
+                         base::DictValue()
+                             .Set("url", "about:blank")
+                             .Set("browserContextId", default_context_id),
+                         page_session_id, /*wait=*/true));
+  ASSERT_TRUE(error());
+  EXPECT_EQ("browserContextId is only allowed for Browser target",
+            *error()->FindString("message"));
+
+  ASSERT_TRUE(SendCommandSync(
+      "Target.disposeBrowserContext",
+      base::DictValue().Set("browserContextId", isolated_context_id)));
+}
+
 IN_PROC_BROWSER_TEST_F(
     DevToolsProtocolTest,
-    DISABLED_DisposeBrowserContextClosesFrozenTabsAcrossTabModelRemoval) {
+    DisposeBrowserContextClosesFrozenTabsAcrossTabModelRemoval) {
   AttachToBrowserTarget();
 
   const base::DictValue* result =
@@ -945,14 +1072,34 @@ IN_PROC_BROWSER_TEST_F(
   };
   const size_t model_count = count_models();
 
-  OwningTestTabModel later_model_a(context_profile);
-  OwningTestTabModel later_model_b(context_profile);
+  Profile* regular_profile =
+      chrome_test_utils::GetProfile(this)->GetOriginalProfile();
+  ASSERT_TRUE(regular_profile);
+  Profile* shared_otr_profile = regular_profile->GetOffTheRecordProfile(
+      Profile::OTRProfileID::CreateUniqueForTesting(),
+      /*create_if_needed=*/true);
+  ASSERT_TRUE(shared_otr_profile);
+  base::ScopedClosureRunner destroy_shared_otr(base::BindOnce(
+      &Profile::DestroyOffTheRecordProfile, base::Unretained(regular_profile),
+      base::Unretained(shared_otr_profile)));
 
-  ASSERT_TRUE(later_model_a.AddEmptyTab(0, /*select=*/true));
-  TabAndroid* frozen_tab_a = later_model_a.AddEmptyTab(1, /*select=*/false);
+  OwningTestTabModel later_model_a(shared_otr_profile);
+  OwningTestTabModel later_model_b(shared_otr_profile);
+
+  auto add_context_tab = [context_profile](OwningTestTabModel& model,
+                                           size_t index, bool select) {
+    return model.AddTabFromWebContents(
+        content::WebContents::Create(
+            content::WebContents::CreateParams(context_profile)),
+        index, select);
+  };
+  ASSERT_TRUE(add_context_tab(later_model_a, 0, /*select=*/true));
+  TabAndroid* frozen_tab_a =
+      add_context_tab(later_model_a, 1, /*select=*/false);
   ASSERT_TRUE(frozen_tab_a);
-  ASSERT_TRUE(later_model_b.AddEmptyTab(0, /*select=*/true));
-  TabAndroid* frozen_tab_b = later_model_b.AddEmptyTab(1, /*select=*/false);
+  ASSERT_TRUE(add_context_tab(later_model_b, 0, /*select=*/true));
+  TabAndroid* frozen_tab_b =
+      add_context_tab(later_model_b, 1, /*select=*/false);
   ASSERT_TRUE(frozen_tab_b);
 
   ASSERT_EQ(context_profile, frozen_tab_a->profile());
@@ -1061,6 +1208,65 @@ IN_PROC_BROWSER_TEST_F(DevToolsProtocolTest, CreateListDisposeBrowserContext) {
 
 #endif  // BUILDFLAG(IS_ANDROID)
 
+#if !BUILDFLAG(IS_ANDROID)
+// The Storage domain of a page target that has been disconnected from its
+// WebContents must not retain or touch the storage partition of its former
+// browser context when that context goes away.
+IN_PROC_BROWSER_TEST_F(DevToolsProtocolTest,
+                       StorageTrackingOnDisconnectedTargetAfterContextDispose) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+  const GURL url = embedded_test_server()->GetURL("/title1.html");
+  content::TestDevToolsProtocolClient browser_client;
+  browser_client.AttachToBrowserTarget();
+
+  const base::DictValue* result =
+      browser_client.SendCommandSync("Target.createBrowserContext");
+  ASSERT_TRUE(result);
+  const std::string context_id(*result->FindStr("browserContextId"));
+  result = browser_client.SendCommandSync(
+      "Target.createTarget", base::DictValue()
+                                 .Set("url", url.spec())
+                                 .Set("browserContextId", context_id));
+  ASSERT_TRUE(result);
+  scoped_refptr<content::DevToolsAgentHost> page_host =
+      content::DevToolsAgentHost::GetForId(
+          std::string(*result->FindStr("targetId")));
+  ASSERT_TRUE(page_host);
+  content::WebContents* page_contents = page_host->GetWebContents();
+  ASSERT_TRUE(page_contents);
+  ASSERT_TRUE(content::WaitForLoadStop(page_contents));
+
+  // Use an untrusted client, which still gets the Storage domain, but not the
+  // Chrome-specific domains that keep pointers to profile keyed services.
+  SetIsTrusted(false);
+  AttachToWebContents(page_contents);
+  const std::string origin = url::Origin::Create(url).Serialize();
+  ASSERT_TRUE(SendCommandSync("Storage.trackIndexedDBForOrigin",
+                              base::DictValue().Set("origin", origin)));
+  ASSERT_TRUE(SendCommandSync("Storage.trackCacheStorageForOrigin",
+                              base::DictValue().Set("origin", origin)));
+  ASSERT_TRUE(SendCommandSync(
+      "Storage.overrideQuotaForOrigin",
+      base::DictValue().Set("origin", origin).Set("quotaSize", 1024)));
+
+  page_host->DisconnectWebContents();
+  ProfileDestructionWaiter profile_destruction_waiter(
+      Profile::FromBrowserContext(page_contents->GetBrowserContext()));
+  ASSERT_TRUE(browser_client.SendCommandSync(
+      "Target.disposeBrowserContext",
+      base::DictValue().Set("browserContextId", context_id)));
+  profile_destruction_waiter.Wait();
+  // Let the storage backends of the destroyed storage partition shut down and
+  // disconnect their observers.
+  content::RunAllTasksUntilIdle();
+
+  EXPECT_FALSE(SendCommandSync("Storage.trackIndexedDBForOrigin",
+                               base::DictValue().Set("origin", origin)));
+  browser_client.DetachProtocolClient();
+}
+
+#endif  // !BUILDFLAG(IS_ANDROID)
+
 IN_PROC_BROWSER_TEST_F(DevToolsProtocolTest,
                        NoInputEventsSentToBrowserWhenDisallowed) {
   SetIsTrusted(false);
@@ -1074,6 +1280,95 @@ IN_PROC_BROWSER_TEST_F(DevToolsProtocolTest,
   SendCommandSync("Input.dispatchKeyEvent", std::move(params));
 
   EXPECT_EQ(nullptr, DevToolsWindow::FindDevToolsWindow(agent_host_.get()));
+}
+
+class DevToolsProtocolAdsTest : public DevToolsProtocolTest {
+ public:
+  DevToolsProtocolAdsTest() {
+    feature_list_.InitAndEnableFeature(subresource_filter::kAdTagging);
+  }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+};
+
+IN_PROC_BROWSER_TEST_F(DevToolsProtocolAdsTest, GetAdMetricsAndSessionWiring) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+
+  subresource_filter::testing::TestRulesetCreator ruleset_creator;
+  subresource_filter::testing::TestRuleset unindexed_ruleset;
+  ASSERT_NO_FATAL_FAILURE(
+      ruleset_creator.CreateUnindexedRulesetToDisallowURLsWithPathSuffix(
+          "title2.html", &unindexed_ruleset));
+  subresource_filter::testing::TestRulesetPublisher ruleset_publisher(
+      g_browser_process->subresource_filter_ruleset_service());
+  ASSERT_NO_FATAL_FAILURE(ruleset_publisher.SetRuleset(unindexed_ruleset));
+
+  ASSERT_TRUE(content::NavigateToURL(
+      web_contents(), embedded_test_server()->GetURL("/empty.html")));
+  // Wait for main-frame FCP so DisplayAdElementMonitor reports ad rects, then
+  // append a ruleset-tagged ad iframe.
+  ASSERT_TRUE(content::ExecJs(web_contents(), R"JS(
+    new Promise(resolve => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 20;
+      const ctx = canvas.getContext('2d');
+      document.body.appendChild(canvas);
+      let frame = 0;
+      function waitForFcp() {
+        if (performance.getEntriesByName('first-contentful-paint').length > 0) {
+          const iframe = document.createElement('iframe');
+          iframe.style.cssText = 'width:50vw;height:50vh;border:0';
+          iframe.onload = () => resolve(true);
+          iframe.src = '/title2.html';
+          document.body.appendChild(iframe);
+          return;
+        }
+        ctx.fillStyle = (frame++ % 2) ? '#04a' : '#084';
+        ctx.fillRect(0, 0, 20, 20);
+        requestAnimationFrame(waitForFcp);
+      }
+      waitForFcp();
+    })
+  )JS"));
+
+  Attach();
+  bool saw_ad_frame = false;
+  while (true) {
+    const base::DictValue* result = SendCommandSync("Ads.getAdMetrics");
+    ASSERT_TRUE(result);
+    if (const base::ListValue* frames =
+            result->FindListByDottedPath("metrics.updateAdFrames");
+        frames && !frames->empty()) {
+      saw_ad_frame = true;
+    }
+    const int ad_count =
+        result->FindIntByDottedPath("metrics.viewportAdCount").value_or(0);
+    const int density =
+        result->FindIntByDottedPath("metrics.viewportAdDensityByArea")
+            .value_or(0);
+    if (saw_ad_frame && ad_count == 1 && density > 0) {
+      break;
+    }
+    ASSERT_TRUE(content::ExecJs(
+        web_contents(),
+        "new Promise(r => requestAnimationFrame(() => r(true)))"));
+    base::RunLoop run_loop;
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
+        FROM_HERE, run_loop.QuitClosure(), base::Milliseconds(50));
+    run_loop.Run();
+  }
+
+  const base::DictValue* scripts_result = SendCommandSync("Ads.getAdScripts");
+  ASSERT_TRUE(scripts_result);
+  EXPECT_TRUE(scripts_result->FindList("newScripts"));
+
+  DetachProtocolClient();
+  SetIsTrusted(false);
+  Attach();
+  EXPECT_FALSE(SendCommandSync("Ads.getAdMetrics"));
+  ASSERT_TRUE(error());
+  EXPECT_EQ(-32601, error()->FindInt("code"));
 }
 
 IN_PROC_BROWSER_TEST_F(DevToolsProtocolTest,
@@ -1786,6 +2081,33 @@ IN_PROC_BROWSER_TEST_F(DevToolsProtocolTest,
     SendCommandSync("Emulation.setAutomationOverride", std::move(params));
   }
   EXPECT_EQ(manager->infobars().size(), 1u);
+}
+
+// Tests that Cast.disable unregisters the sink override installed by
+// Cast.setSinkToUse, so that later presentation requests fall back to the
+// regular Media Router dialog instead of reaching the disabled handler.
+IN_PROC_BROWSER_TEST_F(DevToolsProtocolTest, CastDisableClearsSinkToUse) {
+  ASSERT_TRUE(embedded_test_server()->Start());
+  ASSERT_TRUE(content::NavigateToURL(
+      web_contents(), embedded_test_server()->GetURL("/title1.html")));
+  Attach();
+  ASSERT_TRUE(SendCommandSync("Cast.enable"));
+  ASSERT_TRUE(SendCommandSync("Cast.setSinkToUse",
+                              base::DictValue().Set("sinkName", "sink")));
+  ASSERT_TRUE(SendCommandSync("Cast.disable"));
+
+  // Before the fix, this ran the callback installed by Cast.setSinkToUse on a
+  // disabled CastHandler and crashed.
+  content::RenderFrameHost* main_frame = web_contents()->GetPrimaryMainFrame();
+  content::PresentationRequest request(main_frame->GetGlobalId(),
+                                       {GURL("https://example.com/")},
+                                       main_frame->GetLastCommittedOrigin());
+  media_router::ControllerPresentationServiceDelegateImpl::
+      GetOrCreateForWebContents(web_contents())
+          ->StartPresentation(request, base::DoNothing(), base::DoNothing());
+  media_router::MediaRouterDialogController::GetOrCreateForWebContents(
+      web_contents())
+      ->HideMediaRouterDialog();
 }
 #endif  // !BUILDFLAG(IS_ANDROID)
 
@@ -2830,7 +3152,7 @@ IN_PROC_BROWSER_TEST_F(DevToolsProtocolTest,
   AttachToBrowserTarget();
 
   // Create a new target via CDP `Target.createTarget` with `hidden: true`.
-  // This explicitly creates a headless/hidden WebContents.
+  // This creates a never-composited WebContents omitted from the tab strip.
   base::DictValue params;
   params.Set("url", "data:text/html,hidden");
   params.Set("hidden", true);
@@ -2866,13 +3188,14 @@ IN_PROC_BROWSER_TEST_F(DevToolsProtocolTest,
                 ->GetPrimaryMainFrame()
                 ->GetProcess());
 
-  // Verify two key properties of the hidden target:
-  // 1. It remains visually hidden (Visibility::HIDDEN), avoiding unnecessary
-  //    rendering/compositing work.
-  // 2. Its underlying renderer process runs at foreground (kUserBlocking) OS
-  //    scheduling priority, bypassing the aggressive background throttling that
-  //    PerformanceManager normally applies to hidden WebContents.
-  EXPECT_EQ(hidden_contents->GetVisibility(), content::Visibility::HIDDEN);
+  // Never-composited skips GPU/compositor work without hiding from Blink.
+  EXPECT_TRUE(hidden_contents->IsNeverComposited());
+  // Visible state keeps OS priority at foreground and avoids freezing.
+  EXPECT_EQ(hidden_contents->GetVisibility(), content::Visibility::VISIBLE);
+  // Confirm Blink's Page received visible state, which disables 1 Hz clamping.
+  EXPECT_EQ("visible",
+            content::EvalJs(hidden_contents, "document.visibilityState"));
+  // Visible WebContents keeps OS process priority at foreground automatically.
   EXPECT_EQ(hidden_contents->GetPrimaryMainFrame()->GetProcess()->GetPriority(),
             base::Process::Priority::kUserBlocking);
 }
@@ -3617,6 +3940,173 @@ IN_PROC_BROWSER_TEST_F(DevToolsProtocolWebMCPTest,
   EXPECT_THAT(GetScriptToolNames(), testing::ElementsAre("regular_tool"));
 }
 
+class DevToolsProtocolTest_PageHandleFileChooser : public DevToolsProtocolTest {
+ public:
+  void SetUpOnMainThread() override {
+    DevToolsProtocolTest::SetUpOnMainThread();
+    ASSERT_TRUE(
+        temp_dir_.CreateUniqueTempDirUnderPath(base::GetTempDirForTesting()));
+    ASSERT_TRUE(embedded_test_server()->Start());
+    ASSERT_TRUE(content::NavigateToURL(
+        web_contents(), embedded_test_server()->GetURL("/empty.html")));
+  }
+
+ protected:
+  // Creates a directory named `name` that contains a single file,
+  // "nested.txt", and returns its path.
+  base::FilePath CreateDirectoryWithNestedFile(std::string_view name) {
+    base::ScopedAllowBlockingForTesting allow_blocking;
+    const base::FilePath path = temp_dir_.GetPath().AppendASCII(name);
+    EXPECT_TRUE(base::CreateDirectory(path));
+    EXPECT_TRUE(base::WriteFile(path.AppendASCII("nested.txt"), "nested"));
+    return path;
+  }
+
+  // Makes every File System Access permission prompt that is requested for
+  // the tab resolve as denied, instead of being shown.
+  void DenyPermissionPrompts() {
+    FileSystemAccessPermissionRequestManager::FromWebContents(web_contents())
+        ->set_auto_response_for_test(permissions::PermissionAction::DENIED);
+  }
+
+  void SetInterceptFileChooserInBrowser(bool enabled) {
+    base::DictValue params;
+    params.Set("enabled", enabled);
+    if (enabled) {
+      params.Set("mode", "handle");
+    }
+    ASSERT_TRUE(SendCommandSync("Page.setInterceptFileChooserDialog",
+                                std::move(params)));
+  }
+
+  void AcceptNextFileChooser(const base::FilePath& path) {
+    base::DictValue notification =
+        WaitForNotification("Page.fileChooserOpened", /*allow_existing=*/true);
+    const std::optional<std::string_view> request_id =
+        notification.FindStr("requestId");
+    ASSERT_TRUE(request_id);
+
+    base::DictValue params;
+    params.Set("requestId", *request_id);
+    params.Set("action", "accept");
+    base::ListValue paths;
+    paths.Append(path.AsUTF8Unsafe());
+    params.Set("paths", std::move(paths));
+    ASSERT_TRUE(SendCommandSync("Page.handleFileChooser", std::move(params)));
+  }
+
+  // Starts `showDirectoryPicker()` with `mode`, stores the resulting promise
+  // in `window.pickDirectoryResult`, and keeps the picked directory in
+  // `window.pickedDirectory`. The promise resolves to the sorted entry names,
+  // 'read' permission, and 'readwrite' permission joined by "|", or the error
+  // name if the picker failed.
+  void StartPickDirectory(std::string_view mode) {
+    static constexpr char kScript[] = R"JS(
+        window.pickDirectoryResult = (async () => {
+          try {
+            window.pickedDirectory = await showDirectoryPicker({mode: $1});
+            const names = [];
+            for await (const name of pickedDirectory.keys()) {
+              names.push(name);
+            }
+            return [
+              names.sort().join(),
+              await pickedDirectory.queryPermission({mode: 'read'}),
+              await pickedDirectory.queryPermission({mode: 'readwrite'}),
+            ].join('|');
+          } catch (e) {
+            return e.name;
+          }
+        })()
+      )JS";
+    content::ExecuteScriptAsync(web_contents(),
+                                content::JsReplace(kScript, mode));
+  }
+
+ private:
+  base::ScopedTempDir temp_dir_;
+};
+
+IN_PROC_BROWSER_TEST_F(DevToolsProtocolTest_PageHandleFileChooser,
+                       AcceptSkipsFolderUploadConfirmation) {
+  const base::FilePath directory = CreateDirectoryWithNestedFile("directory");
+  Attach();
+  SetInterceptFileChooserInBrowser(true);
+
+  content::ExecuteScriptAsync(web_contents(), R"JS(
+    window.inputResult = new Promise(resolve => {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.webkitdirectory = true;
+      input.addEventListener('change', () => {
+        resolve(Array.from(input.files, f => f.name).sort().join(','));
+      });
+      document.body.appendChild(input);
+      input.click();
+    });
+  )JS");
+  AcceptNextFileChooser(directory);
+
+  EXPECT_EQ("nested.txt",
+            content::EvalJs(web_contents(), "window.inputResult"));
+}
+
+IN_PROC_BROWSER_TEST_F(DevToolsProtocolTest_PageHandleFileChooser,
+                       AcceptSkipsDirectoryPickerPermissionPrompt) {
+  // Each case picks its own directory. The permissions of a directory outlive
+  // the case that picked it, so a shared directory would let a case start
+  // with the permissions that an earlier case left behind.
+  const base::FilePath prompted_directory =
+      CreateDirectoryWithNestedFile("prompted");
+  const base::FilePath read_write_directory =
+      CreateDirectoryWithNestedFile("read_write");
+  const base::FilePath read_directory = CreateDirectoryWithNestedFile("read");
+  DenyPermissionPrompts();
+
+  // While browser-side interception is disabled, the picker asks for
+  // permission.
+  {
+    content::ScopedSelectFileDialogFactory dialog_factory(
+        std::vector<base::FilePath>{prompted_directory});
+    StartPickDirectory("read");
+    EXPECT_EQ("AbortError",
+              content::EvalJs(web_contents(), "window.pickDirectoryResult"));
+  }
+
+  Attach();
+  SetInterceptFileChooserInBrowser(true);
+
+  // A read-write picker gets read and write access.
+  StartPickDirectory("readwrite");
+  AcceptNextFileChooser(read_write_directory);
+  EXPECT_EQ("nested.txt|granted|granted",
+            content::EvalJs(web_contents(), "window.pickDirectoryResult"));
+
+  // A read picker gets read access only.
+  StartPickDirectory("read");
+  AcceptNextFileChooser(read_directory);
+  ASSERT_EQ("nested.txt|granted|prompt",
+            content::EvalJs(web_contents(), "window.pickDirectoryResult"));
+
+  // A permission that the page requests later on is not granted.
+  EXPECT_EQ("denied",
+            content::EvalJs(
+                web_contents(),
+                "pickedDirectory.requestPermission({mode: 'readwrite'})"));
+}
+
 #endif  // !BUILDFLAG(IS_ANDROID)
+
+IN_PROC_BROWSER_TEST_F(DevToolsProtocolTest, FedCmResetCooldownOnOpaqueOrigin) {
+  ASSERT_TRUE(
+      content::NavigateToURL(web_contents(), GURL(url::kAboutBlankURL)));
+  ASSERT_TRUE(
+      web_contents()->GetPrimaryMainFrame()->GetLastCommittedOrigin().opaque());
+
+  Attach();
+  ASSERT_TRUE(SendCommandSync("FedCm.enable"));
+  ASSERT_TRUE(SendCommandSync("FedCm.resetCooldown"));
+  EXPECT_FALSE(error());
+}
 
 }  // namespace

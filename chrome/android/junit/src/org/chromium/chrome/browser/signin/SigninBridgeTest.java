@@ -59,8 +59,6 @@ import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.document.ChromeLauncherActivity;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
-import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
-import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
 import org.chromium.chrome.browser.profiles.FakeProfileAttributesStorage;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.profiles.ProfileAttributesStorage;
@@ -76,6 +74,8 @@ import org.chromium.chrome.browser.signin.services.WebSigninTrackerBridge;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabId;
 import org.chromium.chrome.browser.ui.signin.BottomSheetSigninAndHistorySyncConfig;
+import org.chromium.chrome.browser.ui.signin.BottomSheetSigninAndHistorySyncConfig.NoAccountSigninMode;
+import org.chromium.chrome.browser.ui.signin.BottomSheetSigninAndHistorySyncConfig.WithAccountSigninMode;
 import org.chromium.chrome.browser.ui.signin.BottomSheetSigninAndHistorySyncCoordinator;
 import org.chromium.chrome.browser.ui.signin.BottomSheetSigninAndHistorySyncCoordinatorSupplier;
 import org.chromium.chrome.browser.ui.signin.DelegateContext;
@@ -168,6 +168,8 @@ public class SigninBridgeTest {
 
     @Mock private Profile mProfileMock;
 
+    @Mock private SigninPreferencesManager mSigninPreferencesManagerMock;
+
     @Mock private WindowAndroid mWindowAndroidMock;
 
     @Mock private SigninManager mSigninManagerMock;
@@ -213,6 +215,7 @@ public class SigninBridgeTest {
         lenient().when(mTabMock.isUserInteractable()).thenReturn(true);
         lenient().when(mTabMock.getId()).thenReturn(TAB_ID);
         lenient().when(mProfileMock.getOriginalProfile()).thenReturn(mProfileMock);
+        SigninPreferencesManager.setInstanceForTesting(mSigninPreferencesManagerMock);
         lenient()
                 .when(mSigninManagerMock.getIdentityManager())
                 .thenReturn(mAccountManagerTestRule.getIdentityManager());
@@ -233,7 +236,6 @@ public class SigninBridgeTest {
 
     @After
     public void tearDown() {
-        SigninPreferencesManager.getInstance().clearWebSigninAccountPickerActiveDismissalCount();
         mWebSigninAndHistorySyncCoordinatorSupplier.destroy();
     }
 
@@ -252,6 +254,7 @@ public class SigninBridgeTest {
                 mIsWebSignin ? null : mOnFlowFinishedMock);
         verify(mAccountPickerBottomSheetCoordinatorFactoryMock, never())
                 .create(
+                        any(),
                         any(),
                         any(),
                         any(),
@@ -286,6 +289,7 @@ public class SigninBridgeTest {
                 mIsWebSignin ? null : mOnFlowFinishedMock);
         verify(mAccountPickerBottomSheetCoordinatorFactoryMock, never())
                 .create(
+                        any(),
                         any(),
                         any(),
                         any(),
@@ -330,6 +334,7 @@ public class SigninBridgeTest {
                         any(),
                         any(),
                         any(),
+                        any(),
                         anyInt(),
                         eq(mIsWebSignin),
                         eq(mSigninAccessPoint),
@@ -355,6 +360,7 @@ public class SigninBridgeTest {
                         AccountConsistencyPromoAction.SUPPRESSED_NO_ACCOUNTS, mSigninAccessPoint);
         verify(mAccountPickerBottomSheetCoordinatorFactoryMock, never())
                 .create(
+                        any(),
                         any(),
                         any(),
                         any(),
@@ -425,10 +431,8 @@ public class SigninBridgeTest {
         Assume.assumeTrue(mIsWebSignin);
         when(mSigninManagerMock.isSigninAllowed()).thenReturn(true);
         mAccountManagerTestRule.addAccount(TestAccounts.ACCOUNT1);
-        ChromeSharedPreferences.getInstance()
-                .writeInt(
-                        ChromePreferenceKeys.WEB_SIGNIN_ACCOUNT_PICKER_ACTIVE_DISMISSAL_COUNT,
-                        SigninBridge.ACCOUNT_PICKER_BOTTOM_SHEET_DISMISS_LIMIT);
+        when(mSigninPreferencesManagerMock.getWebSigninAccountPickerActiveDismissalCount())
+                .thenReturn(SigninBridge.ACCOUNT_PICKER_BOTTOM_SHEET_DISMISS_LIMIT);
 
         SigninBridge.openAccountPickerBottomSheet(
                 mTabMock,
@@ -453,6 +457,7 @@ public class SigninBridgeTest {
                         any(),
                         any(),
                         any(),
+                        any(),
                         anyInt(),
                         eq(true),
                         eq(SigninAccessPoint.WEB_SIGNIN),
@@ -465,11 +470,6 @@ public class SigninBridgeTest {
         Assume.assumeTrue(mIsWebSignin);
         when(mSigninManagerMock.isSigninAllowed()).thenReturn(true);
         mAccountManagerTestRule.addAccount(TestAccounts.ACCOUNT1);
-        ChromeSharedPreferences.getInstance()
-                .writeInt(
-                        ChromePreferenceKeys.WEB_SIGNIN_ACCOUNT_PICKER_ACTIVE_DISMISSAL_COUNT,
-                        SigninBridge.ACCOUNT_PICKER_BOTTOM_SHEET_DISMISS_LIMIT);
-
         SigninBridge.openAccountPickerBottomSheet(
                 mTabMock,
                 mContinueUrl,
@@ -482,9 +482,12 @@ public class SigninBridgeTest {
                 .logAccountConsistencyPromoAction(
                         eq(AccountConsistencyPromoAction.SUPPRESSED_CONSECUTIVE_DISMISSALS),
                         anyInt());
+        verify(mSigninPreferencesManagerMock, never())
+                .getWebSigninAccountPickerActiveDismissalCount();
         verify(mAccountPickerBottomSheetCoordinatorFactoryMock)
                 .create(
                         eq(mWindowAndroidMock),
+                        any(),
                         any(),
                         any(),
                         any(),
@@ -505,11 +508,6 @@ public class SigninBridgeTest {
         Assume.assumeTrue(mIsWebSignin);
         when(mSigninManagerMock.isSigninAllowed()).thenReturn(true);
         mAccountManagerTestRule.addAccount(TestAccounts.ACCOUNT1);
-        ChromeSharedPreferences.getInstance()
-                .writeInt(
-                        ChromePreferenceKeys.WEB_SIGNIN_ACCOUNT_PICKER_ACTIVE_DISMISSAL_COUNT,
-                        SigninBridge.ACCOUNT_PICKER_BOTTOM_SHEET_DISMISS_LIMIT);
-
         SigninBridge.openAccountPickerBottomSheet(
                 mTabMock,
                 mContinueUrl,
@@ -522,6 +520,8 @@ public class SigninBridgeTest {
                 .logAccountConsistencyPromoAction(
                         eq(AccountConsistencyPromoAction.SUPPRESSED_CONSECUTIVE_DISMISSALS),
                         anyInt());
+        verify(mSigninPreferencesManagerMock, never())
+                .getWebSigninAccountPickerActiveDismissalCount();
         verifyNoInteractions(mAccountPickerBottomSheetCoordinatorFactoryMock);
         verifyBottomSheetStartSigninFlow(TestAccounts.ACCOUNT2.getId());
     }
@@ -543,6 +543,7 @@ public class SigninBridgeTest {
         verify(mAccountPickerBottomSheetCoordinatorFactoryMock)
                 .create(
                         eq(mWindowAndroidMock),
+                        any(),
                         any(),
                         any(),
                         any(),
@@ -601,6 +602,7 @@ public class SigninBridgeTest {
         verify(mAccountPickerBottomSheetCoordinatorFactoryMock)
                 .create(
                         eq(mWindowAndroidMock),
+                        any(),
                         any(),
                         any(),
                         any(),
@@ -665,6 +667,7 @@ public class SigninBridgeTest {
                         any(),
                         any(),
                         any(),
+                        any(),
                         eq(mBottomSheetControllerMock),
                         any(),
                         any(),
@@ -699,6 +702,45 @@ public class SigninBridgeTest {
 
         verifyNoInteractions(mAccountPickerBottomSheetCoordinatorFactoryMock);
         verifyBottomSheetStartSigninFlow(TestAccounts.ACCOUNT2.getId());
+    }
+
+    @Test
+    public void testStartAddAccountFlow_noIntent_addAccountNotDisabled_opensSettings() {
+        final Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        when(mWindowAndroidMock.getActivity()).thenReturn(new WeakReference<>(activity));
+        mAccountManagerTestRule.getAccountManagerFacade().setAddingAccountsAllowed(false);
+        // With the DisableAddAccountWhenRestricted flag off, the restriction is ignored.
+        when(mSigninManagerMock.canAddAccount()).thenReturn(true);
+
+        SigninBridge.startAddAccountFlow(
+                mTabMock,
+                /* prefilledEmail= */ null,
+                mContinueUrl,
+                mAccountPickerBottomSheetCoordinatorFactoryMock,
+                mExtensionName);
+
+        final Intent intent = shadowOf(activity).getNextStartedActivity();
+        Assert.assertNotNull(intent);
+        Assert.assertEquals(Settings.ACTION_SYNC_SETTINGS, intent.getAction());
+    }
+
+    @Test
+    public void testStartAddAccountFlow_noIntent_addAccountDisabled_doesNotOpenSettings() {
+        final Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        when(mWindowAndroidMock.getActivity()).thenReturn(new WeakReference<>(activity));
+        mAccountManagerTestRule.getAccountManagerFacade().setAddingAccountsAllowed(false);
+        // With the DisableAddAccountWhenRestricted flag on, the restriction counts.
+        when(mSigninManagerMock.canAddAccount()).thenReturn(false);
+
+        SigninBridge.startAddAccountFlow(
+                mTabMock,
+                /* prefilledEmail= */ null,
+                mContinueUrl,
+                mAccountPickerBottomSheetCoordinatorFactoryMock,
+                mExtensionName);
+
+        Assert.assertNull(shadowOf(activity).getNextStartedActivity());
+        verify(mWindowAndroidMock, never()).showIntent(any(Intent.class), any(), any());
     }
 
     @Test
@@ -1164,5 +1206,112 @@ public class SigninBridgeTest {
         verify(mAccountManagerFacadeMock)
                 .updateCredentials(eq(TestAccounts.ACCOUNT1.getId()), any(), any());
         verifyNoInteractions(mWebSigninRedirectCoordinatorMock);
+    }
+
+    @Test
+    public void testStartSigninAndHistorySyncFlow_recentTabs() {
+        Activity activity = Robolectric.buildActivity(Activity.class).get();
+        when(mWindowAndroidMock.getContext()).thenReturn(new WeakReference<>(activity));
+        SigninAndHistorySyncActivityLauncherImpl.setLauncherForTest(
+                mSigninAndHistorySyncActivityLauncherMock);
+
+        Intent expectedIntent = new Intent("test.action.RECENT_TABS");
+        when(mSigninAndHistorySyncActivityLauncherMock.createBottomSheetSigninIntentOrShowError(
+                        any(), any(), any(), anyInt()))
+                .thenReturn(expectedIntent);
+
+        SigninBridge.startSigninAndHistorySyncFlow(
+                mWindowAndroidMock, mProfileMock, SigninAccessPoint.RECENT_TABS);
+
+        BottomSheetSigninAndHistorySyncConfig expectedConfig =
+                new BottomSheetSigninAndHistorySyncConfig.Builder(
+                                new AccountPickerBottomSheetStrings.Builder(
+                                                activity.getString(
+                                                        R.string
+                                                                .signin_account_picker_bottom_sheet_title))
+                                        .build(),
+                                NoAccountSigninMode.BOTTOM_SHEET,
+                                WithAccountSigninMode.DEFAULT_ACCOUNT_BOTTOM_SHEET,
+                                HistorySyncConfig.OptInMode.REQUIRED,
+                                activity.getString(R.string.history_sync_recent_tabs_title),
+                                activity.getString(R.string.history_sync_recent_tabs_subtitle))
+                        .build();
+        verify(mSigninAndHistorySyncActivityLauncherMock)
+                .createBottomSheetSigninIntentOrShowError(
+                        eq(activity),
+                        eq(mProfileMock),
+                        eq(expectedConfig),
+                        eq(SigninAccessPoint.RECENT_TABS));
+        Assert.assertEquals(expectedIntent, shadowOf(activity).getNextStartedActivity());
+    }
+
+    @Test
+    public void testStartSigninAndHistorySyncFlow_historyPage() {
+        Activity activity = Robolectric.buildActivity(Activity.class).get();
+        when(mWindowAndroidMock.getContext()).thenReturn(new WeakReference<>(activity));
+        SigninAndHistorySyncActivityLauncherImpl.setLauncherForTest(
+                mSigninAndHistorySyncActivityLauncherMock);
+
+        Intent expectedIntent = new Intent("test.action.HISTORY_PAGE");
+        when(mSigninAndHistorySyncActivityLauncherMock.createBottomSheetSigninIntentOrShowError(
+                        any(), any(), any(), anyInt()))
+                .thenReturn(expectedIntent);
+
+        SigninBridge.startSigninAndHistorySyncFlow(
+                mWindowAndroidMock, mProfileMock, SigninAccessPoint.HISTORY_PAGE);
+
+        BottomSheetSigninAndHistorySyncConfig expectedConfig =
+                new BottomSheetSigninAndHistorySyncConfig.Builder(
+                                new AccountPickerBottomSheetStrings.Builder(
+                                                activity.getString(
+                                                        R.string
+                                                                .signin_account_picker_bottom_sheet_title))
+                                        .setSubtitleString(
+                                                activity.getString(
+                                                        R.string
+                                                                .signin_account_picker_bottom_sheet_benefits_subtitle))
+                                        .build(),
+                                NoAccountSigninMode.BOTTOM_SHEET,
+                                WithAccountSigninMode.DEFAULT_ACCOUNT_BOTTOM_SHEET,
+                                HistorySyncConfig.OptInMode.REQUIRED,
+                                activity.getString(R.string.history_sync_title),
+                                activity.getString(R.string.history_sync_subtitle))
+                        .build();
+        verify(mSigninAndHistorySyncActivityLauncherMock)
+                .createBottomSheetSigninIntentOrShowError(
+                        eq(activity),
+                        eq(mProfileMock),
+                        eq(expectedConfig),
+                        eq(SigninAccessPoint.HISTORY_PAGE));
+        Assert.assertEquals(expectedIntent, shadowOf(activity).getNextStartedActivity());
+    }
+
+    @Test
+    public void testStartSigninAndHistorySyncFlow_nullIntentDoesNotStartActivity() {
+        Activity activity = Robolectric.buildActivity(Activity.class).get();
+        when(mWindowAndroidMock.getContext()).thenReturn(new WeakReference<>(activity));
+        SigninAndHistorySyncActivityLauncherImpl.setLauncherForTest(
+                mSigninAndHistorySyncActivityLauncherMock);
+
+        when(mSigninAndHistorySyncActivityLauncherMock.createBottomSheetSigninIntentOrShowError(
+                        any(), any(), any(), anyInt()))
+                .thenReturn(null);
+
+        SigninBridge.startSigninAndHistorySyncFlow(
+                mWindowAndroidMock, mProfileMock, SigninAccessPoint.RECENT_TABS);
+
+        Assert.assertNull(shadowOf(activity).getNextStartedActivity());
+    }
+
+    @Test
+    public void testStartSigninAndHistorySyncFlow_nullContextDoesNotLaunch() {
+        when(mWindowAndroidMock.getContext()).thenReturn(new WeakReference<>(null));
+        SigninAndHistorySyncActivityLauncherImpl.setLauncherForTest(
+                mSigninAndHistorySyncActivityLauncherMock);
+
+        SigninBridge.startSigninAndHistorySyncFlow(
+                mWindowAndroidMock, mProfileMock, SigninAccessPoint.RECENT_TABS);
+
+        verifyNoInteractions(mSigninAndHistorySyncActivityLauncherMock);
     }
 }

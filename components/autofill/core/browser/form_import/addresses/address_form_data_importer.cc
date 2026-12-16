@@ -189,7 +189,7 @@ AddressFormDataImporter::ExtractedAddressProfile::~ExtractedAddressProfile() =
 
 AddressFormDataImporter::AddressFormDataImporter(AutofillClient* client)
     : client_(CHECK_DEREF(client)),
-      multistep_importer_(std::string(client_->GetAppLocale().tag_string()),
+      multistep_importer_(client_->GetAppLocale(),
                           client_->GetVariationConfigCountryCode()),
       address_profile_save_manager_(
           std::make_unique<AddressProfileSaveManager>(client)) {
@@ -249,9 +249,9 @@ AddressFormDataImporter::ExtractAddressProfiles(const FormStructure& form) {
       // Try to extract an address profile from the form fields of this section.
       // Only allow for a prompt if no other complete profile was found so far.
       if (std::optional<ExtractedAddressProfile> profile =
-              ExtractAddressProfileFromSection(fields, form.source_url(),
-                                               form.submission_source(),
-                                               import_log_buffer)) {
+              ExtractAddressProfileFromSection(
+                  fields, form.source_url(), form.main_frame_origin(),
+                  form.submission_source(), import_log_buffer)) {
         extracted_address_profiles.push_back(std::move(*profile));
       }
       // And close the div of the section import log.
@@ -278,21 +278,23 @@ bool AddressFormDataImporter::ProcessExtractedAddressProfiles(
     bool allow_prompt,
     ukm::SourceId ukm_source_id) {
   int imported_profiles = 0;
-  // `allow_prompt` is true if no credit card or IBAN prompt was shown. If it is
-  // true, we know there is no UI currently displaying, so we can display UI to
-  // import addresses. If it is false, we should not display UI to import
-  // addresses due to a possible dialog or bubble conflict.
+  bool prompt_offered = false;
+  // `allow_prompt` is true if no higher-priority prompt (credit card, IBAN, or
+  // Autofill AI) was shown. If it is true, we know there is no UI currently
+  // displaying, so we can display UI to import addresses. If it is false, we
+  // should not display UI to import addresses due to a possible dialog or
+  // bubble conflict.
   bool allow_only_silent_updates = !allow_prompt;
   for (const ExtractedAddressProfile& candidate : extracted_address_profiles) {
-    address_profile_save_manager_->ImportProfileFromForm(
+    prompt_offered |= address_profile_save_manager_->ImportProfileFromForm(
         candidate.profile, client_->GetAppLocale(), candidate.url,
         ukm_source_id, allow_only_silent_updates, candidate.import_metadata);
     // Limit the number of importable profiles to 2.
     if (!allow_only_silent_updates && ++imported_profiles >= 2) {
-      return true;
+      break;
     }
   }
-  return imported_profiles > 0;
+  return prompt_offered;
 }
 
 base::flat_set<std::string>
@@ -458,8 +460,7 @@ AutofillProfile AddressFormDataImporter::ConstructProfileFromObservedValues(
   if (const std::u16string* country =
           base::FindOrNull(observed_values, ADDRESS_HOME_COUNTRY)) {
     if (candidate_profile.SetInfoWithVerificationStatus(
-            ADDRESS_HOME_COUNTRY, *country,
-            client_->GetAppLocale().tag_string(),
+            ADDRESS_HOME_COUNTRY, *country, client_->GetAppLocale(),
             VerificationStatus::kObserved)) {
       import_metadata.country_source =
           ProfileCountrySource::kExplicitlyObserved;
@@ -479,8 +480,7 @@ AutofillProfile AddressFormDataImporter::ConstructProfileFromObservedValues(
         GetFallbackCountry(combined_phone);
 
     if (!candidate_profile.SetInfoWithVerificationStatus(
-            ADDRESS_HOME_COUNTRY, fallback_country,
-            client_->GetAppLocale().tag_string(),
+            ADDRESS_HOME_COUNTRY, fallback_country, client_->GetAppLocale(),
             VerificationStatus::kObserved)) {
       import_metadata.country_source = ProfileCountrySource::kNoCountry;
     }
@@ -500,8 +500,7 @@ AutofillProfile AddressFormDataImporter::ConstructProfileFromObservedValues(
     }
 
     candidate_profile.SetInfoWithVerificationStatus(
-        type, value, client_->GetAppLocale().tag_string(),
-        VerificationStatus::kObserved);
+        type, value, client_->GetAppLocale(), VerificationStatus::kObserved);
   }
 
   // Track if the form contains split zip fields such that at least zip prefix
@@ -525,6 +524,7 @@ std::optional<AddressFormDataImporter::ExtractedAddressProfile>
 AddressFormDataImporter::ExtractAddressProfileFromSection(
     base::span<const AutofillField* const> section_fields,
     const GURL& source_url,
+    const url::Origin& main_frame_origin,
     mojom::SubmissionSource submission_source,
     LogBuffer& import_log_buffer) {
   // Tracks if the form section contains multiple distinct email addresses.
@@ -535,7 +535,7 @@ AddressFormDataImporter::ExtractAddressProfileFromSection(
 
   // Metadata about the way we construct candidate_profile.
   ProfileImportMetadata import_metadata;
-  import_metadata.origin = url::Origin::Create(source_url);
+  import_metadata.origin = main_frame_origin;
   import_metadata.submission_source = submission_source;
 
   // Tracks if any of the fields belongs to FormType::kAddressForm.
@@ -627,8 +627,8 @@ AddressFormDataImporter::ExtractAddressProfileFromSection(
           : AddressImportRequirement::kNoInvalidFieldTypesRequirementFulfilled);
   autofill_metrics::LogAddressFormImportRequirementMetric(
       has_synthesized_types
-          ? AddressImportRequirement::kNoSythesizedTypesRequirementViolated
-          : AddressImportRequirement::kNoSythesizedTypesRequirementFulfilled);
+          ? AddressImportRequirement::kNoSynthesizedTypesRequirementViolated
+          : AddressImportRequirement::kNoSynthesizedTypesRequirementFulfilled);
   autofill_metrics::LogAddressFormImportRequirementMetric(
       import_metadata.observed_invalid_country
           ? AddressImportRequirement::kCountryValidRequirementViolated
@@ -703,7 +703,7 @@ bool AddressFormDataImporter::SetPhoneNumber(
   }
 
   bool parsed_successfully = PhoneNumber::ImportPhoneNumberToProfile(
-      combined_phone, client_->GetAppLocale().tag_string(), profile);
+      combined_phone, client_->GetAppLocale(), profile);
   autofill_metrics::LogPhoneNumberImportParsingResult(parsed_successfully);
   return parsed_successfully;
 }

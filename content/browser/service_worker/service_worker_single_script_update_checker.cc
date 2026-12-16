@@ -10,16 +10,17 @@
 
 #include "base/byte_size.h"
 #include "base/containers/span.h"
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/trace_event/trace_event.h"
+#include "content/browser/connection_allowlist_utils.h"
 #include "content/browser/loader/browser_initiated_resource_request.h"
 #include "content/browser/service_worker/service_worker_cache_writer.h"
 #include "content/browser/service_worker/service_worker_consts.h"
 #include "content/browser/service_worker/service_worker_loader_helpers.h"
-#include "content/browser/storage_partition_impl.h"
-#include "content/browser/worker_host/network_restrictions_worker_throttle.h"
+#include "content/browser/service_worker/service_worker_update_checker.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/content_browser_client.h"
 #include "content/public/browser/global_request_id.h"
@@ -130,8 +131,6 @@ ServiceWorkerSingleScriptUpdateChecker::ServiceWorkerSingleScriptUpdateChecker(
     int64_t writer_resource_id,
     ScriptChecksumUpdateOption script_checksum_update_option,
     const blink::StorageKey& storage_key,
-    const std::optional<base::UnguessableToken>& network_restrictions_id,
-    PolicyContainerPolicies creator_policies,
     ResultCallback callback)
     : script_url_(script_url),
       is_main_script_(is_main_script),
@@ -143,8 +142,6 @@ ServiceWorkerSingleScriptUpdateChecker::ServiceWorkerSingleScriptUpdateChecker(
       network_watcher_(FROM_HERE,
                        mojo::SimpleWatcher::ArmingPolicy::MANUAL,
                        base::SequencedTaskRunner::GetCurrentDefault()),
-      network_restrictions_id_(network_restrictions_id),
-      creator_policies_(std::move(creator_policies)),
       callback_(std::move(callback)) {
   CHECK(browser_context, base::NotFatalUntil::M159);
 
@@ -205,20 +202,6 @@ ServiceWorkerSingleScriptUpdateChecker::ServiceWorkerSingleScriptUpdateChecker(
           resource_request, browser_context, std::move(web_contents_getter),
           /*navigation_ui_data=*/nullptr, FrameTreeNodeId(),
           /*navigation_id=*/std::nullopt);
-
-  if (network_restrictions_id_) {
-    auto* storage_partition = static_cast<StoragePartitionImpl*>(
-        browser_context->GetStoragePartitionForUrl(scope_));
-    // Use a throttle to enforce network restrictions (like connection
-    // allowlists) inherited from the creator for this script update check.
-    if (auto throttle = NetworkRestrictionsWorkerThrottle::Create(
-            storage_partition->GetWeakPtr(), *network_restrictions_id_,
-            creator_policies_.Clone(),
-            /*ancestor_render_frame_host=*/nullptr,
-            /*is_service_worker=*/true)) {
-      throttles.push_back(std::move(throttle));
-    }
-  }
 
   network_client_remote_.Bind(
       network_client_receiver_.BindNewPipeAndPassRemote());
@@ -283,15 +266,33 @@ void ServiceWorkerSingleScriptUpdateChecker::OnReceiveResponse(
              ->browser()
              ->ShouldServiceWorkerInheritPolicyContainerFromCreator(
                  script_url_)) {
-      policy_container_host_ = base::MakeRefCounted<PolicyContainerHost>(
-          // TODO(crbug.com/40867256): Ensure parsed headers are
-          // available
-          response_head->parsed_headers
-              // This does not parse the referrer policy, which will be
-              // updated in ServiceWorkerGlobalScope::Initialize
-              ? PolicyContainerPolicies(script_url_, response_head.get(),
-                                        nullptr)
-              : PolicyContainerPolicies());
+      if (base::FeatureList::IsEnabled(
+              kServiceWorkerUpdateCheckClientSecurityState)) {
+        PolicyContainerPolicies policies =
+            // TODO(crbug.com/40867256): Ensure parsed headers are
+            // available
+            response_head->parsed_headers
+                // This does not parse the referrer policy, which will be
+                // updated in ServiceWorkerGlobalScope::Initialize
+                ? PolicyContainerPolicies(script_url_, response_head.get(),
+                                          GetContentClient()->browser())
+                : PolicyContainerPolicies();
+        policies.connection_allowlists = GetConnectionAllowlistsForWorker(
+            script_url_, response_head.get(), /*creator_policies=*/nullptr,
+            /*inherit_from_creator=*/false);
+        policy_container_host_ =
+            base::MakeRefCounted<PolicyContainerHost>(std::move(policies));
+      } else {
+        policy_container_host_ = base::MakeRefCounted<PolicyContainerHost>(
+            // TODO(crbug.com/40867256): Ensure parsed headers are
+            // available
+            response_head->parsed_headers
+                // This does not parse the referrer policy, which will be
+                // updated in ServiceWorkerGlobalScope::Initialize
+                ? PolicyContainerPolicies(script_url_, response_head.get(),
+                                          nullptr)
+                : PolicyContainerPolicies());
+      }
     }
   }
 

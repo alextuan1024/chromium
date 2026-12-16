@@ -7,6 +7,7 @@
 
 #include "base/feature_list.h"
 #include "base/time/time.h"
+#include "ios/chrome/browser/composebox/public/composebox_entrypoint.h"
 
 // Used to enable development tools for the composebox.
 BASE_DECLARE_FEATURE(kComposeboxDevTools);
@@ -47,41 +48,16 @@ BASE_DECLARE_FEATURE(kComposeboxAIMNudge);
 // user exits the session.
 bool IsComposeboxAIMNudgeEnabled();
 
-// Used to conditionally show the + button in the composebox input plate.
-BASE_DECLARE_FEATURE(kComposeboxConditionalPlusButton);
-
-// Parameter name to determine the variant behavior of the conditional plus
-// button.
-extern const char kComposeboxConditionalPlusButtonParam[];
-
-// Represents the variant behaviors available for conditionally showing the plus
-// button.
-enum class ComposeboxConditionalPlusButtonVariant {
-  kDefault = 0,
-  // Hides the plus button entirely while in the pre-edit state.
-  kHideInPreEdit = 1,
-};
-
-// Returns the active variant for the conditional plus button logic.
-ComposeboxConditionalPlusButtonVariant
-GetComposeboxConditionalPlusButtonVariant();
-
-// Whether the composebox + button should be conditionally hidden.
-bool IsComposeboxConditionalPlusButtonEnabled();
-
 // Returns whether to enable Google Drive option in the composebox.
 bool IsComposeboxDriveOptionEnabled();
-
-// Used to enable rich APC extraction when attaching tabs in Aim.
-BASE_DECLARE_FEATURE(kComposeboxAimRichAPCExtraction);
-
-// Returns whether rich APC extraction is enabled when attaching tabs in Aim.
-bool IsComposeboxAimRichAPCExtractionEnabled();
 
 // Used to enable the Connected Apps setting entry.
 BASE_DECLARE_FEATURE(kComposeboxConnectedAppsSetting);
 
 // Returns whether to enable the Connected Apps setting entry.
 bool IsComposeboxConnectedAppsSettingEnabled();
+
+// Returns whether dynamic AIM fulfillment is enabled for `entrypoint`.
+bool IsDynamicAimFulfillmentEnabled(ComposeboxEntrypoint entrypoint);
 
 #endif  // IOS_CHROME_BROWSER_COMPOSEBOX_PUBLIC_FEATURES_H_

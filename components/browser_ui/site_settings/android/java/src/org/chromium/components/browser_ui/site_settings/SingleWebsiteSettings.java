@@ -553,6 +553,14 @@ public class SingleWebsiteSettings extends BaseSiteSettingsFragment
                     merged.addStorageInfo(storageInfo);
                 }
             }
+            CookiesInfo otherCookiesInfo = other.getCookiesInfo();
+            if (otherCookiesInfo != null
+                    && other.getEmbedder() == null
+                    && host.equals(other.getAddress().getHost())) {
+                int mergedCookies =
+                        merged.getNumberOfCookies() + otherCookiesInfo.getCount();
+                merged.setCookiesInfo(new CookiesInfo(mergedCookies));
+            }
             for (SharedDictionaryInfo sharedDictionaryInfo : other.getSharedDictionaryInfo()) {
                 if (origin.equals(sharedDictionaryInfo.getOrigin())) {
                     merged.addSharedDictionaryInfo(sharedDictionaryInfo);
@@ -1883,7 +1891,8 @@ public class SingleWebsiteSettings extends BaseSiteSettingsFragment
         boolean finishActivityImmediately =
                 assumeNonNull(mSite).getTotalUsage() == 0 && !hasManagedChooserPermissions();
 
-        SiteDataCleaner.resetPermissions(getBrowserContextHandle(), mSite);
+        SiteDataCleaner.resetPermissions(getSiteSettingsDelegate(), mSite);
+        removePreferenceSafely(PREF_FILE_EDITING_GRANTS);
         SiteDataCleaner.clearData(getSiteSettingsDelegate(), mSite, mDataClearedCallback);
 
         RecordHistogram.recordEnumeratedHistogram(
@@ -1945,7 +1954,8 @@ public class SingleWebsiteSettings extends BaseSiteSettingsFragment
                                 R.string.reset,
                                 (dialog, which) -> {
                                     SiteDataCleaner.resetPermissions(
-                                            getBrowserContextHandle(), assumeNonNull(mSite));
+                                            getSiteSettingsDelegate(), assumeNonNull(mSite));
+                                    removePreferenceSafely(PREF_FILE_EDITING_GRANTS);
                                     if (mWebsiteSettingsObserver != null) {
                                         mWebsiteSettingsObserver.onPermissionsReset();
                                     }

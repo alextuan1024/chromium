@@ -18,9 +18,14 @@
 #include "components/keyed_service/core/keyed_service.h"
 #include "components/omnibox/browser/autocomplete_controller.h"
 #include "components/omnibox/browser/autocomplete_input.h"
+#include "components/omnibox/browser/omnibox.mojom-shared.h"
+#include "components/omnibox/common/input_state.h"
 #include "content/public/browser/browser_context.h"
-#include "third_party/omnibox_proto/tool_mode.pb.h"
 #include "url/gurl.h"
+
+namespace content {
+class NavigationHandle;
+}  // namespace content
 
 class AutocompleteResult;
 class ChromeAutocompleteProviderClient;
@@ -48,7 +53,7 @@ class AutocompleteControllerAndroid : public AutocompleteController::Observer,
       const std::string& desired_tld,
       const GURL& current_url,
       ::metrics::OmniboxEventProto::PageClassification page_classification,
-      omnibox::ToolMode tool_mode,
+      omnibox::ToolKey tool_mode,
       bool prevent_inline_autocomplete,
       bool in_keyword_mode,
       bool allow_exact_keyword_match,
@@ -65,7 +70,7 @@ class AutocompleteControllerAndroid : public AutocompleteController::Observer,
       const std::u16string& omnibox_text,
       const GURL& current_url,
       ::metrics::OmniboxEventProto::PageClassification page_classification,
-      omnibox::ToolMode tool_mode,
+      omnibox::ToolKey tool_mode,
       const std::u16string& current_title);
   void Stop(AutocompleteStopReason reason);
   void ResetSession();
@@ -81,9 +86,13 @@ class AutocompleteControllerAndroid : public AutocompleteController::Observer,
       int64_t elapsed_time_since_first_modified,
       int32_t completed_length,
       int64_t omnibox_action_ptr);
-  bool OnSuggestionTouchDown(content::WebContents* web_contents,
-                             uintptr_t match_ptr,
-                             int match_index);
+  // Starts a navigation-likely prefetch for the match at `match_ptr`, which is
+  // about to be opened as signaled by `navigation_predictor`.
+  bool OnNavigationLikely(
+      content::WebContents* web_contents,
+      uintptr_t match_ptr,
+      int match_index,
+      omnibox::mojom::NavigationPredictor navigation_predictor);
   void DeleteMatch(uintptr_t match_ptr);
   void DeleteMatchElement(uintptr_t match_ptr, int32_t element_index);
   GURL UpdateMatchDestinationURLWithAdditionalSearchboxStats(
@@ -109,7 +118,7 @@ class AutocompleteControllerAndroid : public AutocompleteController::Observer,
       int32_t dropdown_height_with_keyboard_active_px,
       int32_t suggestion_height_px);
 
-  void CreateNavigationObserver(uintptr_t navigation_handle_ptr,
+  void CreateNavigationObserver(content::NavigationHandle* navigation_handle,
                                 uintptr_t match_ptr);
 
   // Extracts a valid keyword from the provided text and returns the

@@ -12,6 +12,7 @@
 #include "base/check.h"
 #include "base/check_deref.h"
 #include "base/command_line.h"
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ref.h"
@@ -28,10 +29,11 @@
 #include "build/chromecast_buildflags.h"
 #include "cc/trees/layer_tree_settings.h"
 #include "components/viz/common/features.h"
+#include "content/common/features.h"
 #include "content/public/common/content_client.h"
 #include "content/public/common/content_switches.h"
 #include "content/public/renderer/content_renderer_client.h"
-#include "content/public/renderer/key_system_support.h"
+#include "content/public/renderer/key_system_support_client.h"
 #include "content/public/renderer/render_frame_media_playback_options.h"
 #include "content/renderer/media/batching_media_log.h"
 #include "content/renderer/media/inspector_media_event_handler.h"
@@ -48,7 +50,6 @@
 #include "media/base/renderer_factory_selector.h"
 #include "media/media_buildflags.h"
 #include "media/mojo/buildflags.h"
-#include "media/mojo/mojom/key_system_support.mojom.h"
 #include "media/mojo/mojom/media_metrics_provider.mojom.h"
 #include "media/renderers/default_decoder_factory.h"
 #include "media/renderers/renderer_impl_factory.h"
@@ -164,6 +165,30 @@ void PostContextProviderToCallback(
     scoped_refptr<base::SingleThreadTaskRunner> main_task_runner,
     scoped_refptr<viz::RasterContextProvider> unwanted_context_provider,
     blink::WebSubmitterConfigurationCallback set_context_provider_callback) {
+  if (base::FeatureList::IsEnabled(
+          features::kAsyncVideoFrameCompositorContextProvider)) {
+    // Video frame compositor providers set `default_task_runner_` to the
+    // video frame compositor thread at creation, so any final release on the
+    // main thread bounces destruction back via DeleteSoon.
+    main_task_runner->PostTask(
+        FROM_HERE, base::BindOnce(
+                       [](scoped_refptr<viz::RasterContextProvider>
+                              unwanted_context_provider,
+                          blink::WebSubmitterConfigurationCallback cb) {
+                         auto* rti = content::RenderThreadImpl::current();
+                         if (!rti) {
+                           return;
+                         }
+                         rti->RequestVideoFrameCompositorContextProviderAsync(
+                             std::move(unwanted_context_provider),
+                             std::move(cb));
+                       },
+                       std::move(unwanted_context_provider),
+                       base::BindPostTaskToCurrentDefault(
+                           std::move(set_context_provider_callback))));
+    return;
+  }
+
   // |unwanted_context_provider| needs to be destroyed on the current thread.
   // Therefore, post a reply-callback that retains a reference to it, so that it
   // doesn't get destroyed on the main thread.
@@ -638,17 +663,17 @@ MediaFactory::CreateRendererFactorySelector(
                             render_thread->GetDCOMPTextureFactory(),
                             render_thread->GetMediaSequencedTaskRunner());
 
-    mojo::Remote<media::mojom::MediaFoundationRendererNotifier>
-        media_foundation_renderer_notifier;
+    mojo::Remote<media::mojom::ExternalAudioRendererNotifier>
+        external_audio_renderer_notifier;
     GetInterfaceBroker().GetInterface(
-        media_foundation_renderer_notifier.BindNewPipeAndPassReceiver());
+        external_audio_renderer_notifier.BindNewPipeAndPassReceiver());
 
     factory_selector->AddFactory(
         RendererType::kMediaFoundation,
         std::make_unique<media::MediaFoundationRendererClientFactory>(
             media_log, std::move(dcomp_texture_creation_cb),
             CreateMojoRendererFactory(),
-            std::move(media_foundation_renderer_notifier)));
+            std::move(external_audio_renderer_notifier)));
 
     if (use_mf_for_clear && !is_base_renderer_factory_set) {
       // We want to use Media Foundation even for non-explicit Media Foundation
@@ -795,20 +820,49 @@ media::mojom::RemoterFactory* MediaFactory::GetRemoterFactory() {
 }
 #endif
 
-std::unique_ptr<media::KeySystemSupportRegistration>
-MediaFactory::GetSupportedKeySystems(media::GetSupportedKeySystemsCB cb) {
-  return GetContentClient()->renderer()->GetSupportedKeySystems(render_frame_,
-                                                                std::move(cb));
-}
-
 media::KeySystems* MediaFactory::GetKeySystems() {
   if (!key_systems_) {
     // Safe to use base::Unretained(this) because `key_systems_` is owned by
     // `this`.
-    key_systems_ = std::make_unique<media::KeySystemsImpl>(base::BindOnce(
-        &MediaFactory::GetSupportedKeySystems, base::Unretained(this)));
+    key_systems_ = std::make_unique<media::KeySystemsImpl>(base::BindRepeating(
+        &MediaFactory::RequestKeySystemCapabilities, base::Unretained(this)));
   }
   return key_systems_.get();
+}
+
+void MediaFactory::ResetKeySystemSupport() {
+  // Only the observation is per document. `key_systems_`,
+  // `web_encrypted_media_client_` and `cdm_factory_` stay alive, because
+  // objects created in the old document can still use them. For example, a
+  // `MediaKeys` object survives when the new document reuses the window of the
+  // initial empty document.
+  is_key_system_support_initialized_ = false;
+  key_system_support_client_.reset();
+  if (key_systems_) {
+    key_systems_->ResetPendingUpdates();
+  }
+}
+
+void MediaFactory::RequestKeySystemCapabilities(const std::string& key_system) {
+  if (!is_key_system_support_initialized_) {
+    // Mark initialized before calling `GetSupportedKeySystems()` so synchronous
+    // updates from non-Mojo embedders cannot re-enter initialization.
+    is_key_system_support_initialized_ = true;
+    // Safe to use base::Unretained() because `key_systems_` outlives
+    // `key_system_support_client_`, and updates stop when it is destroyed.
+    key_system_support_client_ =
+        GetContentClient()->renderer()->GetSupportedKeySystems(
+            render_frame_,
+            base::BindRepeating(
+                &media::KeySystemsImpl::OnSupportedKeySystemsUpdated,
+                base::Unretained(key_systems_.get())));
+  }
+
+  // Requests are not deduplicated here: the browser ignores repeated ones, and
+  // a CDM registered after the first query of its key system still needs one.
+  if (key_system_support_client_) {
+    key_system_support_client_->RequestKeySystemCapabilities(key_system);
+  }
 }
 
 media::CdmFactory* MediaFactory::GetCdmFactory() {

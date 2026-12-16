@@ -404,9 +404,6 @@ struct EnumTraits<network::mojom::DeviceBoundSessionError,
       case kAttestationKeyGenerationError:
         return network::mojom::DeviceBoundSessionError::
             kAttestationKeyGenerationError;
-      case kInvalidPreProvisionedKeyInitiatorMissing:
-        return network::mojom::DeviceBoundSessionError::
-            kInvalidPreProvisionedKeyInitiatorMissing;
       case kPreProvisionedKeyAccessNotGranted:
         return network::mojom::DeviceBoundSessionError::
             kPreProvisionedKeyAccessNotGranted;
@@ -425,6 +422,14 @@ struct EnumTraits<network::mojom::DeviceBoundSessionError,
       case kCrossSiteRefreshSessionConfig:
         return network::mojom::DeviceBoundSessionError::
             kCrossSiteRefreshSessionConfig;
+      case kPreProvisionedKeyInUse:
+        return network::mojom::DeviceBoundSessionError::kPreProvisionedKeyInUse;
+      case kPreProvisionedKeyDeletedDuringRegistration:
+        return network::mojom::DeviceBoundSessionError::
+            kPreProvisionedKeyDeletedDuringRegistration;
+      case kCrossSiteRegistrationSessionConfig:
+        return network::mojom::DeviceBoundSessionError::
+            kCrossSiteRegistrationSessionConfig;
     }
   }
 
@@ -610,9 +615,6 @@ struct EnumTraits<network::mojom::DeviceBoundSessionError,
           kAttestationKeyGenerationError:
         return kAttestationKeyGenerationError;
       case network::mojom::DeviceBoundSessionError::
-          kInvalidPreProvisionedKeyInitiatorMissing:
-        return kInvalidPreProvisionedKeyInitiatorMissing;
-      case network::mojom::DeviceBoundSessionError::
           kPreProvisionedKeyAccessNotGranted:
         return kPreProvisionedKeyAccessNotGranted;
       case network::mojom::DeviceBoundSessionError::kPreProvisionedKeyNotFound:
@@ -628,6 +630,14 @@ struct EnumTraits<network::mojom::DeviceBoundSessionError,
       case network::mojom::DeviceBoundSessionError::
           kCrossSiteRefreshSessionConfig:
         return kCrossSiteRefreshSessionConfig;
+      case network::mojom::DeviceBoundSessionError::kPreProvisionedKeyInUse:
+        return kPreProvisionedKeyInUse;
+      case network::mojom::DeviceBoundSessionError::
+          kPreProvisionedKeyDeletedDuringRegistration:
+        return kPreProvisionedKeyDeletedDuringRegistration;
+      case network::mojom::DeviceBoundSessionError::
+          kCrossSiteRegistrationSessionConfig:
+        return kCrossSiteRegistrationSessionConfig;
     }
     NOTREACHED();
   }

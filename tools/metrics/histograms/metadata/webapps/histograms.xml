@@ -103,7 +103,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="AppBanners.DisplayEvent" enum="AppBannersDisplayEvent"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>pjmclachlan@google.com</owner>
   <owner>pcovell@google.com</owner>
   <summary>
@@ -641,7 +641,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="WebApp.Engagement2.Standalone.MigrationDialogShowing"
-    enum="Boolean" expires_after="2027-03-25">
+    enum="Boolean" expires_after="2027-05-30">
   <owner>aditipage@chromium.org</owner>
   <owner>pwa-team@google.com</owner>
   <summary>
@@ -652,7 +652,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="WebApp.Engagement2.Standalone.MigrationSuggested"
-    enum="Boolean" expires_after="2027-03-25">
+    enum="Boolean" expires_after="2027-05-30">
   <owner>aditipage@chromium.org</owner>
   <owner>pwa-team@google.com</owner>
   <summary>
@@ -1178,7 +1178,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Webapp.Install.DisplayMode2" enum="WebAppDisplayMode"
-    expires_after="2027-03-28">
+    expires_after="2027-05-30">
   <owner>peter@chromium.org</owner>
   <owner>yfriedman@chromium.org</owner>
   <summary>
@@ -1189,7 +1189,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Webapp.Install.InstallBounce" enum="WebappInstallSource"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>alancutter@chromium.org</owner>
   <owner>dominickn@chromium.org</owner>
   <summary>
@@ -1271,7 +1271,6 @@ chromium-metrics-reviews@google.com.
 
   <owner>dmurph@chromium.org</owner>
   <owner>pwa-team@google.com</owner>
-  <owner>sunggch@microsoft.com</owner>
   <summary>
     Records the mechanism and source from which a web app uninstallation was
     triggered, regardless of whether the uninstallation was successful. Warning:
@@ -1695,7 +1694,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="WebApp.Isolated.KeyDistributionComponent.KeyRotationInfoSource"
-    enum="KeyDistributionComponentSource" expires_after="2027-03-21">
+    enum="KeyDistributionComponentSource" expires_after="2027-05-23">
   <owner>greengrape@google.com</owner>
   <owner>iwa-team@google.com</owner>
   <summary>
@@ -1794,7 +1793,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="WebApp.Isolated.KeyDistributionComponent.UpdateSource"
-    enum="IwaComponentUpdateSource" expires_after="2027-03-21">
+    enum="IwaComponentUpdateSource" expires_after="2027-05-23">
   <owner>greengrape@google.com</owner>
   <owner>iwa-team@google.com</owner>
   <summary>
@@ -2054,13 +2053,6 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
-<histogram name="WebApp.LaunchUrlIsInScope" enum="LaunchUrlInScopeResult"
-    expires_after="2027-01-15">
-  <owner>japhet@chromium.org</owner>
-  <owner>pwa-team@google.com</owner>
-  <summary>Whether the given launch url is in the web app's scope.</summary>
-</histogram>
-
 <histogram name="WebApp.ManagedConfiguration.DownloadOutcome"
     enum="ManagedConfigurationDownloadOutcome" expires_after="2027-10-26">
   <owner>simonha@google.com</owner>
@@ -2148,7 +2140,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="WebApp.ManifestIconDownloader.ChromeUrl.Result"
-    enum="ManifestIconDownloaderResult" expires_after="2027-04-05">
+    enum="ManifestIconDownloaderResult" expires_after="2027-06-06">
   <owner>dibyapal@chromium.org</owner>
   <owner>pwa-team@google.com</owner>
   <summary>
@@ -2195,7 +2187,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="WebApp.Migration.ApplyResult"
-    enum="WebAppApplyManifestMigrationResult" expires_after="2027-03-28">
+    enum="WebAppApplyManifestMigrationResult" expires_after="2027-05-30">
   <owner>dibyapal@chromium.org</owner>
   <owner>pwa-team@google.com</owner>
   <summary>
@@ -2363,6 +2355,33 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram name="WebApp.Migrations.SourcesAndExternalConfigToManagementData"
+    units="apps" expires_after="2027-11-10">
+  <owner>dmurph@chromium.org</owner>
+  <owner>pwa-team@google.com</owner>
+  <summary>
+    Records the number of app records that the v7-to-v8 migration rewrote
+    (converting deprecated `sources` and `management_to_external_config_info` to
+    per-source `management_data`, or clearing deprecated fields on records that
+    cannot be migrated). Migration occurs once per user profile on database open
+    during profile startup.
+  </summary>
+</histogram>
+
+<histogram
+    name="WebApp.Migrations.SourcesAndExternalConfigToManagementData.Anomaly"
+    enum="WebAppManagementDataMigrationAnomaly" expires_after="2027-11-10">
+  <owner>dmurph@chromium.org</owner>
+  <owner>pwa-team@google.com</owner>
+  <summary>
+    Recorded once per anomaly while migrating a web app record from v7 to v8.
+    OrphanedExternalConfigWithoutSources, InvalidInstallUrl, and
+    EmptyAdditionalPolicyId are recorded at most once per app and mean that the
+    app stays unloadable, as in v7. Other buckets mean that ignored or redundant
+    legacy data was dropped.
+  </summary>
+</histogram>
+
 <histogram name="WebApp.MlInstall.DialogResponse"
     enum="WebAppMlInstallResponse" expires_after="2027-02-09">
   <owner>dmurph@chromium.org</owner>
@@ -2405,7 +2424,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Webapp.NavigationCapturing.FinalDisplay.Result"
-    enum="NavigationCapturingDisplayMode" expires_after="2027-03-21">
+    enum="NavigationCapturingDisplayMode" expires_after="2027-05-23">
   <owner>dibyapal@chromium.org</owner>
   <owner>desktop-pwas-team@google.com</owner>
   <summary>
@@ -2479,7 +2498,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="WebApp.NewCraftedAppInstalled.ByUser" enum="BooleanSuccess"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>dibyapal@chromium.org</owner>
   <owner>pwa-team@google.com</owner>
   <summary>
@@ -3012,7 +3031,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="WebApp.Shortcuts.Creation.Result"
-    enum="ShortcutsCreationResult" expires_after="2027-04-04">
+    enum="ShortcutsCreationResult" expires_after="2027-06-06">
   <owner>phillis@chromium.org</owner>
   <owner>dmurph@chromium.org</owner>
   <summary>Records the result of shortcut creation for PWA.</summary>
@@ -3033,7 +3052,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="WebApp.Shortcuts.Update.Result" enum="BooleanSuccess"
-    expires_after="2027-04-04">
+    expires_after="2027-06-06">
   <owner>camdenking@google.com</owner>
   <owner>pwa-team@google.com</owner>
   <summary>
@@ -3139,7 +3158,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Webapp.SystemApps.FreshInstallDuration" units="ms"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>renkens@google.com</owner>
   <owner>lt-web-apps-team@google.com</owner>
   <summary>
@@ -3243,7 +3262,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="WebApp.Update.ApplyPendingManifestUpdateResult"
-    enum="WebAppApplyPendingManifestUpdateResult" expires_after="2027-01-17">
+    enum="WebAppApplyPendingManifestUpdateResult" expires_after="2027-05-23">
   <owner>msiem@chromium.org</owner>
   <owner>pwa-team@google.com</owner>
   <summary>
@@ -3257,7 +3276,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Webapp.Update.ManifestSilentUpdateCheckResult"
-    enum="WebAppManifestSilentUpdateCheckResult" expires_after="2027-03-21">
+    enum="WebAppManifestSilentUpdateCheckResult" expires_after="2027-05-23">
   <owner>msiem@chromium.org</owner>
   <owner>pwa-team@google.com</owner>
   <summary>
@@ -3272,7 +3291,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="WebApp.UpdateDialog.MigrateForced.UserAction"
-    enum="WebAppIdentityUpdateResult" expires_after="2027-03-11">
+    enum="WebAppIdentityUpdateResult" expires_after="2027-05-23">
   <owner>mek@chromium.org</owner>
   <owner>pwa-team@google.com</owner>
   <summary>
@@ -3284,7 +3303,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="WebApp.UpdateDialog.MigrateSuggested.UserAction"
-    enum="WebAppIdentityUpdateResult" expires_after="2027-03-11">
+    enum="WebAppIdentityUpdateResult" expires_after="2027-05-30">
   <owner>mek@chromium.org</owner>
   <owner>pwa-team@google.com</owner>
   <summary>
@@ -3332,7 +3351,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Webapp.WebAppOriginAssociationParseResult"
-    enum="WebAppOriginAssociationParseResult" expires_after="2027-03-05">
+    enum="WebAppOriginAssociationParseResult" expires_after="2027-05-23">
   <owner>mek@chromium.org</owner>
   <owner>pwa-team@google.com</owner>
   <summary>
@@ -3342,7 +3361,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="Webapp.WebAppUrlLoaderPrepareForLoadResult"
-    enum="WebAppUrlLoaderResult" expires_after="2027-03-01">
+    enum="WebAppUrlLoaderResult" expires_after="2027-05-23">
   <owner>dmurph@chromium.org</owner>
   <owner>pwa-team@google.com</owner>
   <summary>

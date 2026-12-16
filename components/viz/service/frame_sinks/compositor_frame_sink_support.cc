@@ -287,8 +287,6 @@ void CompositorFrameSinkSupport::SetAllowThrottling(bool allowed) {
   throttler_.SetAllowThrottling(allowed);
 }
 
-
-
 void CompositorFrameSinkSupport::OnSurfaceCommitted(Surface* surface) {
   if (surface->HasPendingFrame()) {
     // Make sure we periodically check if the frame should activate.
@@ -516,7 +514,8 @@ void CompositorFrameSinkSupport::ReturnResources(
 
   if (resource_return_delegate_) {
     CHECK(base::FeatureList::IsEnabled(features::kTreesInViz));
-    resource_return_delegate_->ReceiveReturnsFromParent(std::move(resources));
+    resource_return_delegate_->ReceiveUnboundedReturnsFromParent(
+        std::move(resources));
     return;
   }
 
@@ -545,10 +544,6 @@ void CompositorFrameSinkSupport::DoReturnResources(
 
 void CompositorFrameSinkSupport::ReceiveFromChild(
     const std::vector<TransferableResource>& resources) {
-  for (auto& [_, manager] : view_transition_token_to_animation_manager_) {
-    manager->ReceiveFromChild(resources);
-  }
-
   surface_resource_holder_.ReceiveFromChild(resources);
 }
 
@@ -646,10 +641,6 @@ void CompositorFrameSinkSupport::SetWantsAnimateOnlyBeginFrames() {
 
 void CompositorFrameSinkSupport::SetAutoNeedsBeginFrame() {
   auto_needs_begin_frame_ = true;
-}
-
-void CompositorFrameSinkSupport::SetNoCompositorFrameAcks() {
-  no_compositor_frame_acks_ = true;
 }
 
 bool CompositorFrameSinkSupport::WantsAnimateOnlyBeginFrames() const {
@@ -1084,12 +1075,6 @@ void CompositorFrameSinkSupport::DidReceiveCompositorFrameAck() {
     return;
   }
 
-  if (no_compositor_frame_acks_) {
-    client_->ReclaimResources(std::move(surface_returned_resources_));
-    surface_returned_resources_.clear();
-    return;
-  }
-
   client_->DidReceiveCompositorFrameAck(std::move(surface_returned_resources_));
   surface_returned_resources_.clear();
 }
@@ -1202,6 +1187,8 @@ void CompositorFrameSinkSupport::OnBeginFrame(const BeginFrameArgs& args) {
 
   BeginFrameArgs adjusted_args = args;
   adjusted_args.dispatch_time = base::TimeTicks::Now();
+  // Before reading begin_frame_interval(), which depends on the vsync interval.
+  throttler_.SetLastKnownVsync(args.interval);
   if (begin_frame_interval().is_positive()) {
     adjusted_args.interval = begin_frame_interval();
     // Deadline is not necessarily frame_time + interval. For example, it may
@@ -1212,7 +1199,6 @@ void CompositorFrameSinkSupport::OnBeginFrame(const BeginFrameArgs& args) {
     adjusted_args.deadline = args.frame_time + begin_frame_interval() +
                              offset_from_next_scheduled_frame;
   }
-  throttler_.SetLastKnownVsync(args.interval, args.unthrottled_interval);
   const bool should_send_begin_frame =
       ShouldSendBeginFrame(args.frame_id, adjusted_args.frame_time,
                            args.interval) &&
@@ -1387,17 +1373,20 @@ CompositorFrameSinkSupport::GetRequestRegionProperties(
 
   // If we don't have a sub target, capture everything in the frame.
   if (IsEntireTabCapture(sub_target)) {
+    out.render_pass_subrect = gfx::Rect(out.root_render_pass_size);
 #if BUILDFLAG(IS_ANDROID)
     // On Android, the browser viewport includes the space used for browser
     // controls so that scrolling can hide controls smoothly without the need to
     // resize the viewport. However, for media capture scenarios (e.g. tab
     // sharing), the desired capture area is just the web content viewport.
+    // Intersect with `root_render_pass_size` because an emulated viewport (e.g.
+    // DevTools device emulation) can exceed the physical surface bounds, which
+    // would otherwise cause FrameSinkVideoCapturerImpl to drop every frame.
     if (!frame.metadata.visible_viewport_size.IsEmpty()) {
-      out.render_pass_subrect = gfx::Rect(frame.metadata.visible_viewport_size);
-      return out;
+      out.render_pass_subrect.Intersect(
+          gfx::Rect(frame.metadata.visible_viewport_size));
     }
 #endif
-    out.render_pass_subrect = gfx::Rect(out.root_render_pass_size);
     return out;
   }
 
@@ -1565,14 +1554,6 @@ bool CompositorFrameSinkSupport::ShouldSendBeginFrame(
     return RecordShouldSendBeginFrame("SendFrameTiming", true);
   }
 
-  if (base::FeatureList::IsEnabled(features::kNoCompositorFrameAcks)) {
-    const int pending_frames_limit =
-        features::kNumberPendingFramesUntilThrottle.Get();
-    if (pending_frames_ >= pending_frames_limit) {
-      return RecordShouldSendBeginFrame("PendingAck", false);
-    }
-  }
-
   if (!client_needs_begin_frame_ && !layer_context_wants_begin_frames_) {
     return RecordShouldSendBeginFrame("StopNotRequested", false);
   }
@@ -1627,8 +1608,7 @@ void CompositorFrameSinkSupport::CheckPendingSurfaces() {
   if (pending_surfaces_.empty()) {
     return;
   }
-  base::flat_set<raw_ptr<Surface, CtnExperimental>> pending_surfaces(
-      pending_surfaces_);
+  base::flat_set<raw_ptr<Surface>> pending_surfaces(pending_surfaces_);
   for (Surface* surface : pending_surfaces) {
     surface->ActivateIfDeadlinePassed();
   }

@@ -23,12 +23,14 @@ import type {ResolverOption, SecureDnsSetting, SecurityPageBrowserProxy} from '/
 import {SecureDnsMode, SecureDnsUiManagementMode, SecurityPageBrowserProxyImpl} from '/shared/settings/security_page/security_page_browser_proxy.js';
 import {I18nMixinLit} from 'chrome://resources/cr_elements/i18n_mixin_lit.js';
 import {WebUiListenerMixinLit} from 'chrome://resources/cr_elements/web_ui_listener_mixin_lit.js';
-import {assert, assertNotReached} from 'chrome://resources/js/assert.js';
+import {assert, assertNotReached, assertNotReachedCase} from 'chrome://resources/js/assert.js';
 import {sanitizeInnerHtml} from 'chrome://resources/js/parse_html_subset.js';
 import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 
 import type {SettingsToggleButtonElement} from '../../controls/settings_toggle_button.js';
 import {loadTimeData} from '../../i18n_setup.js';
+import {getDeepLinkSettingId, showDeepLinkedSetting} from '../../search/deep_link.js';
+import {SettingId} from '../../setting_id.mojom-webui.js';
 
 import {getCss} from './secure_dns.css.js';
 import {getHtml} from './secure_dns.html.js';
@@ -95,25 +97,30 @@ export class SettingsSecureDnsElement extends SettingsSecureDnsElementBase {
 
   override connectedCallback() {
     super.connectedCallback();
+    this.initialize_();
+  }
 
+  private async initialize_() {
     // Fetch the options for the dropdown menu before configuring the setting
     // to match the underlying host resolver configuration.
-    this.browserProxy_.getSecureDnsResolverList().then(resolvers => {
-      this.resolverOptions_ = resolvers;
-      this.browserProxy_.getSecureDnsSetting().then(
-          async (setting: SecureDnsSetting) => {
-            await PrefService.getInstance().whenInitialized();
-            this.onSecureDnsPrefsChanged_(setting);
-          });
+    this.resolverOptions_ = await this.browserProxy_.getSecureDnsResolverList();
 
-      // Listen to changes in the host resolver configuration and update the
-      // UI representation to match. (Changes to the host resolver configuration
-      // may be generated in ways other than direct UI manipulation).
-      this.addWebUiListener(
-          'secure-dns-setting-changed',
-          (setting: SecureDnsSetting) =>
-              this.onSecureDnsPrefsChanged_(setting));
-    });
+    // Listen to changes in the host resolver configuration and update the
+    // UI representation to match. (Changes to the host resolver configuration
+    // may be generated in ways other than direct UI manipulation).
+    this.addWebUiListener(
+        'secure-dns-setting-changed',
+        (setting: SecureDnsSetting) => this.onSecureDnsPrefsChanged_(setting));
+
+    const setting = await this.browserProxy_.getSecureDnsSetting();
+    await PrefService.getInstance().whenInitialized();
+    this.onSecureDnsPrefsChanged_(setting);
+    // The resolver dropdown is hidden until now, so settings-main may have
+    // looked for a deep linked setting too early.
+    if (this.showSecureDnsOptions_ &&
+        getDeepLinkSettingId() === SettingId.kSecureDnsProvider) {
+      showDeepLinkedSetting(this);
+    }
   }
 
   /**
@@ -132,7 +139,7 @@ export class SettingsSecureDnsElement extends SettingsSecureDnsElementBase {
         toggleValue = false;
         break;
       default:
-        assertNotReached('Received unknown secure DNS mode');
+        assertNotReachedCase(setting.mode, 'Received unknown secure DNS mode');
     }
 
     this.updateManagementView_(setting, toggleValue);
@@ -201,7 +208,7 @@ export class SettingsSecureDnsElement extends SettingsSecureDnsElementBase {
         PrefService.getInstance().setPrefValue('dns_over_https.templates', '');
         break;
       default:
-        assertNotReached('Received unknown secure DNS mode');
+        assertNotReachedCase(mode, 'Received unknown secure DNS mode');
     }
   }
 
@@ -268,9 +275,10 @@ export class SettingsSecureDnsElement extends SettingsSecureDnsElementBase {
               loadTimeData.getString('secureDnsDisabledForParentalControl');
           break;
         default:
-          assertNotReached(
+          assertNotReachedCase(
+              setting.managementMode,
               'Received unknown secure DNS management mode ' +
-              setting.managementMode);
+                  setting.managementMode);
       }
     }
     PrefService.getInstance().setSyntheticPref(pref);
@@ -285,8 +293,9 @@ export class SettingsSecureDnsElement extends SettingsSecureDnsElementBase {
     let privacyPolicy = '';
 
     const index = this.resolverOptions_.findIndex(r => r.value === template);
-    if (index !== -1) {
-      privacyPolicy = this.resolverOptions_[index].policy;
+    const resolver = this.resolverOptions_[index];
+    if (resolver) {
+      privacyPolicy = resolver.policy;
     }
 
     switch (mode) {
@@ -301,8 +310,10 @@ export class SettingsSecureDnsElement extends SettingsSecureDnsElementBase {
           selectValue = index.toString();
         }
         break;
-      default:
+      case SecureDnsMode.OFF:
         assertNotReached(`Unexpected DNS mode ${mode}`);
+      default:
+        assertNotReachedCase(mode, `Unexpected DNS mode ${mode}`);
     }
 
     this.$.resolverSelect.value = selectValue;
@@ -346,7 +357,8 @@ export class SettingsSecureDnsElement extends SettingsSecureDnsElementBase {
    */
   protected onSecureDnsInputValueUpdate_(
       event: CustomEvent<{text: string, isValid: boolean}>) {
-    if (event.detail.isValid) {
+    if (event.detail.isValid && this.$.secureDnsToggle.checked &&
+        this.$.resolverSelect.value === SecureDnsResolverType.CUSTOM) {
       this.updateDnsPrefs_(SecureDnsMode.SECURE, event.detail.text);
     }
   }
@@ -356,7 +368,7 @@ export class SettingsSecureDnsElement extends SettingsSecureDnsElementBase {
    * resolver is a built-in one.
    */
   private builtInResolver_(): ResolverOption|undefined {
-    if (this.$.resolverSelect.selectedOptions[0].dataset['resolverType'] ===
+    if (this.$.resolverSelect.selectedOptions[0]?.dataset['resolverType'] ===
         SecureDnsResolverType.BUILT_IN) {
       const index = Number.parseInt(this.$.resolverSelect.value);
       return this.resolverOptions_[index];

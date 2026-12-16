@@ -18,12 +18,13 @@
 #include "components/enterprise/connectors/core/cloud_content_scanning/multipart_uploader.h"
 #include "components/enterprise/connectors/core/cloud_content_scanning/resumable_uploader.h"
 #include "components/enterprise/connectors/core/features.h"
-#include "components/enterprise/connectors/core/reporting_utils.h"
+#include "components/enterprise/connectors/core/net_utils.h"
+#include "components/safe_browsing/buildflags.h"
 #include "net/http/http_status_code.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 #include "url/gurl.h"
 
-#if !BUILDFLAG(IS_IOS)
+#if BUILDFLAG(SAFE_BROWSING_DOWNLOAD_PROTECTION)
 #include "components/safe_browsing/content/browser/web_ui/web_ui_content_info_singleton.h"
 #endif
 
@@ -370,8 +371,6 @@ void CloudBinaryUploadServiceBase::MaybeRunAuthorizationCallbacks(
     return;
   }
 
-  // TODO(crbug.com/402435358): Add test coverage to catch this regression
-  // after FCM service is completely removed.
   // To avoid race condition, save the callback and clear it before running it.
   std::unique_ptr<base::OnceCallbackList<void(ScanRequestUploadResult)>>
       callbacks = std::move(it->second.callbacks);
@@ -386,7 +385,7 @@ void CloudBinaryUploadServiceBase::LogResponseDebugInfo(
     const ContentAnalysisResponse& response,
     int http_status,
     const std::string& response_data) {
-#if !BUILDFLAG(IS_IOS)
+#if BUILDFLAG(SAFE_BROWSING_DOWNLOAD_PROTECTION)
   safe_browsing::WebUIContentInfoSingleton::GetInstance()
       ->AddToDeepScanRequests(request->per_profile_request(),
                               request->access_token(), upload_info,
@@ -1039,11 +1038,9 @@ void CloudBinaryUploadServiceBase::OnGetRequestData(
   std::string histogram_suffix =
       IsConsumerScanRequest(*request) ? "ConsumerUpload" : "EnterpriseUpload";
 
-  // The downloaded file will not be available for deep scan upload due to the
-  // newly introduced download obfuscation step. We must wait for deobfuscation
-  // to complete before uploading, which is guaranteed under the pre-async
-  // upload behaviour.
-  bool force_sync_upload = request->analysis_connector() == FILE_DOWNLOADED;
+  // An obfuscated download must finish uploading before its verdict is used,
+  // because the file is deobfuscated in place once the verdict allows it.
+  bool force_sync_upload = ShouldForceSyncUpload(*request, data.is_obfuscated);
 
   std::unique_ptr<ConnectorUploadRequest> upload_request = CreateUploadRequest(
       request, request_id, url, metadata, histogram_suffix, force_sync_upload,

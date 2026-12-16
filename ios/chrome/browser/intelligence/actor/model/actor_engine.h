@@ -20,6 +20,9 @@
 #import "third_party/abseil-cpp/absl/container/flat_hash_set.h"
 #import "url/origin.h"
 
+class GURL;
+class PrefService;
+
 namespace origin_gating {
 class OriginGatingChecker;
 class OriginGatingConfiguration;
@@ -170,7 +173,8 @@ class ActorEngine : public ToolDelegate {
   friend class ActorEngineTest;
 
   // Helper to build the configuration and custom predicates for the checker.
-  static origin_gating::OriginGatingConfiguration CreateOriginGatingConfig();
+  static origin_gating::OriginGatingConfiguration CreateOriginGatingConfig(
+      const PrefService* prefs);
 
   // Executes the next action.
   void ExecuteNextAction();
@@ -215,6 +219,7 @@ class ActorEngine : public ToolDelegate {
   // Callback invoked when the pre-execution origin gating check completes.
   void OnPreExecutionGatingDecision(
       base::WeakPtr<web::WebState> web_state,
+      const GURL& gated_url,
       std::unique_ptr<origin_gating::GatingDecisionContext> context,
       origin_gating::GatingDecision decision);
 
@@ -229,6 +234,10 @@ class ActorEngine : public ToolDelegate {
   // Uninterrupts the owner task on behalf of a tool. Posted by
   // `UninterruptFromTool()`.
   void DoUninterruptFromTool();
+
+  // Runs `deferred_finish_tool_invoke_` if it is still pending and
+  // `owner_task_` is in `kActing`.
+  void FlushDeferredFinishToolInvoke();
 
   // The current state of the execution engine.
   State state_;
@@ -278,6 +287,10 @@ class ActorEngine : public ToolDelegate {
   // the members its tools reach through `ToolDelegate` so that it is destroyed
   // first.
   const std::unique_ptr<ToolController> tool_controller_;
+
+  // Holds a deferred `FinishedToolInvoke` call if a tool finishes while
+  // `owner_task_` is in `kWaitingOnUser`.
+  base::OnceClosure deferred_finish_tool_invoke_;
 
   // Weak pointer factory.
   base::WeakPtrFactory<ActorEngine> weak_ptr_factory_{this};

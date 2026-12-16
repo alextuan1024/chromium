@@ -25,9 +25,6 @@ include_rules = [
   "+components/enterprise",
   "+components/error_page/common",
   "+components/favicon/core",
-  "+components/fingerprinting_protection_filter/browser",
-  "+components/fingerprinting_protection_filter/common",
-  "+components/fingerprinting_protection_filter/ios",
   "+components/shared_highlighting/core/common",
   "+components/power_bookmarks/core",
   "+components/previous_session_info/previous_session_info.h",
@@ -112,7 +109,6 @@ include_rules = [
   "+components/signin/ios/browser",
   "+components/ssl_errors",
   "+components/strike_database",
-  "+components/suggestions",
   "+components/supervised_user",
   "+components/sync",
   "+components/sync_bookmarks",
@@ -140,7 +136,6 @@ include_rules = [
   "+components/web_resource",
   "+components/webauthn",
   "+components/webdata_services",
-  "+components/webp_transcode",
   "+components/webui/flags",
   "+components/webui/version",
   "+components/application_locale_storage",
@@ -154,8 +149,6 @@ include_rules = [
   "+ios/components/webui",
   "+ios/net",
   "+ios/public/provider/chrome",
-  "+ios/public/provider/components",
-  "+ios/shared/chrome/browser",
   "+mojo/public/cpp/bindings",
   "+net",
   "+rlz/buildflags",
@@ -207,7 +200,6 @@ include_rules = [
 
   # For tests.
   "+ios/chrome/test",
-  "+ios/public/test",
   ## Use ios/chrome/test/earl_grey/chrome_earl_grey.h instead
   "-ios/chrome/test/earl_grey/chrome_earl_grey_app_interface.h",
 
@@ -224,6 +216,11 @@ specific_include_rules = {
   ".*test\\.mm": [
     "+components/signin/internal/identity_manager/account_capabilities_constants.h",
     "+components/previous_session_info/previous_session_info_private.h",
+    # Test-only helpers of components, which tests can depend on anywhere.
+    "+components/collaboration/test_support",
+    "+components/data_sharing/test_support",
+    "+components/policy/test_support",
+    "+components/saved_tab_groups/test_support",
     # Use ios/chrome/browser/authentication/test/signin_earl_grey.h instead
     "-ios/chrome/browser/authentication/test/signin_earl_grey_app_interface.h",
     # use ios/chrome/browser/bookmarks/ui_bundled/bookmark_earl_grey.h instead

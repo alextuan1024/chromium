@@ -11,7 +11,6 @@ import android.graphics.PointF;
 import android.view.View;
 
 import org.chromium.base.MathUtils;
-import org.chromium.base.Token;
 import org.chromium.base.metrics.RecordUserAction;
 import org.chromium.base.supplier.SettableNullableObservableSupplier;
 import org.chromium.build.annotations.NullMarked;
@@ -55,7 +54,7 @@ public class TabReorderStrategy extends ReorderStrategyBase {
             ScrollDelegate scrollDelegate,
             TabModel model,
             View containerView,
-            SettableNullableObservableSupplier<Token> groupIdToHideSupplier,
+            SettableNullableObservableSupplier<TabGroupId> groupIdToHideSupplier,
             Supplier<Float> tabWidthSupplier,
             Supplier<Long> lastReorderScrollTimeSupplier,
             Supplier<Boolean> inReorderModeSupplier) {
@@ -383,9 +382,7 @@ public class TabReorderStrategy extends ReorderStrategyBase {
             int curIndex,
             boolean towardEnd) {
         // Move the tab, then animate the adjacent group indicator sliding.
-        int numTabsToSkip =
-                mModel.getTabCountForGroup(
-                        TabGroupId.fromOptionalToken(groupTitle.getTabGroupId()));
+        int numTabsToSkip = mModel.getTabCountForGroup(groupTitle.getTabGroupId());
         int destIndex = towardEnd ? curIndex + numTabsToSkip : curIndex - numTabsToSkip;
         mModel.moveTab(interactingTab.getTabId(), destIndex);
         animateViewSliding(groupTitle);
@@ -409,7 +406,7 @@ public class TabReorderStrategy extends ReorderStrategyBase {
         // TODO(crbug.com/451697001): Investigate if we still need to suppress the notifications.
         mModel.mergeListOfTabsToExistingGroup(
                 List.of(tabToMerge),
-                TabGroupId.fromRawToken(groupTitle.getTabGroupId()),
+                groupTitle.getTabGroupId(),
                 indexInGroup,
                 TabGroupMergeNotificationType.DONT_NOTIFY);
         RecordUserAction.record("MobileToolbarReorderTab.TabAddedToGroup");

@@ -7,9 +7,8 @@ import type {DragEventSource} from 'chrome://resources/mojo/ui/base/dragdrop/moj
 import type {MenuSourceType} from 'chrome://resources/mojo/ui/base/mojom/menu_source_type.mojom-webui.js';
 import type {PointF, RectF} from 'chrome://resources/mojo/ui/gfx/geometry/mojom/geometry.mojom-webui.js';
 import {TestBrowserProxy} from 'chrome://webui-test/test_browser_proxy.js';
-import type {ExtensionActionId} from 'chrome://webui-toolbar.top-chrome/lazy_load.js';
-import {InitialStateReader, INVALID_FOCUS_REQUEST_HANDLE, INVALID_SHOW_SPLIT_TABS_CONTEXT_MENU_HANDLE, INVALID_TOOLBAR_STATE_LISTENER_HANDLE} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
-import type {AdjustOmniboxTextForCopyResult, BrowserProxy, ContentSettingImageType, ContextMenuType, FocusRequestHandle, FocusRequestListener, InitialState, LhsChipIdentifier, OmniboxAction, PageActionId, PageActionTrigger, PinnedToolbarAction, ShowSplitTabsContextMenuHandle, ShowSplitTabsContextMenuListener, ToolbarFlatStateSchema, ToolbarStateListener, ToolbarStateListenerHandle, ToolbarUIServiceInterface} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
+import {InitialStateReader, INVALID_FOCUS_REQUEST_HANDLE, INVALID_SHOW_SPLIT_TABS_ACTION_MENU_HANDLE, INVALID_TOOLBAR_STATE_LISTENER_HANDLE} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
+import type {AdjustOmniboxTextForCopyResult, BrowserProxy, ContentSettingImageType, ContextMenuType, EventDispositionFlag, ExtensionActionId, ExtensionHoverCardUpdateType, FocusRequestHandle, FocusRequestListener, InitialState, LhsChipIdentifier, OmniboxAction, PageActionId, PageActionTrigger, PinnedToolbarAction, ShowSplitTabsActionMenuHandle, ShowSplitTabsActionMenuListener, ToolbarFlatStateSchema, ToolbarStateListener, ToolbarStateListenerHandle, ToolbarUIServiceInterface} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
 
 // The values that WebUIToolbarUI sets in the initial state of each frame from
 // the user profile, so that the Glic and avatar buttons can be shown by
@@ -44,6 +43,7 @@ export class TestToolbarUiHandler extends TestBrowserProxy implements
       'onLhsChipCollapseAnimationEnded',
       'onLhsChipDrag',
       'onLhsChipExpandAnimationEnded',
+      'onLhsChipFocusChanged',
       'onLhsChipMousePressed',
       'onLhsChipPointerEntered',
       'onLhsChipPointerExited',
@@ -65,6 +65,7 @@ export class TestToolbarUiHandler extends TestBrowserProxy implements
       'showContextMenu',
       'showExtensionContextMenu',
       'showOverflowMenu',
+      'updateExtensionHoverCard',
     ]);
   }
 
@@ -159,6 +160,10 @@ export class TestToolbarUiHandler extends TestBrowserProxy implements
     this.methodCalled('onLhsChipPointerExited', identifier);
   }
 
+  onLhsChipFocusChanged(identifier: LhsChipIdentifier, focused: boolean) {
+    this.methodCalled('onLhsChipFocusChanged', {identifier, focused});
+  }
+
   onLhsChipExpandAnimationEnded(identifier: LhsChipIdentifier) {
     this.methodCalled('onLhsChipExpandAnimationEnded', identifier);
   }
@@ -227,6 +232,11 @@ export class TestToolbarUiHandler extends TestBrowserProxy implements
     this.methodCalled('showExtensionContextMenu', [id, source]);
   }
 
+  updateExtensionHoverCard(
+      extensionId: string|null, updateType: ExtensionHoverCardUpdateType) {
+    this.methodCalled('updateExtensionHoverCard', [extensionId, updateType]);
+  }
+
   onPerformanceInterventionButtonClicked() {
     this.methodCalled('onPerformanceInterventionButtonClicked');
   }
@@ -258,10 +268,63 @@ export class TestToolbarUiHandler extends TestBrowserProxy implements
   }
 }
 
+type BrowserControlsServiceInterface = BrowserProxy['browserControlsHandler'];
+
+export class TestBrowserControlsHandler extends TestBrowserProxy implements
+    BrowserControlsServiceInterface {
+  constructor() {
+    super([
+      'back',
+      'backButtonHovered',
+      'forward',
+      'navigateHome',
+      'reloadFromClick',
+      'splitActiveTab',
+      'stopLoad',
+    ]);
+  }
+
+  stopLoad() {
+    this.methodCalled('stopLoad');
+    return Promise.resolve({});
+  }
+
+  reloadFromClick(
+      ...args: Parameters<BrowserControlsServiceInterface['reloadFromClick']>) {
+    this.methodCalled('reloadFromClick', args);
+    return Promise.resolve({});
+  }
+
+  splitActiveTab() {
+    this.methodCalled('splitActiveTab');
+    return Promise.resolve({});
+  }
+
+  back(flags: EventDispositionFlag[]) {
+    this.methodCalled('back', flags);
+    return Promise.resolve({});
+  }
+
+  forward(flags: EventDispositionFlag[]) {
+    this.methodCalled('forward', flags);
+    return Promise.resolve({});
+  }
+
+  backButtonHovered() {
+    this.methodCalled('backButtonHovered');
+    return Promise.resolve({});
+  }
+
+  navigateHome(clickFlags: EventDispositionFlag[]) {
+    this.methodCalled('navigateHome', clickFlags);
+    return Promise.resolve({});
+  }
+}
+
 export class TestToolbarBrowserProxy extends TestBrowserProxy implements
     BrowserProxy {
   toolbarUIHandler: TestToolbarUiHandler;
-  browserControlsHandler: any = null;
+  browserControlsHandler: TestBrowserControlsHandler;
   private initialState_: InitialStateReader =
       new InitialStateReader({...DEFAULT_INITIAL_STATE});
 
@@ -269,14 +332,15 @@ export class TestToolbarBrowserProxy extends TestBrowserProxy implements
     super([
       'addFocusRequestListener',
       'addToolbarStateListener',
-      'addShowSplitTabsContextMenuListener',
+      'addShowSplitTabsActionMenuListener',
       'getInitialState',
       'recordInHistogram',
       'removeFocusRequestListener',
       'removeToolbarStateListener',
-      'removeShowSplitTabsContextMenuListener',
+      'removeShowSplitTabsActionMenuListener',
     ]);
     this.toolbarUIHandler = new TestToolbarUiHandler();
+    this.browserControlsHandler = new TestBrowserControlsHandler();
   }
 
   getInitialState(): InitialStateReader {
@@ -306,14 +370,14 @@ export class TestToolbarBrowserProxy extends TestBrowserProxy implements
 
   removeFocusRequestListener(_handle: FocusRequestHandle) {}
 
-  addShowSplitTabsContextMenuListener(
-      _listener: ShowSplitTabsContextMenuListener):
-      ShowSplitTabsContextMenuHandle {
-    return INVALID_SHOW_SPLIT_TABS_CONTEXT_MENU_HANDLE;
+  addShowSplitTabsActionMenuListener(
+      _listener: ShowSplitTabsActionMenuListener):
+      ShowSplitTabsActionMenuHandle {
+    return INVALID_SHOW_SPLIT_TABS_ACTION_MENU_HANDLE;
   }
 
-  removeShowSplitTabsContextMenuListener(
-      _handle: ShowSplitTabsContextMenuHandle) {}
+  removeShowSplitTabsActionMenuListener(
+      _handle: ShowSplitTabsActionMenuHandle) {}
 
   flushBrowserControlsHandlerForTesting(): Promise<void> {
     return Promise.resolve();
@@ -346,6 +410,10 @@ export class TestToolbarBrowserProxy extends TestBrowserProxy implements
 
   onChipCollapseAnimationEnded(id: LhsChipIdentifier) {
     this.toolbarUIHandler.onLhsChipCollapseAnimationEnded(id);
+  }
+
+  onChipFocusChanged(id: LhsChipIdentifier, focused: boolean) {
+    this.toolbarUIHandler.onLhsChipFocusChanged(id, focused);
   }
 
   showContextMenu(

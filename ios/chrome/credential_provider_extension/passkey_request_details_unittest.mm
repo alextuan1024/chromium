@@ -146,10 +146,18 @@ TEST_F(PasskeyRequestDetailsTest, ExcludedPasskey) {
           .credential_id = TestDataFromString("credentialId3"),
           .rp_id = url3,
       });
+  id<Credential> hidden_passkey =
+      TestPasskeyCredential(TestPasskeyCredentialOverrides{
+          .username = user2,
+          .credential_id = TestDataFromString("hiddenCredentialId"),
+          .rp_id = url2,
+          .hidden = YES,
+      });
   NSData* id2 = credential2.credentialId;
   NSData* id3 = credential3.credentialId;
+  NSData* hidden_id = hidden_passkey.credentialId;
   NSArray<id<Credential>>* credentials =
-      @[ credential1, credential2, credential3 ];
+      @[ credential1, credential2, credential3, hidden_passkey ];
 
   // Matching password credential.
   PasskeyRequestDetails* details =
@@ -170,6 +178,12 @@ TEST_F(PasskeyRequestDetailsTest, ExcludedPasskey) {
                                    excludedCredentials:@[ id3 ]];
   EXPECT_TRUE([details hasExcludedPasskey:credentials]);
 
+  // Hidden passkey matching `excludedCredentials` should be ignored.
+  details = [[PasskeyRequestDetails alloc] initWithURL:url2
+                                              username:user2
+                                   excludedCredentials:@[ hidden_id ]];
+  EXPECT_FALSE([details hasExcludedPasskey:credentials]);
+
   // Empty credentials list.
   EXPECT_FALSE([details hasExcludedPasskey:@[]]);
 
@@ -184,7 +198,7 @@ TEST_F(PasskeyRequestDetailsTest, LargeBlobHelperDetectsRequest) {
   NSUserDefaults* defaults = app_group::GetGroupUserDefaults();
   [defaults
       setBool:YES
-       forKey:AppGroupUserDefaulsCredentialProviderPasskeyLargeBlobEnabled()];
+       forKey:AppGroupUserDefaultsCredentialProviderPasskeyLargeBlobEnabled()];
   [defaults synchronize];
 
   // Large Blob required.
@@ -219,8 +233,9 @@ TEST_F(PasskeyRequestDetailsTest, LargeBlobHelperDetectsRequest) {
       isLargeBlobSupportRequestedFromRegistrationInput:mockInputNil]);
 
   // Clean up flag.
-  [defaults removeObjectForKey:
-                AppGroupUserDefaulsCredentialProviderPasskeyLargeBlobEnabled()];
+  [defaults
+      removeObjectForKey:
+          AppGroupUserDefaultsCredentialProviderPasskeyLargeBlobEnabled()];
 }
 
 // Tests that the 5-minute time constraint works as expected for passwords.

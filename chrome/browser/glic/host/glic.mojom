@@ -13,6 +13,7 @@ import "components/content_settings/core/common/content_settings_types.mojom";
 import "mojo/public/mojom/base/absl_status.mojom";
 import "mojo/public/mojom/base/big_buffer.mojom";
 import "mojo/public/mojom/base/byte_string.mojom";
+import "mojo/public/mojom/base/empty.mojom";
 import "mojo/public/mojom/base/proto_wrapper.mojom";
 import "mojo/public/mojom/base/string16.mojom";
 import "mojo/public/mojom/base/time.mojom";
@@ -206,6 +207,10 @@ struct UserProfileInfo {
   // ring.
   // @glic_optional
   bool has_avatar_ring;
+
+  // Returns the avatar icon for the profile, if available. Encoded as a PNG
+  // image.
+  // @glic_ts_field avatarIcon(): Promise<Blob|undefined>;
 };
 
 // @generate glic_api
@@ -231,6 +236,41 @@ struct SafeBrowsingVerdict {
 // The type of counter abuse verdict that was received.
 struct CounterAbuseVerdict {
   SafeBrowsingVerdict sb_verdict_result;
+};
+
+// @generate glic_api
+// Reason why a page-declared WebMCP script tool set was withheld.
+[Stable, Extensible]
+enum ScriptToolRejectionReason {
+  // Default / unspecified reason (also used for unrecognized future values).
+  [Default] kUnspecified = 0,
+  // Withheld due to a security or safety check.
+  kSecurity = 1,
+  // Withheld because the site is rate-limited / throttled.
+  kThrottling = 2,
+  // Withheld due to a quality check.
+  kQuality = 3,
+  // Withheld while an asynchronous evaluation or scan is still in flight.
+  kScanPending = 4,
+};
+
+// @generate glic_api
+// Identifies a page document whose declared WebMCP tools were withheld.
+struct ScriptToolRejectionDocument {
+  // Optional ID of the tab hosting the document, when known by the web client.
+  int32? tab_id;
+  // DocumentIdentifier.serialized_token from AnnotatedPageContent.
+  mojo_base.mojom.UnguessableToken document_id;
+  // Page-declared WebMCP tool names withheld for this document.
+  array<string> tool_names;
+};
+
+// @generate glic_api
+// Groups page documents whose declared WebMCP tools were withheld for a shared
+// reason.
+struct ScriptToolRejection {
+  ScriptToolRejectionReason reason;
+  array<ScriptToolRejectionDocument> documents;
 };
 
 // The result of `WebClientCreated()`. Contains information that needs to be
@@ -317,6 +357,10 @@ struct WebClientInitialState {
   bool enable_client_storage;
   // Initial key-value pairs for the prefs-backed client data storage.
   map<string, string> client_storage;
+  // Whether features::kGlicActionFirstSuggestions is enabled.
+  bool enable_action_first_suggestions;
+  // Current actuation locality for this instance's registered conversation.
+  ActuationLocalityState actuation_locality;
 };
 
 // @generate glic_api
@@ -369,7 +413,7 @@ struct ScreenshotCollectionOptions {
   // The compression quality of the screenshot. If not set, the screenshot will
   // be returned with medium compression quality.
   // @glic_optional
-  ScreenshotCompressionQuality screenshot_compression_quality;
+  ScreenshotCompressionQuality screenshot_compression_quality = kMedium;
 };
 
 // @generate glic_api
@@ -386,7 +430,7 @@ struct TabContextOptions {
   // Defaults to DEFAULT_INNER_TEXT_BYTES_LIMIT. If it is zero or negative,
   // the innerText will be empty.
   // @glic_optional
-  uint32 inner_text_bytes_limit;
+  uint32 inner_text_bytes_limit = 20000;
 
   // @deprecated Use `screenshotCollectionOptions` instead.
   //
@@ -417,7 +461,7 @@ struct TabContextOptions {
   // Defaults to DEFAULT_PDF_SIZE_LIMIT. If it is zero or negative, PDF bytes
   // will never be returned.
   // @glic_optional
-  uint32 pdf_size_limit;
+  uint32 pdf_size_limit = 67108864;
 
   // The mode of the annotated page content if included in the response. This
   // maps directly to the AnnotatedPageContentMode enum in the proto.
@@ -427,8 +471,7 @@ struct TabContextOptions {
   // If set, the screenshot collection options will be used to capture the
   // screenshot. Otherwise, the screenshot will be captured with the default
   // options.
-  // @glic_optional
-  ScreenshotCollectionOptions screenshot_collection_options;
+  ScreenshotCollectionOptions? screenshot_collection_options;
 };
 
 // @generate glic_api
@@ -438,6 +481,11 @@ struct GetPinCandidatesOptions {
   uint32 max_candidates;
   // An optional query string.
   string? query;
+  // If true, candidates that do not match a non-empty `query` are omitted
+  // instead of being ranked after matches. Has no effect when `query` is
+  // unset, empty, or whitespace-only. Defaults to false.
+  // @glic_optional
+  bool exclude_non_matches = false;
 };
 
 // @generate glic_api
@@ -449,7 +497,7 @@ struct ScrollToParams {
   // Whether we should highlight the content selected. True by default if not
   // specified. If false, the content is scrolled to but not highlighted.
   // @glic_optional
-  bool highlight;
+  bool highlight = true;
 
   // Identifies the document we want to perform the scrollTo operation on. When
   // specified, we verify that the currently focused tab's document matches the
@@ -619,6 +667,9 @@ struct SkillPreview {
   // per-skill enablement.
   // @glic_optional
   bool enabled = true;
+
+  // Whether the skill is contextually relevant to the current tab.
+  // @glic_ts_field isContextual?: boolean;
 };
 
 // @generate glic_api
@@ -1173,6 +1224,43 @@ struct SendTabToSelfDevice {
 };
 
 // @generate glic_api
+// Request parameters for `GlicBrowserHost#sendTabToSelf`.
+// Exactly one of `url` or `tab_id` must be specified.
+struct SendTabToSelfRequest {
+  // The `deviceGuid` of the target device to send the tab or URL to.
+  string target_device_guid;
+  // Custom URL to send. Mutually exclusive with `tab_id`. Exactly one of `url`
+  // or `tab_id` must be specified.
+  url.mojom.Url? url;
+  // Optional title for the shared entry when sending a custom `url` (e.g. a
+  // link or citation title from the web client). Ignored when sending a tab
+  // (which uses the tab's title), and defaults to an empty string when `url`
+  // is provided without a `title`.
+  string? title;
+  // ID of the tab to send. Mutually exclusive with `url`. Exactly one of `url`
+  // or `tab_id` must be specified.
+  int32? tab_id;
+};
+
+// @generate glic_api
+// Reason for failure when sending a tab or URL via Send Tab to Self.
+enum SendTabToSelfErrorReason {
+  kUnknown = 0,
+  // The Send Tab to Self sync model is not available or not ready.
+  kModelNotReady = 1,
+  // No target device matching `target_device_guid` was found.
+  kTargetDeviceNotFound = 2,
+  // The requested `tab_id` was not found or belongs to a different profile.
+  kTabNotFound = 3,
+  // The resolved URL is missing or not valid for Send Tab to Self (e.g.
+  // non-HTTP/HTTPS).
+  kInvalidUrl = 4,
+  // The request parameters are invalid (e.g. both `url` and `tab_id` were
+  // specified, or neither was specified).
+  kInvalidRequest = 5,
+};
+
+// @generate glic_api
 // Types of multi-tab sharing tooltip impressions.
 // LINT.IfChange(TooltipImpressionType)
 [Stable, Extensible]
@@ -1191,9 +1279,9 @@ enum TooltipImpressionType {
 
 // LINT.ThenChange(//tools/metrics/histograms/metadata/glic/enums.xml:GlicTooltipMultiTabImpression)
 
-// Access to the browser from the web client by proxy through the WebUI.
+// Access to the browser from the web client.
 // A single WebClientHandler will provide access to the browser for only
-// a single web client. If the webview navigates or refreshes, a new
+// a single web client. If the guest navigates or refreshes, a new
 // WebClientHandler is created.
 interface WebClientHandler {
   // Reports API request count metrics from the web client.
@@ -1255,9 +1343,6 @@ interface WebClientHandler {
   // `exact_url`.
   ActivateTabWithUrl(url.mojom.Url exact_url, ActivateTabOptions? options)
       => (TabData? tab_data);
-
-  // Creates a new popup window.
-  OpenLinkInPopup(url.mojom.Url url, int32 popup_width, int32 popup_height);
 
   // Opens the glic settings page.
   OpenGlicSettingsPage(OpenSettingsOptions options);
@@ -1433,9 +1518,11 @@ interface WebClientHandler {
   // possibly happen during teardown.
   GetUserProfileInfo() => (UserProfileInfo? profile_info);
 
-  // Sync signin cookies to webview. This is the same as
-  // `PageHandler.SyncWebviewCookies()`, except this call originates from the
-  // webview.
+  // Deprecated no-op kept for web client compatibility
+  // (`refreshSignInCookies`). The guest shares the profile's default storage
+  // partition so cookies do not need to be synced; logs the API request and
+  // immediately returns true.
+  // TODO(b/534807813): Remove once refreshSignInCookies() no longer calls this.
   SyncCookies() => (bool success);
 
   // Notifies the browser that the client error dialog state has changed.
@@ -1448,6 +1535,11 @@ interface WebClientHandler {
 
   // Processes the counter-abuse verdict from the server.
   ProcessCounterAbuseVerdict(int32 tab_id, CounterAbuseVerdict? verdict);
+
+  // Notifies the host that one or more WebMCP script tool sets declared by page
+  // documents were withheld for a query, along with the coarse rejection
+  // reason. Documents without a `tab_id` are currently ignored.
+  ReportScriptToolRejections(array<ScriptToolRejection> rejections);
 
   // Called when the opt-in CTA is shown.
   OnOptinImpression();
@@ -1525,9 +1617,9 @@ interface WebClientHandler {
   // disabled.
   MaybeRefreshUserStatus();
 
-  // Returns whether the debugger is attached to the webview.
-  // This is useful for debugging the webview without having the responsiveness
-  // check get in the way.
+  // Returns whether a debugger is attached to the guest.
+  // This is useful for debugging without having the responsiveness check get in
+  // the way.
   IsDebuggerAttached() => (bool is_attached_to_webview);
 
   // Subscribe to be notified when meta tags change. Sends the current state on
@@ -1543,6 +1635,10 @@ interface WebClientHandler {
   // Registers a conversation in the web client.
   RegisterConversation(ConversationInfo info)
       => (RegisterConversationErrorReason? error_reason);
+
+  // Updates the live status of the active conversation in this instance
+  // (e.g., idle, responding, needing user attention, response ready, or error).
+  UpdateConversationStatus(ConversationStatus status);
 
   // Called when the user has completed the onboarding flow.
   SetOnboardingCompleted();
@@ -1581,6 +1677,14 @@ interface WebClientHandler {
   [RuntimeFeature=glic.mojom.features.kGlicSendTabToSelf]
   GetSendTabToSelfDevices() => (array<SendTabToSelfDevice> devices);
 
+  // Sends a tab or custom URL to a specific target device.
+  // Returns null once the entry is queued in the local Send Tab to Self sync
+  // model (note: delivery to the target device may still fail if offline), or
+  // an error reason on failure.
+  [RuntimeFeature=glic.mojom.features.kGlicSendTabToSelf]
+  SendTabToSelf(SendTabToSelfRequest request)
+      => (SendTabToSelfErrorReason? error_reason);
+
   // Reports when a multi-tab sharing tooltip is shown to the user in the web
   // client. Records the impression timestamp to track whether the user closes
   // the Glic panel or floaty window within 10 seconds of the tooltip
@@ -1609,6 +1713,13 @@ interface WebClientHandler {
   // `DrivePickerErrorReason::kAlreadyActive` without affecting the active
   // picker.
   ShowDrivePicker(DrivePickerOptions options) => (DrivePickerResult result);
+
+  // Requests Action First FRE suggestion updates for the tab the panel
+  // targets. Chrome sends the current value to `handler`, then each change.
+  // The subscription ends when `handler` is closed. Only valid when
+  // `WebClientInitialState.enable_action_first_suggestions` is true.
+  SubscribeToActionFirstSuggestions(
+      pending_remote<ActionFirstSuggestionsHandler> handler);
 };
 
 // Accesses zero state suggestions from the web client.
@@ -1627,6 +1738,15 @@ interface ZeroStateSuggestionsClient {
   // The zero state suggestions have changed.
   NotifyZeroStateSuggestionsChanged(ZeroStateSuggestionsV2 suggestions,
                                     ZeroStateSuggestionsOptions options);
+};
+
+// Receives Action First FRE suggestion updates. Implemented by the web
+// client in the renderer and called by the browser for the lifetime of the
+// subscription.
+interface ActionFirstSuggestionsHandler {
+  // Suggestions changed. Null means there are no suggestions for the current
+  // tab, because it is not evaluated yet or not eligible.
+  OnActionFirstSuggestionsChanged(ActionFirstSuggestions? suggestions);
 };
 
 // Receives updates for a specific tab.
@@ -1714,6 +1834,9 @@ struct PanelOpeningData {
   // user was or wasn't in a specific FRE state.
   // @glic_optional
   FreOverride fre_override = kUnspecified;
+
+  // @deprecated Use `conversationInfo` instead.
+  // @glic_ts_field conversationId?: string;
 };
 
 // @generate glic_api
@@ -1768,6 +1891,8 @@ struct CaptureRegionPayload {
   bool capture_region_handoff;
 };
 
+// @generate glic_api
+// Union representing source-specific payloads.
 union InvocationPayload {
   UniversalCartPayload universal_cart;
 
@@ -2000,6 +2125,7 @@ struct AdditionalContext {
   // @glic_type string
   int32? tab_id;
   // Origin of the frame where the data came from (if it came from a frame).
+  // @glic_type LegacyOrigin
   url.mojom.Origin? origin;
   // url of the frame where the data came from (if it came from a frame).
   url.mojom.Url? frameUrl;
@@ -2217,6 +2343,12 @@ interface WebClient {
   // Informs the client that the capability to act on web pages has changed.
   NotifyActOnWebCapabilityChanged(bool can_act_on_web);
 
+  // Informs the client when the actuation locality for this instance's
+  // registered conversation changes. Pushed from the browser process to the
+  // renderer whenever the matching local actuation task, target tab, or panel
+  // adjacency changes.
+  NotifyActuationLocalityChanged(ActuationLocalityState state);
+
   // The onboarding completed state has changed.
   NotifyOnboardingCompletedChanged(bool completed);
 
@@ -2281,6 +2413,7 @@ struct WebPageData {
 // Text information about a web document.
 struct DocumentData {
   // Origin of the document.
+  // @glic_type LegacyOrigin
   url.mojom.Origin origin;
   // The innerText of the document at its current state.
   // Currently includes embedded same-origin iframes.
@@ -2295,6 +2428,7 @@ struct DocumentData {
 // Information about a PDF document.
 struct PdfDocumentData {
   // Origin of the PDF document. This may not match the origin of the tab.
+  // @glic_type LegacyOrigin
   url.mojom.Origin origin;
   // Raw PDF bytes.
   // @glic_type ReadableStream<Uint8Array>
@@ -2371,6 +2505,16 @@ struct TabData {
   bool? is_window_active;
   // Lightweight page features detected on the page.
   array<LightweightPageFeature>? lightweight_page_features;
+
+  // Returns the favicon for the tab, encoded as a PNG image. An image is
+  // returned only if the page is loaded enough for it to be available and the
+  // page specifies a favicon.
+  //
+  // @deprecated Use `getTabFaviconById` instead. This does not work on
+  //     Android.
+  // Favicons may be omitted if the client capability
+  // `IGNORES_TAB_DATA_FAVICONS` is present on this instance.
+  // @glic_ts_field favicon?(): Promise<Blob|undefined>;
 };
 
 // Data about the focused tab state.
@@ -2387,6 +2531,16 @@ struct NoFocusedTabData {
   TabData? active_tab_data;
   // A human-readable debug message explaining why there is no focused tab.
   string no_focus_reason;
+};
+
+// @generate glic_api
+// Pre-consent Action First FRE suggestions for a tab.
+struct ActionFirstSuggestions {
+  // ID of the tab these suggestions apply to.
+  int32 tab_id;
+  // Ordered chip IDs from the pre-reviewed chip catalog (e.g. "FACT_CHECK").
+  // Empty means the client should show generic chips.
+  array<string> chip_ids;
 };
 
 // @generate glic_api
@@ -2634,6 +2788,8 @@ enum HostCapability {
   kSwitchAssistant = 22,
   // Indicates that the host supports the drive picker.
   kDrivePicker = 23,
+  // Indicates that getPinCandidates() supports `excludeNonMatches` filtering.
+  kPinCandidateSearchFiltering = 24,
 };
 
 // @generate glic_api
@@ -2652,6 +2808,8 @@ struct DriveFileSelection {
   // Optional resource key required alongside `id` to access link-shared Drive
   // files.
   string? resource_key;
+  // Optional duration of a video file in seconds, when reported by Drive.
+  double? video_duration_sec;
 };
 
 // @generate glic_api
@@ -2729,6 +2887,7 @@ enum AssistantTarget {
   // Gemini Enterprise in Chrome (GEiC).
   kGeminiEnterprise = 2,
 };
+
 // LINT.ThenChange(//tools/metrics/histograms/metadata/glic/histograms.xml:GlicAssistantTarget, //chrome/browser/glic/host/glic_assistant_switcher.cc:GlicAssistantTargetSuffix)
 
 // These values are persisted to logs. Entries should not be renumbered and
@@ -2749,6 +2908,7 @@ enum SwitchAssistantResult {
   // The requested assistant target is unknown or unsupported.
   kErrorInvalidTarget = 3,
 };
+
 // LINT.ThenChange(//tools/metrics/histograms/metadata/glic/enums.xml:GlicSwitchAssistantResult)
 
 // @generate glic_api
@@ -2765,4 +2925,64 @@ struct SwitchAssistantOptions {
 struct SwitchAssistantResponse {
   // The result of attempting to switch the active assistant provider.
   SwitchAssistantResult result;
+};
+
+// Details about an active local browser actuation tab for this instance's
+// registered conversation.
+struct LocalActuationTab {
+  // True when this Glic side panel instance is actively docked adjacent to
+  // `tab_id`.
+  bool is_adjacent;
+  // Browser-side TabHandle raw ID within the same profile.
+  int32 tab_id;
+};
+
+// Current locality state for this instance's registered conversation's
+// actuation task.
+union ActuationLocalityState {
+  // No active non-completed actuation task with a live tab exists for this
+  // instance's registered conversation in this profile.
+  mojo_base.mojom.Empty not_local;
+  // An active local actuation task is running on a live tab in this profile.
+  LocalActuationTab local_tab;
+};
+
+// @generate glic_api
+// Reason why a conversation requires user attention.
+[Stable, Extensible]
+enum ConversationAttentionReason {
+  // Unspecified or unknown attention reason.
+  [Default] kUnknown = 0,
+  // Waiting for user confirmation or plan approval (e.g., Start task card).
+  kConfirmation = 1,
+  // Waiting for user clarification or structured elicitation input.
+  kClarification = 2,
+  // Waiting for user authorization or sign-in.
+  kAuthorization = 3,
+};
+
+// @generate glic_api
+// Details for a conversation that requires user attention.
+struct ConversationNeedsAttention {
+  // @glic_optional
+  ConversationAttentionReason reason;
+};
+
+// @generate glic_api
+// Live status of a Glic conversation.
+//
+// This is a union, only one arm is active. More arms may be added in future
+// versions.
+union ConversationStatus {
+  // No active turn or pending user action (initial, history-loaded, cancelled,
+  // or locally dismissed).
+  mojo_base.mojom.Empty idle;
+  // Model is actively working / streaming a response.
+  mojo_base.mojom.Empty responding;
+  // Conversation is blocked awaiting user input or confirmation.
+  ConversationNeedsAttention needs_attention;
+  // Turn completed with a response ready for the user.
+  mojo_base.mojom.Empty response_ready;
+  // Turn failed with an error.
+  mojo_base.mojom.Empty error;
 };

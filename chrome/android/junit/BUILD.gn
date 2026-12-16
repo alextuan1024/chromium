@@ -4,7 +4,6 @@
 
 import("//build/config/android/config.gni")
 import("//chrome/android/feed/feed_java_sources.gni")
-import("//printing/buildflags/buildflags.gni")
 import("//third_party/jni_zero/jni_zero.gni")
 
 testonly = true
@@ -44,7 +43,10 @@ if (is_android) {
       "//chrome/browser/bookmarks/android/junit/src/org/chromium/chrome/browser/bookmarks/FakeBookmarkModel.java",
       "src/org/chromium/chrome/browser/ChromeRobolectricTestRunner.java",
       "src/org/chromium/chrome/browser/IntentRecordingActivity.java",
+      "src/org/chromium/chrome/browser/TaskIdActivity.java",
+      "src/org/chromium/chrome/browser/TestChromeTabbedActivity.java",
       "src/org/chromium/chrome/browser/compositor/overlays/strip/TestTabModel.java",
+      "src/org/chromium/chrome/browser/customtabs/TestCustomTabActivity.java",
       "src/org/chromium/chrome/browser/multiwindow/MultiWindowTestUtils.java",
     ]
 
@@ -91,11 +93,11 @@ if (is_android) {
       "//chrome/browser/android/browserservices/verification:junit_test_support",
       "//chrome/browser/android/content:java",
       "//chrome/browser/android/cookies:java",
-      "//chrome/browser/android/crypto:java",
       "//chrome/browser/android/customtabs/branding:java",
       "//chrome/browser/android/intents:java",
       "//chrome/browser/android/lifecycle:java",
       "//chrome/browser/android/metrics:java",
+      "//chrome/browser/android/session_crypto:java",
       "//chrome/browser/autofill/android:java",
       "//chrome/browser/autofill/test:test_support_java",
       "//chrome/browser/auxiliary_search:java",
@@ -142,7 +144,6 @@ if (is_android) {
       "//chrome/browser/glic/android:menu_java",
       "//chrome/browser/gsa:java",
       "//chrome/browser/history:java",
-      "//chrome/browser/history:java_resources",
       "//chrome/browser/history_clusters:java",
       "//chrome/browser/hub:factory_java",
       "//chrome/browser/hub:java",
@@ -156,6 +157,7 @@ if (is_android) {
       "//chrome/browser/magic_stack/android:java",
       "//chrome/browser/notifications:java",
       "//chrome/browser/ntp_customization:java",
+      "//chrome/browser/offscreen_rendering/android:java",
       "//chrome/browser/omaha/android:java",
       "//chrome/browser/omaha/android:ui_java",
       "//chrome/browser/open_in_app/android:java",
@@ -164,6 +166,8 @@ if (is_android) {
       "//chrome/browser/page_load_metrics:java",
       "//chrome/browser/paint_preview/android:java",
       "//chrome/browser/partnercustomizations:java",
+      "//chrome/browser/password_manager/android:android_backend_java_enums",
+      "//chrome/browser/password_manager/android:backend_interface_java",
       "//chrome/browser/password_manager/android:java",
       "//chrome/browser/password_manager/android:settings_interface_java",
       "//chrome/browser/password_manager/android:test_support_java",
@@ -178,8 +182,10 @@ if (is_android) {
       "//chrome/browser/profiles/android:test_support_java",
       "//chrome/browser/quick_delete:java",
       "//chrome/browser/readaloud/android:java",
+      "//chrome/browser/reader_mode/android:java",
       "//chrome/browser/recent_tabs:java",
       "//chrome/browser/regional_capabilities/android:java",
+      "//chrome/browser/renderer_host/android:java",
       "//chrome/browser/safety_check/android:java",
       "//chrome/browser/safety_hub/android:java",
       "//chrome/browser/search_engines/android:java",
@@ -209,6 +215,7 @@ if (is_android) {
       "//chrome/browser/ui/android/bottombar:java",
       "//chrome/browser/ui/android/default_browser_promo:java",
       "//chrome/browser/ui/android/desktop_windowing:java",
+      "//chrome/browser/ui/android/dragdrop:java",
       "//chrome/browser/ui/android/edge_to_edge:java",
       "//chrome/browser/ui/android/ephemeraltab:java",
       "//chrome/browser/ui/android/extensions:java",
@@ -231,7 +238,7 @@ if (is_android) {
       "//chrome/browser/ui/android/quickactionsearchwidget:java",
       "//chrome/browser/ui/android/searchactivityutils:java",
       "//chrome/browser/ui/android/signin:java",
-      "//chrome/browser/ui/android/tabstrip:enums_java",
+      "//chrome/browser/ui/android/tabstrip:java",
       "//chrome/browser/ui/android/theme:java",
       "//chrome/browser/ui/android/toolbar:java",
       "//chrome/browser/ui/android/toolbar:optional_button_java",
@@ -438,8 +445,6 @@ if (is_android) {
   # down.
   robolectric_library("chrome_junit_tests_org.chromium.chrome.browser") {
     sources = [
-      "//chrome/android/java/src/org/chromium/chrome/browser/bottombar/BottomBarAppMenuUpdateBadgeControllerUnitTest.java",
-      "//chrome/android/java/src/org/chromium/chrome/browser/bottombar/BottomBarContainerCoordinatorUnitTest.java",
       "src/org/chromium/chrome/browser/BrowserExitReasonTrackerUnitTest.java",
       "src/org/chromium/chrome/browser/ChromeActionModeHandlerUnitTest.java",
       "src/org/chromium/chrome/browser/ChromeActivityUnitTest.java",
@@ -463,10 +468,14 @@ if (is_android) {
       "src/org/chromium/chrome/browser/TabGroupUsageTrackerUnitTest.java",
       "src/org/chromium/chrome/browser/TabStateThemeResourceProviderTest.java",
       "src/org/chromium/chrome/browser/UndoRefocusHelperTest.java",
+      "src/org/chromium/chrome/browser/WebSearchDelegateUnitTest.java",
       "src/org/chromium/chrome/browser/document/ChromeLauncherActivityTest.java",
       "src/org/chromium/chrome/browser/handoff/HandoffControllerUnitTest.java",
+      "src/org/chromium/chrome/browser/handoff/HandoffScrollDelegateUnitTest.java",
+      "src/org/chromium/chrome/browser/handoff/HandoffUtilsUnitTest.java",
       "src/org/chromium/chrome/browser/recent_tabs/RecentTabsCoordinatorUnitTest.java",
       "src/org/chromium/chrome/browser/recent_tabs/RecentTabsGroupViewUnitTest.java",
+      "src/org/chromium/chrome/browser/recent_tabs/RecentTabsManagerUnitTest.java",
       "src/org/chromium/chrome/browser/recent_tabs/RecentTabsPageUnitTest.java",
       "src/org/chromium/chrome/browser/recent_tabs/RecentlyClosedEntriesManagerTrackerImplUnitTest.java",
       "src/org/chromium/chrome/browser/recent_tabs/RecentlyClosedEntriesManagerUnitTest.java",
@@ -477,6 +486,7 @@ if (is_android) {
     deps = [
       ":chrome_junit_tests_helper",
       "//chrome/browser/lifetime/android:java",
+      "//chrome/browser/ntp_customization:public_java",
       "//chrome/browser/settings:java",
       "//chrome/browser/tabpersistence:java",
       "//third_party/android_deps:playcore_app_update_java",
@@ -486,8 +496,10 @@ if (is_android) {
 
   robolectric_library("chrome_junit_tests_org.chromium.chrome.browser.app") {
     sources = [
+      "src/org/chromium/chrome/browser/app/ChromeWindowColorProviderDelegateUnitTest.java",
       "src/org/chromium/chrome/browser/app/appmenu/AppMenuItemThemeUnitTest.java",
       "src/org/chromium/chrome/browser/app/appmenu/AppMenuPropertiesDelegateUnitTest.java",
+      "src/org/chromium/chrome/browser/app/download/home/DownloadHelpPageLauncherImplUnitTest.java",
       "src/org/chromium/chrome/browser/app/download/home/DownloadPageUnitTest.java",
       "src/org/chromium/chrome/browser/app/flags/ChromeCachedFlagsUnitTest.java",
       "src/org/chromium/chrome/browser/app/metrics/LaunchCauseMetricsTest.java",
@@ -500,6 +512,7 @@ if (is_android) {
       "src/org/chromium/chrome/browser/app/tabmodel/ArchivedTabModelOrchestratorUnitTest.java",
       "src/org/chromium/chrome/browser/app/tabmodel/CombinedTabRestorerUnitTest.java",
       "src/org/chromium/chrome/browser/app/tabmodel/CustomTabAppTabModelOrchestratorUnitTest.java",
+      "src/org/chromium/chrome/browser/app/tabmodel/CustomTabAppTabModelUnitTest.java",
       "src/org/chromium/chrome/browser/app/tabmodel/HeadlessTabCreatorUnitTest.java",
       "src/org/chromium/chrome/browser/app/tabmodel/ModelTrackingOrchestratorUnitTest.java",
       "src/org/chromium/chrome/browser/app/tabmodel/PersistentStoreCleanerUnitTest.java",
@@ -523,6 +536,7 @@ if (is_android) {
       "//chrome/browser/tabpersistence:java",
       "//chrome/browser/ui/android/edge_to_edge:factory_java",
       "//components/browser_ui/accessibility/android:page_zoom_utils_java",
+      "//components/split_tabs:split_tabs_java",
     ]
   }
 
@@ -532,14 +546,17 @@ if (is_android) {
 
     sources = [
       "src/org/chromium/chrome/browser/autofill/AutofillDialogControllerTest.java",
+      "src/org/chromium/chrome/browser/autofill/AutofillExpirationDateFixFlowBridgeTest.java",
       "src/org/chromium/chrome/browser/autofill/AutofillFallbackSurfaceLauncherTest.java",
       "src/org/chromium/chrome/browser/autofill/AutofillImageFetcherTest.java",
       "src/org/chromium/chrome/browser/autofill/AutofillImageFetcherUtilsTest.java",
       "src/org/chromium/chrome/browser/autofill/AutofillNameFixFlowBridgeTest.java",
+      "src/org/chromium/chrome/browser/autofill/AutofillSaveCardPromptBaseTest.java",
       "src/org/chromium/chrome/browser/autofill/AutofillUiUtilsTest.java",
       "src/org/chromium/chrome/browser/autofill/CardUnmaskBridgeTest.java",
       "src/org/chromium/chrome/browser/autofill/GoogleWalletLauncherTest.java",
       "src/org/chromium/chrome/browser/autofill/email_verification/EmailVerificationBottomSheetBridgeTest.java",
+      "src/org/chromium/chrome/browser/autofill/email_verification/EmailVerificationBottomSheetContentTest.java",
       "src/org/chromium/chrome/browser/autofill/email_verification/EmailVerificationBottomSheetCoordinatorTest.java",
       "src/org/chromium/chrome/browser/autofill/email_verification/EmailVerificationBottomSheetMediatorTest.java",
       "src/org/chromium/chrome/browser/autofill/iban/AutofillSaveIbanBottomSheetBridgeTest.java",
@@ -577,6 +594,7 @@ if (is_android) {
     deps = [
       ":chrome_junit_tests_helper",
       "//chrome/browser/actor/android:java",
+      "//chrome/browser/settings:search_java",
       "//components/autofill/android:autofill_ai_test_utils_java",
       "//components/autofill/core/browser/data_model/payments:mojo_bindings_java",
       "//url:gurl_java",
@@ -604,6 +622,7 @@ if (is_android) {
 
     deps = [
       ":chrome_junit_tests_helper",
+      "//chrome/browser/offscreen_rendering/android:java",
       "//chrome/browser/page_content_annotations:factory_java",
       "//chrome/browser/page_content_annotations:java",
       "//chrome/browser/ui/android/native_page:java",
@@ -614,6 +633,7 @@ if (is_android) {
       "chrome_junit_tests_org.chromium.chrome.browser.bookmarks") {
     sources = [
       "src/org/chromium/chrome/browser/bookmarks/BookmarkAllTabsHandlerUnitTest.java",
+      "src/org/chromium/chrome/browser/bookmarks/BookmarkDesktopDialogHeaderTest.java",
       "src/org/chromium/chrome/browser/bookmarks/BookmarkOpenerImplUnitTest.java",
       "src/org/chromium/chrome/browser/bookmarks/BookmarkPageUnitTest.java",
       "src/org/chromium/chrome/browser/bookmarkswidget/BookmarkWidgetProxyTest.java",
@@ -654,7 +674,9 @@ if (is_android) {
       "src/org/chromium/chrome/browser/browserservices/ui/controller/trustedwebactivity/TrustedWebActivityOpenTimeRecorderTest.java",
       "src/org/chromium/chrome/browser/browserservices/ui/controller/trustedwebactivity/TwaVerifierTest.java",
       "src/org/chromium/chrome/browser/browserservices/ui/controller/webapps/WebappDisclosureControllerTest.java",
+      "src/org/chromium/chrome/browser/browserservices/ui/splashscreen/SplashControllerTest.java",
       "src/org/chromium/chrome/browser/browserservices/ui/splashscreen/trustedwebactivity/TwaSplashControllerTest.java",
+      "src/org/chromium/chrome/browser/browserservices/ui/splashscreen/webapps/WebappSplashControllerUnitTest.java",
       "src/org/chromium/chrome/browser/browserservices/ui/trustedwebactivity/DisclosureAcceptanceBroadcastReceiverTest.java",
       "src/org/chromium/chrome/browser/browserservices/ui/trustedwebactivity/DisclosureUiPickerTest.java",
       "src/org/chromium/chrome/browser/browserservices/ui/view/DisclosureNotificationTest.java",
@@ -684,8 +706,13 @@ if (is_android) {
       "src/org/chromium/chrome/browser/compositor/CompositorViewHolderSupplierUnitTest.java",
       "src/org/chromium/chrome/browser/compositor/CompositorViewHolderUnitTest.java",
       "src/org/chromium/chrome/browser/compositor/CompositorViewUnitTest.java",
+      "src/org/chromium/chrome/browser/compositor/ForegroundTabHolderUnitTest.java",
+      "src/org/chromium/chrome/browser/compositor/LayerTitleCacheUnitTest.java",
+      "src/org/chromium/chrome/browser/compositor/VirtualKeyboardStateUnitTest.java",
       "src/org/chromium/chrome/browser/compositor/layouts/SceneOverlayTest.java",
       "src/org/chromium/chrome/browser/compositor/layouts/StaticLayoutUnitTest.java",
+      "src/org/chromium/chrome/browser/compositor/layouts/ToolbarSwipeLayoutUnitTest.java",
+      "src/org/chromium/chrome/browser/compositor/layouts/content/TabContentManagerHandlerUnitTest.java",
       "src/org/chromium/chrome/browser/compositor/layouts/content/TitleBitmapFactoryUnitTest.java",
       "src/org/chromium/chrome/browser/compositor/layouts/eventfilter/AreaMotionEventFilterUnitTest.java",
       "src/org/chromium/chrome/browser/compositor/overlays/strip/GlicButtonContextMenuCoordinatorUnitTest.java",
@@ -703,7 +730,6 @@ if (is_android) {
       "src/org/chromium/chrome/browser/compositor/overlays/strip/TabGroupContextMenuCoordinatorUnitTest.java",
       "src/org/chromium/chrome/browser/compositor/overlays/strip/TabStripContextMenuCoordinatorUnitTest.java",
       "src/org/chromium/chrome/browser/compositor/overlays/strip/TabStripIphControllerUnitTest.java",
-      "src/org/chromium/chrome/browser/compositor/overlays/strip/TabUnderlineManagerTest.java",
       "src/org/chromium/chrome/browser/compositor/overlays/strip/TabUsageTrackerTest.java",
       "src/org/chromium/chrome/browser/compositor/overlays/strip/reorder/ExternalViewDragDropReorderStrategyTest.java",
       "src/org/chromium/chrome/browser/compositor/overlays/strip/reorder/GroupReorderStrategyTest.java",
@@ -720,17 +746,19 @@ if (is_android) {
 
     deps = [
       ":chrome_junit_tests_helper",
-      "//chrome/browser/contextual_tasks:java",
       "//chrome/browser/glic/android:jni_headers_java",
       "//chrome/browser/task_manager/android:factory_java",
       "//chrome/browser/task_manager/android:java",
+      "//chrome/browser/ui/browser_window/public/android:browser_window_interface_java",
       "//chrome/browser/ui/vertical_tabs:java",
+      "//components/split_tabs:split_tabs_java",
     ]
   }
 
   robolectric_library(
       "chrome_junit_tests_org.chromium.chrome.browser.contextmenu") {
     sources = [
+      "src/org/chromium/chrome/browser/contextmenu/ChromeContextMenuPopulatorUnitTest.java",
       "src/org/chromium/chrome/browser/contextmenu/ContextMenuCoordinatorTest.java",
       "src/org/chromium/chrome/browser/contextmenu/ContextMenuHeaderMediatorTest.java",
       "src/org/chromium/chrome/browser/contextmenu/ContextMenuItemViewTest.java",
@@ -751,6 +779,7 @@ if (is_android) {
       "src/org/chromium/chrome/browser/contextualsearch/ContextualSearchSelectionControllerTest.java",
       "src/org/chromium/chrome/browser/contextualsearch/ContextualSearchTabHelperTest.java",
       "src/org/chromium/chrome/browser/contextualsearch/ContextualSearchTranslationImplTest.java",
+      "src/org/chromium/chrome/browser/contextualsearch/DisableablePromoTapCounterTest.java",
       "src/org/chromium/chrome/browser/contextualsearch/RelatedSearchesListTest.java",
       "src/org/chromium/chrome/browser/contextualsearch/RelatedSearchesStampTest.java",
       "src/org/chromium/chrome/browser/contextualsearch/SelectionClientManagerTest.java",
@@ -771,6 +800,7 @@ if (is_android) {
       "src/org/chromium/chrome/browser/customtabs/CloseButtonNavigatorTest.java",
       "src/org/chromium/chrome/browser/customtabs/CustomTabActivityLifecycleUmaTrackerUnitTest.java",
       "src/org/chromium/chrome/browser/customtabs/CustomTabActivityTimeoutHandlerUnitTest.java",
+      "src/org/chromium/chrome/browser/customtabs/CustomTabActivityUnitTest.java",
       "src/org/chromium/chrome/browser/customtabs/CustomTabAdaptiveToolbarBehaviorUnitTest.java",
       "src/org/chromium/chrome/browser/customtabs/CustomTabAppMenuHelperUnitTest.java",
       "src/org/chromium/chrome/browser/customtabs/CustomTabAppMenuPropertiesDelegateUnitTest.java",
@@ -778,6 +808,7 @@ if (is_android) {
       "src/org/chromium/chrome/browser/customtabs/CustomTabBottomBarViewUnitTest.java",
       "src/org/chromium/chrome/browser/customtabs/CustomTabCookiesFetcherUnitTest.java",
       "src/org/chromium/chrome/browser/customtabs/CustomTabDelegateFactoryUnitTest.java",
+      "src/org/chromium/chrome/browser/customtabs/CustomTabDownloadObserverUnitTest.java",
       "src/org/chromium/chrome/browser/customtabs/CustomTabFileUtilsUnitTest.java",
       "src/org/chromium/chrome/browser/customtabs/CustomTabIncognitoManagerUnitTest.java",
       "src/org/chromium/chrome/browser/customtabs/CustomTabIntentDataProviderTest.java",
@@ -790,11 +821,21 @@ if (is_android) {
       "src/org/chromium/chrome/browser/customtabs/CustomTabsConnectionUnitTest.java",
       "src/org/chromium/chrome/browser/customtabs/CustomTabsFilterTouchUnitTest.java",
       "src/org/chromium/chrome/browser/customtabs/CustomTabsOpenTimeRecorderTest.java",
+      "src/org/chromium/chrome/browser/customtabs/HiddenTabHolderUnitTest.java",
       "src/org/chromium/chrome/browser/customtabs/LaunchesWithColorSchemeTest.java",
       "src/org/chromium/chrome/browser/customtabs/MockPostMessageHandler.java",
       "src/org/chromium/chrome/browser/customtabs/NavigationInfoCaptureTriggerTest.java",
       "src/org/chromium/chrome/browser/customtabs/RequestThrottlerTest.java",
       "src/org/chromium/chrome/browser/customtabs/TrustedCdnTest.java",
+      "src/org/chromium/chrome/browser/customtabs/apptabs/AppTabsPlaceholderUnitTest.java",
+      "src/org/chromium/chrome/browser/customtabs/apptabs/TabbedCctAccountUtilsUnitTest.java",
+      "src/org/chromium/chrome/browser/customtabs/apptabs/TabbedCctServiceApiUnitTest.java",
+      "src/org/chromium/chrome/browser/customtabs/apptabs/TabbedCctUiConfigUnitTest.java",
+      "src/org/chromium/chrome/browser/customtabs/apptabs/ui/CustomTabAppTabsActivityUnitTest.java",
+      "src/org/chromium/chrome/browser/customtabs/apptabs/ui/CustomTabAppTabsCoordinatorUnitTest.java",
+      "src/org/chromium/chrome/browser/customtabs/apptabs/ui/CustomTabAppTabsLauncherUnitTest.java",
+      "src/org/chromium/chrome/browser/customtabs/apptabs/ui/CustomTabAppTabsMediatorUnitTest.java",
+      "src/org/chromium/chrome/browser/customtabs/apptabs/ui/CustomTabAppTabsViewHolderUnitTest.java",
       "src/org/chromium/chrome/browser/customtabs/content/CustomTabActivityContentTestEnvironment.java",
       "src/org/chromium/chrome/browser/customtabs/content/CustomTabActivityLaunchHandlerTest.java",
       "src/org/chromium/chrome/browser/customtabs/content/CustomTabActivityNavigationControllerTest.java",
@@ -810,6 +851,7 @@ if (is_android) {
       "src/org/chromium/chrome/browser/customtabs/features/desktop_popup_header/DesktopPopupHeaderLayoutCoordinatorUnitTest.java",
       "src/org/chromium/chrome/browser/customtabs/features/desktop_popup_header/DesktopPopupHeaderMediatorUnitTest.java",
       "src/org/chromium/chrome/browser/customtabs/features/desktop_popup_header/DesktopPopupHeaderViewBinderUnitTest.java",
+      "src/org/chromium/chrome/browser/customtabs/features/desktop_popup_header/PopupBoundsAdjusterUnitTest.java",
       "src/org/chromium/chrome/browser/customtabs/features/minimizedcustomtab/CustomTabMinimizationManagerUnitTest.java",
       "src/org/chromium/chrome/browser/customtabs/features/minimizedcustomtab/MinimizedCardCoordinatorUnitTest.java",
       "src/org/chromium/chrome/browser/customtabs/features/minimizedcustomtab/MinimizedCardViewBinderUnitTest.java",
@@ -849,15 +891,15 @@ if (is_android) {
   robolectric_library(
       "chrome_junit_tests_org.chromium.chrome.browser.download") {
     sources = [
+      "src/org/chromium/chrome/browser/download/DownloadBroadcastManagerImplUnitTest.java",
       "src/org/chromium/chrome/browser/download/DownloadControllerUnitTest.java",
       "src/org/chromium/chrome/browser/download/DownloadForegroundServiceManagerTest.java",
       "src/org/chromium/chrome/browser/download/DownloadForegroundServiceTest.java",
       "src/org/chromium/chrome/browser/download/DownloadNotificationServiceTest.java",
-      "src/org/chromium/chrome/browser/download/DownloadOpenRequestTest.java",
       "src/org/chromium/chrome/browser/download/DownloadSharedPreferenceEntryTest.java",
       "src/org/chromium/chrome/browser/download/DownloadUserInitiatedTaskManagerTest.java",
       "src/org/chromium/chrome/browser/download/DownloadUtilsUnitTest.java",
-      "src/org/chromium/chrome/browser/download/OfflineContentAvailabilityStatusProviderTest.java",
+      "src/org/chromium/chrome/browser/download/DuplicateDownloadDialogUnitTest.java",
       "src/org/chromium/chrome/browser/download/items/OfflineContentAggregatorNotificationBridgeUiTest.java",
       "src/org/chromium/chrome/browser/download/service/DownloadBackgroundTaskTest.java",
     ]
@@ -872,8 +914,6 @@ if (is_android) {
       "chrome_junit_tests_org.chromium.chrome.browser.dragdrop") {
     sources = [
       "src/org/chromium/chrome/browser/dragdrop/ChromeDragAndDropBrowserDelegateUnitTest.java",
-      "src/org/chromium/chrome/browser/dragdrop/ChromeDragDropUtilsUnitTest.java",
-      "src/org/chromium/chrome/browser/dragdrop/ChromeDropDataAndroidTest.java",
       "src/org/chromium/chrome/browser/dragdrop/ChromeTabbedOnDragListenerUnitTest.java",
       "src/org/chromium/chrome/browser/dragdrop/DragAndDropLauncherActivityUnitTest.java",
     ]
@@ -883,6 +923,7 @@ if (is_android) {
 
   robolectric_library("chrome_junit_tests_org.chromium.chrome.browser.feed") {
     sources = [
+      "//chrome/android/feed/core/javatests/src/org/chromium/chrome/browser/feed/shared/ui/MaterialSpinnerViewTest.java",
       "src/org/chromium/chrome/browser/feed/FeedItemDecorationTest.java",
       "src/org/chromium/chrome/browser/feed/FeedSurfaceCoordinatorTest.java",
       "src/org/chromium/chrome/browser/feed/FeedSurfaceMediatorTest.java",
@@ -892,7 +933,6 @@ if (is_android) {
     deps = [
       ":chrome_junit_tests_helper",
       "//chrome/browser/xsurface_provider:java",
-      "//third_party/android_swipe_refresh:android_swipe_refresh_java",
     ]
   }
 
@@ -927,28 +967,21 @@ if (is_android) {
       "src/org/chromium/chrome/browser/fullscreen/ImmersiveModeMetricsUnitTest.java",
     ]
 
-    deps = [
-      ":chrome_junit_tests_helper",
-      "//ui/android:ui_android_features_java",
-    ]
+    deps = [ ":chrome_junit_tests_helper" ]
   }
 
   robolectric_library(
       "chrome_junit_tests_org.chromium.chrome.browser.history") {
     sources = [
-      "src/org/chromium/chrome/browser/history/AppSpecificHistoryIphControllerUnitTest.java",
-      "src/org/chromium/chrome/browser/history/HistoryAdapterAccessibilityTest.java",
-      "src/org/chromium/chrome/browser/history/HistoryAdapterTest.java",
-      "src/org/chromium/chrome/browser/history/HistoryContentManagerUnitTest.java",
-      "src/org/chromium/chrome/browser/history/HistoryDesktopNavigationMediatorUnitTest.java",
-      "src/org/chromium/chrome/browser/history/HistoryFilterChipUnitTest.java",
-      "src/org/chromium/chrome/browser/history/HistoryItemViewUnitTest.java",
+      "src/org/chromium/chrome/browser/history/CriticalActionLinkoutLauncherImplUnitTest.java",
       "src/org/chromium/chrome/browser/history/HistoryManagerUtilsUnitTest.java",
-      "src/org/chromium/chrome/browser/history/HistoryPaneUnitTest.java",
       "src/org/chromium/chrome/browser/history/HistoryUiTest.java",
     ]
 
-    deps = [ ":chrome_junit_tests_helper" ]
+    deps = [
+      ":chrome_junit_tests_helper",
+      "//components/critical_actions/core/browser:critical_actions_enums_java",
+    ]
   }
 
   robolectric_library(
@@ -966,10 +999,7 @@ if (is_android) {
   }
 
   robolectric_library("chrome_junit_tests_org.chromium.chrome.browser.hub") {
-    sources = [
-      "//chrome/android/java/src/org/chromium/chrome/browser/hub/HubLayoutUnitTest.java",
-      "//chrome/android/java/src/org/chromium/chrome/browser/hub/HubProviderUnitTest.java",
-    ]
+    sources = [ "//chrome/android/java/src/org/chromium/chrome/browser/hub/HubLayoutUnitTest.java" ]
 
     deps = [ ":chrome_junit_tests_helper" ]
   }
@@ -985,6 +1015,7 @@ if (is_android) {
       "src/org/chromium/chrome/browser/media/MediaCapturePickerInvokerTest.java",
       "src/org/chromium/chrome/browser/media/MediaCapturePickerManagerTest.java",
       "src/org/chromium/chrome/browser/media/MediaCaptureUtilsTest.java",
+      "src/org/chromium/chrome/browser/media/MediaViewerUtilsUnitTest.java",
       "src/org/chromium/chrome/browser/media/PictureInPictureUnitTest.java",
       "src/org/chromium/chrome/browser/media/PictureInPictureWindowManagerBridgeUnitTest.java",
       "src/org/chromium/chrome/browser/media/TabSharingToolbarMediatorTest.java",
@@ -998,6 +1029,7 @@ if (is_android) {
       "src/org/chromium/chrome/browser/media/immersive_playback/ImmersivePlaybackMessageControllerTest.java",
       "src/org/chromium/chrome/browser/media/immersive_playback/ImmersiveVideoFormatRadioGroupTest.java",
       "src/org/chromium/chrome/browser/media/immersive_playback/ImmersiveVideoFormatSelectionDialogTest.java",
+      "src/org/chromium/chrome/browser/media/ui/ChromeMediaNotificationControllerDelegateTest.java",
       "src/org/chromium/chrome/browser/media/ui/MediaNotificationActionsUpdatedTest.java",
       "src/org/chromium/chrome/browser/media/ui/MediaNotificationControllerTest.java",
       "src/org/chromium/chrome/browser/media/ui/MediaNotificationFaviconTest.java",
@@ -1079,7 +1111,6 @@ if (is_android) {
       "src/org/chromium/chrome/browser/offlinepages/indicator/OfflineDetectorUnitTest.java",
       "src/org/chromium/chrome/browser/offlinepages/indicator/OfflineIndicatorControllerV2UnitTest.java",
       "src/org/chromium/chrome/browser/offlinepages/indicator/OfflineIndicatorMetricsDelegateUnitTest.java",
-      "src/org/chromium/chrome/browser/offlinepages/measurements/OfflineMeasurementsBackgroundTaskUnitTest.java",
     ]
 
     deps = [ ":chrome_junit_tests_helper" ]
@@ -1091,6 +1122,7 @@ if (is_android) {
       "src/org/chromium/chrome/browser/page_info/PageInfoConnectionControllerUnitTest.java",
       "src/org/chromium/chrome/browser/page_info/PageInfoConnectionSecurityControllerUnitTest.java",
       "src/org/chromium/chrome/browser/page_info/PageInfoCookiesSettingsUnitTest.java",
+      "src/org/chromium/chrome/browser/page_info/PageInfoHistoryControllerUnitTest.java",
       "src/org/chromium/chrome/browser/page_info/PageInfoPermissionsControllerTest.java",
       "src/org/chromium/chrome/browser/page_info/PageInfoPermissionsControllerUnitTest.java",
       "src/org/chromium/chrome/browser/page_info/PageInfoPreferenceSubpageControllerTest.java",
@@ -1099,6 +1131,9 @@ if (is_android) {
 
     deps = [
       ":chrome_junit_tests_helper",
+      "//chrome/browser/ui/android/page_info:java",
+      "//components/browsing_data/content/android:java",
+      "//components/permissions/android:core_java",
       "//components/permissions/android:java",
       "//ui/android:ui_android_features_java",
     ]
@@ -1107,6 +1142,7 @@ if (is_android) {
   robolectric_library(
       "chrome_junit_tests_org.chromium.chrome.browser.password_manager") {
     sources = [
+      "src/org/chromium/chrome/browser/password_manager/CredentialLeakDialogBridgeTest.java",
       "src/org/chromium/chrome/browser/password_manager/PasswordCheckupLauncherTest.java",
       "src/org/chromium/chrome/browser/password_manager/PasswordManagerErrorMessageHelperBridgeTest.java",
     ]
@@ -1131,17 +1167,6 @@ if (is_android) {
       "//chrome/browser/commerce/price_tracking/android/javatests/src/org/chromium/chrome/browser/price_tracking/PriceDropNotifierUnitTest.java",
       "//chrome/browser/commerce/price_tracking/android/javatests/src/org/chromium/chrome/browser/price_tracking/PriceTrackingButtonControllerUnitTest.java",
       "//chrome/browser/commerce/price_tracking/android/javatests/src/org/chromium/chrome/browser/price_tracking/PriceTrackingNotificationBridgeUnitTest.java",
-    ]
-
-    deps = [ ":chrome_junit_tests_helper" ]
-  }
-
-  robolectric_library(
-      "chrome_junit_tests_org.chromium.chrome.browser.search_engines") {
-    sources = [
-      "src/org/chromium/chrome/browser/search_engines/SearchEngineChoiceMetricsTest.java",
-      "src/org/chromium/chrome/browser/search_engines/SearchEngineChoiceNotificationTest.java",
-      "src/org/chromium/chrome/browser/search_engines/settings/SearchEngineAdapterTest.java",
     ]
 
     deps = [ ":chrome_junit_tests_helper" ]
@@ -1190,11 +1215,6 @@ if (is_android) {
       "//chrome/browser/share/android/javatests/src/org/chromium/chrome/browser/share/link_to_text/LinkToTextIphControllerTest.java",
       "//chrome/browser/share/android/javatests/src/org/chromium/chrome/browser/share/long_screenshots/LongScreenshotsCoordinatorTest.java",
       "//chrome/browser/share/android/javatests/src/org/chromium/chrome/browser/share/long_screenshots/LongScreenshotsUtilsTest.java",
-      "//chrome/browser/share/android/javatests/src/org/chromium/chrome/browser/share/long_screenshots/bitmap_generation/EntryManagerTest.java",
-      "//chrome/browser/share/android/javatests/src/org/chromium/chrome/browser/share/long_screenshots/bitmap_generation/LongScreenshotsCompositorTest.java",
-      "//chrome/browser/share/android/javatests/src/org/chromium/chrome/browser/share/long_screenshots/bitmap_generation/LongScreenshotsEntryTest.java",
-      "//chrome/browser/share/android/javatests/src/org/chromium/chrome/browser/share/long_screenshots/bitmap_generation/LongScreenshotsTabServiceJUnitTest.java",
-      "//chrome/browser/share/android/javatests/src/org/chromium/chrome/browser/share/long_screenshots/bitmap_generation/ScreenshotBoundsManagerTest.java",
       "//chrome/browser/share/android/javatests/src/org/chromium/chrome/browser/share/qrcode/QrCodeDialogTest.java",
       "//chrome/browser/share/android/javatests/src/org/chromium/chrome/browser/share/screenshot/ScreenshotCoordinatorTest.java",
       "//chrome/browser/share/android/javatests/src/org/chromium/chrome/browser/share/screenshot/ScreenshotShareSheetMediatorUnitTest.java",
@@ -1214,7 +1234,6 @@ if (is_android) {
       "//chrome/browser/share/android/javatests/src/org/chromium/chrome/browser/share/share_sheet/ShareSheetCoordinatorTest.java",
       "//chrome/browser/share/android/javatests/src/org/chromium/chrome/browser/share/share_sheet/ShareSheetLinkToggleCoordinatorTest.java",
       "//chrome/browser/share/android/javatests/src/org/chromium/chrome/browser/share/share_sheet/ShareSheetUsageRankingHelperTest.java",
-      "src/org/chromium/chrome/browser/share/LensUtilsTest.java",
       "src/org/chromium/chrome/browser/share/ShareButtonControllerUnitTest.java",
       "src/org/chromium/chrome/browser/share/ShareDelegateImplUnitTest.java",
       "src/org/chromium/chrome/browser/share/ShareHelperMultiInstanceUnitTest.java",
@@ -1226,11 +1245,10 @@ if (is_android) {
     deps = [
       ":chrome_junit_tests_helper",
       "//base:flagged_apis_java",
-      "//chrome/browser/tab:junit",
+      "//chrome/browser/share/android:long_screenshots_bitmap_generation_java",
       "//chrome/browser/ui/android/pdf:pdf_utils_java",
       "//chrome/browser/ui/android/toolbar:adaptive_features_java",
       "//components/messages/android:factory_java",
-      "//components/paint_preview/common/mojom:mojom_java",
       "//components/strings:components_strings_grd",
       "//third_party/androidx:androidx_viewpager_viewpager_java",
     ]
@@ -1245,7 +1263,6 @@ if (is_android) {
 
   robolectric_library("chrome_junit_tests_org.chromium.chrome.browser.signin") {
     sources = [
-      "src/org/chromium/chrome/browser/signin/ChildAccountStatusSupplierTest.java",
       "src/org/chromium/chrome/browser/signin/FirstRunAppRestrictionInfoTest.java",
       "src/org/chromium/chrome/browser/signin/PolicyLoadListenerUnitTest.java",
       "src/org/chromium/chrome/browser/signin/SigninAndHistorySyncActivityLauncherImplTest.java",
@@ -1267,6 +1284,7 @@ if (is_android) {
       "src/org/chromium/chrome/browser/suggestions/UrlSimilarityScorerUnitTest.java",
       "src/org/chromium/chrome/browser/suggestions/tile/MostVisitedMediatorUnitTest.java",
       "src/org/chromium/chrome/browser/suggestions/tile/MostVisitedTilesCoordinatorUnitTest.java",
+      "src/org/chromium/chrome/browser/suggestions/tile/MvtHorizontalScrollViewUnitTest.java",
       "src/org/chromium/chrome/browser/suggestions/tile/TileDragDelegateImplUnitTest.java",
       "src/org/chromium/chrome/browser/suggestions/tile/TileGroupDelegateImplUnitTest.java",
       "src/org/chromium/chrome/browser/suggestions/tile/TileGroupUnitTest.java",
@@ -1312,7 +1330,6 @@ if (is_android) {
       "//chrome/android/java/src/org/chromium/chrome/browser/tab/TabFaviconTest.java",
       "src/org/chromium/chrome/browser/tab/RequestDesktopUtilsUnitTest.java",
       "src/org/chromium/chrome/browser/tab/TabArchiverUnitTest.java",
-      "src/org/chromium/chrome/browser/tab/TabAttributesTest.java",
       "src/org/chromium/chrome/browser/tab/TabBrowserControlsConstraintsHelperTest.java",
       "src/org/chromium/chrome/browser/tab/TabBrowserControlsOffsetHelperTest.java",
       "src/org/chromium/chrome/browser/tab/TabNativePageControllerUnitTest.java",
@@ -1362,11 +1379,11 @@ if (is_android) {
       "//chrome/browser/ui/android/extensions:java",
       "//chrome/browser/ui/android/lens:java",
       "//chrome/browser/ui/android/overlay_panel:java",
+      "//chrome/browser/ui/android/pdf:pdf_page_java",
       "//chrome/browser/ui/android/toolbar:adaptive_features_java",
       "//chrome/browser/ui/android/toolbar:optional_button_java",
       "//chrome/browser/ui/side_panel/android:java",
       "//chrome/browser/ui/side_ui/public:java",
-      "//chrome/browser/ui/vertical_tabs:java",
       "//components/browser_ui/accessibility/android:page_zoom_utils_java",
       "//components/browser_ui/adaptive_ui/android:java",
       "//components/supervised_user/android:content_filters_observer_bridge_java",
@@ -1380,23 +1397,19 @@ if (is_android) {
   robolectric_library(
       "chrome_junit_tests_org.chromium.chrome.browser.tabmodel") {
     sources = [
-      "//chrome/android/java/src/org/chromium/chrome/browser/tabmodel/PinnedTabClosureManagerUnitTest.java",
-      "//chrome/android/java/src/org/chromium/chrome/browser/tabmodel/SettableLookAheadObservableSupplierUnitTest.java",
       "//chrome/android/java/src/org/chromium/chrome/browser/tabmodel/TabCollectionTabModelImplUnitTest.java",
       "//chrome/android/java/src/org/chromium/chrome/browser/tabmodel/TabCollectionsTabModelObserversUnitTest.java",
       "//chrome/android/java/src/org/chromium/chrome/browser/tabmodel/TabModelRemoverUnitTest.java",
       "//chrome/android/java/src/org/chromium/chrome/browser/tabmodel/TabOpenerTrackerHelperUnitTest.java",
-      "//chrome/android/java/src/org/chromium/chrome/browser/tabmodel/TabPinnerActionListenerUnitTest.java",
       "//chrome/android/java/src/org/chromium/chrome/browser/tabmodel/TabRemoverImplUnitTest.java",
       "//chrome/android/java/src/org/chromium/chrome/browser/tabmodel/TabUngrouperImplUnitTest.java",
       "//chrome/android/java/src/org/chromium/chrome/browser/tabmodel/UndoGroupRestorerUnitTest.java",
       "src/org/chromium/chrome/browser/tabmodel/ArchivedTabModelSelectorImplTest.java",
       "src/org/chromium/chrome/browser/tabmodel/AsyncTabCreationParamsManagerTest.java",
       "src/org/chromium/chrome/browser/tabmodel/ChromeTabCreatorJUnitTest.java",
-      "src/org/chromium/chrome/browser/tabmodel/PendingTabClosureManagerTest.java",
       "src/org/chromium/chrome/browser/tabmodel/TabModelSelectorImplTest.java",
-      "src/org/chromium/chrome/browser/tabmodel/TabModelSelectorProfileSupplierTest.java",
       "src/org/chromium/chrome/browser/tabmodel/TabPersistentStoreUnitTest.java",
+      "src/org/chromium/chrome/browser/tabmodel/TabbedModeTabPersistencePolicyUnitTest.java",
       "src/org/chromium/chrome/browser/tabmodel/document/ChromeAsyncTabLauncherUnitTest.java",
     ]
 
@@ -1404,7 +1417,7 @@ if (is_android) {
       ":chrome_junit_tests_helper",
       "//chrome/browser/actor/android:java",
       "//chrome/browser/tabpersistence:java",
-      "//components/tabs/public/android:java",
+      "//components/split_tabs:split_tabs_java",
       "//components/visited_url_ranking/public:public_java",
     ]
   }
@@ -1442,6 +1455,7 @@ if (is_android) {
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupListBottomSheetViewUnitTest.java",
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupListCoordinatorUnitTest.java",
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupListMediatorUnitTest.java",
+      "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupListViewCoordinatorUnitTest.java",
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupListViewUnitTest.java",
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupMenuActionHandlerUnitTest.java",
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupRemovedMessageMediatorUnitTest.java",
@@ -1454,6 +1468,7 @@ if (is_android) {
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupsPaneUnitTest.java",
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabHoverCardViewUnitTest.java",
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabKeyEventHandlerUnitTest.java",
+      "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabListCoordinatorUnitTest.java",
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabListEditorIphControllerUnitTest.java",
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabListEditorLayoutUnitTest.java",
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/TabListEditorMediatorUnitTest.java",
@@ -1479,16 +1494,9 @@ if (is_android) {
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/archived_tabs/TabArchiveSettingsFragmentUnitTest.java",
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/archived_tabs_auto_delete_promo/ArchivedTabsAutoDeletePromoCoordinatorTest.java",
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/archived_tabs_auto_delete_promo/ArchivedTabsAutoDeletePromoManagerTest.java",
-      "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/color_picker/TabGroupColorPickerCoordinatorUnitTest.java",
-      "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/color_picker/TabGroupColorPickerItemViewBinderUnitTest.java",
-      "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/color_picker/TabGroupColorPickerMediatorUnitTest.java",
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/labels/SendTabToSelfTabLabellerUnitTest.java",
-      "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/labels/TabBubblerUnitTest.java",
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/labels/TabCardHighlightHandlerUnitTest.java",
-      "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/labels/TabGroupLabellerUnitTest.java",
-      "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/labels/TabLabellerUnitTest.java",
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/labels/TabListHighlighterUnitTest.java",
-      "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/labels/TabModelNotificationDotManagerUnitTest.java",
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/pinned_tabs/PinnedTabGridMediatorUnitTest.java",
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/pinned_tabs/PinnedTabStripAnimationManagerTest.java",
       "//chrome/android/features/tab_ui/java/src/org/chromium/chrome/browser/tasks/tab_management/pinned_tabs/PinnedTabStripCoordinatorTest.java",
@@ -1533,8 +1541,6 @@ if (is_android) {
       "//chrome/android/features/tab_ui/junit/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupUiMediatorUnitTest.java",
       "//chrome/android/features/tab_ui/junit/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupUiUtilsUnitTest.java",
       "//chrome/android/features/tab_ui/junit/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupUiViewBinderTest.java",
-      "//chrome/android/features/tab_ui/junit/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupVisualDataDialogManagerUnitTest.java",
-      "//chrome/android/features/tab_ui/junit/src/org/chromium/chrome/browser/tasks/tab_management/TabGroupVisualDataTextInputLayoutTest.java",
       "//chrome/android/features/tab_ui/junit/src/org/chromium/chrome/browser/tasks/tab_management/TabListContainerViewBinderUnitTest.java",
       "//chrome/android/features/tab_ui/junit/src/org/chromium/chrome/browser/tasks/tab_management/TabListEditorActionUnitTestHelper.java",
       "//chrome/android/features/tab_ui/junit/src/org/chromium/chrome/browser/tasks/tab_management/TabListEditorAddToGroupActionUnitTest.java",
@@ -1564,7 +1570,6 @@ if (is_android) {
     deps = [
       ":chrome_junit_tests_helper",
       "//base:base_junit_test_support",
-      "//base:holder_java",
       "//chrome/android:chrome_java",
       "//chrome/browser/actor/android:java",
       "//chrome/browser/context_sharing/tab_bottom_sheet/android:java",
@@ -1577,8 +1582,10 @@ if (is_android) {
       "//chrome/browser/ui/android/bars_common:java",
       "//chrome/browser/ui/vertical_tabs:java",
       "//chrome/test/android:chrome_java_transit",
+      "//chrome/test/android:empty_attribute_set_resources",
       "//components/saved_tab_groups/public:java",
       "//components/sensitive_content:sensitive_content_features_java",
+      "//components/visited_url_ranking/public:public_java",
     ]
   }
 
@@ -1600,8 +1607,6 @@ if (is_android) {
     sources = [
       "//chrome/android/java/src/org/chromium/chrome/browser/toolbar/ToolbarManagerUnitTest.java",
       "src/org/chromium/chrome/browser/toolbar/AppThemeColorProviderUnitTest.java",
-      "src/org/chromium/chrome/browser/toolbar/LocationBarModelUnitTest.java",
-      "src/org/chromium/chrome/browser/toolbar/ToolbarIphControllerUnitTest.java",
       "src/org/chromium/chrome/browser/toolbar/ToolbarTabControllerImplTest.java",
       "src/org/chromium/chrome/browser/toolbar/adaptive/OptionalNewTabButtonControllerActivityTest.java",
     ]
@@ -1611,7 +1616,6 @@ if (is_android) {
       "//chrome/browser/context_sharing/tab_bottom_sheet/android:java",
       "//chrome/browser/context_sharing/tab_bottom_sheet/public/android:java",
       "//chrome/browser/subscription_eligibility:java",
-      "//chrome/browser/ui/android/pdf:pdf_utils_java",
       "//chrome/browser/ui/android/toolbar:adaptive_features_java",
       "//chrome/browser/ui/android/toolbar:optional_button_java",
     ]
@@ -1628,9 +1632,9 @@ if (is_android) {
       "src/org/chromium/chrome/browser/ui/ExclusiveAccessManagerUnitTest.java",
       "src/org/chromium/chrome/browser/ui/ExpandedSheetHelperImplUnitTest.java",
       "src/org/chromium/chrome/browser/ui/IncognitoRestoreAppLaunchDrawBlockerUnitTest.java",
+      "src/org/chromium/chrome/browser/ui/LinkHoverStatusBarCoordinatorUnitTest.java",
       "src/org/chromium/chrome/browser/ui/TextAppearanceOverlayFontFeaturesTest.java",
       "src/org/chromium/chrome/browser/ui/activity_recreation/ActivityRecreationControllerUnitTest.java",
-      "src/org/chromium/chrome/browser/ui/color/ColorProviderBridgeImplTest.java",
       "src/org/chromium/chrome/browser/ui/system/StatusBarColorControllerUnitTest.java",
     ]
 
@@ -1639,7 +1643,6 @@ if (is_android) {
       "//components/browser_ui/styles/android:java",
       "//ui/android:ui_java_resources",
       "//ui/android:ui_java_test_support",
-      "//ui/color:ui_color_android_java",
     ]
   }
 
@@ -1662,6 +1665,7 @@ if (is_android) {
       "src/org/chromium/chrome/browser/webapps/WebappIntentDataProviderTest.java",
       "src/org/chromium/chrome/browser/webapps/WebappLaunchCauseMetricsTest.java",
       "src/org/chromium/chrome/browser/webapps/WebappLauncherActivityTest.java",
+      "src/org/chromium/chrome/browser/webapps/WebappRegistryAppInstalledDelegateUnitTest.java",
       "src/org/chromium/chrome/browser/webapps/WebappRegistryTest.java",
     ]
 
@@ -1677,6 +1681,7 @@ if (is_android) {
       "src/org/chromium/chrome/browser/settings/ChromeBaseSettingsFragmentTest.java",
       "src/org/chromium/chrome/browser/settings/FragmentDependencyProviderTest.java",
       "src/org/chromium/chrome/browser/settings/MultiColumnSettingsUnitTest.java",
+      "src/org/chromium/chrome/browser/settings/SectionTitleAccessibilityDelegateTest.java",
       "src/org/chromium/chrome/browser/settings/SelectionDecorationTest.java",
       "src/org/chromium/chrome/browser/settings/SettingsActivityUnitTest.java",
       "src/org/chromium/chrome/browser/settings/SettingsBreadcrumbUtilTest.java",
@@ -1688,6 +1693,7 @@ if (is_android) {
       "src/org/chromium/chrome/browser/settings/SettingsIconFactoryTest.java",
       "src/org/chromium/chrome/browser/settings/SettingsInTabNavigationDelegateTest.java",
       "src/org/chromium/chrome/browser/settings/SettingsInTabTest.java",
+      "src/org/chromium/chrome/browser/settings/SettingsIntentUtilTest.java",
       "src/org/chromium/chrome/browser/settings/SettingsMetricsReporterTest.java",
       "src/org/chromium/chrome/browser/settings/SettingsNavigationFactoryTest.java",
       "src/org/chromium/chrome/browser/settings/SettingsNavigationImplTest.java",
@@ -1697,6 +1703,7 @@ if (is_android) {
       "src/org/chromium/chrome/browser/settings/TestChromeBaseAppCompatActivity.java",
       "src/org/chromium/chrome/browser/settings/WideDisplayPaddingApplierTest.java",
       "src/org/chromium/chrome/browser/settings/search/RecentSearchQueueTest.java",
+      "src/org/chromium/chrome/browser/settings/search/SettingsIndexDataHolderTest.java",
       "src/org/chromium/chrome/browser/settings/search/SettingsSearchCoordinatorUnitTest.java",
     ]
 
@@ -1704,11 +1711,14 @@ if (is_android) {
       ":chrome_junit_tests_helper",
       "//chrome/android:chrome_app_java_resources",
       "//chrome/browser/actor/android:java",
+      "//chrome/browser/offscreen_rendering/android:java",
       "//chrome/browser/preferences:java",
       "//chrome/browser/prefetch/android:java",
       "//chrome/browser/safe_browsing/android:java",
       "//chrome/browser/settings:java",
       "//chrome/browser/settings:settings_in_tab_java",
+      "//chrome/browser/ttc/android:java",
+      "//chrome/browser/ttc/android:settings_java",
       "//chrome/browser/ui/android/edge_to_edge:factory_java",
       "//chrome/browser/ui/android/toolbar:optional_button_java",
       "//chrome/browser/ui/vertical_tabs:java",
@@ -1743,6 +1753,7 @@ if (is_android) {
       "src/org/chromium/chrome/browser/backup/ChromeBackupAgentTest.java",
       "src/org/chromium/chrome/browser/backup/IntPrefBackupSerializerTest.java",
       "src/org/chromium/chrome/browser/base/DexFixerTest.java",
+      "src/org/chromium/chrome/browser/base/SplitChromeApplicationTest.java",
       "src/org/chromium/chrome/browser/base/SplitPreloaderTest.java",
       "src/org/chromium/chrome/browser/content_capture/ContentCaptureHistoryDeletionObserverTest.java",
       "src/org/chromium/chrome/browser/cookies/CanonicalCookieTest.java",
@@ -1751,6 +1762,7 @@ if (is_android) {
       "src/org/chromium/chrome/browser/display_cutout/DisplayCutoutControllerTest.java",
       "src/org/chromium/chrome/browser/display_cutout/DisplayCutoutTabHelperTest.java",
       "src/org/chromium/chrome/browser/enterprise/PlatformAuthEntraTokensReaderTest.java",
+      "src/org/chromium/chrome/browser/ephemeraltab/EphemeralTabSheetContentUnitTest.java",
       "src/org/chromium/chrome/browser/externalnav/IntentWithRequestMetadataHandlerTest.java",
       "src/org/chromium/chrome/browser/feed/FeedActionDelegateImplTest.java",
       "src/org/chromium/chrome/browser/feedback/ChromeFeedbackCollectorUnitTest.java",
@@ -1765,12 +1777,15 @@ if (is_android) {
       "src/org/chromium/chrome/browser/gesturenav/GestureUserEducationIphControllerUnitTest.java",
       "src/org/chromium/chrome/browser/gesturenav/HistoryNavigationCoordinatorUnitTest.java",
       "src/org/chromium/chrome/browser/gesturenav/NativePageBitmapCapturerUnitTest.java",
+      "src/org/chromium/chrome/browser/gesturenav/NavigationSheetCoordinatorUnitTest.java",
       "src/org/chromium/chrome/browser/gesturenav/TabOnBackGestureHandlerUnitTest.java",
       "src/org/chromium/chrome/browser/gsa/GSAUtilsUnitTest.java",
       "src/org/chromium/chrome/browser/incognito/IncognitoNotificationServiceUnitTest.java",
+      "src/org/chromium/chrome/browser/incognito/IncognitoProfileDestroyerUnitTest.java",
       "src/org/chromium/chrome/browser/incognito/IncognitoWindowNightModeStateProviderUnitTest.java",
       "src/org/chromium/chrome/browser/init/ActivityProfileProviderTest.java",
       "src/org/chromium/chrome/browser/init/AsyncInitTaskRunnerTest.java",
+      "src/org/chromium/chrome/browser/init/ChromeBrowserInitializerUnitTest.java",
       "src/org/chromium/chrome/browser/init/PhotoPickerDelegateImplTest.java",
       "src/org/chromium/chrome/browser/installedapp/InstalledAppProviderFactoryTest.java",
       "src/org/chromium/chrome/browser/invalidation/ResumableDelayedTaskRunnerTest.java",
@@ -1806,6 +1821,7 @@ if (is_android) {
       "src/org/chromium/chrome/browser/payments/AddressEditorTest.java",
       "src/org/chromium/chrome/browser/payments/ContactEditorTest.java",
       "src/org/chromium/chrome/browser/payments/PaymentErrorStringsTest.java",
+      "src/org/chromium/chrome/browser/payments/PaymentPreferencesUtilTest.java",
       "src/org/chromium/chrome/browser/payments/handler/PaymentHandlerCoordinatorUnitTest.java",
       "src/org/chromium/chrome/browser/payments/handler/PaymentHandlerMediatorUnitTest.java",
       "src/org/chromium/chrome/browser/payments/handler/PaymentHandlerViewUnitTest.java",
@@ -1816,17 +1832,9 @@ if (is_android) {
       "src/org/chromium/chrome/browser/privacy/settings/PrivacyPreferencesManagerImplTest.java",
       "src/org/chromium/chrome/browser/privacy/settings/PrivacySettingsUnitTest.java",
       "src/org/chromium/chrome/browser/provider/ChromeBrowserProviderImplUnitTest.java",
+      "src/org/chromium/chrome/browser/quick_delete/QuickDeleteDelegateImplUnitTest.java",
       "src/org/chromium/chrome/browser/quickactionsearchwidget/QuickActionSearchWidgetProviderTest.java",
       "src/org/chromium/chrome/browser/read_later/ReadLaterIphControllerUnitTest.java",
-      "src/org/chromium/chrome/browser/reader_mode/ReaderModeActionRateLimiterTest.java",
-      "src/org/chromium/chrome/browser/reader_mode/ReaderModeBottomSheetCoordinatorTest.java",
-      "src/org/chromium/chrome/browser/reader_mode/ReaderModeBottomSheetManagerTest.java",
-      "src/org/chromium/chrome/browser/reader_mode/ReaderModeIphControllerTest.java",
-      "src/org/chromium/chrome/browser/reader_mode/ReaderModeManagerTest.java",
-      "src/org/chromium/chrome/browser/reader_mode/ReaderModeMetricsTest.java",
-      "src/org/chromium/chrome/browser/reader_mode/ReaderModePrefsViewUnitTest.java",
-      "src/org/chromium/chrome/browser/reader_mode/ReaderModeToolbarButtonControllerTest.java",
-      "src/org/chromium/chrome/browser/reader_mode/TabDistillabilityProviderTest.java",
       "src/org/chromium/chrome/browser/reengagement/ReengagementNotificationControllerTest.java",
       "src/org/chromium/chrome/browser/safe_browsing/PasswordProtectionBroadcastReceiverTest.java",
       "src/org/chromium/chrome/browser/safe_browsing/SafeBrowsingPasswordReuseDialogBridgeTest.java",
@@ -1835,8 +1843,10 @@ if (is_android) {
       "src/org/chromium/chrome/browser/selection/GlicSelectionMenuTrackerUnitTest.java",
       "src/org/chromium/chrome/browser/selection/TextSelectionActionMenuDelegateTest.java",
       "src/org/chromium/chrome/browser/services/gcm/ChromeGcmListenerServiceImplTest.java",
+      "src/org/chromium/chrome/browser/site_settings/ChromeSiteSettingsDelegateUnitTest.java",
       "src/org/chromium/chrome/browser/status_indicator/StatusIndicatorMediatorTest.java",
       "src/org/chromium/chrome/browser/status_indicator/StatusIndicatorViewBinderTest.java",
+      "src/org/chromium/chrome/browser/stylus_handwriting/StylusWritingCoordinatorUnitTest.java",
       "src/org/chromium/chrome/browser/supervised_user/ChildAccountServiceTest.java",
       "src/org/chromium/chrome/browser/survey/ChromeSurveyControllerTest.java",
       "src/org/chromium/chrome/browser/tasks/ReturnToChromeUtilUnitTest.java",
@@ -1845,13 +1855,6 @@ if (is_android) {
       "src/org/chromium/chrome/browser/webauthn/AuthenticatorIncognitoConfirmationBottomsheetTest.java",
     ]
 
-    if (enable_printing) {
-      sources += [
-        "src/org/chromium/chrome/browser/printing/TabPrinterUnitTest.java",
-        "src/org/chromium/chrome/browser/printing/WebContentsPrinterUnitTest.java",
-      ]
-    }
-
     deps = [
       ":chrome_junit_tests_helper",
       "//base:flagged_apis_java",
@@ -1859,6 +1862,8 @@ if (is_android) {
       "//chrome/browser/actor/android:java",
       "//chrome/browser/android/metrics:base_java",
       "//chrome/browser/automotivetoolbar:java",
+      "//chrome/browser/language/android:base_module_java",
+      "//chrome/browser/lifetime/android:java",
       "//chrome/browser/notifications:java",
       "//chrome/browser/privacy:privacy_preference_manager_java",
       "//chrome/browser/settings:search_java",
@@ -1868,16 +1873,17 @@ if (is_android) {
       "//chrome/browser/ui/android/pdf:pdf_info_java",
       "//chrome/browser/ui/android/pdf:pdf_page_java",
       "//chrome/browser/ui/android/pdf:pdf_utils_java",
-      "//chrome/browser/ui/android/toolbar:adaptive_features_java",
       "//components/fcm/android:fcm_java",
+      "//components/find_in_page/android:java",
       "//components/gcm_driver/android:gcm_driver_java",
       "//components/thin_webview:factory_java",
-      "//components/web_distiller/content/browser/android:web_distiller_content_java",
+      "//components/thin_webview:java",
       "//components/web_distiller/core/android:web_distiller_core_java",
-      "//components/web_distiller/core/mojom:mojom_java",
+      "//third_party/android_deps:com_airbnb_android_lottie_java",
       "//third_party/androidx:androidx_pdf_pdf_viewer_fragment_java",
       "//ui/accessibility:ui_accessibility_test_support_java",
       "//ui/android:ui_android_features_java",
+      "//ui/webui:buildflags_java",
     ]
   }
 
@@ -1888,9 +1894,6 @@ if (is_android) {
       "src/org/chromium/chrome/browser/screenshotprovider/ScreenshotInvocationStateUnitTest.java",
       "src/org/chromium/chrome/browser/screenshotprovider/ScreenshotUriProviderUnitTest.java",
     ]
-    deps = [
-      ":chrome_junit_tests_helper",
-      "//base:holder_java",
-    ]
+    deps = [ ":chrome_junit_tests_helper" ]
   }
 }

@@ -40,6 +40,45 @@ types.
 
 ## Usage
 
+You must call `jni_zero::InitVM(vm)` before using any generated JNI methods
+(generally done from `JNI_OnLoad`).
+
+### Using JNIEnv
+
+The conventional way to deal with `JNIEnv*` instances is to:
+
+- Pass along the one provided to native entrypoints, or
+- Use `vm->GetEnv()` / `vm->AttachCurrentThread()` to retrieve them elsewhere.
+
+On Android (ARM64 big/mid cores), JNI lookup options have different tradeoffs:
+
+- `vm->GetEnv()` takes ~60-90 ns because ART acquires a reader lock for JVMTI
+  hooks on every call.
+- `vm->AttachCurrentThread(&env, nullptr)` takes ~3-5 ns when already attached
+  (backed by Bionic's fixed ART thread TLS slot), **but** when attaching an
+  unattached native thread with `nullptr` args, ART assigns `"Thread-N"` and
+  overwrites the OS thread name (`prctl(PR_SET_NAME)`).
+- Native ELF `thread_local` (`minSdkVersion >= 29`) takes ~1.5-2.5 ns, whereas
+  emulated TLS (`__emutls_get_address` on `minSdkVersion < 29`) takes ~4-6 ns.
+
+JNI Zero optimizes `JNIEnv*` lookups in two ways:
+
+1. `jni_zero::AttachCurrentThread()` uses a `thread_local` flag to preserve the
+   OS thread name via `prctl(PR_GET_NAME)` on first attachment, and calls
+   `vm->AttachCurrentThread(&env, nullptr)` thereafter. Safe even when host-app
+   threads detach directly via `JavaVM::DetachCurrentThread()` and later
+   re-attach (though re-attaching after a direct `DetachCurrentThread()` without
+   `jni_zero::DetachCurrentThread()` resets the OS thread name to `"Thread-N"`).
+2. Uses `[[gnu::const]]` and `__builtin_assume` on `JNIEnv*` lookups
+   (`jni_zero::AttachCurrentThread()` and internal wrapper lookups) to optimize
+   away repeated lookups within the same scope once a `JNIEnv*` is known
+   (detaching and re-attaching within the same inlined function frame across
+   `JNIEnv*` lookups is unsupported).
+
+As a result, optimal binary size and performance are achieved by having JNI Zero
+wrappers retrieve `JNIEnv*` internally on demand rather than pass an `env`
+parameter through call chains.
+
 ### Java Smart Pointers
 
 Pointers to Java objects must be registered with JNI in order to prevent garbage
@@ -53,8 +92,9 @@ To help with this, JNI Zero provides the following smart pointers:
 - `LeakedJavaGlobalRef<>` - For singletons (avoids having a destructor).
 - `JavaObjectWeakGlobalRef<>` - Weak reference (does not prevent garbage
   collection).
-- `JavaRef<>&` - Use to accept any of the above as a parameter to a function
-  without creating a redundant registration.
+- `JavaRef<>` - Non-owning parameter type that accepts any of the above without
+  creating a new JNI reference. Pass by value (`JavaRef<T>`). Do not store in
+  fields/containers or bind into async callbacks.
 
 `jni.h` provides a limited number of types to represent Java objects. E.g.:
 
@@ -76,7 +116,7 @@ and is aliased to the top-level scope on a first-come basis.
 Example usage:
 
 ```
-jni_zero::ScopedJavaLocalRef<JList> GetValues(const jni_zero::JavaRef<JMap>& map) {
+jni_zero::ScopedJavaLocalRef<JList> GetValues(jni_zero::JavaRef<JMap> map) {
     ...
 }
 ```
@@ -227,7 +267,7 @@ jni_zero::JniUniquePtr<MyClass> JNI_MyClass_Init(JNIEnv* env) {
 }
 
 // The JNIEnv* parameter is optional.
-void JNI_MyClass_Foo(JNIEnv* env, const jni_zero::JavaRef<JList>& list) {
+void JNI_MyClass_Foo(JNIEnv* env, jni_zero::JavaRef<JList> list) {
   ...
 }
 
@@ -327,7 +367,7 @@ class MyClass {
 **C++**
 
 ```c++
-void Example(JNIEnv* env, const jni_zero::JavaRef<JMyClass>& obj) {
+void Example(JNIEnv* env, jni_zero::JavaRef<JMyClass> obj) {
   MyClassJni::Set_sCount(env, MyClassJni::Get_sCount(env) + 1);
 
   std::string name = obj->Get_mName(env);
@@ -364,9 +404,9 @@ generated code will convert from the JNI type to the type listed inside the
 annotation.
 
 `@JniType` can be used to convert primitives to enums, or Java types to C++
-types, but **there can be only one conversion for each C++ type**. E.g. you
-cannot have a different conversion from `String <-> std::string` and
-`URI <-> std::string`.
+types. Conversions are keyed by both the Java type and C++ type (for example,
+`String <-> std::string` and `URI <-> std::string` can coexist as separate
+`ToJniTrait` / `FromJniTrait` specializations).
 
 Annotating your class with `@JNINamespace("foo")` will result in a
 `using namespace ::foo;` being added to the codegen, allowing for `@JniType`
@@ -406,7 +446,10 @@ void JNI_MyClass_Foo(JNIEnv* env,
 
 #### Built-in Conversions
 
-JNI Zero provides built-in conversions for several common C++ and Java types
+JNI Zero provides built-in conversions for several common C++ and Java types.
+Boxed-primitive traits (`Boolean`, `Integer`, `Long`, `Float`, `Double`) are
+provided by `third_party/jni_zero/common_apis.h` (included automatically via
+`third_party/jni_zero/jni_zero.h`). Container and `std::optional` traits live
 within `third_party/jni_zero/default_conversions.h`.
 
 | C++ Type           | Java Type          |
@@ -429,58 +472,45 @@ Note: When going from C++ -> Java, any collection-like container should work
 For Chromium-specific types (like `std::string` or `base::OnceClosure`), see
 [README.chromium.md](README.chromium.md).
 
-#### Implementing Conversion Functions
+#### Implementing Conversion Traits
 
-Conversion functions must exist for types that appear in `@JniType`. Forgetting
-to `#include` the header that defines it will will result in a compile error.
+Conversion traits must exist for types that appear in `@JniType`. Forgetting to
+`#include` the header that defines it will result in a compile error.
 
-```c++
-// The conversion function primary templates.
-template <typename O>
-O FromJniType(JNIEnv*, const JavaRef<jobject>&);
-template <typename O>
-ScopedJavaLocalRef<jobject> ToJniType(JNIEnv*, const O&);
-```
+Specialize `jni_zero::ToJniTrait<JType, CppType>` and
+`jni_zero::FromJniTrait<CppType, JType>` in `namespace jni_zero`
+(`third_party/jni_zero/type_conversions.h`).
 
-Example conversion function:
+Example conversion trait:
 
 ```c++
 #include "third_party/jni_zero/jni_zero.h"
+#include "path/to/MyClass_shared_jni.h"
 
 namespace jni_zero {
-template <>
-EXPORT std::string FromJniType<std::string>(
-    JNIEnv* env,
-    const JavaRef<jstring>& input) {
-  // Do the actual conversion to std::string.
-}
 
 template <>
-EXPORT ScopedJavaLocalRef<jstring> ToJniType<std::string>(
-    JNIEnv* env,
-    const std::string& input) {
-  // Do the actual conversion from std::string.
-}
+struct FromJniTrait<MyCppType, ::org::example::JMyClass> {
+  static MyCppType Convert(JNIEnv* env, JavaRef<::org::example::JMyClass> input) {
+    // JNIEnv* may be omitted if the conversion does not need it.
+  }
+};
+
+template <>
+struct ToJniTrait<::org::example::JMyClass, MyCppType> {
+  static ScopedJavaLocalRef<::org::example::JMyClass> Convert(
+      JNIEnv* env,
+      const MyCppType& input) {
+    // JNIEnv* may be omitted if the conversion does not need it.
+  }
+};
+
 }  // namespace jni_zero
 ```
 
-#### Array Conversion Functions
-
-Array conversion functions look different due to the partial specializations.
-The `ToJniType` direction also takes a `jclass` parameter which is the class of
-the array elements, because java requires it when creating a non-primitive
-array.
-
-```c++
-template <typename O>
-struct ConvertArray {
-  static O FromJniType(JNIEnv*, const JavaRef<jobjectArray>&);
-  static ScopedJavaLocalRef<jobjectArray> ToJniType(JNIEnv*, const O&, jclass);
-};
-```
-
-JniZero provides implementations for partial specializations to wrap and unwrap
-`std::vector` for object arrays and some primitive arrays.
+For built-in `std::optional<T>`, array, `JList`/`JCollection`/`JSet`, and `JMap`
+traits, include `third_party/jni_zero/default_conversions.h` (boxed-primitive
+traits are already included via `third_party/jni_zero/jni_zero.h`).
 
 #### Nullability
 
@@ -551,9 +581,9 @@ public class AnimationFrameTimeHistogramTest {
 ```
 
 When mocking `@NativeMethods` that return `JniUniquePtr<T>` or `JniRawPtr<T>`,
-use `JniUniquePtr.createForTesting(fakePtr)` or
-`JniRawPtr.createForTesting(fakePtr)` to construct test handles whose
-`destroy()` and `release()` methods do not invoke native code.
+use `JniUniquePtr.createForTesting()` or `JniRawPtr.createForTesting()` (or the
+`(long fakePtr)` overloads) to construct test handles whose `destroy()` and
+`release()` methods do not invoke native code.
 
 ### Namespacing GEN_JNI (for APK Splits, or apk_under_test)
 

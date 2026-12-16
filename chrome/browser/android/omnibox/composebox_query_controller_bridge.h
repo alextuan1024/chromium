@@ -8,29 +8,41 @@
 #include <jni.h>
 
 #include <memory>
+#include <optional>
+#include <utility>
 
 #include "base/android/jni_string.h"
-#include "base/functional/callback_forward.h"
+#include "base/callback_list.h"
+#include "base/containers/flat_set.h"
+#include "base/functional/callback.h"
 #include "base/memory/weak_ptr.h"
+#include "base/scoped_observation.h"
+#include "base/unguessable_token.h"
 #include "chrome/browser/contextual_tasks/contextual_tasks_composebox_handler_interface.h"
 #include "chrome/browser/profiles/profile.h"
+#include "components/contextual_search/contextual_search_context_controller.h"
 #include "components/contextual_search/contextual_search_session_handle.h"
 #include "components/contextual_search/input_state_model.h"
 #include "components/contextual_search/internal/composebox_query_controller.h"
 #include "components/contextual_tasks/public/query_contextualizer.h"
 #include "components/lens/proto/server/lens_overlay_response.pb.h"
+#include "components/omnibox/common/input_state.h"
 #include "third_party/jni_zero/jni_zero.h"
+#include "url/gurl.h"
 
 namespace content {
 class WebContents;
 }  //  namespace content
+
+namespace omnibox {
+class AimEligibilityResponse;
+}  // namespace omnibox
 
 namespace optimization_guide::proto {
 class PageContext;
 }  // namespace optimization_guide::proto
 
 class Profile;
-class GURL;
 
 class ComposeboxQueryControllerBridge
     : public ComposeboxQueryController::ContextUploadStatusObserver,
@@ -61,14 +73,40 @@ class ComposeboxQueryControllerBridge
   // tool (image gen, deep search, etc). The input state will be polled for this
   // information. This reduces client side knowledge of how to use tools (and
   // soon models), as the information of what parameters to add is coming from
-  // the server.
+  // the server. With dynamic AIM fulfillment, the URL goes to AI Mode or the
+  // Search results page, as the input state model decides.
   void GetAimUrlFromInputState(GURL url,
                                base::OnceCallback<void(GURL)> callback);
+  // Sets where `request_info` goes (AIM or SRP) and its params from `model`.
+  // Without dynamic AIM fulfillment, it goes to AIM with the tool and model
+  // params, as before.
+  static void ApplyInputStateToRequest(
+      contextual_search::InputStateModel* model,
+      ComposeboxQueryController::CreateSearchUrlRequestInfo& request_info);
+  // Enables dynamic AIM fulfillment on `InputStateModel` and sets its server
+  // SRP input mode from `AimEligibilityResponse`. If the response has no SRP
+  // input mode, `InputStateModel` uses the `srp_input_mode` feature param.
+  static void EnableDynamicAimFulfillment(
+      contextual_search::InputStateModel& model,
+      const omnibox::AimEligibilityResponse& response);
+  // Refreshes the server SRP input mode on `model` from `response` when dynamic
+  // AIM fulfillment is enabled, clearing it to `std::nullopt` if `response` is
+  // null or has no SRP input mode.
+  static void UpdateServerSrpInputMode(
+      contextual_search::InputStateModel& model,
+      const omnibox::AimEligibilityResponse* response);
   void RemoveAttachment(const std::string& token);
+  // Deletes `token` from `session_handle`, removing any orphaned entry from the
+  // uploaded context token list when no controller `FileInfo` exists.
+  static void RemoveAttachmentFromSession(
+      contextual_search::ContextualSearchSessionHandle& session_handle,
+      const base::UnguessableToken& token);
   bool IsFuseboxEligible();
-  bool IsPdfUploadEligible();
-  void SetActiveTool(omnibox::ToolMode tool_mode);
-  void SetActiveModel(omnibox::ModelMode model_mode);
+  void SetActiveTool(omnibox::ToolKey tool_mode);
+  void SetActiveModel(omnibox::ModelKey model_mode);
+  // Enters AI Mode explicitly (e.g. from the AI Mode button). Leaving it needs
+  // no separate call: clearing the model with `SetActiveModel()` does that.
+  void EnterExplicitAimMode();
 
   std::unique_ptr<lens::proto::LensOverlaySuggestInputs>
   CreateLensOverlaySuggestInputs() const;
@@ -80,8 +118,18 @@ class ComposeboxQueryControllerBridge
       contextual_search::ContextUploadStatus context_upload_status,
       const std::optional<contextual_search::ContextUploadErrorType>&
           error_type) override;
+  void OnControllerDestroyed() override;
 
   size_t GetAttachmentCount() const;
+
+  // Returns the session's input state model, or null if not initialized.
+  const contextual_search::InputStateModel* input_state_model() const {
+    return input_state_model_.get();
+  }
+
+  static std::unique_ptr<ComposeboxQueryControllerBridge> CreateForTesting(
+      Profile* profile,
+      content::WebContents* web_contents);
 
   base::WeakPtr<ComposeboxQueryControllerBridge> AsWeakPtr();
 
@@ -114,7 +162,27 @@ class ComposeboxQueryControllerBridge
           std::vector<contextual_tasks::QueryContextualizer::TabId>)> callback)
       override;
 
+ protected:
+  // Notifies the Java peer that a context upload status changed. Virtual so
+  // unit tests can observe the call without a live Java object.
+  virtual void NotifyJavaContextUploadStatusChanged(
+      const base::UnguessableToken& context_token,
+      contextual_search::ContextUploadStatus context_upload_status,
+      contextual_search::ContextUploadErrorType error_type);
+  void set_input_state_model_for_testing(
+      std::unique_ptr<contextual_search::InputStateModel> input_state_model) {
+    input_state_model_ = std::move(input_state_model);
+  }
+
  private:
+  friend class TestComposeboxQueryControllerBridge;
+
+  // Constructor for unit tests that inject a session handle without JNI or
+  // profile initialization.
+  explicit ComposeboxQueryControllerBridge(
+      std::unique_ptr<contextual_search::ContextualSearchSessionHandle>
+          session_handle);
+
   void OnGetPageContentFromCache(
       const base::UnguessableToken& context_token,
       base::TimeTicks start_time,
@@ -125,7 +193,14 @@ class ComposeboxQueryControllerBridge
       bool was_cached,
       base::TimeTicks start_time,
       std::unique_ptr<lens::ContextualInputData> page_content_data);
+  // Marks `context_token` as finished capturing and posts resumption of any
+  // deferred search URL request when no captures remain.
+  void OnTabContextCaptureFinished(const base::UnguessableToken& context_token);
+  void RunPendingSearchUrlRequest();
   void OnInputStateChanged(const contextual_search::InputState& state);
+  // Refreshes `input_state_model_` identity state, config, and server SRP input
+  // mode when AIM eligibility changes.
+  void OnAimEligibilityChanged();
 
   std::unique_ptr<ComposeboxQueryController::CreateSearchUrlRequestInfo>
   CreateSearchUrlRequestInfoFromUrl(GURL url);
@@ -134,19 +209,32 @@ class ComposeboxQueryControllerBridge
       std::unique_ptr<ComposeboxQueryController::CreateSearchUrlRequestInfo>
           search_url_request_info,
       base::OnceCallback<void(GURL)> callback);
-  contextual_search::ContextualSearchContextController* query_controller()
-      const {
-    return session_handle_->GetController();
-  }
 
   raw_ptr<Profile> profile_;
   // The WebContents of the active tab where the search query was initiated.
   base::WeakPtr<content::WebContents> web_contents_;
   std::unique_ptr<contextual_search::ContextualSearchSessionHandle>
       session_handle_;
+  base::ScopedObservation<contextual_search::ContextualSearchContextController,
+                          contextual_search::ContextualSearchContextController::
+                              ContextUploadStatusObserver>
+      controller_observation_{this};
   std::unique_ptr<contextual_search::InputStateModel> input_state_model_;
   base::CallbackListSubscription input_state_subscription_;
+  base::CallbackListSubscription aim_eligibility_subscription_;
   std::unique_ptr<contextual_tasks::QueryContextualizer> query_contextualizer_;
+  struct PendingSearchUrlRequest {
+    PendingSearchUrlRequest(GURL url, base::OnceCallback<void(GURL)> callback);
+    PendingSearchUrlRequest(PendingSearchUrlRequest&&) noexcept;
+    PendingSearchUrlRequest& operator=(PendingSearchUrlRequest&&) noexcept;
+    ~PendingSearchUrlRequest();
+
+    GURL url;
+    base::OnceCallback<void(GURL)> callback;
+  };
+
+  base::flat_set<base::UnguessableToken> pending_tab_context_tokens_;
+  std::optional<PendingSearchUrlRequest> pending_search_url_request_;
   base::android::ScopedJavaGlobalRef<jobject> java_obj_;
   base::WeakPtrFactory<ComposeboxQueryControllerBridge> weak_ptr_factory_{this};
 };

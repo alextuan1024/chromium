@@ -23,6 +23,7 @@
 #include "chrome/updater/test/json_matchers.h"
 #include "chrome/updater/update_service.h"
 #include "chrome/updater/updater_version.h"
+#include "components/update_client/protocol_definition.h"
 #include "components/update_client/update_client_errors.h"
 #include "net/http/http_status_code.h"
 #include "url/gurl.h"
@@ -67,49 +68,36 @@ enum class AppBundleWebCreateMode {
   kCreateInstalledApp = 1,
 };
 
+// Per-app expectation for `ExpectAppsUpdateSequence()`. Requires non-empty
+// `app_id` and `response_status` and a valid `from_version`. Requires a valid
+// `to_version` when `custom_app_response` is empty, `should_update` is true, or
+// `always_serve_crx` is true; and a non-empty `crx_relative_path` when
+// `custom_app_response` is empty or a CRX download is expected
+// (`(should_update || always_serve_crx) && from_version != to_version`). See
+// `ExpectAppsUpdateSequence()` for request and ping matching.
 struct AppUpdateExpectation {
-  AppUpdateExpectation(const std::string& args,
-                       const std::string& app_id,
-                       const base::Version& from_version,
-                       const base::Version& to_version,
-                       bool is_install,
-                       bool should_update,
-                       bool allow_rollback,
-                       const std::string& target_version_prefix,
-                       const std::string& target_channel,
-                       const base::FilePath& crx_relative_path,
-                       bool always_serve_crx = false,
-                       const UpdateService::ErrorCategory error_category =
-                           UpdateService::ErrorCategory::kService,
-                       const int error_code = std::to_underlying(
-                           update_client::ServiceError::UPDATE_DISABLED),
-                       const int event_type = /*EVENT_UPDATE_COMPLETE=*/3,
-                       const std::string& custom_app_response = {},
-                       const std::string& response_status = {},
-                       bool update_disabled = false);
-  AppUpdateExpectation(const AppUpdateExpectation&);
-  ~AppUpdateExpectation();
-
   const std::string args;
   const std::string app_id;
   const base::Version from_version;
   const base::Version to_version;
-  const bool is_install;
-  const bool should_update;
-  const bool allow_rollback;
+  const bool is_install = false;
+  const bool should_update = false;
+  const bool allow_rollback = false;
   const std::string target_version_prefix;
   const std::string target_channel;
   const base::FilePath crx_relative_path;
-  const bool always_serve_crx;
-  const UpdateService::ErrorCategory error_category;
-  const int error_code;
-  const int event_type;
+  const bool always_serve_crx = false;
+  const UpdateService::ErrorCategory error_category =
+      UpdateService::ErrorCategory::kService;
+  const int error_code =
+      std::to_underlying(update_client::ServiceError::UPDATE_DISABLED);
+  const int event_type = update_client::protocol_request::kEventUpdate;
   const std::string custom_app_response;
-  const std::string response_status;
+  const std::string response_status = "ok";
 
   // Whether the update check must set `updatecheck.updatedisabled` for the
   // app. Requires `!should_update`.
-  const bool update_disabled;
+  const bool update_disabled = false;
 };
 
 struct TestUpdaterVersion {
@@ -181,7 +169,6 @@ void EnterTestMode(const GURL& update_url,
                    const GURL& event_logging_url,
                    base::TimeDelta idle_timeout,
                    base::TimeDelta server_keep_alive_time,
-                   base::TimeDelta ceca_connection_timeout,
                    std::optional<EventLoggingPermissionProvider>
                        event_logging_permission_provider);
 
@@ -213,7 +200,11 @@ void ExpectInstalled(UpdaterScope scope);
 // Installs the updater.
 void Install(UpdaterScope scope, const base::ListValue& switches);
 
-// Installs the updater and an app via the command line.
+// Installs the updater and an app via the command line. If
+// `wait_for_the_installer` is true, waits for the install to exit and expects
+// `expected_exit_code`. If `child_window_text_to_find` isn't empty, closes the
+// dialog that shows that text before waiting. That requires Windows,
+// `is_silent_install` false, and `wait_for_the_installer` true.
 void InstallUpdaterAndApp(UpdaterScope scope,
                           const std::string& app_id,
                           bool is_silent_install,
@@ -221,7 +212,6 @@ void InstallUpdaterAndApp(UpdaterScope scope,
                           const std::string& child_window_text_to_find,
                           bool always_launch_cmd,
                           bool verify_app_logo_loaded,
-                          bool expect_success,
                           bool wait_for_the_installer,
                           int expected_exit_code,
                           const base::ListValue& additional_switches,
@@ -601,6 +591,13 @@ void InstallApp(UpdaterScope scope,
 
 void UninstallApp(UpdaterScope scope, const std::string& app_id);
 
+// Windows only. Runs an offline install of a test app whose installer reports
+// `installer_result` and `installer_error`. Expects the install to exit with
+// `kErrorOk` if `installer_result` is `InstallerApiResult::kSuccess`, else with
+// `installer_error` if it isn't 0, else with
+// `kErrorApplicationInstallerFailed`. `installer_result` must be an
+// `InstallerApiResult` other than `kExitCode`, and must be `kSuccess` unless
+// `is_silent_install`. `installer_error` must not be a reboot code.
 void RunOfflineInstall(UpdaterScope scope,
                        bool is_legacy_install,
                        bool is_silent_install,
@@ -622,9 +619,8 @@ void RunMockOfflineMetaInstall(UpdaterScope scope,
                                bool is_silent_install,
                                const std::string& platform,
                                const std::string& installer_text,
-                               const bool always_launch_cmd,
-                               const int expected_exit_code,
-                               bool expect_success);
+                               bool always_launch_cmd,
+                               int expected_exit_code);
 
 base::CommandLine MakeElevated(base::CommandLine command_line);
 
@@ -636,6 +632,10 @@ void DMPushEnrollmentToken(const std::string& enrollment_token);
 void DMDeregisterDevice(UpdaterScope scope);
 
 void DMCleanup(UpdaterScope scope);
+
+// Expects device management state (enrollment token, DM token, and policy
+// cache) to be clean when `scope` is a system install.
+void ExpectDMClean(UpdaterScope scope);
 
 // Installs the enterprise companion app from the test's data deps, always at
 // the system scope.

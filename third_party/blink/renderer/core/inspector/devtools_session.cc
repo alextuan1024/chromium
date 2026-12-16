@@ -26,6 +26,7 @@
 #include "third_party/blink/renderer/core/inspector/inspector_task_runner.h"
 #include "third_party/blink/renderer/core/inspector/protocol/protocol.h"
 #include "third_party/blink/renderer/core/inspector/v8_inspector_string.h"
+#include "third_party/blink/renderer/core/page/page.h"
 #include "third_party/blink/renderer/core/probe/core_probes.h"
 #include "third_party/blink/renderer/platform/heap/cross_thread_handle.h"
 #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
@@ -112,6 +113,16 @@ v8_inspector::V8EmbedderState ConvertEmbedderState(
   }
   return embedder_state;
 }
+
+// Tracks the outermost active DeferProtocolNotificationsScope on the current
+// thread (or nullptr if none is active) so synchronous
+// FlushProtocolNotifications() calls can register their session to be flushed
+// once the outermost scope exits. Uses namespace-scope thread_local storage
+// because DevTools sessions can run on the main thread or worker threads, so
+// deferral state must be isolated per thread without heap allocation on the
+// uncontended path.
+constinit thread_local DevToolsSession::DeferProtocolNotificationsScope*
+    g_outermost_defer_scope = nullptr;
 }  // namespace
 
 // Created and stored in unique_ptr on UI.
@@ -287,8 +298,7 @@ bool DevToolsSession::IsDetached() {
 void DevToolsSession::Append(InspectorAgent* agent) {
   agents_.push_back(agent);
   agent->Init(agent_->probe_sink_.Get(), inspector_backend_dispatcher_.get(),
-              &session_state_, v8_session_,
-              ClientIsTrusted(client_is_trusted_));
+              &session_state_, v8_session_);
 }
 
 void DevToolsSession::Detach() {
@@ -351,6 +361,15 @@ void DevToolsSession::DispatchProtocolCommandImpl(
   // detach, so we have to check it here.
   if (IsDetached()) {
     return;
+  }
+  // Apply any media-query settings invalidation deferred during an earlier V8
+  // interrupt (e.g. `Emulation.setScriptExecutionDisabled`) before dispatching
+  // a normal protocol command so CSS queries observe up-to-date `@media`
+  // state regardless of task-queue scheduling.
+  if (!agent_->IsInterruptingExecution() && agent_->inspected_frames_) {
+    agent_->inspected_frames_->Root()
+        ->GetPage()
+        ->FlushDeferredMediaQuerySettingsChanged();
   }
   agent_->client_->DebuggerTaskStarted();
   if (v8_inspector::V8InspectorSession::canDispatchMethod(
@@ -471,8 +490,43 @@ void DevToolsSession::flushProtocolNotifications() {
   FlushProtocolNotifications();
 }
 
+DevToolsSession::DeferProtocolNotificationsScope::
+    DeferProtocolNotificationsScope() {
+  if (!g_outermost_defer_scope) {
+    g_outermost_defer_scope = this;
+  }
+}
+
+DevToolsSession::DeferProtocolNotificationsScope::
+    ~DeferProtocolNotificationsScope() {
+  if (g_outermost_defer_scope == this) {
+    g_outermost_defer_scope = nullptr;
+    for (DevToolsSession* session : deferred_sessions_) {
+      session->FlushProtocolNotifications();
+    }
+  }
+}
+
+// static
+DevToolsSession::DeferProtocolNotificationsScope*
+DevToolsSession::DeferProtocolNotificationsScope::Current() {
+  return g_outermost_defer_scope;
+}
+
+void DevToolsSession::DeferProtocolNotificationsScope::DeferSession(
+    DevToolsSession* session) {
+  DCHECK(session);
+  if (deferred_sessions_.Find(session) == kNotFound) {
+    deferred_sessions_.push_back(session);
+  }
+}
+
 void DevToolsSession::FlushProtocolNotifications() {
   if (IsDetached()) {
+    return;
+  }
+  if (auto* scope = DeferProtocolNotificationsScope::Current()) {
+    scope->DeferSession(this);
     return;
   }
   // Only a handful of commands can be interrupting, and these generally

@@ -7,13 +7,15 @@
 #import <MobileCoreServices/MobileCoreServices.h>
 
 #import "base/apple/foundation_util.h"
+#import "base/check.h"
+#import "base/memory/raw_ptr.h"
 #import "base/metrics/user_metrics.h"
 #import "base/metrics/user_metrics_action.h"
 #import "base/strings/string_number_conversions.h"
 #import "base/strings/sys_string_conversions.h"
 #import "base/time/time.h"
 #import "components/prefs/pref_service.h"
-#import "ios/chrome/browser/shared/coordinator/default_browser_promo/non_modal_default_browser_promo_scheduler_scene_agent.h"
+#import "ios/chrome/browser/default_browser/promo/non_modal/model/non_modal_default_browser_promo_scheduler_scene_agent.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
 #import "ios/chrome/browser/shared/model/url/url_util.h"
 #import "ios/chrome/browser/shared/public/commands/bookmarks_commands.h"
@@ -42,12 +44,7 @@
 #import "ios/chrome/browser/sharing/ui_bundled/activity_services/data/share_to_data.h"
 #import "ios/chrome/browser/sync/model/send_tab_to_self_sync_service_factory.h"
 
-@interface ActivityServiceMediator () {
-  // The custom activities created by the mediator.
-  NSMutableArray<ChromeActivity*>* _activities;
-  // The user's given name used to format target device titles in Share Sheet.
-  NSString* _userGivenName;
-}
+@interface ActivityServiceMediator ()
 
 @property(nonatomic, weak) id<BrowserCoordinatorCommands> browserHandler;
 
@@ -77,7 +74,14 @@
 
 @end
 
-@implementation ActivityServiceMediator
+@implementation ActivityServiceMediator {
+  // The custom activities created by the mediator.
+  NSMutableArray<ChromeActivity*>* _activities;
+  // The user's given name used to format target device titles in Share Sheet.
+  NSString* _userGivenName;
+  // Service used by `CopyActivity` to write to the pasteboard.
+  raw_ptr<PasteboardService> _pasteboardService;
+}
 
 #pragma mark - Public
 
@@ -95,7 +99,9 @@
      readingListBrowserAgent:(ReadingListBrowserAgent*)readingListBrowserAgent
     sendTabToSelfSyncService:
         (send_tab_to_self::SendTabToSelfSyncService*)sendTabToSelfSyncService
+           pasteboardService:(PasteboardService*)pasteboardService
                userGivenName:(NSString*)userGivenName {
+  CHECK(pasteboardService);
   if ((self = [super init])) {
     _browserHandler = browserHandler;
     _findInPageHandler = findInPageHandler;
@@ -109,6 +115,7 @@
     _navigationAgent = navigationAgent;
     _readingListBrowserAgent = readingListBrowserAgent;
     _sendTabToSelfSyncService = sendTabToSelfSyncService;
+    _pasteboardService = pasteboardService;
     _userGivenName = userGivenName;
     _activities = [[NSMutableArray alloc] init];
   }
@@ -144,9 +151,11 @@
   NSMutableArray* applicationActivities = [NSMutableArray array];
 
   [applicationActivities
-      addObject:[[CopyActivity alloc] initWithDataItems:dataItems]];
+      addObject:[[CopyActivity alloc] initWithDataItems:dataItems
+                                      pasteboardService:_pasteboardService]];
 
   if (dataItems.count != 1) {
+    [_activities addObjectsFromArray:applicationActivities];
     return applicationActivities;
   }
 
@@ -280,6 +289,7 @@
     [activity disconnect];
   }
   [_activities removeAllObjects];
+  _pasteboardService = nullptr;
 }
 
 @end

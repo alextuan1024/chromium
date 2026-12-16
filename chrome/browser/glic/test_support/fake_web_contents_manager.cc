@@ -16,6 +16,7 @@ FakeWebContentsManager::~FakeWebContentsManager() = default;
 
 void FakeWebContentsManager::AttachToHost(Host* host) {
   host_ = host;
+  guest_manager_.AttachToHost(host);
 }
 
 void FakeWebContentsManager::AttachModalDialogManagerDelegate(
@@ -29,20 +30,12 @@ content::WebContents* FakeWebContentsManager::active_web_contents() const {
   return web_contents_;
 }
 
-content::WebContents* FakeWebContentsManager::webui_contents() const {
-  return web_contents_;
+content::WebContents* FakeWebContentsManager::overlay_contents() const {
+  return nullptr;
 }
 
 content::WebContents* FakeWebContentsManager::guest_contents() const {
-  return web_client_manager_.web_client_contents();
-}
-
-void FakeWebContentsManager::OnActuatingChanged(bool actuating) {
-  is_actuating_ = actuating;
-}
-
-void FakeWebContentsManager::OnTaskTabsVisibilityChanged(bool has_visible_tab) {
-  has_visible_task_tabs_ = has_visible_tab;
+  return guest_manager_.web_client_contents();
 }
 
 base::CallbackListSubscription
@@ -51,8 +44,8 @@ FakeWebContentsManager::RegisterWebContentsChangedCallback(
   return web_contents_changed_callbacks_.Add(std::move(callback));
 }
 
-GlicWebClientManager& FakeWebContentsManager::web_client_manager() {
-  return web_client_manager_;
+GlicGuestContentsManager& FakeWebContentsManager::guest_contents_manager() {
+  return guest_manager_;
 }
 
 bool FakeWebContentsManager::ShouldReloadOnShow() const {
@@ -68,9 +61,8 @@ void FakeWebContentsManager::SetErrorCallback(base::RepeatingClosure callback) {
   error_callback_ = std::move(callback);
 }
 
-void FakeWebContentsManager::WaitForLoad(
-    base::OnceCallback<void(bool failed)> callback) {
-  std::move(callback).Run(ShouldReloadOnShow());
+std::optional<GuestState> FakeWebContentsManager::GetGuestState() const {
+  return guest_state_;
 }
 
 void FakeWebContentsManager::TriggerErrorCallback() {

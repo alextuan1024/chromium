@@ -22,6 +22,7 @@
 #include "components/autofill/core/common/unique_ids.h"
 #include "components/password_manager/core/browser/features/password_features.h"
 #include "components/password_manager/core/browser/mock_webauthn_credentials_delegate.h"
+#include "components/password_manager/core/browser/password_change/mock_password_change_service.h"
 #include "components/password_manager/core/browser/password_change/password_change_service_interface.h"
 #include "components/password_manager/core/browser/password_form.h"
 #include "components/password_manager/core/browser/password_form_metrics_recorder.h"
@@ -99,7 +100,8 @@ class MockPasswordManagerClient : public StubPasswordManagerClient {
               (const, override));
   MOCK_METHOD(bool, IsPasswordChangeOngoing, (), (override));
 #if !BUILDFLAG(IS_ANDROID)
-  MOCK_METHOD(bool, IsActorTaskActive, (), (override));
+  MOCK_METHOD(bool, IsActorTaskActive, (), (const, override));
+  MOCK_METHOD(bool, HasActorTaskOnTab, (), (const, override));
 #endif
   MOCK_METHOD(const GURL&, GetLastCommittedURL, (), (const, override));
   MOCK_METHOD(PasswordStoreInterface*,
@@ -111,24 +113,6 @@ class MockPasswordManagerClient : public StubPasswordManagerClient {
               (),
               (const, override));
   MOCK_METHOD(syncer::SyncService*, GetSyncService, (), (const, override));
-};
-
-class MockPasswordChangeService : public PasswordChangeServiceInterface {
- public:
-  MOCK_METHOD(bool, IsPasswordChangeAvailable, (), (const, override));
-  MOCK_METHOD(bool,
-              IsPasswordChangeSupported,
-              (const LeakedPasswordDetails&, bool),
-              (const, override));
-  MOCK_METHOD(void,
-              RecordLoginAttemptQuality,
-              (password_manager::LogInWithChangedPasswordOutcome, const GURL&),
-              (const, override));
-  MOCK_METHOD(void, AddChangePasswordUrlOverride, (const GURL&), (override));
-  MOCK_METHOD(PasswordChangeCredentialsProvider*,
-              GetCredentialsProviderForActorSurface,
-              (int32_t),
-              (override));
 };
 
 PasswordFormFillData::LoginCollection::const_iterator FindPasswordByUsername(
@@ -575,7 +559,8 @@ TEST_F(PasswordFormFillingTest, NoFillOnPageLoadWhileActorTaskIsActive) {
   base::HistogramTester histogram_tester;
   std::vector<PasswordForm> best_matches = {saved_match_};
   const std::vector<PasswordForm> federated_matches = {};
-  EXPECT_CALL(client_, IsActorTaskActive).WillOnce(Return(true));
+  ON_CALL(client_, IsActorTaskActive).WillByDefault(Return(false));
+  EXPECT_CALL(client_, HasActorTaskOnTab).WillOnce(Return(true));
   LikelyFormFilling likely_form_filling = SendFillInformationToRenderer(
       &client_, &driver_, observed_form_, best_matches, federated_matches,
       &saved_match_, metrics_recorder_.get(),
@@ -672,6 +657,7 @@ TEST_F(PasswordFormFillingTest,
   observed_form_.url = test_url;
   observed_form_.action = GURL("https://example.com/login_action");
   observed_form_.signon_realm = "https://example.com/";
+  driver_origin_ = Origin::Create(test_url);
   EXPECT_CALL(client_, GetLastCommittedURL).WillRepeatedly(ReturnRef(test_url));
 
   auto mock_account_store = base::MakeRefCounted<MockPasswordStoreInterface>();
@@ -707,6 +693,7 @@ TEST_F(PasswordFormFillingTest,
   single_username_form.action = GURL("https://example.com/login_action");
   single_username_form.signon_realm = "https://example.com/";
   single_username_form.password_element_renderer_id = FieldRendererId();
+  driver_origin_ = Origin::Create(test_url);
   EXPECT_CALL(client_, GetLastCommittedURL).WillRepeatedly(ReturnRef(test_url));
 
   auto mock_account_store = base::MakeRefCounted<MockPasswordStoreInterface>();
@@ -743,6 +730,7 @@ TEST_F(PasswordFormFillingTest,
   signup_form.password_element_renderer_id = FieldRendererId();
   signup_form.new_password_element_renderer_id = FieldRendererId(102);
   signup_form.confirmation_password_element_renderer_id = FieldRendererId(103);
+  driver_origin_ = Origin::Create(test_url);
   EXPECT_CALL(client_, GetLastCommittedURL).WillRepeatedly(ReturnRef(test_url));
 
   auto mock_account_store = base::MakeRefCounted<MockPasswordStoreInterface>();
@@ -1184,6 +1172,134 @@ TEST(PasswordFormFillDataTest, MaybeClearPasswordValues) {
     EXPECT_TRUE(result.preferred_login.password_value.empty());
     EXPECT_TRUE(result.additional_logins[0].password_value.empty());
     EXPECT_TRUE(result.additional_logins[1].password_value.empty());
+  }
+}
+
+TEST(PasswordFormFillDataTest,
+     MaybeClearPasswordValuesClearsGroupedPreferredLogin) {
+  using autofill::PasswordAndMetadata;
+
+  PasswordFormFillData data;
+  data.form_renderer_id = FormRendererId(10);
+  data.url = GURL("https://site.example/login");
+  data.username_element_renderer_id = FieldRendererId(11);
+  data.password_element_renderer_id = FieldRendererId(12);
+  data.suggestion_banned_fields = {FieldRendererId(13)};
+
+  data.preferred_login.username_value = u"grouped_user";
+  data.preferred_login.password_value = u"grouped_password";
+  data.preferred_login.backup_password_value = u"grouped_backup_password";
+  data.preferred_login.realm = "https://grouped.example/";
+  data.preferred_login.uses_account_store = true;
+  data.preferred_login.is_grouped_affiliation = true;
+
+  PasswordAndMetadata grouped_additional;
+  grouped_additional.username_value = u"grouped_app_user";
+  grouped_additional.password_value = u"grouped_app_password";
+  grouped_additional.realm = "Grouped App";
+  grouped_additional.uses_account_store = true;
+  grouped_additional.is_grouped_affiliation = true;
+  data.additional_logins.push_back(grouped_additional);
+
+  for (bool wait_for_username : {true, false}) {
+    data.wait_for_username = wait_for_username;
+    PasswordFormFillData result = autofill::MaybeClearPasswordValues(data);
+
+    EXPECT_EQ(result.preferred_login, PasswordAndMetadata());
+    EXPECT_TRUE(result.additional_logins.empty());
+    EXPECT_TRUE(result.wait_for_username);
+    EXPECT_TRUE(result.has_omitted_credentials);
+    EXPECT_EQ(result.form_renderer_id, data.form_renderer_id);
+    EXPECT_EQ(result.url, data.url);
+    EXPECT_EQ(result.username_element_renderer_id,
+              data.username_element_renderer_id);
+    EXPECT_EQ(result.password_element_renderer_id,
+              data.password_element_renderer_id);
+    EXPECT_EQ(result.suggestion_banned_fields, data.suggestion_banned_fields);
+  }
+}
+
+TEST(PasswordFormFillDataTest,
+     MaybeClearPasswordValuesRemovesGroupedAdditionalLogins) {
+  using autofill::PasswordAndMetadata;
+
+  PasswordFormFillData data;
+  data.password_element_renderer_id = FieldRendererId(123);
+  data.preferred_login.username_value = u"exact_user";
+  data.preferred_login.password_value = u"exact_password";
+  data.preferred_login.uses_account_store = true;
+
+  PasswordAndMetadata exact_additional;
+  exact_additional.username_value = u"exact_user_2";
+  exact_additional.password_value = u"exact_password_2";
+  data.additional_logins.push_back(exact_additional);
+
+  PasswordAndMetadata psl_additional;
+  psl_additional.username_value = u"psl_user";
+  psl_additional.password_value = u"psl_password";
+  psl_additional.realm = "https://sub.site.example/";
+  data.additional_logins.push_back(psl_additional);
+
+  PasswordAndMetadata grouped_site;
+  grouped_site.username_value = u"grouped_user";
+  grouped_site.password_value = u"grouped_password";
+  grouped_site.realm = "https://grouped.example/";
+  grouped_site.uses_account_store = true;
+  grouped_site.is_grouped_affiliation = true;
+  data.additional_logins.push_back(grouped_site);
+
+  // Page-load filling enabled: exact and PSL credentials remain (PSL password
+  // cleared), while grouped credentials are removed and flagged as omitted.
+  {
+    data.wait_for_username = false;
+    PasswordFormFillData result = autofill::MaybeClearPasswordValues(data);
+
+    EXPECT_FALSE(result.wait_for_username);
+    EXPECT_TRUE(result.has_omitted_credentials);
+    EXPECT_EQ(result.preferred_login.username_value, u"exact_user");
+    EXPECT_EQ(result.preferred_login.password_value, u"exact_password");
+    ASSERT_EQ(result.additional_logins.size(), 2u);
+    EXPECT_EQ(result.additional_logins[0].username_value, u"exact_user_2");
+    EXPECT_EQ(result.additional_logins[0].password_value, u"exact_password_2");
+    EXPECT_EQ(result.additional_logins[1].username_value, u"psl_user");
+    EXPECT_EQ(result.additional_logins[1].realm, "https://sub.site.example/");
+    EXPECT_TRUE(result.additional_logins[1].password_value.empty());
+  }
+
+  // Waiting for username: all remaining passwords are cleared and grouped
+  // credentials are still removed completely.
+  {
+    data.wait_for_username = true;
+    PasswordFormFillData result = autofill::MaybeClearPasswordValues(data);
+
+    EXPECT_TRUE(result.wait_for_username);
+    EXPECT_TRUE(result.has_omitted_credentials);
+    EXPECT_EQ(result.preferred_login.username_value, u"exact_user");
+    EXPECT_TRUE(result.preferred_login.password_value.empty());
+    ASSERT_EQ(result.additional_logins.size(), 2u);
+    EXPECT_TRUE(result.additional_logins[0].password_value.empty());
+    EXPECT_TRUE(result.additional_logins[1].password_value.empty());
+  }
+
+  // Strongly affiliated (non-grouped) credential is preserved without setting
+  // `has_omitted_credentials`.
+  {
+    PasswordFormFillData affiliated_data;
+    affiliated_data.password_element_renderer_id = FieldRendererId(123);
+    affiliated_data.wait_for_username = false;
+    affiliated_data.preferred_login.username_value = u"app_user";
+    affiliated_data.preferred_login.password_value = u"app_password";
+    affiliated_data.preferred_login.realm = "android://hash@com.example.app/";
+    affiliated_data.preferred_login.is_grouped_affiliation = false;
+
+    PasswordFormFillData result =
+        autofill::MaybeClearPasswordValues(affiliated_data);
+
+    EXPECT_FALSE(result.wait_for_username);
+    EXPECT_FALSE(result.has_omitted_credentials);
+    EXPECT_EQ(result.preferred_login.username_value, u"app_user");
+    EXPECT_EQ(result.preferred_login.password_value, u"app_password");
+    EXPECT_EQ(result.preferred_login.realm, "android://hash@com.example.app/");
   }
 }
 

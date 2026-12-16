@@ -5,10 +5,15 @@
 #include "components/policy/core/common/cloud/dmserver_job_configurations.h"
 
 #include <algorithm>
+#include <optional>
+#include <utility>
 
 #include "base/feature_list.h"
+#include "base/notreached.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/to_string.h"
+#include "base/time/time.h"
 #include "components/policy/core/common/cloud/cloud_policy_client.h"
 #include "components/policy/core/common/cloud/cloud_policy_constants.h"
 #include "components/policy/core/common/cloud/device_management_service.h"
@@ -197,7 +202,9 @@ DMServerJobConfiguration::DMServerJobConfiguration(CreateParams params)
                            params.use_cookies,
                            params.factory),
       server_url_(params.service->configuration()->GetDMServerUrl()),
-      callback_(std::move(params.callback)) {
+      callback_(std::move(params.callback)),
+      retryable_http_status_codes_(
+          std::move(params.retryable_http_status_codes)) {
   AddParameter(dm_protocol::kParamRequest, JobTypeToRequestType(params.type));
   AddParameter(dm_protocol::kParamDeviceType, dm_protocol::kValueDeviceType);
   AddParameter(dm_protocol::kParamAppType, dm_protocol::kValueAppType);
@@ -209,6 +216,15 @@ DMServerJobConfiguration::DMServerJobConfiguration(CreateParams params)
 
   if (params.profile_id) {
     AddParameter(dm_protocol::kParamProfileID, *params.profile_id);
+  }
+
+  // Prefer `client_id` over `profile_id` so profile callers that omit
+  // `profile_id` (such as extension-install policy fetches) still share the
+  // profile's queue.
+  if (!params.client_id.empty()) {
+    scope_key_ = base::StrCat({"c:", params.client_id});
+  } else if (params.profile_id && !params.profile_id->empty()) {
+    scope_key_ = base::StrCat({"p:", *params.profile_id});
   }
 
   if (params.critical) {
@@ -352,6 +368,14 @@ std::string DMServerJobConfiguration::GetUmaName() {
   return "Enterprise.DMServerRequestSuccess." + GetJobTypeAsString(GetType());
 }
 
+DeviceManagementService::Job::RetryMethod DMServerJobConfiguration::ShouldRetry(
+    int response_code,
+    const std::string& response_body) {
+  return retryable_http_status_codes_.contains(response_code)
+             ? DeviceManagementService::Job::RETRY_WITH_DELAY
+             : DeviceManagementService::Job::NO_RETRY;
+}
+
 void DMServerJobConfiguration::OnURLLoadComplete(
     DeviceManagementService::Job* job,
     int net_error,
@@ -399,6 +423,68 @@ GURL DMServerJobConfiguration::GetURL(int last_error) const {
   return url;
 }
 
+std::optional<DeviceManagementService::JobConfiguration::QueueingInfo>
+DMServerJobConfiguration::GetQueueingInfo() const {
+  if (scope_key_.empty()) {
+    return std::nullopt;
+  }
+
+  switch (type()) {
+    // Separate-endpoint reporting, ephemeral-ID pre-enrollment/account-check,
+    // and deprecated Active Directory types bypass the queue.
+    case TYPE_INVALID:
+    case TYPE_UPLOAD_REAL_TIME_REPORT:
+    case TYPE_UPLOAD_ENCRYPTED_REPORT:
+    case TYPE_CHECK_USER_ACCOUNT:
+    case TYPE_ANDROID_MANAGEMENT_CHECK:
+    case TYPE_PSM_HAS_DEVICE_STATE_REQUEST:
+    case TYPE_DEVICE_STATE_RETRIEVAL:
+    case TYPE_AUTO_ENROLLMENT:
+    case TYPE_INITIAL_ENROLLMENT_STATE_RETRIEVAL:
+    case TYPE_ACTIVE_DIRECTORY_ENROLL_PLAY_USER:
+    case TYPE_ACTIVE_DIRECTORY_PLAY_ACTIVITY:
+      return std::nullopt;
+    // Latency-sensitive registration, token lifecycle, and policy fetches.
+    case TYPE_REGISTRATION:
+    case TYPE_BROWSER_REGISTRATION:
+    case TYPE_OIDC_REGISTRATION:
+    case TYPE_CERT_BASED_REGISTRATION:
+    case TYPE_TOKEN_BASED_DEVICE_REGISTRATION:
+    case TYPE_POLICY_AGENT_REGISTRATION:
+    case TYPE_RENEW_DM_TOKEN:
+    case TYPE_UNREGISTRATION:
+    case TYPE_POLICY_FETCH:
+    case TYPE_USER_MANAGEMENT_STATUS_AND_POLICIES:
+      return QueueingInfo{scope_key_, QueuePriority::kHigh};
+    // Status reports, remote commands, certificates, challenges, API auth code
+    // fetches (including ChromeOS enrollment/ARC sign-in and desktop CBCM robot
+    // auth), and interactive shared-scope ChromeOS calls.
+    case TYPE_API_AUTH_CODE_FETCH:
+    case TYPE_CHROME_DESKTOP_REPORT:
+    case TYPE_CHROME_PROFILE_REPORT:
+    case TYPE_CHROME_OS_USER_REPORT:
+    case TYPE_UPLOAD_STATUS:
+    case TYPE_REMOTE_COMMANDS:
+    case TYPE_BROWSER_UPLOAD_PUBLIC_KEY:
+    case TYPE_CERT_PROVISIONING_REQUEST:
+    case TYPE_UPLOAD_CERTIFICATE:
+    case TYPE_GENERATE_CHROME_PROFILE_CHALLENGE:
+    case TYPE_REQUEST_SAML_URL:
+    case TYPE_ATTRIBUTE_UPDATE_PERMISSION:
+    case TYPE_ATTRIBUTE_UPDATE:
+      return QueueingInfo{scope_key_, QueuePriority::kMedium};
+    // Background invalidation token/ID updates, validation reports, and
+    // eligibility/EUICC uploads.
+    case TYPE_GCM_ID_UPDATE:
+    case TYPE_UPLOAD_POLICY_VALIDATION_REPORT:
+    case TYPE_UPLOAD_EUICC_INFO:
+    case TYPE_UPLOAD_FM_REGISTRATION_TOKEN:
+    case TYPE_DETERMINE_PROMOTION_ELIGIBILITY:
+      return QueueingInfo{scope_key_, QueuePriority::kLow};
+  }
+  NOTREACHED();
+}
+
 RegistrationJobConfiguration::RegistrationJobConfiguration(CreateParams params)
     : DMServerJobConfiguration(std::move(params)) {}
 
@@ -409,12 +495,28 @@ void RegistrationJobConfiguration::SetTimeoutDuration(base::TimeDelta timeout) {
 void RegistrationJobConfiguration::OnBeforeRetry(
     int response_code,
     const std::string& response_body) {
-  // If the initial request managed to get to the server but the response
-  // didn't arrive at the client then retrying with the same client ID will
-  // fail. Set the re-registration flag so that the server accepts it.
-  // If the server hasn't seen the client ID before then it will also accept
-  // the re-registration.
-  request()->mutable_register_request()->set_reregister(true);
+  // Only set `reregister` when retrying a transport/network failure
+  // (`response_code == 0`, or `DeviceManagementService::kSuccess` when the
+  // response headers were parsed before the connection dropped), where the
+  // server may have already processed the initial request. When retrying an
+  // explicit HTTP error response (e.g. HTTP 429), the server rejected the
+  // request and the payload must not be mutated.
+  if (response_code != 0 &&
+      response_code != DeviceManagementService::kSuccess) {
+    return;
+  }
+
+  // Only populate `reregister` on the proto field actually used by this
+  // registration job type so other types (e.g. cert-based registration) do not
+  // receive a stray top-level `register_request`.
+  if (request()->has_register_request()) {
+    request()->mutable_register_request()->set_reregister(true);
+  } else if (request()->has_token_based_device_register_request()) {
+    request()
+        ->mutable_token_based_device_register_request()
+        ->mutable_device_register_request()
+        ->set_reregister(true);
+  }
 }
 
 }  // namespace policy

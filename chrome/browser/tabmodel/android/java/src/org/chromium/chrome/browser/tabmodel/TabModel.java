@@ -8,6 +8,7 @@ import androidx.annotation.IntDef;
 
 import org.jni_zero.JniPtr;
 
+import org.chromium.base.UserDataHost;
 import org.chromium.base.metrics.RecordHistogram;
 import org.chromium.base.supplier.LazyOneshotSupplier;
 import org.chromium.base.supplier.NonNullObservableSupplier;
@@ -22,6 +23,7 @@ import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.tab.TabSelectionType;
 import org.chromium.chrome.browser.tabmodel.NextTabPolicy.NextTabPolicySupplier;
 import org.chromium.chrome.browser.tabmodel.undo.UndoClosureSnapshot;
+import org.chromium.chrome.browser.ui.browser_window.NativeBrowserWindowInterface;
 import org.chromium.components.split_tabs.SplitTabId;
 import org.chromium.components.split_tabs.SplitTabVisualData;
 import org.chromium.components.tab_group_sync.TabGroupUiActionHandler;
@@ -77,6 +79,19 @@ public interface TabModel extends TabList {
     @Nullable Profile getProfile();
 
     /**
+     * Returns the {@link UserDataHost} associated with this {@link TabModel}, or {@code null} if
+     * this model does not support per-model user data (e.g., {@link EmptyTabModel}) or has been
+     * destroyed.
+     *
+     * <p>Incognito models currently return {@code null} because per-model user data is not needed
+     * for incognito yet. If needed in the future, it should be scoped to {@code
+     * IncognitoTabModelImpl}'s lifetime and shared with its delegate model.
+     */
+    default @Nullable UserDataHost getUserDataHost() {
+        return null;
+    }
+
+    /**
      * Associates this tab model with a native {@code AndroidBrowserWindow}. This should be called
      * shortly after startup. Note that this is model-level window association, distinct from
      * per-tab window attachment ({@link Tab#isDetachedFromActivity()}) and model attachment ({@link
@@ -84,7 +99,8 @@ public interface TabModel extends TabList {
      *
      * @param nativeAndroidBrowserWindow The native AndroidBrowserWindow pointer.
      */
-    void associateWithBrowserWindow(long nativeAndroidBrowserWindow);
+    void associateWithBrowserWindow(
+            JniPtr<NativeBrowserWindowInterface> nativeAndroidBrowserWindow);
 
     /**
      * Dissociates this tab model from a native {@code AndroidBrowserWindow}. This should be called
@@ -212,11 +228,27 @@ public interface TabModel extends TabList {
      */
     NullableObservableSupplier<Tab> getCurrentTabSupplier();
 
+    /**
+     * Returns a supplier of the foreground {@link Tab}s in this model, in pane order.
+     *
+     * <p>The supplied list is unmodifiable and contains:
+     *
+     * <ul>
+     *   <li>an empty list when no tab is active (i.e. {@code getCurrentTabSupplier().get() ==
+     *       null}),
+     *   <li>a single-element list containing the active tab when it is not in a Split View, or
+     *   <li>the ordered tabs of the active tab's Split View when the active tab is in a Split View.
+     * </ul>
+     */
+    NonNullObservableSupplier<List<Tab>> getForegroundTabsSupplier();
+
     /** Returns the supplier of the next tab policy. */
     NextTabPolicySupplier getNextTabPolicySupplier();
 
     /**
-     * Activates a tab by its index (setting it as the current tab).
+     * Activates a tab by its index (setting it as the current tab). If a multi-selection is active
+     * and does not contain the newly activated tab, the multi-selection is cleared so the current
+     * tab always remains part of any non-empty multi-selection.
      *
      * @param i The index of the tab to activate.
      * @param type The type of selection.
@@ -511,8 +543,8 @@ public interface TabModel extends TabList {
      *
      * @deprecated Do not rely on mutable last-shown representative tab state for tab groups.
      *     Operate on {@link TabGroupId} {@code tabGroupId} and {@link #getTabsInGroup(TabGroupId)}
-     *     directly, or use {@link TabGroupUtils#getSelectedOrFirstTabInGroup(TabModel, Token)} or
-     *     {@link TabGroupUtils#getFirstTabIdInGroup(TabModel, Token)}.
+     *     directly, or use {@link TabGroupUtils#getSelectedOrFirstTabInGroup(TabModel, TabGroupId)}
+     *     or {@link TabGroupUtils#getFirstTabIdInGroup(TabModel, TabGroupId)}.
      */
     // TODO(crbug.com/517544602): Delete once sAndroidTabUiRefactor launches.
     @Deprecated
@@ -695,6 +727,19 @@ public interface TabModel extends TabList {
      *     can't be created.
      */
     @Nullable SplitTabId createSplit(List<Tab> tabs, SplitTabVisualData visualData);
+
+    /**
+     * Separates the Split View identified by {@code splitTabId}, keeping its tabs open in place as
+     * individual tabs. No-op if {@code splitTabId} does not exist in this {@link TabModel}.
+     */
+    void unsplit(SplitTabId splitTabId);
+
+    /**
+     * Updates the {@link SplitTabVisualData} for the Split View identified by {@code splitTabId}.
+     * {@code splitTabId} must exist in this {@link TabModel}. No-op if its visual data already
+     * equals {@code visualData}.
+     */
+    void setSplitTabVisualData(SplitTabId splitTabId, SplitTabVisualData visualData);
 
     /**
      * Returns the {@link SplitTabData} for {@code splitTabId}, or {@code null} if {@code

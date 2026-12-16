@@ -76,6 +76,11 @@ inline constexpr char kExtensions[] = "extensions.settings";
 // policy.
 inline constexpr char kExtensionManagement[] = "extensions.management";
 
+// Boolean pref controlling whether third-party agent extensions are allowed,
+// controlled by the ThirdPartyAgentsEnabled policy.
+inline constexpr char kThirdPartyAgentsEnabled[] =
+    "extensions.third_party_agents_enabled";
+
 // An integer that indicates the availability of extensions that are unpublished
 // on the Chrome Web Store. More details can be found at
 // ExtensionUnpublishedAvailability.yaml
@@ -133,13 +138,6 @@ inline constexpr char kPinnedExtensions[] = "extensions.pinned_extensions";
 // Pref for policy to enable/disable loading extension from command line
 inline constexpr char kExtensionInstallTypeBlocklist[] =
     "extensions.extension_install_type_blocklist";
-
-// Boolean pref indicating whether policy-installed extensions that override
-// default search or New Tab Page settings are allowed in low-trust
-// environments.
-inline constexpr char
-    kExtensionForceInstallWithSearchOrNewTabOverridesEnabled[] =
-        "extensions.force_install_with_search_or_new_tab_overrides_enabled";
 
 // Integer pref that specifies the behavior for user-installed extensions in
 // Enterprise Isolated Mode. Controlled by the

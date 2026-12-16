@@ -36,12 +36,14 @@ suite('OrganizerPanelAppTest', () => {
     loadTimeData.resetForTesting({
       audioMuted: 'Audio muted',
       clearSearch: 'Clear search',
-      close: 'Close',
+      close: 'Close tab search',
       closeSplitView: 'Close split view: $1, $2',
       closeTab: 'Close $1',
+      closeTabTooltip: 'Close tab',
       collapse: 'Collapse',
       createTabGroup: 'Create tab group',
       currentlyPlaying: 'Currently playing',
+      escHint: 'Press Escape to close',
       expand: 'Expand',
       foreignTabsEnabled: false,
       isIncognitoMode: false,
@@ -62,7 +64,7 @@ suite('OrganizerPanelAppTest', () => {
       tabGroupMoreOptions: 'More options',
       tabGroupMoreOptionsWithTitle: 'More options for $1',
       tabGroups: 'Tab groups',
-      tabsOnOtherDevices: 'Tabs on other devices',
+      tabsOnOtherDevices: 'Tabs by device',
     });
     mockOrganizerPanelHandler =
         TestMock.fromClass(OrganizerPanelPageHandlerRemote);
@@ -129,6 +131,42 @@ suite('OrganizerPanelAppTest', () => {
       }
     }
   }
+
+  test('sets Escape hint on search input until first blur', async () => {
+    const searchField = app.$.searchField;
+    const searchInput = searchField.getSearchInput();
+    assertEquals(
+        'Press Escape to close',
+        searchField.getAttribute('input-aria-description'));
+    assertEquals(
+        'Press Escape to close', searchInput.getAttribute('aria-description'));
+
+    searchInput.focus();
+    searchInput.blur();
+    await microtasksFinished();
+    assertFalse(searchField.hasAttribute('input-aria-description'));
+    assertEquals('', searchInput.getAttribute('aria-description'));
+
+    searchInput.focus();
+    await microtasksFinished();
+    assertFalse(searchField.hasAttribute('input-aria-description'));
+    assertEquals('', searchInput.getAttribute('aria-description'));
+
+    await withVisibilityState(async setVisibility => {
+      setVisibility('hidden');
+      searchInput.dispatchEvent(
+          new FocusEvent('focusout', {bubbles: true, composed: true}));
+      await microtasksFinished();
+      setVisibility('visible');
+      await microtasksFinished();
+      assertEquals(
+          'Press Escape to close',
+          searchField.getAttribute('input-aria-description'));
+      assertEquals(
+          'Press Escape to close',
+          searchInput.getAttribute('aria-description'));
+    });
+  });
 
   test('renders search field with correct label and shortcut', () => {
     const searchField = app.$.searchField;
@@ -206,8 +244,7 @@ suite('OrganizerPanelAppTest', () => {
 
     assertEquals(4, testApp.$.list.sectionDelegates.length);
     assertEquals(
-        'Tabs on other devices',
-        testApp.$.list.sectionDelegates[3]!.getHeader());
+        'Tabs by device', testApp.$.list.sectionDelegates[3]!.getHeader());
     const sections =
         testApp.$.list.shadowRoot.querySelectorAll('organizer-list-section');
     assertEquals(4, sections.length);
@@ -798,4 +835,105 @@ suite('OrganizerPanelAppTest', () => {
           assertEquals(0, mockOrganizerPanelHandler.getCallCount('showUI'));
         });
       });
+
+  test('window focus preserves existing focus on list control', async () => {
+    const sections = app.$.list.getVisibleSections();
+    const lastSection = sections[sections.length - 1]!;
+    lastSection.expanded = true;
+    await microtasksFinished();
+
+    lastSection.$.header.focusMenuButton();
+    await microtasksFinished();
+    assertEquals(lastSection.$.header.$.menuButton, getDeepActiveElement());
+    assertEquals(app.$.list, app.shadowRoot.activeElement);
+
+    window.dispatchEvent(new Event('focus'));
+    await microtasksFinished();
+
+    assertEquals(lastSection.$.header.$.menuButton, getDeepActiveElement());
+    assertEquals(app.$.list, app.shadowRoot.activeElement);
+  });
+
+  function dispatchArrowKey(
+      target: HTMLElement, key: 'ArrowUp'|'ArrowDown'): KeyboardEvent {
+    const event = new KeyboardEvent('keydown', {
+      key,
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    target.dispatchEvent(event);
+    return event;
+  }
+
+  test('arrow keys loop between search field and list boundaries', async () => {
+    const sections = app.$.list.getVisibleSections();
+    sections[0]!.expanded = true;
+    sections[0]!.items = [{title: ['Item 1A']}];
+    sections[2]!.expanded = true;
+    sections[2]!.items = [{title: ['Item 2A']}];
+    await microtasksFinished();
+
+    const searchInput = app.$.searchField.getSearchInput();
+    const sec2Items = sections[2]!.getVisibleItems();
+    const lastItem = sec2Items[sec2Items.length - 1]!;
+
+    searchInput.focus();
+    assertEquals(searchInput, getDeepActiveElement());
+
+    // Down arrow from search input focuses the first section header below it.
+    assertTrue(dispatchArrowKey(searchInput, 'ArrowDown').defaultPrevented);
+    await microtasksFinished();
+    assertEquals(
+        sections[0]!.$.header.$.expandButton.$.icon, getDeepActiveElement());
+
+    // Up arrow from the first section header returns to the search input.
+    assertTrue(dispatchArrowKey(sections[0]!.$.header.$.expandButton, 'ArrowUp')
+                   .defaultPrevented);
+    await microtasksFinished();
+    assertEquals(searchInput, getDeepActiveElement());
+
+    // Up arrow from search input wraps to the bottom item of the list.
+    assertTrue(dispatchArrowKey(searchInput, 'ArrowUp').defaultPrevented);
+    await microtasksFinished();
+    assertEquals(
+        lastItem.$.crUrlListItem.getFocusableElement(), getDeepActiveElement());
+
+    // Down arrow from the bottom item wraps back to the search input.
+    assertTrue(dispatchArrowKey(lastItem, 'ArrowDown').defaultPrevented);
+    await microtasksFinished();
+    assertEquals(searchInput, getDeepActiveElement());
+  });
+
+  test(
+      'arrow keys do not navigate when list has no visible sections',
+      async () => {
+        SearchApiProxyImpl.setInstance(new TestSearchApiProxy());
+        const sections = app.$.list.getVisibleSections();
+        sections[0]!.items = [{title: ['Item 1A']}];
+        await microtasksFinished();
+
+        const searchInput = app.$.searchField.getSearchInput();
+        app.$.searchField.setValue('NoMatch');
+        await microtasksFinished();
+
+        searchInput.focus();
+        assertFalse(
+            dispatchArrowKey(searchInput, 'ArrowDown').defaultPrevented);
+        assertEquals(searchInput, getDeepActiveElement());
+        assertFalse(dispatchArrowKey(searchInput, 'ArrowUp').defaultPrevented);
+        assertEquals(searchInput, getDeepActiveElement());
+      });
+
+  test('arrow keys on close button do not enter navigation loop', () => {
+    const closeBtn = app.shadowRoot.querySelector<HTMLElement>('#closeButton')!;
+    assertTrue(!!closeBtn);
+    closeBtn.focus();
+    assertEquals(closeBtn, getDeepActiveElement());
+
+    assertFalse(dispatchArrowKey(closeBtn, 'ArrowDown').defaultPrevented);
+    assertEquals(closeBtn, getDeepActiveElement());
+    assertFalse(dispatchArrowKey(closeBtn, 'ArrowUp').defaultPrevented);
+    assertEquals(closeBtn, getDeepActiveElement());
+  });
 });

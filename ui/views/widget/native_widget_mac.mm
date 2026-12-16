@@ -8,6 +8,7 @@
 #import <Cocoa/Cocoa.h>
 #include <CoreFoundation/CoreFoundation.h>
 
+#include <algorithm>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -44,6 +45,8 @@
 #include "ui/gfx/color_utils.h"
 #include "ui/gfx/font_list.h"
 #include "ui/gfx/geometry/clamp_float_geometry.h"
+#include "ui/gfx/geometry/size.h"
+#include "ui/gfx/geometry/size_f.h"
 #import "ui/gfx/mac/coordinate_conversion.h"
 #include "ui/gfx/native_ui_types.h"
 #include "ui/native_theme/native_theme.h"
@@ -59,6 +62,7 @@
 #include "ui/views/widget/native_widget_delegate.h"
 #include "ui/views/widget/widget_aura_utils.h"
 #include "ui/views/widget/widget_delegate.h"
+#include "ui/views/widget/widget_utils.h"
 #include "ui/views/window/native_frame_view_mac.h"
 
 using remote_cocoa::mojom::WindowVisibilityState;
@@ -312,9 +316,8 @@ void NativeWidgetMac::InitNativeWidget(Widget::InitParams params) {
     ns_window_host_->CreateRemoteNSWindow(application_host,
                                           std::move(create_window_params));
   } else {
-    NativeWidgetMacNSWindow* window =
-        CreateNSWindow(create_window_params.get());
-    ns_window_host_->CreateInProcessNSWindowBridge(window);
+    CreateInProcessNSWindow(create_window_params.get());
+    CHECK(ns_window_host_->GetInProcessNSWindow());
   }
 
   // If the z-order wasn't specifically set to something other than `kNormal`,
@@ -403,8 +406,9 @@ void NativeWidgetMac::ReparentNativeViewImpl(gfx::NativeView new_parent) {
   CHECK([child.GetNativeNSView() isDescendantOf:widget_view.GetNativeNSView()],
         base::NotFatalUntil::M163);
   CHECK(widget_window, base::NotFatalUntil::M163);
-  CHECK(![widget_window.GetNativeNSWindow() isSheet],
-        base::NotFatalUntil::M163);
+  // TODO(crbug.com/589937303): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(![widget_window.GetNativeNSWindow() isSheet]);
 
   NativeWidgetMacNSWindowHost* new_parent_window_host =
       new_parent ? NativeWidgetMacNSWindowHost::GetFromNativeView(new_parent)
@@ -604,9 +608,10 @@ void NativeWidgetMac::InitModalType(ui::mojom::ModalType modal_type) {
   // A peculiarity of the constrained window framework is that it permits a
   // dialog of ModalType::kWindow to have a null parent window; falling back to
   // a non-modal window in this case.
-  CHECK(
-      ns_window_host_->parent() || modal_type == ui::mojom::ModalType::kWindow,
-      base::NotFatalUntil::M163);
+  // TODO(crbug.com/591979702): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(ns_window_host_->parent() ||
+         modal_type == ui::mojom::ModalType::kWindow);
 
   // Everything happens upon show.
 }
@@ -967,9 +972,19 @@ void NativeWidgetMac::SetAspectRatio(const gfx::SizeF& aspect_ratio,
   if (!GetNSWindowMojo()) {
     return;
   }
+  if (aspect_ratio.IsEmpty()) {
+    GetNSWindowMojo()->SetAspectRatio(gfx::SizeF(), gfx::Size());
+    return;
+  }
+  if (!IsValidAspectRatio(aspect_ratio)) {
+    return;
+  }
   gfx::SizeF sanitized_aspect_ratio(
       std::max(0.0f, gfx::ClampFloatGeometry(aspect_ratio.width())),
       std::max(0.0f, gfx::ClampFloatGeometry(aspect_ratio.height())));
+  if (sanitized_aspect_ratio.IsEmpty()) {
+    return;
+  }
   GetNSWindowMojo()->SetAspectRatio(sanitized_aspect_ratio, excluded_margin);
 }
 
@@ -1192,9 +1207,10 @@ void NativeWidgetMac::PopulateCreateWindowParams(
   params->animation_enabled = widget_params.animation_enabled;
 }
 
-NativeWidgetMacNSWindow* NativeWidgetMac::CreateNSWindow(
+void NativeWidgetMac::CreateInProcessNSWindow(
     const remote_cocoa::mojom::CreateWindowParams* params) {
-  return remote_cocoa::NativeWidgetNSWindowBridge::CreateNSWindow(params);
+  GetNSWindowHost()->CreateInProcessNSWindowBridge(
+      remote_cocoa::NativeWidgetNSWindowBridge::CreateNSWindow(params));
 }
 
 remote_cocoa::ApplicationHost*
@@ -1254,8 +1270,10 @@ void NativeWidgetMac::OnDidChangeFocus(View* focused_before,
       input_method->GetTextInputClient();
   // Sanity check: For a top level widget, when focus moves away from the widget
   // (i.e. |focused_now| is nil), then the textInputClient will be cleared.
-  CHECK(!!focused_now || !new_text_input_client || !GetWidget()->is_top_level(),
-        base::NotFatalUntil::M163);
+  // TODO(crbug.com/594952655): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK(!!focused_now || !new_text_input_client ||
+         !GetWidget()->is_top_level());
   if (ns_window_host_) {
     ns_window_host_->text_input_host()->SetTextInputClient(
         new_text_input_client);

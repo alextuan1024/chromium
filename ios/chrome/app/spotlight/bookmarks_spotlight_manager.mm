@@ -7,6 +7,7 @@
 #import <CoreSpotlight/CoreSpotlight.h>
 
 #import <memory>
+#import <ranges>
 #import <stack>
 
 #import "base/memory/raw_ptr.h"
@@ -18,7 +19,6 @@
 #import "components/bookmarks/browser/base_bookmark_model_observer.h"
 #import "components/bookmarks/browser/bookmark_model.h"
 #import "components/bookmarks/browser/bookmark_node.h"
-#import "components/bookmarks/browser/bookmark_utils.h"
 #import "components/prefs/pref_service.h"
 #import "ios/chrome/app/spotlight/searchable_item_factory.h"
 #import "ios/chrome/app/spotlight/spotlight_interface.h"
@@ -174,8 +174,8 @@ class SpotlightBookmarkModelBridge;
     [self removeURLNodeFromIndex:node];
     return;
   }
-  for (const auto& child : node->children()) {
-    [self removeNodeFromIndex:child.get()];
+  for (const bookmarks::BookmarkNode* child : node->children()) {
+    [self removeNodeFromIndex:child];
   }
 }
 
@@ -321,8 +321,7 @@ class SpotlightBookmarkModelBridge;
     int64_t nodeId = _indexingStack.top();
     _indexingStack.pop();
 
-    const bookmarks::BookmarkNode* node =
-        bookmarks::GetBookmarkNodeByID(_bookmarkModel, nodeId);
+    const bookmarks::BookmarkNode* node = _bookmarkModel->GetNodeById(nodeId);
     if (!node) {
       continue;
     }
@@ -332,9 +331,9 @@ class SpotlightBookmarkModelBridge;
       [self refreshItemWithURL:node->url()
                          title:base::SysUTF16ToNSString(node->GetTitle())];
     } else {
-      for (auto it = node->children().rbegin(); it != node->children().rend();
-           ++it) {
-        _indexingStack.push(it->get()->id());
+      for (const bookmarks::BookmarkNode* child :
+           std::views::reverse(node->children())) {
+        _indexingStack.push(child->id());
       }
     }
   }

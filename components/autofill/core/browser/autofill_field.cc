@@ -42,6 +42,7 @@
 #include "components/autofill/core/browser/suggestions/suggestion_util.h"
 #include "components/autofill/core/common/autofill_constants.h"
 #include "components/autofill/core/common/autofill_features.h"
+#include "components/autofill/core/common/autofill_payments_features.h"
 #include "components/autofill/core/common/dense_set.h"
 #include "components/autofill/core/common/form_field_data.h"
 #include "components/autofill/core/common/html_field_types.h"
@@ -345,13 +346,11 @@ bool IsAutofillAiPrediction(const FieldPrediction& prediction) {
 bool AreCollapsibleLogEvents(const AutofillField::FieldLogEventType& event1,
                              const AutofillField::FieldLogEventType& event2) {
   return std::visit(
-      [](const auto& e1, const auto& e2) {
-        if constexpr (std::is_same_v<decltype(e1), decltype(e2)>) {
-          return AreCollapsible(e1, e2);
-        }
-        return false;
+      [&event2]<typename T>(const T& e1) {
+        const auto* e2 = std::get_if<T>(&event2);
+        return e2 && AreCollapsible(e1, *e2);
       },
-      event1, event2);
+      event1);
 }
 
 }  // namespace
@@ -732,11 +731,16 @@ AutofillField::PredictionResult AutofillField::GetComputedPredictionResult()
 
   // If the field was classified as an OTP field by PasswordManager and
   // `server_type_local` and `html_type_local` did not contradict it,
-  // return PasswordManager prediction.
+  // return PasswordManager prediction. Merchant promo code fields are
+  // sometimes misclassified as OTP fields, so with Wallet direct offers, a
+  // heuristic promo code classification takes precedence.
   if (password_ml_classification_type_local == ONE_TIME_CODE &&
       (server_type_local == NO_SERVER_DATA ||
        GroupTypeOfFieldType(server_type_local) ==
-           FieldTypeGroup::kPasswordField)) {
+           FieldTypeGroup::kPasswordField) &&
+      (heuristic_type_local != MERCHANT_PROMO_CODE ||
+       !base::FeatureList::IsEnabled(
+           features::kAutofillEnableWalletDirectOffers))) {
     return {AutofillType(password_ml_classification_type_local),
             AutofillPredictionSource::kHeuristics};
   }
@@ -802,8 +806,7 @@ bool AutofillField::HasExpirationDateType() const {
   return Type().GetTypes().contains_any(kExpirationDateTypes);
 }
 
-bool AutofillField::ShouldSuppressSuggestionsAndFillingByDefault(
-    AutocompleteUnrecognizedBehavior ac_unrecognized_behavior) const {
+bool AutofillField::ShouldSuppressSuggestionsAndFillingByDefault() const {
   // This is an exception - a field was autofilled and then JS on site changed
   // autocomplete attribute's value to unrecognized. This is done in order to
   // preserve the ability to swap an autofilled value for a different one.
@@ -816,19 +819,9 @@ bool AutofillField::ShouldSuppressSuggestionsAndFillingByDefault(
   // 1. The autocomplete attribute is valid (can be seen in the HTML spec).
   // 2. The field's type comes from a server override.
   // 3. The field type has a credit-card-related classification.
-  if (html_type_ != HtmlFieldType::kUnrecognized ||
-      PredictionSource() == AutofillPredictionSource::kServerOverride ||
-      Type().GetCreditCardType() != UNKNOWN_TYPE) {
-    return false;
-  }
-
-  switch (ac_unrecognized_behavior) {
-    case AutocompleteUnrecognizedBehavior::kSuggestionsSuppressed:
-      return true;
-    case AutocompleteUnrecognizedBehavior::kSuggestionsAllowed:
-      return !base::FeatureList::IsEnabled(
-          features::kAutofillEnableSkippingUnrecognizedAttribute);
-  }
+  return html_type_ == HtmlFieldType::kUnrecognized &&
+         PredictionSource() != AutofillPredictionSource::kServerOverride &&
+         Type().GetCreditCardType() == UNKNOWN_TYPE;
 }
 
 void AutofillField::SetPasswordRequirements(PasswordRequirementsSpec spec) {

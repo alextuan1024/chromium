@@ -64,7 +64,8 @@ enum class ActorTaskStoppedReason {
   kModelError = 2,
   // A browser failure occurred.
   kBrowserFailure = 3,
-  // One of the tabs executing the task was detached or destroyed.
+  // One of the tabs executing the task was detached or destroyed, or the task
+  // was left without any tab to control.
   kTabDetached = 4,
   // System or browser is shutting down (including a cancelled/expired
   // background task).
@@ -73,21 +74,35 @@ enum class ActorTaskStoppedReason {
   kUserStartedNewChat = 6
 };
 
-// Why a task request failed.
-enum class ActorTaskError {
-  // The task cannot take the request now. The task is not stopped.
-  kRejected,
-  // The task does not exist or stopped.
-  kTaskWentAway,
+// Why an intervention delegate failed to show a prompt.
+enum class InterventionDelegateError {
+  // The intervention delegate does not support the request.
+  kUnsupported,
 };
 
-// Result of a task request.
+// Result from an intervention delegate prompt.
 template <typename T>
-using ActorTaskResult = base::expected<T, ActorTaskError>;
+using InterventionDelegateResult = base::expected<T, InterventionDelegateError>;
 
-// Receives the result of a task request.
+// Why an intervention request failed.
+enum class InterventionError {
+  // The task could not take the request when it was sent. The task is not
+  // stopped.
+  kTaskRejected,
+  // The task does not exist or was stopped.
+  kTaskWentAway,
+  // The intervention delegate does not support the request.
+  kDelegateUnsupported,
+};
+
+// Result of an intervention request.
 template <typename T>
-using ActorTaskResultCallback = base::OnceCallback<void(ActorTaskResult<T>)>;
+using InterventionResult = base::expected<T, InterventionError>;
+
+// Receives the result of an intervention request.
+template <typename T>
+using InterventionResultCallback =
+    base::OnceCallback<void(InterventionResult<T>)>;
 
 // Represents the result of an action execution.
 // TODO(crbug.com/505085267): Add latency and stabilization information.
@@ -103,7 +118,7 @@ struct ActionResult {
   ToolExecutionResult tool_result;
 };
 
-// Callback for when ActorTask/ActorEngine's `Act` finishes executing actions.
+// Callback for when `ActorEngine::Act()` finishes executing actions.
 using ActCallback = base::OnceCallback<void(std::vector<ActionResult>)>;
 
 // Returns the results reported for an `Act()` request rejected or aborted as a
@@ -148,41 +163,84 @@ struct PerformActionsResult {
   std::vector<std::unique_ptr<TabObservationResponse>> page_contexts;
 };
 
+// Returns a `PerformActionsResult` with a single `code` result, as built by
+// `MakeActionResults()`, and no page contexts.
+PerformActionsResult MakePerformActionsResult(mojom::ActionResultCode code);
+
 // Callback for when a set of actions finishes execution.
 using PerformActionsCallback = base::OnceCallback<void(PerformActionsResult)>;
 
-// Asks the user to confirm before the task continues.
+// Asks the user to confirm before the task continues and waits for their
+// response.
 struct ConfirmationInterrupt {
-  ConfirmationInterrupt();
-  ConfirmationInterrupt(const ConfirmationInterrupt&);
-  ConfirmationInterrupt& operator=(const ConfirmationInterrupt&);
-  ConfirmationInterrupt(ConfirmationInterrupt&&) noexcept;
-  ConfirmationInterrupt& operator=(ConfirmationInterrupt&&) noexcept;
-  ~ConfirmationInterrupt();
+  // Confirmation question shown to the user. Required.
+  std::string message;
+  // Suggested reply shown as a hint to the user. Optional; empty when unset.
+  std::string suggested_response;
+};
 
-  // Prompt title. Required.
-  std::string title;
-  // Prompt subtitle. Optional; not shown when empty.
-  std::string subtitle;
-  // Label of the confirming button. Required.
-  std::string button_text;
+// Asks the user a question and waits for a typed answer.
+struct ClarificationInterrupt {
+  // Question asked to the user. Required.
+  std::string message;
+};
+
+// Yields browser control to the user to complete a step manually and waits
+// until they hand control back.
+struct TakeoverInterrupt {
+  // Message explaining to the user what to do. Required.
+  std::string message;
 };
 
 // An interrupt; the alternative selects its type.
-using InterruptRequest = std::variant<ConfirmationInterrupt>;
+using InterruptRequest = std::
+    variant<ConfirmationInterrupt, ClarificationInterrupt, TakeoverInterrupt>;
 
 // How the user answered an interrupt.
 enum class InterruptResponse {
-  // The user confirmed a `ConfirmationInterrupt`.
-  kConfirmed,
-  // The user paused the task since the last reply, so the interrupt went
-  // unanswered.
-  kUserPaused,
+  // The user answered a `ConfirmationInterrupt` or `ClarificationInterrupt`.
+  kAnswered,
+  // The user completed a `TakeoverInterrupt` and gave control back.
+  kTakeoverCompleted,
+  // The user paused and then resumed the task since the last reply, so the
+  // interrupt went unanswered.
+  kPausedAndResumed,
+};
+
+// Reply of a task to an interrupt.
+// TODO(crbug.com/590286157): Tie interrupt replies to each request kind.
+class InterruptReply {
+ public:
+  // Returns a reply for an answered `ConfirmationInterrupt` or
+  // `ClarificationInterrupt`. `answer` must be non-empty.
+  static InterruptReply Answered(std::string answer);
+  // Returns a reply for a completed `TakeoverInterrupt`.
+  static InterruptReply TakeoverCompleted();
+  // Returns a reply indicating the user paused and resumed the task before
+  // answering.
+  static InterruptReply PausedAndResumed();
+
+  InterruptReply(const InterruptReply&);
+  InterruptReply& operator=(const InterruptReply&);
+  InterruptReply(InterruptReply&&) noexcept;
+  InterruptReply& operator=(InterruptReply&&) noexcept;
+  ~InterruptReply();
+
+  // How the user answered.
+  InterruptResponse response() const { return response_; }
+  // Text typed by the user. Empty unless `response()` is `kAnswered`.
+  const std::string& answer() const { return answer_; }
+
+ private:
+  InterruptReply(InterruptResponse response, std::string answer);
+
+  InterruptResponse response_;
+  std::string answer_;
 };
 
 // Result of a successful `ActorService::InterruptTask()`.
 struct InterruptTaskResult {
-  InterruptTaskResult(InterruptResponse response,
+  InterruptTaskResult(InterruptReply reply,
                       std::unique_ptr<TabObservationResponse> observation);
   ~InterruptTaskResult();
   InterruptTaskResult(const InterruptTaskResult&) = delete;
@@ -191,19 +249,11 @@ struct InterruptTaskResult {
   InterruptTaskResult& operator=(InterruptTaskResult&&) noexcept;
 
   // How the user answered.
-  InterruptResponse response;
+  InterruptReply reply;
   // Observation of the task's tab once the user answered, or null if the task
   // controls no live tab.
   std::unique_ptr<TabObservationResponse> observation;
 };
-
-// Callback for a "tab observation" (nomenclature aligned with
-// `chrome/browser/actor`). Tab is equivalent to WebState and observation is
-// equivalent to a PageContext extraction. Not an "observing" pattern. In
-// practice, this is the completion callback executed after a rich actionable
-// mode PageContextWrapper extraction.
-using TabObservationCallback =
-    base::OnceCallback<void(PageContextWrapperCallbackResponse)>;
 
 // Callback invoked with the result of a navigation confirmation query (e.g.
 // from the server-side Origin Critic model). `permission_granted` is true
@@ -216,6 +266,23 @@ using NavigationConfirmationDecisionCallback =
 using NavigationConfirmationCallback = base::RepeatingCallback<void(
     const url::Origin& navigation_origin,
     NavigationConfirmationDecisionCallback callback)>;
+
+// Callback invoked with the user's decision on whether allow navigating to
+// a sensitive or unconfirmed origin (`true` if the user confirmed).
+using UserConfirmationDialogDecisionCallback =
+    base::OnceCallback<void(bool permission_granted)>;
+
+// Callback to prompt the user for confirmation before navigating to
+// `navigation_origin`.
+using UserConfirmationDialogCallback = base::RepeatingCallback<void(
+    const url::Origin& navigation_origin,
+    UserConfirmationDialogDecisionCallback callback)>;
+
+// Receives the outcome of `ActorService::CreateTask()`. `task_id` is the
+// pre-allocated task ID; `success` is true iff the task was created and stays
+// active until the reply runs.
+using CreateTaskCallback =
+    base::OnceCallback<void(ActorTaskId task_id, bool success)>;
 
 }  // namespace actor
 

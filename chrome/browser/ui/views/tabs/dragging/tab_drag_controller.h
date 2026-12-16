@@ -17,6 +17,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
+#include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "chrome/browser/ui/views/tabs/dragging/drag_session_data.h"
 #include "chrome/browser/ui/views/tabs/dragging/dragging_tabs_session.h"
@@ -30,7 +31,6 @@
 // Verified via a real, from-scratch build -- do not remove based on grep or
 // IWYU alone.
 #include "components/tabs/public/split_tab_data.h"
-#include "components/webapps/common/web_app_id.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "ui/base/dragdrop/mojom/drag_drop_types.mojom-shared.h"
 #include "ui/base/models/list_selection_model.h"
@@ -38,6 +38,7 @@
 #include "ui/gfx/geometry/vector2d.h"
 #include "ui/gfx/image/image_skia.h"
 #include "ui/gfx/native_ui_types.h"
+#include "ui/views/view_observer.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_observer.h"
 
@@ -87,6 +88,7 @@ class TabDragPointResolver {
 // and RunMoveLoop() is invoked on the Widget to drag the browser around. This
 // is the default on aura.
 class TabDragController : public views::WidgetObserver,
+                          public views::ViewObserver,
                           public TabDragTarget::DragController
 #if defined(USE_AURA)
     ,
@@ -203,8 +205,11 @@ class TabDragController : public views::WidgetObserver,
   // Returns true if restoring a fullscreen window during a drag is allowed.
   bool CanRestoreFullscreenWindowDuringDrag() const;
 
-  // Invoked to drag to the new location, in screen coordinates.
-  [[nodiscard]] Liveness Drag(const gfx::Point& point_in_screen);
+  // Invoked to drag to the new location, in screen coordinates. `event_time`
+  // is the originating input timestamp when available and is forwarded when
+  // detaching into a new browser window.
+  [[nodiscard]] Liveness Drag(const gfx::Point& point_in_screen,
+                              base::TimeTicks event_time = base::TimeTicks());
 
   // Complete the current drag session.
   void EndDrag(EndDragReason reason);
@@ -268,10 +273,6 @@ class TabDragController : public views::WidgetObserver,
     kWaitingToDragTabs,
     // The drag session has completed or been canceled.
     kStopped,
-    // The session is dragging a window, but must wait for the detached window
-    // to be shown (which may be deferred by InitialWebUI) before starting the
-    // nested move loop.
-    kWaitingForWindowToShow,
   };
 
   // Enumeration of the ways a drag session can end.
@@ -324,6 +325,13 @@ class TabDragController : public views::WidgetObserver,
                              const gfx::Rect& new_bounds) override;
   void OnWidgetDestroyed(views::Widget* widget) override;
 
+  // Overridden from views::ViewObserver:
+  void OnViewIsDeleting(views::View* observed_view) override;
+
+  // Updates `attached_context_` and keeps `attached_context_observation_` in
+  // sync.
+  void SetAttachedContext(TabDragContext* attached_context);
+
   // Forget the source tabstrip. It doesn't exist any more, so it doesn't
   // make sense to insert dragged tabs back into it if the drag is reverted.
   void OnSourceTabStripEmpty();
@@ -350,13 +358,15 @@ class TabDragController : public views::WidgetObserver,
 
   // Invoked once a drag has started to determine the appropriate context to
   // drag to (which may be the currently attached one).
-  [[nodiscard]] Liveness ContinueDragging(const gfx::Point& point_in_screen);
+  [[nodiscard]] Liveness ContinueDragging(const gfx::Point& point_in_screen,
+                                          base::TimeTicks event_time);
 
   // Transitions dragging from `attached_context_` to `target_context`.
   // `target_context` is nullptr if the mouse is not over a valid tab strip.
   [[nodiscard]] Liveness DragBrowserToNewTabStrip(
       TabDragContext* target_context,
-      const gfx::Point& point_in_screen);
+      const gfx::Point& point_in_screen,
+      base::TimeTicks event_time);
 
   // Returns true if we should use a system drag and drop session when dragging
   // tabs outside of a tabstrip.
@@ -440,7 +450,8 @@ class TabDragController : public views::WidgetObserver,
   // Detaches the tabs being dragged, creates a new Browser to contain them and
   // runs a nested move loop.
   [[nodiscard]] Liveness DetachIntoNewBrowserAndRunMoveLoop(
-      gfx::Point point_in_screen);
+      gfx::Point point_in_screen,
+      base::TimeTicks event_time);
 
   // Runs a nested run loop that handles moving the current Browser.
   // `drag_offset` is the desired offset between the cursor and the window
@@ -516,18 +527,13 @@ class TabDragController : public views::WidgetObserver,
                               int first_tab_leading_x,
                               std::vector<gfx::Rect> drag_bounds);
 
-  // If the user is dragging a single tab that is controlled by one web app,
-  // and features::kTearOffWebAppTabOpensWebAppWindow is enabled,
-  // returns the app id of that web app, nullopt otherwise.
-  std::optional<webapps::AppId> GetControllingAppForDrag(
-      BrowserWindowInterface* browser);
-
   // Creates and returns a new BrowserWindowInterface to handle the drag.
   // `initial_widget_size` is the size of the new browser's widget, which
   // includes the invisible frame insets (see
   // BrowserWidget::GetInvisibleFrameInsets()).
   BrowserWindowInterface* CreateBrowserForDrag(TabDragContext* source,
-                                               gfx::Size initial_widget_size);
+                                               gfx::Size initial_widget_size,
+                                               base::TimeTicks event_time);
 
   // Returns the location of the cursor. This is either the location of the
   // mouse or the location of the current touch point.
@@ -606,7 +612,9 @@ class TabDragController : public views::WidgetObserver,
 
   // The TabDragContext the dragged Tab is currently attached to, or
   // null if the dragged Tab is detached.
-  raw_ptr<TabDragContext, DanglingUntriaged> attached_context_;
+  raw_ptr<TabDragContext> attached_context_;
+  base::ScopedObservation<views::View, views::ViewObserver>
+      attached_context_observation_{this};
 
   // Whether capture can be released during the drag. When false, capture should
   // not be released when transferring capture between widgets and when starting

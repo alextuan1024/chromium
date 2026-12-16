@@ -15,6 +15,7 @@
 #include "base/task/task_runner.h"
 #include "base/types/expected.h"
 #include "base/types/optional_ref.h"
+#include "components/optimization_guide/core/model_execution/on_device_model_names.h"
 #include "components/optimization_guide/proto/manifest.pb.h"
 #include "components/optimization_guide/public/mojom/model_broker.mojom-shared.h"
 #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
@@ -25,6 +26,10 @@ namespace optimization_guide {
 // Controls whether the optional polisher postprocessor model is enabled for
 // speech recognition solutions in the manifest.
 BASE_DECLARE_FEATURE(kOnDeviceWebSpeechPolisherModel);
+
+// Global emergency killswitch that marks matching `Recipes.solutions` keys as
+// quarantined in memory via the `solution_recipe_ids` feature param.
+BASE_DECLARE_FEATURE(kOnDeviceModelQuarantine);
 
 enum class DeviceCategory {
   kGpuHighTier = 1,
@@ -46,6 +51,7 @@ inline constexpr const base::FilePath::CharType kManifestFileName[] =
 class Manifest final {
  public:
   using AssetId = std::string;
+  using SolutionRecipeId = std::string;
   using UseCaseName = std::string;
 
   enum class ParseError {
@@ -54,6 +60,7 @@ class Manifest final {
     kDuplicateIdentifier,
     kMissingIdentifier,
     kConflictingComponent,
+    kInvalidUiMetadata,
   };
 
   // LINT.IfChange(UninstallReason)
@@ -62,12 +69,15 @@ class Manifest final {
     kInsufficientDisk = 1,
     kDisallowedByPolicy = 2,
     kDeviceNotCapable = 3,
-    kParseError = 4,
+    // kParseError = 4,  // Obsolete: load errors no longer uninstall assets.
     kDisallowedByUser = 5,
     kObsolete = 6,
     kEvicted = 7,
     kUserRequested = 8,
-    kMaxValue = kUserRequested,
+    kInterruptedUninstallOrInvalidDir = 9,
+    kTargetVersionChanged = 10,
+    kIncompleteDownload = 11,
+    kMaxValue = kIncompleteDownload,
   };
   // LINT.ThenChange(//tools/metrics/histograms/metadata/optimization/enums.xml:OnDeviceModelUninstallReason)
 
@@ -111,8 +121,18 @@ class Manifest final {
   std::vector<UseCaseName> GetUseCasesRequiringAsset(
       const AssetId& asset_id) const;
 
-  // Returns the identifiers of the Assets required for a single use case.
-  // Returns nullopt if the use case is not defined in the manifest.
+  // Returns true if `solution_id` is quarantined by the manifest or via
+  // `kOnDeviceModelQuarantine`.
+  bool IsSolutionQuarantined(const SolutionRecipeId& solution_id) const;
+
+  // Returns the identifiers of the Assets required by `solution_id`, or nullopt
+  // if `solution_id` is not defined in the narrowed manifest.
+  base::optional_ref<const absl::flat_hash_set<AssetId>>
+  GetRequiredAssetsForSolution(const SolutionRecipeId& solution_id) const;
+
+  // Returns the identifiers of the Assets required for a single use case's
+  // configured solution. Returns nullopt if the use case is not defined in the
+  // manifest.
   base::optional_ref<const absl::flat_hash_set<AssetId>> GetRequiredAssets(
       const UseCaseName& use_case) const;
   // Returns the identifiers of all of the Assets for the given use_cases.
@@ -140,13 +160,31 @@ class Manifest final {
   proto::Assets assets_;
   // A map from public key to the factory's manifest's OnDemandComponent.
   absl::flat_hash_map<std::string, std::string> asset_id_by_public_key_;
-  // Precomputed required assets for each use case in device_category_config_.
-  absl::flat_hash_map<UseCaseName, absl::flat_hash_set<AssetId>>
-      required_assets_by_use_case_;
+  // Precomputed required assets for each solution in `recipes_`.
+  absl::flat_hash_map<SolutionRecipeId, absl::flat_hash_set<AssetId>>
+      required_assets_by_solution_;
 
   // The reason to give for uninstalling an asset not listed in this manifest.
   UninstallReason uninstall_reason_ = UninstallReason::kObsolete;
 };
+
+struct ManifestUiMetadata {
+  OnDeviceModelCategory category;
+  std::string display_name;
+};
+
+// Resolves the OnDeviceBaseModel for a manifest component, preferring the
+// explicit `component.model_id()` field and falling back to `asset_id` for
+// legacy manifests.
+// TODO(crbug.com/582309438): Remove fallback once a new manifest is synced.
+OnDeviceBaseModel GetBaseModelForComponent(
+    const std::string& asset_id,
+    const proto::OnDemandComponent& component);
+
+// Returns parsed UI metadata for `component` if its `category` is recognized
+// and its `display_name` is non-empty, or std::nullopt otherwise.
+std::optional<ManifestUiMetadata> GetManifestUiMetadata(
+    const proto::OnDemandComponent& component);
 
 }  // namespace optimization_guide
 

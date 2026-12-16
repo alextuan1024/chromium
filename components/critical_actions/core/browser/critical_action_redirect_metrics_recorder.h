@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "base/containers/flat_set.h"
 #include "base/containers/lru_cache.h"
 #include "components/critical_actions/core/browser/critical_action_types.h"
 
@@ -28,6 +29,7 @@ namespace critical_actions {
 class CriticalActionRedirectMetricsRecorder {
  public:
   // `cache_capacity` is the maximum number of visits tracked by each cache.
+  // Must be positive.
   explicit CriticalActionRedirectMetricsRecorder(size_t cache_capacity);
   CriticalActionRedirectMetricsRecorder(
       const CriticalActionRedirectMetricsRecorder&) = delete;
@@ -46,6 +48,9 @@ class CriticalActionRedirectMetricsRecorder {
   void OnActionResolvedToVisit(int64_t visit_id,
                                ActionSource source,
                                ActionType action_type);
+
+  // Drops cached actions and redirect state for `visit_ids` without recording.
+  void RemoveVisits(const base::flat_set<int64_t>& visit_ids);
 
   // Drops all cached visits and actions without recording.
   void Clear();

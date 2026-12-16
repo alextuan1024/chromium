@@ -7,13 +7,14 @@
 
 #import <memory>
 
+#import "base/observer_list.h"
+#import "base/observer_list_types.h"
 #import "base/scoped_observation.h"
 #import "ios/chrome/browser/find_in_page/model/find_in_page_response_delegate.h"
 #import "ios/web/public/web_state_observer.h"
 #import "ios/web/public/web_state_user_data.h"
 
 @class FindInPageController;
-class FullscreenController;
 @protocol FullscreenCommands;
 class ScopedForceFullscreen;
 
@@ -23,6 +24,18 @@ class ScopedForceFullscreen;
 class FindTabHelper final : public web::WebStateObserver,
                             public web::WebStateUserData<FindTabHelper> {
  public:
+  // Observer notified when Find UI active state changes or this helper is
+  // destroyed.
+  class Observer : public base::CheckedObserver {
+   public:
+    // Called when the Find UI active state of `helper` transitions to
+    // `active`. Not called when the state is set to its current value.
+    virtual void OnFindUIActiveChanged(FindTabHelper* helper, bool active);
+    // Called when `helper` is being destroyed. Observers must unregister (or
+    // reset their `ScopedObservation`) before returning.
+    virtual void OnFindTabHelperDestroyed(FindTabHelper* helper);
+  };
+
   enum FindDirection {
     FORWARD,
     REVERSE,
@@ -35,12 +48,8 @@ class FindTabHelper final : public web::WebStateObserver,
 
   void DismissFindNavigator();
 
-  // Sets the full screen controller that will passed to the
-  // `FindInPageController`.
-  void SetFullscreenController(FullscreenController* fullscreen_controller);
-
-  // Sets the fullscreen handler that will be passed to the
-  // `FindInPageController` (refactored).
+  // Sets the fullscreen handler used to force fullscreen while Find in Page is
+  // active.
   void SetFullscreenHandler(id<FullscreenCommands> fullscreen_handler);
 
   void SetResponseDelegate(id<FindInPageResponseDelegate> response_delegate);
@@ -53,6 +62,8 @@ class FindTabHelper final : public web::WebStateObserver,
   // tab inside a WebStateList, see `IsFindNavigatorVisibleInTab` instead.
   bool IsFindUIActive() const;
   void SetFindUIActive(bool active);
+  void AddObserver(Observer* observer);
+  void RemoveObserver(Observer* observer);
   void PersistSearchTerm();
   void RestoreSearchTerm();
 
@@ -84,6 +95,10 @@ class FindTabHelper final : public web::WebStateObserver,
   // Manage the registration of this instance as a WebStateObserver.
   base::ScopedObservation<web::WebState, web::WebStateObserver> observation_{
       this};
+
+  // Registered observers notified of Find UI active state changes and
+  // destruction.
+  base::ObserverList<Observer, true> observers_;
 };
 
 #endif  // IOS_CHROME_BROWSER_FIND_IN_PAGE_MODEL_FIND_TAB_HELPER_H_

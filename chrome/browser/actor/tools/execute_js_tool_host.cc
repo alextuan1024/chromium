@@ -12,11 +12,12 @@
 #include "base/strings/string_util.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
-#include "chrome/browser/actor/actor_surface.h"
 #include "chrome/browser/actor/actor_task.h"
 #include "chrome/browser/actor/aggregated_journal_render_frame_binder.h"
+#include "chrome/browser/actor/tools/sensitive_data_taint.h"
 #include "chrome/common/actor/action_result.h"
 #include "chrome/common/actor/actor_constants.h"
+#include "components/actor/core/actor_surface.h"
 #include "components/actor/core/actor_util.h"
 #include "components/actor/core/aggregated_journal.h"
 #include "components/actor/public/mojom/actor_types.mojom.h"
@@ -35,6 +36,11 @@ namespace {
 // renderer can report its own, more specific, timeout first.
 constexpr base::TimeDelta kRendererTimeoutSlack = base::Seconds(1);
 
+constexpr char kDocumentTaintedMessage[] =
+    "An actor tool filled sensitive data, such as credentials, payment "
+    "details, or personal information, into this document or a document its "
+    "script could access.";
+
 }  // namespace
 
 ExecuteJsToolHost::ExecuteJsToolHost(
@@ -42,21 +48,33 @@ ExecuteJsToolHost::ExecuteJsToolHost(
     ToolDelegate& tool_delegate,
     ActorSurfaceHandle target_actor_surface_handle,
     const base::UnguessableToken& target_document_id,
-    mojom::ToolActionPtr action)
+    std::string script_code,
+    uint32_t timeout_ms)
     : Tool(task_id, tool_delegate),
       actor_surface_handle_(target_actor_surface_handle),
       target_document_id_(target_document_id),
-      action_(std::move(action)) {}
+      script_code_(std::move(script_code)),
+      timeout_ms_(timeout_ms) {}
 
 ExecuteJsToolHost::~ExecuteJsToolHost() {
   TearDown();
 }
 
 void ExecuteJsToolHost::TearDown() {
+  // Unless the renderer finished the tool, cancel it there, whatever ended it
+  // early, e.g. its tab moving to another window or closing. Otherwise, its
+  // script could keep blocking the renderer, which other pages can share,
+  // until the script times out.
+  if (lifecycle_ == Lifecycle::kInvokeSent) {
+    CancelInRenderer();
+  }
+  lifecycle_ = Lifecycle::kDone;
   timeout_timer_.Stop();
   Observe(nullptr);
   tab_will_detach_subscription_ = {};
+  document_tainted_subscription_ = {};
   target_document_render_frame_.reset();
+  canceller_.reset();
   weak_ptr_factory_.InvalidateWeakPtrs();
 }
 
@@ -87,6 +105,11 @@ mojom::ActionResultPtr ExecuteJsToolHost::TimeOfUseValidation(
                       /*requires_page_stabilization=*/false,
                       "ExecuteJs only runs in the main frame's document.");
   }
+  if (CanScriptReachTaintedDocument(*target_frame)) {
+    return MakeResult(mojom::ActionResultCode::kExecuteJsDocumentTainted,
+                      /*requires_page_stabilization=*/false,
+                      kDocumentTaintedMessage);
+  }
 
   target_frame_tree_node_id_ = target_frame->GetFrameTreeNodeId();
   target_document_ = target_frame->GetWeakDocumentPtr();
@@ -108,14 +131,27 @@ void ExecuteJsToolHost::Invoke(DeprecatedToolCallback callback) {
                        MakeResult(mojom::ActionResultCode::kFrameWentAway)));
     return;
   }
+  // Check again right before running the script, rather than relying on
+  // `TimeOfUseValidation()` alone, as a script must never run where it could
+  // read sensitive data.
+  if (CanScriptReachTaintedDocument(*frame)) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(
+            std::move(callback),
+            MakeResult(mojom::ActionResultCode::kExecuteJsDocumentTainted,
+                       /*requires_page_stabilization=*/false,
+                       kDocumentTaintedMessage)));
+    return;
+  }
 
   AggregatedJournalRenderFrameBinder::EnsureBound(journal(), *frame);
   tool_done_callback_ = std::move(callback);
 
-  const auto& execute_js_action = action_->get_execute_js();
-
   auto invocation = actor::mojom::ToolInvocation::New();
-  invocation->action = action_->Clone();
+  invocation->action =
+      mojom::ToolAction::NewExecuteJs(mojom::ExecuteJsAction::New(
+          script_code_, timeout_ms_, canceller_.BindNewPipeAndPassReceiver()));
   invocation->task_id = task_id();
   invocation->target =
       actor::mojom::ToolTarget::NewDomNodeId(kRootElementDomNodeId);
@@ -136,12 +172,13 @@ void ExecuteJsToolHost::Invoke(DeprecatedToolCallback callback) {
         base::BindRepeating(&ExecuteJsToolHost::OnTabWillBeRemoved,
                             weak_ptr_factory_.GetWeakPtr()));
   }
+  document_tainted_subscription_ = RegisterDocumentTaintedCallback(
+      base::BindRepeating(&ExecuteJsToolHost::OnDocumentTainted,
+                          weak_ptr_factory_.GetWeakPtr()));
 
   // Mirror the renderer's handling of the timeout.
   base::TimeDelta timeout =
-      execute_js_action->timeout_ms
-          ? base::Milliseconds(execute_js_action->timeout_ms)
-          : kExecuteJsDefaultTimeout;
+      timeout_ms_ ? base::Milliseconds(timeout_ms_) : kExecuteJsDefaultTimeout;
   timeout = std::min(timeout, kExecuteJsMaxTimeout);
   timeout_timer_.Start(FROM_HERE, timeout + kRendererTimeoutSlack,
                        base::BindOnce(&ExecuteJsToolHost::OnToolTimeout,
@@ -150,19 +187,15 @@ void ExecuteJsToolHost::Invoke(DeprecatedToolCallback callback) {
 
 void ExecuteJsToolHost::Cancel() {
   if (lifecycle_ == Lifecycle::kInvokeSent) {
-    if (target_document_render_frame_) {
-      target_document_render_frame_->CancelTool(task_id());
-    }
     PostErrorResult(std::move(tool_done_callback_),
                     mojom::ActionResultCode::kInvokeCanceled);
   }
 }
 
 std::string ExecuteJsToolHost::DebugString() const {
-  return absl::StrFormat(
-      "ExecuteJsToolHost: script_code:%s",
-      base::TruncateUTF8ToByteSize(action_->get_execute_js()->script_code,
-                                   kExecuteJsMaxLoggedScriptBytes));
+  return absl::StrFormat("ExecuteJsToolHost: script_code:%s",
+                         base::TruncateUTF8ToByteSize(
+                             script_code_, kExecuteJsMaxLoggedScriptBytes));
 }
 
 GURL ExecuteJsToolHost::JournalURL() const {
@@ -229,9 +262,28 @@ void ExecuteJsToolHost::OnToolInvoked(mojom::ActionResultPtr result) {
     return;
   }
 
+  auto* frame = target_document_.AsRenderFrameHostIfValid();
+  if (!frame) {
+    lifecycle_ = Lifecycle::kDone;
+    PostErrorResult(std::move(tool_done_callback_),
+                    mojom::ActionResultCode::kFrameWentAway,
+                    "Target frame is no longer valid.");
+    return;
+  }
+  const bool became_tainted = CanScriptReachTaintedDocument(*frame);
+
   lifecycle_ = Lifecycle::kDone;
   auto callback = std::move(tool_done_callback_);
   TearDown();
+
+  if (became_tainted) {
+    if (callback) {
+      std::move(callback).Run(MakeResult(
+          mojom::ActionResultCode::kExecuteJsDocumentTainted,
+          /*requires_page_stabilization=*/false, kDocumentTaintedMessage));
+    }
+    return;
+  }
 
   // The renderer already truncates long results and console output, but don't
   // rely on it.
@@ -244,10 +296,31 @@ void ExecuteJsToolHost::OnToolInvoked(mojom::ActionResultPtr result) {
   }
 }
 
+void ExecuteJsToolHost::OnDocumentTainted(
+    content::RenderFrameHost& tainted_rfh) {
+  if (lifecycle_ != Lifecycle::kInvokeSent) {
+    return;
+  }
+  auto* frame = target_document_.AsRenderFrameHostIfValid();
+  if (!frame) {
+    PostErrorResult(std::move(tool_done_callback_),
+                    mojom::ActionResultCode::kFrameWentAway,
+                    "Target frame is no longer valid.");
+    return;
+  }
+  if (CanScriptReachTaintedDocument(*frame)) {
+    // Actively cancel the running script in the renderer via `TearDown()` so an
+    // in-flight async script cannot read or exfiltrate sensitive data filled
+    // concurrently.
+    PostErrorResult(std::move(tool_done_callback_),
+                    mojom::ActionResultCode::kExecuteJsDocumentTainted,
+                    kDocumentTaintedMessage);
+  }
+}
+
 void ExecuteJsToolHost::PostErrorResult(DeprecatedToolCallback tool_callback,
                                         mojom::ActionResultCode code,
                                         const std::string& message) {
-  lifecycle_ = Lifecycle::kDone;
   TearDown();
   if (tool_callback) {
     std::move(tool_callback)
@@ -256,12 +329,21 @@ void ExecuteJsToolHost::PostErrorResult(DeprecatedToolCallback tool_callback,
 }
 
 void ExecuteJsToolHost::OnToolTimeout() {
-  if (target_document_render_frame_) {
-    target_document_render_frame_->CancelTool(task_id());
-  }
   PostErrorResult(std::move(tool_done_callback_),
                   mojom::ActionResultCode::kExecuteJsTimeout,
                   "The renderer did not finish the script in time.");
+}
+
+void ExecuteJsToolHost::CancelInRenderer() {
+  // The renderer handles `CancelTool()` on its main thread, which the script
+  // blocks while it runs, so also cancel through `canceller_`, which the
+  // renderer handles off the main thread.
+  if (canceller_) {
+    canceller_->Cancel();
+  }
+  if (target_document_render_frame_) {
+    target_document_render_frame_->CancelTool(task_id());
+  }
 }
 
 void ExecuteJsToolHost::RenderFrameDeleted(content::RenderFrameHost* rfh) {
@@ -293,9 +375,6 @@ void ExecuteJsToolHost::DidStartNavigation(
       !navigation_handle->IsSameDocument()) {
     // The RenderFrame, and the tool in it, can outlive the document, so stop
     // the tool rather than let it wait for a promise until its timeout.
-    if (target_document_render_frame_) {
-      target_document_render_frame_->CancelTool(task_id());
-    }
     PostErrorResult(std::move(tool_done_callback_),
                     mojom::ActionResultCode::kExecuteJsNavigated,
                     "The target frame navigated while the script was running.");

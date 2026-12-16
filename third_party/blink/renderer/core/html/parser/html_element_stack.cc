@@ -36,8 +36,11 @@
 #include "third_party/blink/renderer/core/html/html_html_element.h"
 #include "third_party/blink/renderer/core/html/html_template_element.h"
 #include "third_party/blink/renderer/core/html_names.h"
+#include "third_party/blink/renderer/core/mathml/mathml_element.h"
 #include "third_party/blink/renderer/core/mathml_names.h"
+#include "third_party/blink/renderer/core/svg/svg_element.h"
 #include "third_party/blink/renderer/core/svg_names.h"
+#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 
 namespace blink {
 
@@ -136,7 +139,7 @@ inline bool IsTableRowScopeMarker(HTMLStackItem* item) {
   return item->IsDocumentFragmentNode();
 }
 
-inline bool IsForeignContentScopeMarker(HTMLStackItem* item) {
+inline bool IsForeignContentScopeMarker(const HTMLStackItem* item) {
   return item->IsInHTMLNamespace() ||
          HTMLElementStack::IsMathMLTextIntegrationPoint(item) ||
          HTMLElementStack::IsHTMLIntegrationPoint(item);
@@ -157,11 +160,7 @@ inline bool IsHTMLPElement(HTMLStackItem* item) {
 
 }  // namespace
 
-HTMLElementStack::HTMLElementStack()
-    : root_node_(nullptr),
-      head_element_(nullptr),
-      body_element_(nullptr),
-      stack_depth_(0) {}
+HTMLElementStack::HTMLElementStack() = default;
 
 bool HTMLElementStack::HasOnlyOneElement() const {
   return !TopStackItem()->NextItemInStack();
@@ -194,6 +193,7 @@ void HTMLElementStack::PopAll() {
   root_node_ = nullptr;
   head_element_ = nullptr;
   body_element_ = nullptr;
+  open_templates_.clear();
   stack_depth_ = 0;
   while (top_) {
     Node& node = *TopNode();
@@ -263,34 +263,74 @@ void HTMLElementStack::PopUntilTableRowScopeMarker() {
     Pop();
 }
 
+namespace {
+
+template <typename T>
+bool IsMathMLTextIntegrationPointImpl(const T& node) {
+  return node.HasTagName(mathml_names::kMiTag) ||
+         node.HasTagName(mathml_names::kMoTag) ||
+         node.HasTagName(mathml_names::kMnTag) ||
+         node.HasTagName(mathml_names::kMsTag) ||
+         node.HasTagName(mathml_names::kMtextTag);
+}
+
+const AtomicString& GetEncodingAttribute(const HTMLStackItem& item) {
+  const Attribute* attr = item.GetAttributeItem(mathml_names::kEncodingAttr);
+  return attr ? attr->Value() : g_null_atom;
+}
+
+const AtomicString& GetEncodingAttribute(const Element& element) {
+  return element.FastGetAttribute(mathml_names::kEncodingAttr);
+}
+
+template <typename T>
+bool IsHTMLIntegrationPointImpl(const T& node) {
+  if (node.HasTagName(mathml_names::kAnnotationXmlTag)) {
+    const AtomicString& encoding = GetEncodingAttribute(node);
+    return encoding &&
+           (EqualIgnoringAsciiCase(encoding, "text/html") ||
+            EqualIgnoringAsciiCase(encoding, "application/xhtml+xml"));
+  }
+  return node.HasTagName(svg_names::kForeignObjectTag) ||
+         node.HasTagName(svg_names::kDescTag) ||
+         node.HasTagName(svg_names::kTitleTag);
+}
+
+}  // namespace
+
 // http://www.whatwg.org/specs/web-apps/current-work/multipage/tree-construction.html#mathml-text-integration-point
-bool HTMLElementStack::IsMathMLTextIntegrationPoint(HTMLStackItem* item) {
+// static
+bool HTMLElementStack::IsMathMLTextIntegrationPoint(const HTMLStackItem* item) {
   if (!item->IsElementNode())
     return false;
-  return item->HasTagName(mathml_names::kMiTag) ||
-         item->HasTagName(mathml_names::kMoTag) ||
-         item->HasTagName(mathml_names::kMnTag) ||
-         item->HasTagName(mathml_names::kMsTag) ||
-         item->HasTagName(mathml_names::kMtextTag);
+  return IsMathMLTextIntegrationPointImpl(*item);
+}
+
+// static
+bool HTMLElementStack::IsMathMLTextIntegrationPoint(const Element& element) {
+  return IsMathMLTextIntegrationPointImpl(element);
 }
 
 // http://www.whatwg.org/specs/web-apps/current-work/multipage/tree-construction.html#html-integration-point
-bool HTMLElementStack::IsHTMLIntegrationPoint(HTMLStackItem* item) {
+// static
+bool HTMLElementStack::IsHTMLIntegrationPoint(const HTMLStackItem* item) {
   if (!item->IsElementNode())
     return false;
-  if (item->HasTagName(mathml_names::kAnnotationXmlTag)) {
-    Attribute* encoding_attr =
-        item->GetAttributeItem(mathml_names::kEncodingAttr);
-    if (encoding_attr) {
-      const String& encoding = encoding_attr->Value();
-      return EqualIgnoringAsciiCase(encoding, "text/html") ||
-             EqualIgnoringAsciiCase(encoding, "application/xhtml+xml");
+  return IsHTMLIntegrationPointImpl(*item);
+}
+
+// static
+bool HTMLElementStack::IsHTMLIntegrationPoint(const Element& element) {
+  return IsHTMLIntegrationPointImpl(element);
+}
+
+const HTMLStackItem* HTMLElementStack::ForeignContentScopeMarker() const {
+  for (const HTMLStackItem* item = top_; item; item = item->NextItemInStack()) {
+    if (IsForeignContentScopeMarker(item)) {
+      return item;
     }
-    return false;
   }
-  return item->HasTagName(svg_names::kForeignObjectTag) ||
-         item->HasTagName(svg_names::kDescTag) ||
-         item->HasTagName(svg_names::kTitleTag);
+  return nullptr;
 }
 
 void HTMLElementStack::PopUntilForeignContentScopeMarker() {
@@ -346,6 +386,7 @@ void HTMLElementStack::InsertAbove(HTMLStackItem* item,
   DCHECK(!item->HasTagName(html_names::kHTMLTag));
   DCHECK(!item->HasTagName(html_names::kHeadTag));
   DCHECK(!item->HasTagName(html_names::kBodyTag));
+  DCHECK(!item->MatchesHTMLTag(HTMLTag::kTemplate));
   DCHECK(root_node_);
   if (item_below == top_) {
     Push(item);
@@ -403,6 +444,9 @@ HTMLStackItem* HTMLElementStack::Topmost(html_names::HTMLTag tag) const {
   // kUnknown by itself is not enough to uniquely identify a tag. This code
   // should only be called with HTMLTags other than kUnknown.
   DCHECK_NE(tag, HTMLTag::kUnknown);
+  if (tag == HTMLTag::kTemplate) {
+    return open_templates_.empty() ? nullptr : open_templates_.back().Get();
+  }
   for (HTMLStackItem* item = top_.Get(); item; item = item->NextItemInStack()) {
     if (item->IsHTMLNamespace() && tag == item->GetHTMLTag()) {
       return item;
@@ -497,7 +541,9 @@ bool HTMLElementStack::InButtonScope(html_names::HTMLTag tag) const {
 }
 
 bool HTMLElementStack::HasTemplateInHTMLScope() const {
-  return InScopeCommon<IsRootNode>(top_.Get(), HTMLTag::kTemplate);
+  DCHECK_EQ(!open_templates_.empty(),
+            InScopeCommon<IsRootNode>(top_.Get(), HTMLTag::kTemplate));
+  return !open_templates_.empty();
 }
 
 Element* HTMLElementStack::HtmlElement() const {
@@ -518,10 +564,18 @@ ContainerNode* HTMLElementStack::RootNode() const {
 void HTMLElementStack::PushCommon(HTMLStackItem* item) {
   DCHECK(root_node_);
 
+  if (RuntimeEnabledFeatures::HTMLParserTrackOpenElementsEnabled()) {
+    if (auto* element = DynamicTo<Element>(item->GetNode())) {
+      element->BeginParsingChildren();
+    }
+  }
   stack_depth_++;
   item->has_p_element_in_button_scope_ =
       IsHTMLPElement(item) || (!IsButtonScopeMarker(item) && top_ &&
                                top_->has_p_element_in_button_scope_);
+  if (item->MatchesHTMLTag(HTMLTag::kTemplate)) {
+    open_templates_.push_back(item);
+  }
   item->SetNextItemInStack(top_.Release());
   top_ = item;
 }
@@ -532,6 +586,10 @@ void HTMLElementStack::PopCommon() {
   DCHECK(!TopStackItem()->HasTagName(html_names::kBodyTag) || !body_element_);
   Top()->FinishParsingChildren();
 
+  if (TopStackItem()->MatchesHTMLTag(HTMLTag::kTemplate)) {
+    DCHECK_EQ(open_templates_.back(), TopStackItem());
+    open_templates_.pop_back();
+  }
   top_ = top_->ReleaseNextItemInStack();
 
   stack_depth_--;
@@ -540,6 +598,7 @@ void HTMLElementStack::PopCommon() {
 void HTMLElementStack::RemoveNonTopCommon(Element* element) {
   DCHECK(!IsA<HTMLHtmlElement>(element));
   DCHECK(!IsA<HTMLBodyElement>(element));
+  DCHECK(!IsA<HTMLTemplateElement>(element));
   DCHECK_NE(Top(), element);
   HeapVector<Member<HTMLStackItem>> items_above;
   for (HTMLStackItem* item = top_.Get(); item; item = item->NextItemInStack()) {
@@ -593,6 +652,8 @@ void HTMLElementStack::Replace(HTMLStackItem* old_item,
   DCHECK(old_item);
   DCHECK(new_item);
   DCHECK(!new_item->NextItemInStack());
+  DCHECK(!old_item->MatchesHTMLTag(HTMLTag::kTemplate));
+  DCHECK(!new_item->MatchesHTMLTag(HTMLTag::kTemplate));
   HTMLStackItem* previous_item = nullptr;
   HeapVector<Member<HTMLStackItem>> items_above;
   for (HTMLStackItem* item = top_.Get(); item; item = item->NextItemInStack()) {
@@ -604,6 +665,12 @@ void HTMLElementStack::Replace(HTMLStackItem* old_item,
       new_item->SetNextItemInStack(old_item->ReleaseNextItemInStack());
       items_above.push_back(new_item);
       UpdatePElementInButtonScope(items_above);
+      if (RuntimeEnabledFeatures::HTMLParserTrackOpenElementsEnabled()) {
+        // The new element takes the place of the old one on the stack, so the
+        // old one is no longer being parsed.
+        new_item->GetElement()->BeginParsingChildren();
+        old_item->GetElement()->FinishParsingChildren();
+      }
       return;
     }
     items_above.push_back(item);
@@ -618,6 +685,7 @@ void HTMLElementStack::Trace(Visitor* visitor) const {
   visitor->Trace(root_node_);
   visitor->Trace(head_element_);
   visitor->Trace(body_element_);
+  visitor->Trace(open_templates_);
 }
 
 #ifndef NDEBUG

@@ -9,9 +9,11 @@
 #include <string>
 #include <utility>
 
+#include "base/environment.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
+#include "base/nix/xdg_util.h"
 #include "base/run_loop.h"
 #include "base/scoped_environment_variable_override.h"
 #include "base/strings/strcat.h"
@@ -22,6 +24,7 @@
 #include "chrome/browser/profiles/profile_attributes_entry.h"
 #include "chrome/browser/profiles/profile_attributes_init_params.h"
 #include "chrome/browser/profiles/profile_attributes_storage.h"
+#include "chrome/browser/profiles/profile_avatar_icon_util.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/shell_integration_linux.h"
 #include "chrome/browser/ui/ui_features.h"
@@ -323,7 +326,11 @@ TEST_F(ProfileShortcutManagerLinuxTest, AvatarChangeChangesIconPath) {
 
   // Desktop environments cache icons by path, so a new icon must get a new
   // path, and the old icon is cleaned up.
-  GetEntry()->SetAvatarIconIndex(GetEntry()->GetAvatarIconIndex() == 1 ? 2 : 1);
+  const size_t modern_avatar_index = profiles::GetModernAvatarIconStartIndex();
+  GetEntry()->SetAvatarIconIndex(GetEntry()->GetAvatarIconIndex() ==
+                                         modern_avatar_index
+                                     ? modern_avatar_index + 1
+                                     : modern_avatar_index);
   Flush();
 
   const base::FilePath new_icon_path = GetIconPath();
@@ -388,4 +395,24 @@ TEST(ProfileShortcutManagerLinuxIconTest, BadgeIconWithAvatar) {
   // Without an app icon, there's nothing to badge.
   EXPECT_TRUE(profiles::internal::BadgeIconWithAvatar(SkBitmap(), avatar)
                   .drawsNothing());
+}
+
+TEST(ProfileShortcutManagerLinuxSandboxTest, IsRunningInSandboxedPackage) {
+  base::ScopedEnvironmentVariableOverride prefix_unset(
+      "CHROME_WEB_APP_DESKTOP_ID_PREFIX");
+  base::Environment env;
+
+  for (auto sandbox_type :
+       {base::nix::AppSandbox::kFlatpak, base::nix::AppSandbox::kSnap}) {
+    base::nix::ScopedAppSandboxOverrideForTesting sandbox(sandbox_type);
+    EXPECT_TRUE(profiles::internal::IsRunningInSandboxedPackage(env));
+  }
+
+  base::nix::ScopedAppSandboxOverrideForTesting sandbox(
+      base::nix::AppSandbox::kNone);
+  EXPECT_FALSE(profiles::internal::IsRunningInSandboxedPackage(env));
+
+  base::ScopedEnvironmentVariableOverride prefix(
+      "CHROME_WEB_APP_DESKTOP_ID_PREFIX", "org.example.");
+  EXPECT_TRUE(profiles::internal::IsRunningInSandboxedPackage(env));
 }

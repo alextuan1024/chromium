@@ -16,10 +16,12 @@
 #include "base/functional/callback_helpers.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
+#include "base/metrics/field_trial_params.h"
 #include "base/notreached.h"
 #include "base/run_loop.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
 #include "base/task/current_thread.h"
 #include "base/test/gmock_expected_support.h"
@@ -58,6 +60,7 @@
 #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom.h"
 #include "services/on_device_model/public/cpp/capabilities.h"
 #include "services/on_device_model/public/cpp/features.h"
+#include "services/on_device_model/public/cpp/tool_validation.h"
 #include "services/on_device_model/public/mojom/on_device_model.mojom.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -312,8 +315,8 @@ class AILanguageModelTest : public AITestUtils::AITestBase {
     *config.mutable_feature_metadata() =
         optimization_guide::AnyWrapProto(metadata);
 
-    config.set_feature(proto::ModelExecutionFeature::
-                           MODEL_EXECUTION_FEATURE_PROMPT_API);
+    config.set_feature(
+        proto::ModelExecutionFeature::MODEL_EXECUTION_FEATURE_PROMPT_API);
 
     proto::SolutionConfig solution_config;
     *solution_config.mutable_feature() = config;
@@ -376,6 +379,32 @@ class AILanguageModelTest : public AITestUtils::AITestBase {
 
     auto result = language_model_client.result().Take();
     EXPECT_OK(result);
+  }
+
+  static std::vector<std::string> MakeRepeatingLoopChunks() {
+    // "#PetHacks " has a 10-byte period; with default min_repeat_bytes=20 and
+    // min_consecutive_repeats=5, its 20-byte double period
+    // ("#PetHacks #PetHacks ") repeats 5 times on chunk 10.
+    return std::vector<std::string>(12, "#PetHacks ");
+  }
+
+  void ExpectPromptHaltedForRepetition(
+      blink::mojom::AILanguageModel& session,
+      const std::vector<std::string>& chunks,
+      size_t expected_streamed_chunks,
+      std::vector<std::string>* out_thoughts = nullptr) {
+    fake_broker_->settings().set_execute_result(chunks);
+    AITestUtils::TestStreamingResponder responder;
+    session.Prompt(MakeInput("p"), /*constraint=*/nullptr,
+                   /*thinking_effort=*/std::nullopt, responder.BindRemote());
+    EXPECT_FALSE(responder.WaitForCompletion());
+    EXPECT_EQ(
+        responder.error_status(),
+        blink::mojom::ModelStreamingResponseStatus::kErrorResponseLowQuality);
+    EXPECT_EQ(responder.responses().size(), expected_streamed_chunks);
+    if (out_thoughts) {
+      *out_thoughts = responder.thoughts();
+    }
   }
 
  protected:
@@ -1550,7 +1579,6 @@ TEST_F(AILanguageModelTest, MultimodalInput) {
               ElementsAreArray({"UfooEU<image>EU<audio>EM"}));
 }
 
-
 TEST_F(AILanguageModelTest, MeasureInputUsage) {
   auto session = CreateSession();
   base::test::TestFuture<std::optional<uint32_t>> measure_future;
@@ -1628,17 +1656,21 @@ TEST_F(AILanguageModelTest, ConcurrentInterleavedPromptsAcrossSessions) {
 
   EXPECT_TRUE(responder1a.WaitForCompletion());
   EXPECT_THAT(responder1a.responses(), ElementsAreArray({"Ss1E", "UoneEM"}));
+  EXPECT_EQ(responder1a.execution_duration(), base::Seconds(5));
 
   EXPECT_TRUE(responder1b.WaitForCompletion());
   EXPECT_THAT(responder1b.responses(),
               ElementsAreArray({"Ss1E", "UoneEM", "UtwoEM"}));
+  EXPECT_EQ(responder1b.execution_duration(), base::Seconds(5));
 
   EXPECT_TRUE(responder2a.WaitForCompletion());
   EXPECT_THAT(responder2a.responses(), ElementsAreArray({"Ss2E", "UalphaEM"}));
+  EXPECT_EQ(responder2a.execution_duration(), base::Seconds(5));
 
   EXPECT_TRUE(responder2b.WaitForCompletion());
   EXPECT_THAT(responder2b.responses(),
               ElementsAreArray({"Ss2E", "UalphaEM", "UbetaEM"}));
+  EXPECT_EQ(responder2b.execution_duration(), base::Seconds(5));
 }
 
 TEST_F(AILanguageModelTest, Constraint) {
@@ -1709,6 +1741,20 @@ TEST_F(AILanguageModelTest, CrashRecoveryWithInitialPrompts) {
   task_environment()->RunUntilIdle();
 
   EXPECT_THAT(Prompt(*session, MakeInput("bar")),
+              ElementsAre("ShiE", "UfooE", "UbarEM"));
+}
+
+TEST_F(AILanguageModelTest, CrashRecoveryWithInitialPromptsAfterFork) {
+  auto options = blink::mojom::AILanguageModelCreateOptions::New();
+  options->initial_prompts.push_back(MakePrompt(Role::kSystem, "hi"));
+  auto session = CreateSession(std::move(options));
+  Append(*session, MakeInput("foo"));
+
+  auto forked = Fork(*session);
+  fake_broker_->launcher().CrashService();
+  task_environment()->RunUntilIdle();
+
+  EXPECT_THAT(Prompt(*forked, MakeInput("bar")),
               ElementsAre("ShiE", "UfooE", "UbarEM"));
 }
 
@@ -1928,8 +1974,7 @@ TEST_F(AILanguageModelTest, CanCreate_DeviceCapabilities) {
 }
 
 TEST_F(AILanguageModelTest, CanCreate_DeviceAudioCapabilities) {
-  fake_broker_->settings().vram_mb =
-      on_device_model::kAudioVramMinMb - 1;
+  fake_broker_->settings().vram_mb = on_device_model::kAudioVramMinMb - 1;
 
   auto options = blink::mojom::AILanguageModelCreateOptions::New();
   {
@@ -2090,6 +2135,35 @@ TEST_F(AILanguageModelTest,
                   params->default_sampling_params->temperature);
 }
 
+// Test that GetLanguageModelParams resolves asynchronously when the model is
+// already installed and availability was checked without creating a session.
+TEST_F(AILanguageModelTest,
+       GetLanguageModelParamsReturnsValidParamsAfterAvailabilityCheck) {
+  EnsureModelIsReady();
+  // Recreate AIManager with no cached ModelSubscriber while keeping the
+  // preinstalled model in the broker.
+  ai_manager_ =
+      std::make_unique<AIManager>(main_rfh()->GetBrowserContext(), main_rfh());
+
+  base::test::TestFuture<blink::mojom::ModelAvailabilityCheckResult>
+      availability_future;
+  GetAIManagerInterface()->CanCreateLanguageModel(
+      blink::mojom::AILanguageModelCreateOptions::New(),
+      availability_future.GetCallback());
+  EXPECT_EQ(availability_future.Get(),
+            blink::mojom::ModelAvailabilityCheckResult::kAvailable);
+
+  base::test::TestFuture<blink::mojom::AILanguageModelParamsPtr> params_future;
+  ai_manager_->GetLanguageModelParams(params_future.GetCallback());
+  const blink::mojom::AILanguageModelParamsPtr& params = params_future.Get();
+
+  ASSERT_TRUE(!params.is_null());
+  ASSERT_TRUE(!params->default_sampling_params.is_null());
+  EXPECT_EQ(kTestDefaultTopK, params->default_sampling_params->top_k);
+  EXPECT_FLOAT_EQ(kTestDefaultTemperature,
+                  params->default_sampling_params->temperature);
+}
+
 // Test class for `Tool Use` functionality.
 class AILanguageModelOpenLoopToolTest : public AILanguageModelTest {
  public:
@@ -2103,9 +2177,8 @@ class AILanguageModelOpenLoopToolTest : public AILanguageModelTest {
   optimization_guide::proto::SolutionConfig CreateSolution() override {
     auto solution = AILanguageModelTest::CreateSolution();
     // Use higher max tokens to accommodate tool declarations/responses.
-    solution.mutable_feature()
-        ->mutable_input_config()
-        ->set_max_context_tokens(3000);
+    solution.mutable_feature()->mutable_input_config()->set_max_context_tokens(
+        3000);
     return solution;
   }
 
@@ -2787,25 +2860,186 @@ TEST_F(AILanguageModelOpenLoopToolTest, RejectCreateWithFlagDisabled) {
   scoped_feature_list.InitAndDisableFeature(
       blink::features::kAIPromptAPIToolUse);
 
-  std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> tools;
-  tools.push_back(CreateWeatherTool());
-  auto options = blink::mojom::AILanguageModelCreateOptions::New();
-  options->tools = std::move(tools);
+  auto tools_options = blink::mojom::AILanguageModelCreateOptions::New();
+  tools_options->tools.emplace();
+  tools_options->tools->push_back(CreateWeatherTool());
 
-  base::test::TestFuture<blink::mojom::ModelAvailabilityCheckResult> future;
-  GetAIManagerInterface()->CanCreateLanguageModel(options.Clone(),
-                                                  future.GetCallback());
-  EXPECT_EQ(future.Get(), blink::mojom::ModelAvailabilityCheckResult::
-                              kUnavailableModelAdaptationNotAvailable);
+  auto expected_output_options =
+      blink::mojom::AILanguageModelCreateOptions::New();
+  auto expected_tool_call = blink::mojom::AILanguageModelExpected::New();
+  expected_tool_call->type = blink::mojom::AILanguageModelPromptType::kToolCall;
+  expected_output_options->expected_outputs.emplace();
+  expected_output_options->expected_outputs->push_back(
+      std::move(expected_tool_call));
 
-  TestCreateLanguageModelClient client;
-  GetAIManagerRemote()->CreateLanguageModel(client.BindNewPipeAndPassRemote(),
-                                            std::move(options),
-                                            /*monitor=*/mojo::NullRemote());
-  auto result = client.result().Take();
-  ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(result.error().error,
-            blink::mojom::AIManagerCreateClientError::kUnableToCreateSession);
+  std::pair<const char*, blink::mojom::AILanguageModelCreateOptionsPtr>
+      test_cases[] = {
+          {"tools", std::move(tools_options)},
+          {"expected_tool_call_output", std::move(expected_output_options)},
+      };
+  for (auto& [name, options] : test_cases) {
+    SCOPED_TRACE(name);
+    base::test::TestFuture<blink::mojom::ModelAvailabilityCheckResult> future;
+    GetAIManagerInterface()->CanCreateLanguageModel(options.Clone(),
+                                                    future.GetCallback());
+    EXPECT_EQ(future.Get(), blink::mojom::ModelAvailabilityCheckResult::
+                                kUnavailableModelAdaptationNotAvailable);
+
+    TestCreateLanguageModelClient client;
+    GetAIManagerRemote()->CreateLanguageModel(client.BindNewPipeAndPassRemote(),
+                                              std::move(options),
+                                              /*monitor=*/mojo::NullRemote());
+    auto result = client.result().Take();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().error,
+              blink::mojom::AIManagerCreateClientError::kUnableToCreateSession);
+  }
+}
+
+TEST_F(AILanguageModelOpenLoopToolTest, RejectInvalidToolCallRole) {
+  auto make_invalid_tool_call = [](Role role) {
+    base::DictValue arguments;
+    arguments.Set("location", "TestCity");
+    auto prompts =
+        MakeToolCallInput("call_bad_role", "get_weather", std::move(arguments));
+    prompts.front()->role = role;
+    return prompts;
+  };
+
+  for (Role role : {Role::kUser, Role::kSystem}) {
+    SCOPED_TRACE(testing::Message() << role);
+    {
+      auto options = blink::mojom::AILanguageModelCreateOptions::New();
+      options->tools.emplace();
+      options->tools->push_back(CreateWeatherTool());
+      options->initial_prompts = make_invalid_tool_call(role);
+      TestCreateLanguageModelClient client;
+      mojo::test::BadMessageObserver observer;
+      GetAIManagerRemote()->CreateLanguageModel(
+          client.BindNewPipeAndPassRemote(), std::move(options),
+          /*monitor=*/mojo::NullRemote());
+      EXPECT_EQ(observer.WaitForBadMessage(),
+                "Tool calls must use the assistant role.");
+    }
+    {
+      auto session = CreateWeatherSession();
+      AITestUtils::TestStreamingResponder responder;
+      mojo::test::BadMessageObserver observer;
+      session->Prompt(make_invalid_tool_call(role), /*constraint=*/nullptr,
+                      /*thinking_effort=*/std::nullopt, responder.BindRemote());
+      EXPECT_EQ(observer.WaitForBadMessage(),
+                "Tool calls must use the assistant role.");
+    }
+    {
+      auto session = CreateWeatherSession();
+      AITestUtils::TestStreamingResponder responder;
+      mojo::test::BadMessageObserver observer;
+      session->Append(make_invalid_tool_call(role), responder.BindRemote());
+      EXPECT_EQ(observer.WaitForBadMessage(),
+                "Tool calls must use the assistant role.");
+    }
+    {
+      auto session = CreateWeatherSession();
+      mojo::test::BadMessageObserver observer;
+      session->MeasureInputUsage(make_invalid_tool_call(role),
+                                 base::DoNothing());
+      EXPECT_EQ(observer.WaitForBadMessage(),
+                "Tool calls must use the assistant role.");
+    }
+  }
+
+  // Verify a queued Prompt reports a bad message synchronously during dispatch.
+  fake_broker_->settings().set_execute_delay(base::Minutes(1));
+  auto session = CreateWeatherSession();
+  AITestUtils::TestStreamingResponder first_responder;
+  session->Prompt(MakeInput("first"), /*constraint=*/nullptr,
+                  /*thinking_effort=*/std::nullopt,
+                  first_responder.BindRemote());
+  session.FlushForTesting();
+  AITestUtils::TestStreamingResponder second_responder;
+  mojo::test::BadMessageObserver observer;
+  session->Prompt(make_invalid_tool_call(Role::kUser), /*constraint=*/nullptr,
+                  /*thinking_effort=*/std::nullopt,
+                  second_responder.BindRemote());
+  EXPECT_EQ(observer.WaitForBadMessage(),
+            "Tool calls must use the assistant role.");
+  fake_broker_->settings().set_execute_delay(base::TimeDelta());
+}
+
+TEST_F(AILanguageModelOpenLoopToolTest, RejectInvalidToolResponseRole) {
+  auto make_invalid_tool_response = [](Role role) {
+    base::DictValue tool_response;
+    tool_response.Set("callId", "call_bad_role");
+    tool_response.Set("name", "get_weather");
+    base::DictValue result;
+    result.Set("temperature", 72);
+    tool_response.Set("result", std::move(result));
+    std::vector<blink::mojom::AILanguageModelPromptPtr> prompts;
+    prompts.push_back(blink::mojom::AILanguageModelPrompt::New(
+        role,
+        ToVector(blink::mojom::AILanguageModelPromptContent::NewToolResponse(
+            std::move(tool_response))),
+        /*is_prefix=*/false));
+    return prompts;
+  };
+
+  for (Role role : {Role::kAssistant, Role::kSystem}) {
+    SCOPED_TRACE(testing::Message() << role);
+    {
+      auto options = blink::mojom::AILanguageModelCreateOptions::New();
+      options->tools.emplace();
+      options->tools->push_back(CreateWeatherTool());
+      options->initial_prompts = make_invalid_tool_response(role);
+      TestCreateLanguageModelClient client;
+      mojo::test::BadMessageObserver observer;
+      GetAIManagerRemote()->CreateLanguageModel(
+          client.BindNewPipeAndPassRemote(), std::move(options),
+          /*monitor=*/mojo::NullRemote());
+      EXPECT_EQ(observer.WaitForBadMessage(),
+                "Tool responses must use the user role.");
+    }
+    {
+      auto session = CreateWeatherSession();
+      AITestUtils::TestStreamingResponder responder;
+      mojo::test::BadMessageObserver observer;
+      session->Prompt(make_invalid_tool_response(role), /*constraint=*/nullptr,
+                      /*thinking_effort=*/std::nullopt, responder.BindRemote());
+      EXPECT_EQ(observer.WaitForBadMessage(),
+                "Tool responses must use the user role.");
+    }
+    {
+      auto session = CreateWeatherSession();
+      AITestUtils::TestStreamingResponder responder;
+      mojo::test::BadMessageObserver observer;
+      session->Append(make_invalid_tool_response(role), responder.BindRemote());
+      EXPECT_EQ(observer.WaitForBadMessage(),
+                "Tool responses must use the user role.");
+    }
+    {
+      auto session = CreateWeatherSession();
+      mojo::test::BadMessageObserver observer;
+      session->MeasureInputUsage(make_invalid_tool_response(role),
+                                 base::DoNothing());
+      EXPECT_EQ(observer.WaitForBadMessage(),
+                "Tool responses must use the user role.");
+    }
+  }
+
+  // Verify a queued Append reports a bad message synchronously during dispatch.
+  fake_broker_->settings().set_execute_delay(base::Minutes(1));
+  auto session = CreateWeatherSession();
+  AITestUtils::TestStreamingResponder first_responder;
+  session->Prompt(MakeInput("first"), /*constraint=*/nullptr,
+                  /*thinking_effort=*/std::nullopt,
+                  first_responder.BindRemote());
+  session.FlushForTesting();
+  AITestUtils::TestStreamingResponder second_responder;
+  mojo::test::BadMessageObserver observer;
+  session->Append(make_invalid_tool_response(Role::kAssistant),
+                  second_responder.BindRemote());
+  EXPECT_EQ(observer.WaitForBadMessage(),
+            "Tool responses must use the user role.");
+  fake_broker_->settings().set_execute_delay(base::TimeDelta());
 }
 
 // Ensure Prompt rejects tool responses on sessions without the tool capability.
@@ -2930,6 +3164,243 @@ TEST_F(AILanguageModelOpenLoopToolTest,
   EXPECT_TRUE(items_properties->contains("nullable"));
 }
 
+TEST_F(AILanguageModelOpenLoopToolTest,
+       RejectInvalidToolDeclarationsInCreateLanguageModel) {
+  auto make_valid_schema = []() {
+    base::DictValue schema;
+    schema.Set("type", "object");
+    return schema;
+  };
+  auto make_tool = [&](std::string name, std::string description,
+                       base::DictValue schema) {
+    auto tool = blink::mojom::AILanguageModelToolDeclaration::New();
+    tool->name = std::move(name);
+    tool->description = std::move(description);
+    tool->input_schema = std::move(schema);
+    return tool;
+  };
+  auto expect_bad_message =
+      [&](std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> tools,
+          std::string_view expected_substr) {
+        auto options = blink::mojom::AILanguageModelCreateOptions::New();
+        options->tools = std::move(tools);
+        TestCreateLanguageModelClient client;
+        mojo::test::BadMessageObserver observer;
+        GetAIManagerRemote()->CreateLanguageModel(
+            client.BindNewPipeAndPassRemote(), std::move(options),
+            /*monitor=*/mojo::NullRemote());
+        EXPECT_THAT(observer.WaitForBadMessage(),
+                    testing::HasSubstr(expected_substr));
+      };
+
+  // Invalid tool names (empty, leading digit, space, control token, >64B).
+  {
+    std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> tools;
+    tools.push_back(make_tool("", "Desc", make_valid_schema()));
+    expect_bad_message(std::move(tools), "must not be empty");
+  }
+  for (const std::string& bad_name : {
+           std::string("1bad"),
+           std::string("bad name"),
+           std::string("foo<|turn|>bar"),
+           std::string(on_device_model::kMaxToolNameLength + 1, 'a'),
+       }) {
+    SCOPED_TRACE(bad_name);
+    std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> tools;
+    tools.push_back(make_tool(bad_name, "Desc", make_valid_schema()));
+    expect_bad_message(std::move(tools), "Tool name");
+  }
+
+  // Duplicate tool names.
+  {
+    std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> tools;
+    tools.push_back(make_tool("dup_tool", "Desc 1", make_valid_schema()));
+    tools.push_back(make_tool("dup_tool", "Desc 2", make_valid_schema()));
+    expect_bad_message(std::move(tools), "Duplicate tool name");
+  }
+
+  // Empty description and description exceeding limit.
+  {
+    std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> tools;
+    tools.push_back(make_tool("empty_desc", "", make_valid_schema()));
+    expect_bad_message(std::move(tools), "description cannot be empty");
+  }
+  {
+    std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> tools;
+    tools.push_back(make_tool(
+        "long_desc",
+        std::string(on_device_model::kMaxToolDescriptionLength + 1, 'd'),
+        make_valid_schema()));
+    expect_bad_message(std::move(tools), "Tool description exceeds maximum");
+  }
+
+  // Missing or non-"object" `inputSchema.type`.
+  {
+    std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> tools;
+    tools.push_back(make_tool("no_type", "Desc", base::DictValue()));
+    expect_bad_message(std::move(tools), "'type' must be 'object'");
+  }
+  {
+    base::DictValue schema;
+    schema.Set("type", "string");
+    std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> tools;
+    tools.push_back(make_tool("wrong_type", "Desc", std::move(schema)));
+    expect_bad_message(std::move(tools), "'type' must be 'object'");
+  }
+
+  // Tool count exceeding kMaxToolCount.
+  {
+    std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> tools;
+    for (size_t i = 0; i <= on_device_model::kMaxToolCount; ++i) {
+      tools.push_back(make_tool("tool_" + base::NumberToString(i), "Desc",
+                                make_valid_schema()));
+    }
+    expect_bad_message(std::move(tools), "Tool count exceeds maximum");
+  }
+
+  // Excessive schema depth (> kMaxToolSchemaDepth).
+  {
+    base::Value deep(1);
+    for (size_t i = 0; i < on_device_model::kMaxToolSchemaDepth; ++i) {
+      base::ListValue list;
+      list.Append(std::move(deep));
+      deep = base::Value(std::move(list));
+    }
+    base::DictValue schema = make_valid_schema();
+    schema.Set("examples", std::move(deep));
+    std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> tools;
+    tools.push_back(make_tool("deep_tool", "Desc", std::move(schema)));
+    expect_bad_message(std::move(tools), "maximum nesting depth");
+  }
+
+  // Invalid property name and excessive per-object / session property counts.
+  {
+    base::DictValue props;
+    props.Set("bad prop", base::DictValue());
+    base::DictValue schema = make_valid_schema();
+    schema.Set("properties", std::move(props));
+    std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> tools;
+    tools.push_back(make_tool("bad_prop", "Desc", std::move(schema)));
+    expect_bad_message(std::move(tools), "Tool property name");
+  }
+  {
+    base::DictValue props;
+    for (size_t i = 0; i <= on_device_model::kMaxToolSchemaPropertiesPerObject;
+         ++i) {
+      props.Set("p_" + base::NumberToString(i), base::DictValue());
+    }
+    base::DictValue schema = make_valid_schema();
+    schema.Set("properties", std::move(props));
+    std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> tools;
+    tools.push_back(make_tool("wide_tool", "Desc", std::move(schema)));
+    expect_bad_message(std::move(tools), "properties");
+  }
+  {
+    std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> tools;
+    constexpr size_t kPropsPerTool =
+        on_device_model::kMaxToolSchemaPropertiesPerObject;
+    const size_t num_tools =
+        on_device_model::kMaxToolSchemaTotalProperties / kPropsPerTool + 1;
+    for (size_t t = 0; t < num_tools; ++t) {
+      base::DictValue props;
+      for (size_t p = 0; p < kPropsPerTool; ++p) {
+        props.Set("p_" + base::NumberToString(p), base::DictValue());
+      }
+      base::DictValue schema = make_valid_schema();
+      schema.Set("properties", std::move(props));
+      tools.push_back(
+          make_tool("t_" + base::NumberToString(t), "Desc", std::move(schema)));
+    }
+    expect_bad_message(std::move(tools), "across session");
+  }
+
+  // Excessive enum count.
+  {
+    base::ListValue enum_list;
+    for (size_t i = 0; i <= on_device_model::kMaxToolSchemaEnumValues; ++i) {
+      enum_list.Append("v" + base::NumberToString(i));
+    }
+    base::DictValue prop;
+    prop.Set("type", "string");
+    prop.Set("enum", std::move(enum_list));
+    base::DictValue props;
+    props.Set("choice", std::move(prop));
+    base::DictValue schema = make_valid_schema();
+    schema.Set("properties", std::move(props));
+    std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> tools;
+    tools.push_back(make_tool("many_enums", "Desc", std::move(schema)));
+    expect_bad_message(std::move(tools), "'enum' array exceeds maximum");
+  }
+}
+
+TEST_F(AILanguageModelOpenLoopToolTest,
+       CanCreateLanguageModelRejectsInvalidTools) {
+  // Include an unsupported input language so valid tools stop at
+  // `CheckAndFixLanguages()` with `kUnavailableUnsupportedLanguage` instead of
+  // reaching `ModelBrokerClient::CheckAvailability()`.
+  // `PerformanceClassifier::GetPossibleOnDeviceCapabilities()` does not yet
+  // report `CapabilityFlags::kToolUse` (see crbug.com/422803232), so the broker
+  // currently reports `kUnavailableModelAdaptationNotAvailable` even for valid
+  // tools.
+  auto make_options = [](blink::mojom::AILanguageModelToolDeclarationPtr tool) {
+    auto options = blink::mojom::AILanguageModelCreateOptions::New();
+    options->tools.emplace();
+    options->tools->push_back(std::move(tool));
+    options->expected_inputs.emplace();
+    options->expected_inputs->push_back(
+        blink::mojom::AILanguageModelExpected::New(
+            blink::mojom::AILanguageModelPromptType::kText,
+            AITestUtils::ToMojoLanguageCodes({"tlh"})));
+    return options;
+  };
+
+  {
+    base::test::TestFuture<blink::mojom::ModelAvailabilityCheckResult> future;
+    GetAIManagerInterface()->CanCreateLanguageModel(
+        make_options(CreateWeatherTool()), future.GetCallback());
+    EXPECT_EQ(future.Get(), blink::mojom::ModelAvailabilityCheckResult::
+                                kUnavailableUnsupportedLanguage);
+  }
+
+  auto invalid_tool = CreateWeatherTool();
+  invalid_tool->name = "invalid name";
+  {
+    base::test::TestFuture<blink::mojom::ModelAvailabilityCheckResult> future;
+    GetAIManagerInterface()->CanCreateLanguageModel(
+        make_options(std::move(invalid_tool)), future.GetCallback());
+    EXPECT_EQ(future.Get(), blink::mojom::ModelAvailabilityCheckResult::
+                                kUnavailableModelAdaptationNotAvailable);
+  }
+}
+
+TEST_F(AILanguageModelOpenLoopToolTest, InitializeRejectsInvalidToolsDirectly) {
+  AIContextBoundObjectSet object_set(
+      on_device_model::mojom::Priority::kForeground);
+  mojo::PendingRemote<on_device_model::mojom::Session> session_remote;
+  auto session_receiver = session_remote.InitWithNewPipeAndPassReceiver();
+  auto session_params = on_device_model::mojom::SessionParams::New();
+  session_params->capabilities.Put(on_device_model::CapabilityFlags::kToolUse);
+
+  AILanguageModel model(object_set, std::move(session_params),
+                        /*model_client=*/nullptr, std::move(session_remote),
+                        /*logger=*/nullptr);
+
+  auto bad_tool = CreateWeatherTool();
+  bad_tool->name = "bad name";
+  std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> tools;
+  tools.push_back(std::move(bad_tool));
+
+  TestCreateLanguageModelClient client;
+  model.Initialize(/*initial_prompts=*/{}, std::move(tools),
+                   blink::mojom::AILanguageModelThinkingEffort::kNone,
+                   /*include_thoughts=*/false,
+                   client.BindNewPipeAndPassRemote());
+  auto result = client.result().Take();
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error,
+            blink::mojom::AIManagerCreateClientError::kUnableToCreateSession);
+}
+
 // Verify tools combined with JSON Schema and regex `ResponseConstraint`s are
 // forwarded cleanly to `FakeOnDeviceSession`.
 TEST_F(AILanguageModelOpenLoopToolTest,
@@ -3016,6 +3487,358 @@ TEST_F(AILanguageModelOpenLoopToolTest,
   EXPECT_EQ(constraints[1]->get_regex(), kYesNoRegex);
 }
 
+TEST_F(AILanguageModelOpenLoopToolTest, RejectUndeclaredToolCallName) {
+  auto session = CreateWeatherSession();
+  SetupSimulatedToolCall("call_undeclared", "undeclared_tool", "TestCity");
+
+  mojo::test::BadMessageObserver observer;
+  AITestUtils::TestStreamingResponder responder;
+  session->Prompt(MakeInput("What's the weather?"), /*constraint=*/nullptr,
+                  /*thinking_effort=*/std::nullopt, responder.BindRemote());
+  EXPECT_EQ(observer.WaitForBadMessage(),
+            "Received undeclared tool call name.");
+  EXPECT_FALSE(responder.WaitForCompletion());
+  EXPECT_EQ(
+      responder.error_status(),
+      blink::mojom::ModelStreamingResponseStatus::kErrorResponseParsingFailed);
+  EXPECT_TRUE(responder.tool_calls().empty());
+
+  // The failed turn must roll back cleanly without polluting context.
+  DisableToolCallSimulation();
+  std::string followup =
+      base::JoinString(Prompt(*session, MakeInput("Followup")), "");
+  EXPECT_THAT(followup, testing::HasSubstr("Followup"));
+  EXPECT_THAT(followup, testing::Not(testing::HasSubstr("call_undeclared")));
+  EXPECT_THAT(followup, testing::Not(testing::HasSubstr("undeclared_tool")));
+}
+
+TEST_F(AILanguageModelOpenLoopToolTest,
+       RejectMixedBatchWithUndeclaredToolCallAtomically) {
+  auto session = CreateWeatherSession();
+
+  auto make_call = [](std::string call_id, std::string name) {
+    base::DictValue args;
+    args.Set("location", "TestCity");
+    return on_device_model::mojom::ToolCall::New(
+        std::move(call_id), std::move(name), std::move(args));
+  };
+
+  std::vector<on_device_model::mojom::ToolCallPtr> batch;
+  batch.push_back(make_call("call_valid", "get_weather"));
+  batch.push_back(make_call("call_bad", "undeclared_tool"));
+  fake_broker_->settings().simulated_tool_calls = std::move(batch);
+
+  mojo::test::BadMessageObserver observer;
+  AITestUtils::TestStreamingResponder responder;
+  session->Prompt(MakeInput("Check weather"), /*constraint=*/nullptr,
+                  /*thinking_effort=*/std::nullopt, responder.BindRemote());
+  EXPECT_EQ(observer.WaitForBadMessage(),
+            "Received undeclared tool call name.");
+  EXPECT_FALSE(responder.WaitForCompletion());
+  EXPECT_EQ(
+      responder.error_status(),
+      blink::mojom::ModelStreamingResponseStatus::kErrorResponseParsingFailed);
+  EXPECT_TRUE(responder.tool_calls().empty());
+
+  // A subsequent valid prompt succeeds cleanly after atomic rejection.
+  SetupSimulatedToolCall("call_valid", "get_weather", "TestCity");
+  AITestUtils::TestStreamingResponder retry;
+  session->Prompt(MakeInput("Retry"), /*constraint=*/nullptr,
+                  /*thinking_effort=*/std::nullopt, retry.BindRemote());
+  EXPECT_TRUE(retry.WaitForToolCalls());
+  EXPECT_TRUE(retry.WaitForCompletion());
+  ASSERT_EQ(retry.tool_calls().size(), 1u);
+  EXPECT_EQ(retry.tool_calls()[0]->call_id, "call_valid");
+}
+
+TEST_F(AILanguageModelOpenLoopToolTest, RejectToolCallWithoutDeclaredTools) {
+  auto session = CreateSession();
+  SetupSimulatedToolCall("call_no_tools", "get_weather", "TestCity");
+
+  mojo::test::BadMessageObserver observer;
+  AITestUtils::TestStreamingResponder responder;
+  session->Prompt(MakeInput("Hello"), /*constraint=*/nullptr,
+                  /*thinking_effort=*/std::nullopt, responder.BindRemote());
+  EXPECT_EQ(observer.WaitForBadMessage(),
+            "Received undeclared tool call name.");
+  EXPECT_FALSE(responder.WaitForCompletion());
+  EXPECT_EQ(
+      responder.error_status(),
+      blink::mojom::ModelStreamingResponseStatus::kErrorResponseParsingFailed);
+  EXPECT_TRUE(responder.tool_calls().empty());
+}
+
+TEST_F(AILanguageModelOpenLoopToolTest, RejectEmptyToolCallNameAndEmptyCallId) {
+  auto session = CreateWeatherSession();
+
+  {
+    SetupSimulatedToolCall("call_empty_name", "", "TestCity");
+    mojo::test::BadMessageObserver observer;
+    AITestUtils::TestStreamingResponder responder;
+    session->Prompt(MakeInput("Empty name"), /*constraint=*/nullptr,
+                    /*thinking_effort=*/std::nullopt, responder.BindRemote());
+    EXPECT_EQ(observer.WaitForBadMessage(),
+              "Received undeclared tool call name.");
+    EXPECT_FALSE(responder.WaitForCompletion());
+    EXPECT_EQ(responder.error_status(),
+              blink::mojom::ModelStreamingResponseStatus::
+                  kErrorResponseParsingFailed);
+    EXPECT_TRUE(responder.tool_calls().empty());
+  }
+
+  {
+    SetupSimulatedToolCall("", "get_weather", "TestCity");
+    mojo::test::BadMessageObserver observer;
+    AITestUtils::TestStreamingResponder responder;
+    session->Prompt(MakeInput("Empty id"), /*constraint=*/nullptr,
+                    /*thinking_effort=*/std::nullopt, responder.BindRemote());
+    EXPECT_EQ(observer.WaitForBadMessage(), "Received empty tool call id.");
+    EXPECT_FALSE(responder.WaitForCompletion());
+    EXPECT_EQ(responder.error_status(),
+              blink::mojom::ModelStreamingResponseStatus::
+                  kErrorResponseParsingFailed);
+    EXPECT_TRUE(responder.tool_calls().empty());
+  }
+}
+
+TEST_F(AILanguageModelOpenLoopToolTest, RejectDuplicateToolCallIdInBatch) {
+  auto session = CreateWeatherSession();
+
+  auto make_call = [](std::string call_id) {
+    base::DictValue args;
+    args.Set("location", "TestCity");
+    return on_device_model::mojom::ToolCall::New(
+        std::move(call_id), "get_weather", std::move(args));
+  };
+  std::vector<on_device_model::mojom::ToolCallPtr> batch;
+  batch.push_back(make_call("dup_id"));
+  batch.push_back(make_call("dup_id"));
+  fake_broker_->settings().simulated_tool_calls = std::move(batch);
+
+  mojo::test::BadMessageObserver observer;
+  AITestUtils::TestStreamingResponder responder;
+  session->Prompt(MakeInput("Duplicate in batch"), /*constraint=*/nullptr,
+                  /*thinking_effort=*/std::nullopt, responder.BindRemote());
+  EXPECT_EQ(observer.WaitForBadMessage(), "Received duplicate tool call id.");
+  EXPECT_FALSE(responder.WaitForCompletion());
+  EXPECT_EQ(
+      responder.error_status(),
+      blink::mojom::ModelStreamingResponseStatus::kErrorResponseParsingFailed);
+  EXPECT_TRUE(responder.tool_calls().empty());
+}
+
+TEST_F(AILanguageModelOpenLoopToolTest, ForkPreservesDeclaredToolNames) {
+  auto session = CreateWeatherSession();
+  auto forked = Fork(*session);
+
+  SetupSimulatedToolCall("call_undeclared", "undeclared_tool", "TestCity");
+  {
+    mojo::test::BadMessageObserver observer;
+    AITestUtils::TestStreamingResponder responder;
+    forked->Prompt(MakeInput("Undeclared on fork"), /*constraint=*/nullptr,
+                   /*thinking_effort=*/std::nullopt, responder.BindRemote());
+    EXPECT_EQ(observer.WaitForBadMessage(),
+              "Received undeclared tool call name.");
+    EXPECT_FALSE(responder.WaitForCompletion());
+    EXPECT_EQ(responder.error_status(),
+              blink::mojom::ModelStreamingResponseStatus::
+                  kErrorResponseParsingFailed);
+    EXPECT_TRUE(responder.tool_calls().empty());
+  }
+
+  SetupSimulatedToolCall("call_declared", "get_weather", "OtherCity");
+  {
+    AITestUtils::TestStreamingResponder responder;
+    forked->Prompt(MakeInput("Declared on fork"), /*constraint=*/nullptr,
+                   /*thinking_effort=*/std::nullopt, responder.BindRemote());
+    EXPECT_TRUE(responder.WaitForToolCalls());
+    EXPECT_TRUE(responder.WaitForCompletion());
+    ASSERT_EQ(responder.tool_calls().size(), 1u);
+    EXPECT_EQ(responder.tool_calls()[0]->call_id, "call_declared");
+  }
+}
+
+TEST_F(AILanguageModelOpenLoopToolTest,
+       RejectEmptyToolCallsBatchAndDuplicateAcrossCallbacks) {
+  class ScriptedToolCallSession final : public on_device_model::mojom::Session {
+   public:
+    mojo::PendingRemote<on_device_model::mojom::Session> BindNewPipe() {
+      mojo::PendingRemote<on_device_model::mojom::Session> remote;
+      receivers_.push_back(
+          std::make_unique<mojo::Receiver<on_device_model::mojom::Session>>(
+              this, remote.InitWithNewPipeAndPassReceiver()));
+      return remote;
+    }
+
+    void SetNextBatches(
+        std::vector<std::vector<on_device_model::mojom::ToolCallPtr>> batches) {
+      next_batches_ = std::move(batches);
+    }
+
+    // on_device_model::mojom::Session:
+    void Append(on_device_model::mojom::AppendOptionsPtr options,
+                mojo::PendingRemote<on_device_model::mojom::ContextClient>
+                    client) override {
+      if (client.is_valid()) {
+        mojo::Remote<on_device_model::mojom::ContextClient> remote(
+            std::move(client));
+        remote->OnComplete(/*tokens_processed=*/1,
+                           /*execution_duration=*/std::nullopt);
+      }
+    }
+    void Generate(
+        on_device_model::mojom::GenerateOptionsPtr options,
+        mojo::PendingRemote<on_device_model::mojom::StreamingResponder>
+            responder) override {
+      auto remote = std::make_unique<
+          mojo::Remote<on_device_model::mojom::StreamingResponder>>(
+          std::move(responder));
+      for (const auto& batch : next_batches_) {
+        (*remote)->OnToolCalls(mojo::Clone(batch));
+      }
+      (*remote)->OnComplete(on_device_model::mojom::ResponseSummary::New());
+      responders_.push_back(std::move(remote));
+    }
+    void GetSizeInTokens(on_device_model::mojom::InputPtr input,
+                         GetSizeInTokensCallback callback) override {
+      std::move(callback).Run(1u);
+    }
+    void Score(const std::string& text, ScoreCallback callback) override {
+      std::move(callback).Run(0.0f);
+    }
+    void ScoreTokens(const std::vector<std::string>& texts,
+                     ScoreTokensCallback callback) override {
+      std::move(callback).Run(std::nullopt);
+    }
+    void GetProbabilitiesBlocking(
+        const std::string& text,
+        GetProbabilitiesBlockingCallback callback) override {
+      std::move(callback).Run({});
+    }
+    void Clone(mojo::PendingReceiver<on_device_model::mojom::Session> session)
+        override {
+      receivers_.push_back(
+          std::make_unique<mojo::Receiver<on_device_model::mojom::Session>>(
+              this, std::move(session)));
+    }
+    void SetPriority(on_device_model::mojom::Priority priority) override {}
+    void AsrStream(
+        on_device_model::mojom::AsrStreamOptionsPtr options,
+        mojo::PendingReceiver<on_device_model::mojom::AsrStreamInput> stream,
+        mojo::PendingRemote<on_device_model::mojom::AsrStreamResponder>
+            responder) override {}
+    void Hint(on_device_model::mojom::HintOptionsPtr options) override {}
+
+   private:
+    std::vector<
+        std::unique_ptr<mojo::Receiver<on_device_model::mojom::Session>>>
+        receivers_;
+    std::vector<std::unique_ptr<
+        mojo::Remote<on_device_model::mojom::StreamingResponder>>>
+        responders_;
+    std::vector<std::vector<on_device_model::mojom::ToolCallPtr>> next_batches_;
+  };
+
+  auto make_call = [](std::string call_id) {
+    base::DictValue args;
+    args.Set("location", "TestCity");
+    return on_device_model::mojom::ToolCall::New(
+        std::move(call_id), "get_weather", std::move(args));
+  };
+
+  EnsureModelIsReady();
+  auto broker_client =
+      mock_optimization_guide_keyed_service_->CreateModelBrokerClient();
+  base::test::TestFuture<base::WeakPtr<optimization_guide::ModelClient>>
+      client_future;
+  broker_client
+      ->GetSubscriber(optimization_guide::mojom::OnDeviceFeature::kPromptApi)
+      .WaitForClient(client_future.GetCallback());
+  auto model_client = client_future.Take();
+  ASSERT_TRUE(model_client);
+
+  ScriptedToolCallSession fake_session;
+  AIContextBoundObjectSet object_set(
+      on_device_model::mojom::Priority::kForeground);
+  auto session_params = on_device_model::mojom::SessionParams::New();
+  session_params->capabilities.Put(on_device_model::CapabilityFlags::kToolUse);
+  auto model = std::make_unique<AILanguageModel>(
+      object_set, std::move(session_params), model_client,
+      fake_session.BindNewPipe(), /*logger=*/nullptr);
+  AILanguageModel* model_ptr = model.get();
+  object_set.AddContextBoundObject(std::move(model));
+
+  std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> tools;
+  tools.push_back(CreateWeatherTool());
+  TestCreateLanguageModelClient create_client;
+  model_ptr->Initialize(/*initial_prompts=*/{}, std::move(tools),
+                        blink::mojom::AILanguageModelThinkingEffort::kNone,
+                        /*include_thoughts=*/false,
+                        create_client.BindNewPipeAndPassRemote());
+  auto create_result = create_client.result().Take();
+  ASSERT_TRUE(create_result.has_value());
+  mojo::Remote<blink::mojom::AILanguageModel> session(
+      std::move(create_result.value().language_model));
+
+  // Empty OnToolCalls batch is rejected.
+  {
+    std::vector<std::vector<on_device_model::mojom::ToolCallPtr>> batches;
+    batches.emplace_back();
+    fake_session.SetNextBatches(std::move(batches));
+
+    mojo::test::BadMessageObserver observer;
+    AITestUtils::TestStreamingResponder responder;
+    session->Prompt(MakeInput("Empty batch"), /*constraint=*/nullptr,
+                    /*thinking_effort=*/std::nullopt, responder.BindRemote());
+    EXPECT_EQ(observer.WaitForBadMessage(), "Received empty tool calls batch.");
+    EXPECT_FALSE(responder.WaitForCompletion());
+    EXPECT_EQ(responder.error_status(),
+              blink::mojom::ModelStreamingResponseStatus::
+                  kErrorResponseParsingFailed);
+    EXPECT_TRUE(responder.tool_calls().empty());
+  }
+
+  // Duplicate call_id across two OnToolCalls callbacks within one prompt is
+  // rejected on the second callback.
+  {
+    std::vector<std::vector<on_device_model::mojom::ToolCallPtr>> batches;
+    batches.emplace_back();
+    batches.back().push_back(make_call("dup_cb_id"));
+    batches.emplace_back();
+    batches.back().push_back(make_call("dup_cb_id"));
+    fake_session.SetNextBatches(std::move(batches));
+
+    mojo::test::BadMessageObserver observer;
+    AITestUtils::TestStreamingResponder responder;
+    session->Prompt(MakeInput("Dup across callbacks"), /*constraint=*/nullptr,
+                    /*thinking_effort=*/std::nullopt, responder.BindRemote());
+    EXPECT_EQ(observer.WaitForBadMessage(), "Received duplicate tool call id.");
+    EXPECT_FALSE(responder.WaitForCompletion());
+    EXPECT_EQ(responder.error_status(),
+              blink::mojom::ModelStreamingResponseStatus::
+                  kErrorResponseParsingFailed);
+    ASSERT_EQ(responder.tool_calls().size(), 1u);
+    EXPECT_EQ(responder.tool_calls()[0]->call_id, "dup_cb_id");
+  }
+
+  // Because uniqueness is scoped to a single turn, a subsequent prompt can
+  // succeed cleanly (including with the same call_id).
+  {
+    std::vector<std::vector<on_device_model::mojom::ToolCallPtr>> batches;
+    batches.emplace_back();
+    batches.back().push_back(make_call("dup_cb_id"));
+    fake_session.SetNextBatches(std::move(batches));
+
+    AITestUtils::TestStreamingResponder responder;
+    session->Prompt(MakeInput("Next turn"), /*constraint=*/nullptr,
+                    /*thinking_effort=*/std::nullopt, responder.BindRemote());
+    EXPECT_TRUE(responder.WaitForToolCalls());
+    EXPECT_TRUE(responder.WaitForCompletion());
+    ASSERT_EQ(responder.tool_calls().size(), 1u);
+    EXPECT_EQ(responder.tool_calls()[0]->call_id, "dup_cb_id");
+  }
+}
+
 TEST_F(AILanguageModelTest, CanCreatePermissionsPolicyDisabled) {
   DisablePolicy(network::mojom::PermissionsPolicyFeature::kLanguageModel);
   mojo::test::BadMessageObserver observer;
@@ -3094,9 +3917,8 @@ class AILanguageModelConfiguredMaxOutputTokensTest
  protected:
   optimization_guide::proto::SolutionConfig CreateSolution() override {
     auto solution = AILanguageModelTest::CreateSolution();
-    solution.mutable_feature()
-        ->mutable_output_config()
-        ->set_max_output_tokens(kTestConfiguredMaxOutputTokens);
+    solution.mutable_feature()->mutable_output_config()->set_max_output_tokens(
+        kTestConfiguredMaxOutputTokens);
     return solution;
   }
 };
@@ -3139,19 +3961,18 @@ class AILanguageModelWithFeatureConfigTest : public AILanguageModelTest {
             "base",
             optimization_guide::BaseModelRecipeArgs(
                 proto::BaseModelRecipe::BACKEND_TYPE_GPU,
-                proto::BaseModelRecipe::PERFORMANCE_HINT_HIGHEST_QUALITY,
-                {}, kDefaultMaxTokens),
+                proto::BaseModelRecipe::PERFORMANCE_HINT_HIGHEST_QUALITY, {},
+                kDefaultMaxTokens),
             optimization_guide::FakeBaseModelAsset::Content{}, "1.0.0.0")
         .AddBaseModel(
             "gemma4_base",
             optimization_guide::BaseModelRecipeArgs(
                 proto::BaseModelRecipe::BACKEND_TYPE_GPU,
-                proto::BaseModelRecipe::PERFORMANCE_HINT_HIGHEST_QUALITY,
-                {}, kDefaultMaxTokens),
+                proto::BaseModelRecipe::PERFORMANCE_HINT_HIGHEST_QUALITY, {},
+                kDefaultMaxTokens),
             optimization_guide::FakeBaseModelAsset::Content{}, "1.0.0.0")
         .AddUnsafeSolution("prompt_api", "base", default_solution)
-        .AddUnsafeSolution("prompt_api_gemma4", "gemma4_base",
-                           default_solution)
+        .AddUnsafeSolution("prompt_api_gemma4", "gemma4_base", default_solution)
         .SetFeatureConfig("prompt_api",
                           optimization_guide::AnyWrapProto(prompt_api_cfg))
         .Finish();
@@ -3166,7 +3987,8 @@ TEST_F(AILanguageModelWithFeatureConfigTest,
        CanCreateAndCreateWithManifestGemma4) {
   base::test::ScopedFeatureList scoped_feature_list;
   scoped_feature_list.InitAndEnableFeatureWithParameters(
-      kAIApiFoundationalModel, {{"model_version", "v4"}});
+      on_device_model::features::kAIApiFoundationalModel,
+      {{"model_version", "v4"}});
 
   fake_broker_->client().RequestAssetsFor("prompt_api_gemma4");
   ASSERT_TRUE(base::test::RunUntil([&] {
@@ -3192,7 +4014,8 @@ TEST_F(AILanguageModelWithFeatureConfigTest,
 TEST_F(AILanguageModelWithFeatureConfigTest, CanCreateBeforeDownloadGemma4) {
   base::test::ScopedFeatureList scoped_feature_list;
   scoped_feature_list.InitAndEnableFeatureWithParameters(
-      kAIApiFoundationalModel, {{"model_version", "v4"}});
+      on_device_model::features::kAIApiFoundationalModel,
+      {{"model_version", "v4"}});
 
   ASSERT_TRUE(fake_broker_);
 
@@ -3783,6 +4606,258 @@ TEST_F(AILanguageModelThinkingModeTest, ThinkingEffortTelemetry) {
                                      ThinkingEffort::kHigh, 1);
   histogram_tester.ExpectTotalCount("AI.Session.LanguageModel.ThinkingEffort",
                                     6);
+}
+
+TEST_F(AILanguageModelTest, RepetitionGuardDetectOnlyAndHaltTelemetry) {
+  using Outcome = AILanguageModel::RepetitionGuardOutcome;
+  using Result = optimization_guide::OnDeviceRequestTelemetryLogger::Result;
+  constexpr auto kLowQuality =
+      blink::mojom::ModelStreamingResponseStatus::kErrorResponseLowQuality;
+  constexpr char kOutcomeHistogram[] =
+      "AI.Session.LanguageModel.RepetitionGuardOutcome";
+
+  // Fake counts 1 token/byte: 12-chunk loop (120B) completes below
+  // max_output_tokens=150, while a 16-chunk loop (160B) truncates at the limit.
+  SetSolutionConfig([&]() {
+    auto solution_config = CreateSolution();
+    solution_config.mutable_feature()
+        ->mutable_input_config()
+        ->set_max_context_tokens(512);
+    solution_config.mutable_feature()
+        ->mutable_output_config()
+        ->set_max_output_tokens(150);
+    solution_config.mutable_model_versions()
+        ->mutable_on_device_model_service_version()
+        ->mutable_on_device_base_model_metadata()
+        ->set_base_model_name("gemma4_component");
+    return solution_config;
+  }());
+
+  const std::vector<std::string> repeating_chunks = MakeRepeatingLoopChunks();
+  std::vector<std::string> constrained_repeating_chunks = {
+      "Hint: constrained_decoding ", "Constraint: regex .*"};
+  constrained_repeating_chunks.insert(constrained_repeating_chunks.end(),
+                                      repeating_chunks.begin(),
+                                      repeating_chunks.end());
+
+  // Default behavior: detection-only telemetry records distinct outcomes for
+  // no repeats, repeats completing normally, and repeats truncated at max
+  // tokens, while skipping constrained responses.
+  {
+    auto session = CreateSession();
+    base::HistogramTester histogram_tester;
+
+    EXPECT_THAT(Prompt(*session, MakeInput("normal")),
+                ElementsAre("UnormalEM"));
+    histogram_tester.ExpectBucketCount(kOutcomeHistogram, Outcome::kNoRepeats,
+                                       1);
+
+    fake_broker_->settings().set_execute_result(repeating_chunks);
+    EXPECT_THAT(Prompt(*session, MakeInput("tags")),
+                ElementsAreArray(repeating_chunks));
+    histogram_tester.ExpectBucketCount(kOutcomeHistogram,
+                                       Outcome::kRepeatsCompleted, 1);
+
+    {
+      fake_broker_->settings().set_execute_result(
+          std::vector<std::string>(16, "#PetHacks "));
+      AITestUtils::TestStreamingResponder responder;
+      session->Prompt(MakeInput("truncated"), /*constraint=*/nullptr,
+                      /*thinking_effort=*/std::nullopt, responder.BindRemote());
+      EXPECT_FALSE(responder.WaitForCompletion());
+      EXPECT_EQ(responder.error_status(),
+                blink::mojom::ModelStreamingResponseStatus::
+                    kErrorResponseExceedsMaxTokens);
+    }
+    histogram_tester.ExpectBucketCount(kOutcomeHistogram,
+                                       Outcome::kRepeatsTruncated, 1);
+    histogram_tester.ExpectUniqueSample(
+        "OptimizationGuide.ModelExecution.OnDeviceExecuteModelResult.PromptApi",
+        Result::kUsedOnDevice, 3);
+
+    fake_broker_->settings().set_execute_result(repeating_chunks);
+    EXPECT_THAT(
+        Prompt(*session, MakeInput("constrained"),
+               on_device_model::mojom::ResponseConstraint::NewRegex(".*")),
+        ElementsAreArray(constrained_repeating_chunks));
+    histogram_tester.ExpectTotalCount(kOutcomeHistogram, 3);
+  }
+
+  // Disabling the feature stops detection and telemetry.
+  {
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndDisableFeature(
+        features::kAILanguageModelRepetitionGuard);
+    auto session = CreateSession();
+    base::HistogramTester histogram_tester;
+    fake_broker_->settings().set_execute_result(repeating_chunks);
+    EXPECT_THAT(Prompt(*session, MakeInput("disabled")),
+                ElementsAreArray(repeating_chunks));
+    histogram_tester.ExpectTotalCount(kOutcomeHistogram, 0);
+  }
+
+  // Enabling `halt` terminates unconstrained loops, records failure telemetry,
+  // skips constrained responses, and leaves session context clean.
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      features::kAILanguageModelRepetitionGuard, {{"halt", "true"}});
+  fake_broker_->settings().set_execute_result({});
+
+  auto session = CreateSession();
+  EXPECT_THAT(Prompt(*session, MakeInput("first")), ElementsAre("UfirstEM"));
+
+  base::HistogramTester histogram_tester;
+  ExpectPromptHaltedForRepetition(*session, repeating_chunks, 9u);
+  histogram_tester.ExpectUniqueSample(kOutcomeHistogram, Outcome::kHalted, 1);
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.ModelExecution.OnDeviceExecuteModelResult.PromptApi",
+      Result::kResponseHadRepeats, 1);
+  histogram_tester.ExpectUniqueSample(
+      "OptimizationGuide.ModelExecution.OnDeviceExecuteModelResult.PromptApi."
+      "Gemma4",
+      Result::kResponseHadRepeats, 1);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.ModelExecution.OnDeviceModelCompleted", 0);
+  histogram_tester.ExpectTotalCount(
+      "OptimizationGuide.ModelExecution.OnDeviceModelCompleted.PromptApi", 0);
+
+  // Both prompts fail because the fake replays the same looping result; verify
+  // the queued prompt drains cleanly without deadlock and aborted turns are not
+  // committed to session context.
+  {
+    AITestUtils::TestStreamingResponder first;
+    AITestUtils::TestStreamingResponder queued;
+    session->Prompt(MakeInput("loop"), /*constraint=*/nullptr,
+                    /*thinking_effort=*/std::nullopt, first.BindRemote());
+    session->Prompt(MakeInput("queued"), /*constraint=*/nullptr,
+                    /*thinking_effort=*/std::nullopt, queued.BindRemote());
+    EXPECT_FALSE(first.WaitForCompletion());
+    EXPECT_EQ(first.error_status(), kLowQuality);
+    EXPECT_FALSE(queued.WaitForCompletion());
+    EXPECT_EQ(queued.error_status(), kLowQuality);
+  }
+  fake_broker_->settings().set_execute_result({});
+  EXPECT_THAT(Prompt(*session, MakeInput("next")),
+              ElementsAre("UfirstEM", "UnextEM"));
+
+  fake_broker_->settings().set_execute_result(repeating_chunks);
+  EXPECT_THAT(
+      Prompt(*session, MakeInput("constrained_halt"),
+             on_device_model::mojom::ResponseConstraint::NewRegex(".*")),
+      ElementsAreArray(constrained_repeating_chunks));
+}
+
+TEST_F(AILanguageModelTest, RepetitionGuardRespectsThresholdsAndBoundedWindow) {
+  SetSolutionConfig([&]() {
+    auto solution_config = CreateSolution();
+    solution_config.mutable_feature()
+        ->mutable_input_config()
+        ->set_max_context_tokens(4096);
+    solution_config.mutable_feature()
+        ->mutable_output_config()
+        ->set_max_output_tokens(4096);
+    return solution_config;
+  }());
+
+  const std::vector<std::string> kFourRepeats(4, "twenty-char-phrase!!");
+
+  // Below default thresholds: 4 repeats (< 5) and an 80-byte divider (< 100B)
+  // pass, while chunk-unaligned 7-byte slices across a 10-byte loop still halt
+  // once 5 copies of the 20-byte double period accumulate (chunk 15, 105B).
+  {
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndEnableFeatureWithParameters(
+        features::kAILanguageModelRepetitionGuard, {{"halt", "true"}});
+    auto session = CreateSession();
+
+    fake_broker_->settings().set_execute_result(kFourRepeats);
+    EXPECT_EQ(Prompt(*session, MakeInput("a")).size(), 4u);
+
+    fake_broker_->settings().set_execute_result({std::string(80, '-')});
+    EXPECT_THAT(Prompt(*session, MakeInput("b")),
+                ElementsAre(std::string(80, '-')));
+
+    std::string loop = base::JoinString(MakeRepeatingLoopChunks(), "");
+    std::vector<std::string> unaligned;
+    for (size_t i = 0; i < loop.size(); i += 7) {
+      unaligned.push_back(loop.substr(i, 7));
+    }
+    ExpectPromptHaltedForRepetition(*session, unaligned, 14u);
+  }
+
+  // Custom Finch thresholds take effect: lowering `min_consecutive_repeats` to
+  // 4 halts `kFourRepeats` on the 4th chunk.
+  {
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndEnableFeatureWithParameters(
+        features::kAILanguageModelRepetitionGuard,
+        {{"halt", "true"},
+         {"min_repeat_bytes", "20"},
+         {"min_consecutive_repeats", "4"}});
+    auto session = CreateSession();
+    ExpectPromptHaltedForRepetition(*session, kFourRepeats, 3u);
+  }
+
+  // Bounded 2048-byte trailing window: a 2052-byte non-repeating multi-byte
+  // UTF-8 prefix plus a 100-byte repeat (text.size() > 2048) triggers even
+  // when `remove_prefix()` slices mid-codepoint inside the UTF-8 prefix.
+  {
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndEnableFeatureWithParameters(
+        features::kAILanguageModelRepetitionGuard, {{"halt", "true"}});
+    auto session = CreateSession();
+
+    std::string utf8_prefix;
+    for (int i = 0; i < 342; ++i) {
+      utf8_prefix += base::StringPrintf("\xE3\x81\x82%03d", i);
+    }
+    std::vector<std::string> prefixed_repeat(6, "twenty-char-phrase!!");
+    prefixed_repeat[0] = std::move(utf8_prefix);
+    ExpectPromptHaltedForRepetition(*session, prefixed_repeat, 5u);
+  }
+
+  // Unmatchable or invalid Finch params safely disable the guard.
+  const base::FieldTrialParams kDisabledConfigs[] = {
+      {{"halt", "true"},
+       {"min_repeat_bytes", "513"},
+       {"min_consecutive_repeats", "4"}},
+      {{"halt", "true"},
+       {"min_repeat_bytes", "20"},
+       {"min_consecutive_repeats", "1"}},
+      {{"halt", "true"},
+       {"min_repeat_bytes", "0"},
+       {"min_consecutive_repeats", "4"}},
+  };
+  const std::vector<std::string> repeating_chunks = MakeRepeatingLoopChunks();
+  for (size_t i = 0; const auto& params : kDisabledConfigs) {
+    SCOPED_TRACE(testing::Message() << "disabled config index " << i++);
+    base::test::ScopedFeatureList feature_list;
+    feature_list.InitAndEnableFeatureWithParameters(
+        features::kAILanguageModelRepetitionGuard, params);
+    auto session = CreateSession();
+    base::HistogramTester histogram_tester;
+    fake_broker_->settings().set_execute_result(repeating_chunks);
+    EXPECT_THAT(Prompt(*session, MakeInput("d")),
+                ElementsAreArray(repeating_chunks));
+    histogram_tester.ExpectTotalCount(
+        "AI.Session.LanguageModel.RepetitionGuardOutcome", 0);
+  }
+}
+
+// Thought chunks stream cleanly without shifting the visible-text loop halt.
+TEST_F(AILanguageModelThinkingModeTest,
+       RepetitionGuardHaltsTextLoopAfterThoughts) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndEnableFeatureWithParameters(
+      features::kAILanguageModelRepetitionGuard, {{"halt", "true"}});
+  SetTokenLimits(/*max_context_tokens=*/4096, /*max_output_tokens=*/4096);
+
+  auto session = CreateSession(
+      MakeThinkingOptions(ThinkingEffort::kLow, /*include_thoughts=*/true));
+  std::vector<std::string> thoughts;
+  ExpectPromptHaltedForRepetition(*session, MakeRepeatingLoopChunks(), 9u,
+                                  &thoughts);
+  EXPECT_THAT(thoughts, ElementsAre("Thinking (budget=512)"));
 }
 
 }  // namespace

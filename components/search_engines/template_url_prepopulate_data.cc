@@ -165,20 +165,11 @@ void RecordSearchProviderOverrideStatus(const PrefService& prefs) {
   base::UmaHistogramEnumeration("Search.SearchProviderOverrideStatus2", status);
 }
 
-int GetDataVersion(PrefService* prefs) {
+int GetDataVersion() {
   return kCurrentDataVersion;
 }
 
-std::vector<std::unique_ptr<TemplateURLData>> GetPrepopulatedEngines(
-    PrefService& prefs,
-    const std::vector<raw_ptr<const PrepopulatedEngine>>&
-        regional_prepopulated_engines) {
-  return base::ToVector(regional_prepopulated_engines,
-                        &PrepopulatedEngineToTemplateURLData);
-}
-
 std::unique_ptr<TemplateURLData> GetPrepopulatedEngine(
-    PrefService& prefs,
     const std::vector<raw_ptr<const PrepopulatedEngine>>&
         regional_prepopulated_engines,
     int prepopulated_id) {
@@ -243,7 +234,6 @@ const PrepopulatedEngine* GetPrepopulatedEngineFromBuiltInData(
 }
 
 std::unique_ptr<TemplateURLData> GetPrepopulatedEngineFromFullList(
-    PrefService& prefs,
     const std::vector<raw_ptr<const PrepopulatedEngine>>&
         regional_prepopulated_engines,
     const std::vector<raw_ptr<const PrepopulatedEngine>>& regional_variants,
@@ -256,7 +246,6 @@ std::unique_ptr<TemplateURLData> GetPrepopulatedEngineFromFullList(
 }
 
 std::unique_ptr<TemplateURLData> GetPrepopulatedEngineFromFullList(
-    PrefService& prefs,
     const std::vector<raw_ptr<const PrepopulatedEngine>>&
         regional_prepopulated_engines,
     const std::vector<raw_ptr<const PrepopulatedEngine>>& regional_variants,
@@ -299,7 +288,6 @@ std::vector<raw_ptr<const PrepopulatedEngine>> GetAllPrepopulatedEngines(
 }
 
 std::unique_ptr<TemplateURLData> GetPrepopulatedFallbackSearch(
-    PrefService& prefs,
     const std::vector<raw_ptr<const PrepopulatedEngine>>&
         regional_prepopulated_engines) {
   return PrepopulatedEngineToTemplateURLData(

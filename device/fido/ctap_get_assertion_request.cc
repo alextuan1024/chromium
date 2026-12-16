@@ -5,11 +5,14 @@
 #include "device/fido/ctap_get_assertion_request.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <utility>
 
+#include "base/check.h"
 #include "base/containers/to_array.h"
 #include "base/feature_list.h"
+#include "base/numerics/safe_conversions.h"
 #include "crypto/hash.h"
 #include "device/fido/device_response_converter.h"
 #include "device/fido/pin.h"
@@ -21,13 +24,13 @@ namespace device {
 namespace {
 bool IsGetAssertionOptionMapFormatCorrect(
     const cbor::Value::MapValue& option_map) {
-  return std::ranges::all_of(
-      option_map, [](const auto& param) {
-        return param.first.is_string() &&
-               (param.first.GetString() == kUserPresenceMapKey ||
-                param.first.GetString() == kUserVerificationMapKey) &&
-               param.second.is_bool();
-      });
+  return std::ranges::all_of(option_map, [](const auto& param) {
+    return param.first.is_string() &&
+           (param.first.GetString() == kUserPresenceMapKey ||
+            param.first.GetString() == kUserVerificationMapKey ||
+            param.first.GetString() == kCleanUpAllowedMapKey) &&
+           param.second.is_bool();
+  });
 }
 
 bool AreGetAssertionRequestMapKeysCorrect(
@@ -139,7 +142,7 @@ std::optional<CtapGetAssertionRequest> CtapGetAssertionRequest::Parse(
           return std::nullopt;
         }
         request.get_cred_blob = true;
-      } else if (extension_id == kExtensionCmtgKey) {
+      } else if (extension_id == kExtensionCmtgKeys) {
         if (!extension.second.is_bool() || !extension.second.GetBool()) {
           return std::nullopt;
         }
@@ -203,10 +206,13 @@ std::optional<CtapGetAssertionRequest> CtapGetAssertionRequest::Parse(
         if (has_read && !has_write && !has_original_size) {
           request.large_blob_extension_read = read_it->second.GetBool();
         } else if (!has_read && has_write && has_original_size) {
+          const int64_t original_size = original_size_it->second.GetUnsigned();
+          if (!base::IsValueInRangeForNumericType<uint32_t>(original_size)) {
+            return std::nullopt;
+          }
           request.large_blob_extension_write.emplace(
               write_it->second.GetBytestring(),
-              base::checked_cast<size_t>(
-                  original_size_it->second.GetUnsigned()));
+              static_cast<uint32_t>(original_size));
         } else {
           // No other combinations of keys are acceptable.
           return std::nullopt;
@@ -244,6 +250,16 @@ std::optional<CtapGetAssertionRequest> CtapGetAssertionRequest::Parse(
           uv_option->second.GetBool()
               ? UserVerificationRequirement::kRequired
               : UserVerificationRequirement::kDiscouraged;
+    }
+
+    const auto clean_up_allowed_option =
+        option_map.find(cbor::Value(kCleanUpAllowedMapKey));
+    if (clean_up_allowed_option != option_map.end()) {
+      request.clean_up_allowed = clean_up_allowed_option->second.GetBool();
+    }
+
+    if (request.clean_up_allowed && !request.user_presence_required) {
+      return std::nullopt;
     }
   }
 
@@ -365,7 +381,7 @@ AsCTAPRequestValuePair(const CtapGetAssertionRequest& request) {
   }
 
   if (request.cmtg_key) {
-    extensions.emplace(kExtensionCmtgKey, true);
+    extensions.emplace(kExtensionCmtgKeys, true);
   }
 
   if (!extensions.empty()) {
@@ -390,6 +406,11 @@ AsCTAPRequestValuePair(const CtapGetAssertionRequest& request) {
   // User verification is not required by default.
   if (request.user_verification == UserVerificationRequirement::kRequired) {
     option_map.emplace(kUserVerificationMapKey, true);
+  }
+
+  if (request.clean_up_allowed) {
+    CHECK(request.user_presence_required);
+    option_map.emplace(kCleanUpAllowedMapKey, true);
   }
 
   if (!option_map.empty()) {

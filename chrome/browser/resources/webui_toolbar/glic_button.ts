@@ -10,7 +10,7 @@ import {loadTimeData} from '//resources/js/load_time_data.js';
 import {TrackedElementManager} from '//resources/js/tracked_element/tracked_element_manager.js';
 import {CrLitElement} from '//resources/lit/v3_0/lit.rollup.js';
 import type {PropertyValues} from '//resources/lit/v3_0/lit.rollup.js';
-import {getContextMenuPosition, getContextMenuSourceType, HelpBubbleAnchorMixin, HighlightTracker} from '/shared/toolbar_button.js';
+import {BUTTON_RIGHT, getContextMenuPosition, getContextMenuSourceType, HelpBubbleAnchorMixin, HighlightTracker} from '/shared/toolbar_button.js';
 import {ContextMenuType} from '/shared/toolbar_ui_api_data_model.mojom-webui.js';
 import type {GlicButtonState} from '/shared/toolbar_ui_api_data_model.mojom-webui.js';
 
@@ -59,11 +59,22 @@ export class GlicButtonElement extends GlicButtonElementBase {
     useCustomThemeFallback: false,
     nudgeLabel: null,
     isSplit: false,
+    isCollapsed: false,
   };
   accessor label: string = loadTimeData.getString('glicButtonLabel');
 
   highlightTracker: HighlightTracker = new HighlightTracker();
+  // Tracks whether this button's context menu is showing.
+  contextMenuTracker: HighlightTracker = new HighlightTracker(BUTTON_RIGHT);
   private browserProxy_: BrowserProxy = BrowserProxyImpl.getInstance();
+
+  override willUpdate(changedProperties: PropertyValues<this>) {
+    super.willUpdate(changedProperties);
+    if (changedProperties.has('state')) {
+      this.contextMenuTracker.onHighlightChanged(
+          this.state.isContextMenuVisible);
+    }
+  }
 
   override updated(changedProperties: PropertyValues<this>) {
     super.updated(changedProperties);
@@ -71,7 +82,8 @@ export class GlicButtonElement extends GlicButtonElementBase {
     const stateNeedsLayout = changedProperties.has('state') &&
         (!oldState || oldState.shouldShow !== this.state.shouldShow ||
          oldState.nudgeLabel !== this.state.nudgeLabel ||
-         oldState.isSplit !== this.state.isSplit);
+         oldState.isSplit !== this.state.isSplit ||
+         oldState.isCollapsed !== this.state.isCollapsed);
     if (stateNeedsLayout || changedProperties.has('label')) {
       this.fire('request-layout');
     }
@@ -91,9 +103,12 @@ export class GlicButtonElement extends GlicButtonElementBase {
 
   protected getLabel_(): string {
     // TODO(crbug.com/583827259): Animate hiding and showing the label when
-    // entering and leaving split mode, matching GlicButton::Collapse() and
+    // collapsing and expanding, matching GlicButton::Collapse() and
     // GlicButton::Expand() in Views.
-    return this.state.nudgeLabel || (this.state.isSplit ? '' : this.label);
+    // `state.isCollapsed` hides only the default label. The `collapsed`
+    // attribute from CollapsibleLabelButtonMixin is separate: it hides any
+    // label, including a nudge, when toolbar space is constrained.
+    return this.state.nudgeLabel || (this.state.isCollapsed ? '' : this.label);
   }
 
   protected getTooltip_(): string {
@@ -109,6 +124,11 @@ export class GlicButtonElement extends GlicButtonElementBase {
         loadTimeData.getString('glicButtonAccName');
   }
 
+  protected onPointerdown_(e: PointerEvent) {
+    this.highlightTracker.onPointerdown(e);
+    this.contextMenuTracker.onPointerdown(e);
+  }
+
   protected onClick_(e: PointerEvent) {
     if (!this.highlightTracker.shouldSkipClick(e)) {
       TrackedElementManager.getInstance().notifyElementActivated(this);
@@ -116,8 +136,11 @@ export class GlicButtonElement extends GlicButtonElementBase {
     }
   }
 
-  protected onContextmenu_(e: MouseEvent) {
+  protected onContextmenu_(e: PointerEvent) {
     e.preventDefault();
+    if (this.contextMenuTracker.shouldSkipClick(e)) {
+      return;
+    }
     this.browserProxy_.toolbarUIHandler.showContextMenu(
         ContextMenuType.kGlic, getContextMenuPosition(this),
         getContextMenuSourceType(e), /*showMenuToken=*/ null);

@@ -48,9 +48,10 @@ void OmniboxPrerender::Clear(Profile* profile) {
   CHECK(profile, base::NotFatalUntil::M161);
   if (!profile)
     return;
-  AutocompleteActionPredictor* action_predictor =
-      AutocompleteActionPredictorFactory::GetForProfile(profile);
-  action_predictor->UpdateDatabaseFromTransitionalMatches(GURL());
+  if (AutocompleteActionPredictor* action_predictor =
+          AutocompleteActionPredictorFactory::GetForProfile(profile)) {
+    action_predictor->UpdateDatabaseFromTransitionalMatches(GURL());
+  }
 }
 
 void OmniboxPrerender::InitializeForProfile(Profile* profile) {
@@ -83,14 +84,16 @@ void OmniboxPrerender::PrerenderMaybe(const std::u16string& url_string,
   // TODO(crbug.com/40830195): Consider how to co-work with preconnect.
   if (SearchPrefetchService* search_prefetch_service =
           SearchPrefetchServiceFactory::GetForProfile(profile)) {
-    search_prefetch_service->OnResultChanged(web_contents,
-                                             *autocomplete_result);
+    search_prefetch_service->OnResultChanged(
+        /*initiator_web_contents=*/nullptr,
+        /*target_web_contents=*/web_contents, *autocomplete_result);
   }
 
   if (SearchPreloadService* search_preload_service =
           SearchPreloadServiceFactory::GetForProfile(profile)) {
-    search_preload_service->OnAutocompleteResultChanged(web_contents,
-                                                        *autocomplete_result);
+    search_preload_service->OnAutocompleteResultChanged(
+        /*initiator_web_contents=*/nullptr,
+        /*target_web_contents=*/web_contents, *autocomplete_result);
   }
 
   auto* default_match = autocomplete_result->default_match();
@@ -145,8 +148,10 @@ void OmniboxPrerender::DoPrerender(const AutocompleteMatch& match,
   // AutocompleteMatches and preloading search result pages when needed.
   CHECK(!AutocompleteMatch::IsSearchType(match.type),
         base::NotFatalUntil::M161);
-  predictors::AutocompleteActionPredictorFactory::GetForProfile(profile)
-      ->StartPrerendering(match.destination_url, *web_contents);
+  if (auto* action_predictor =
+          AutocompleteActionPredictorFactory::GetForProfile(profile)) {
+    action_predictor->StartPrerendering(match.destination_url, *web_contents);
+  }
 }
 
 void OmniboxPrerender::DoPreconnect(const AutocompleteMatch& match,

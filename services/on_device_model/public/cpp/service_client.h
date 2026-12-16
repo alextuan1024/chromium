@@ -5,10 +5,10 @@
 #ifndef SERVICES_ON_DEVICE_MODEL_PUBLIC_CPP_SERVICE_CLIENT_H_
 #define SERVICES_ON_DEVICE_MODEL_PUBLIC_CPP_SERVICE_CLIENT_H_
 
+#include "base/callback_list.h"
 #include "base/functional/callback_forward.h"
-#include "base/functional/callback_helpers.h"
-#include "base/memory/weak_ptr.h"
 #include "base/memory/safe_ref.h"
+#include "base/memory/weak_ptr.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "services/on_device_model/public/cpp/model_assets.h"
 #include "services/on_device_model/public/mojom/on_device_model.mojom.h"
@@ -24,6 +24,10 @@ enum class ServiceDisconnectReason : uint32_t {
   kGpuBlocked = 1,
   // The chrome_ml shared library could not be loaded.
   kFailedToLoadLibrary = 2,
+  // The device's GPU adapter is a software/CPU adapter.
+  kGpuBlockedCpuAdapter = 3,
+  // Unable to configure or query the WebGPU adapter.
+  kGpuConfigError = 4,
 };
 
 enum class ModelDisconnectReason : uint32_t {
@@ -45,9 +49,8 @@ class COMPONENT_EXPORT(ON_DEVICE_MODEL_CPP) ServiceClient final {
   explicit ServiceClient(LaunchFn launch_fn);
   ~ServiceClient();
 
-  void set_on_disconnect_fn(OnDisconnectFn on_disconnect_fn) {
-    on_disconnect_fn_ = std::move(on_disconnect_fn);
-  }
+  [[nodiscard]] base::CallbackListSubscription AddOnDisconnectCallback(
+      OnDisconnectFn on_disconnect_fn);
 
   // Get the service remote, launching the service if it's not already bound.
   Remote& Get();
@@ -61,6 +64,10 @@ class COMPONENT_EXPORT(ON_DEVICE_MODEL_CPP) ServiceClient final {
 
   bool is_bound() { return remote_.is_bound(); }
 
+  ServiceDisconnectReason last_disconnect_reason() const {
+    return last_disconnect_reason_;
+  }
+
   // Notify of a pending use, warming up the service and temporarily extending
   // idle timeout.
   void AddPendingUsage();
@@ -69,12 +76,13 @@ class COMPONENT_EXPORT(ON_DEVICE_MODEL_CPP) ServiceClient final {
   void RemovePendingUsage();
 
  private:
-  ServiceDisconnectReason OnDisconnect(uint32_t custom_reason,
-                                       const std::string& description);
+  void OnDisconnect(uint32_t custom_reason, const std::string& description);
 
   LaunchFn launch_fn_;
-  OnDisconnectFn on_disconnect_fn_ =
-      base::DoNothingAs<void(ServiceDisconnectReason)>();
+  base::RepeatingCallbackList<void(ServiceDisconnectReason)>
+      on_disconnect_callbacks_;
+  ServiceDisconnectReason last_disconnect_reason_ =
+      ServiceDisconnectReason::kUnspecified;
   int pending_uses_ = 0;
   Remote remote_;
   base::WeakPtrFactory<ServiceClient> weak_ptr_factory_;

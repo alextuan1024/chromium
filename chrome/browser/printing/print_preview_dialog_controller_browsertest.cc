@@ -13,13 +13,12 @@
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
-#include "base/location.h"
 #include "base/memory/raw_ptr.h"
 #include "base/run_loop.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
-#include "base/task/single_thread_task_runner.h"
 #include "base/test/bind.h"
+#include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "build/build_config.h"
 #include "chrome/browser/plugins/chrome_plugin_service_filter.h"
@@ -376,18 +375,14 @@ IN_PROC_BROWSER_TEST_F(PrintPreviewDialogControllerBrowserTest,
   // Wait until all the frames in the Print Preview renderer have loaded.
   // `frame_count` should be 3: the main frame, the viewer's <iframe>, and the
   // plugin frame.
-  const int kExpectedFrameCount = 3;
-  int frame_count;
-  do {
-    base::RunLoop run_loop;
-    base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
-        FROM_HERE, run_loop.QuitClosure(), base::Seconds(1));
-    run_loop.Run();
-
+  constexpr int kExpectedFrameCount = 3;
+  int frame_count = 0;
+  ASSERT_TRUE(base::test::RunUntil([&]() {
     frame_count = 0;
     preview_dialog->GetPrimaryMainFrame()->ForEachRenderFrameHost(
         [&frame_count](content::RenderFrameHost* /*frame*/) { ++frame_count; });
-  } while (frame_count < kExpectedFrameCount);
+    return frame_count >= kExpectedFrameCount;
+  }));
   ASSERT_EQ(kExpectedFrameCount, frame_count);
 
   // Make sure all the frames in the dialog has access to the PDF plugin.
@@ -831,6 +826,9 @@ IN_PROC_BROWSER_TEST_F(PrintPreviewDialogControllerBrowserTest,
   chrome::NewTab(browser(), NewTabTypes::kNoUserAction);
   WebContents* web_contents_1 = tab_strip_model->GetActiveWebContents();
   ASSERT_TRUE(web_contents_1);
+  // Wait for navigation commit and renderer launch before `PrintPreviewNow()`
+  // and `CrashTab()`, since NTP bundled code cache skips warm spare renderers.
+  ASSERT_TRUE(content::WaitForLoadStop(web_contents_1));
   EXPECT_EQ(2, tab_strip_model->count());
   printing::PrintPreviewDialogController* dialog_controller =
       printing::PrintPreviewDialogController::GetInstance();
@@ -848,6 +846,7 @@ IN_PROC_BROWSER_TEST_F(PrintPreviewDialogControllerBrowserTest,
   chrome::NewTab(browser(), NewTabTypes::kNoUserAction);
   WebContents* web_contents_2 = tab_strip_model->GetActiveWebContents();
   ASSERT_TRUE(web_contents_2);
+  ASSERT_TRUE(content::WaitForLoadStop(web_contents_2));
   EXPECT_EQ(3, tab_strip_model->count());
 
   // Create preview dialog for `web_contents_2`

@@ -37,6 +37,8 @@ namespace mojom {
 class AutofillVisibilityObserver;
 }  // namespace mojom
 
+struct EmailVerificationParams;
+
 // AutofillDriverRouter routes events between AutofillDriver objects in order to
 // handle frame-transcending forms.
 //
@@ -281,11 +283,6 @@ class AutofillDriverRouter {
       FormData form,
       const FieldGlobalId& field_id,
       const std::u16string& old_value);
-  void TextFieldDidScroll(
-      RoutedCallback<const FormData&, const FieldGlobalId&> callback,
-      AutofillDriver& source,
-      FormData form,
-      const FieldGlobalId& field_id);
   void TextFieldValueChanged(
       RoutedCallback<const FormData&, const FieldGlobalId&, base::TimeTicks>
           callback,
@@ -328,12 +325,13 @@ class AutofillDriverRouter {
       const url::Origin& main_origin,
       const url::Origin& triggered_origin,
       const absl::flat_hash_map<FieldGlobalId, FieldType>& field_type_map);
-  void GetNonceForEmailVerification(
-      RoutedCallback<
-          FieldRendererId,
-          base::OnceCallback<void(const std::optional<std::string>&)>> callback,
+  void GetEmailVerificationParams(
+      RoutedCallback<FieldRendererId,
+                     base::OnceCallback<
+                         void(const std::optional<EmailVerificationParams>&)>>
+          callback,
       const FieldGlobalId& field_id,
-      base::OnceCallback<void(const std::optional<std::string>&)>
+      base::OnceCallback<void(const std::optional<EmailVerificationParams>&)>
           browser_callback);
   void SendEmailVerificationToken(
       RoutedCallback<FieldRendererId, const std::string&, const std::string&>

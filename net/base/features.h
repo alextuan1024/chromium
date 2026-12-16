@@ -62,16 +62,6 @@ NET_EXPORT BASE_DECLARE_FEATURE_PARAM(
     size_t,
     kAddressSorterConnectCacheMaxPredictionsPerPartition);
 
-// Support for altering the parameters used for DNS transaction timeout. See
-// ResolveContext::SecureTransactionTimeout().
-NET_EXPORT BASE_DECLARE_FEATURE(kDnsTransactionDynamicTimeouts);
-// Multiplier applied to current fallback periods in determining a transaction
-// timeout.
-NET_EXPORT extern const base::FeatureParam<double>
-    kDnsTransactionTimeoutMultiplier;
-NET_EXPORT extern const base::FeatureParam<base::TimeDelta>
-    kDnsMinTransactionTimeout;
-
 // Enables fail-fast and retry behavior for DNS_PLATFORM queries.
 NET_EXPORT BASE_DECLARE_FEATURE(kDnsPlatformFailFastAndRetry);
 NET_EXPORT extern const base::FeatureParam<bool>
@@ -308,10 +298,8 @@ NET_EXPORT BASE_DECLARE_FEATURE(kPartitionConnectionsByNetworkIsolationKey);
 // NetworkAnonymizationKey if one is available.
 NET_EXPORT BASE_DECLARE_FEATURE(kSplitHostCacheByNetworkAnonymizationKey);
 
-// Changes the interval between two search engine preconnect attempts.
-NET_EXPORT BASE_DECLARE_FEATURE(kSearchEnginePreconnectInterval);
-
-// Enables a more efficient SearchEnginePreconnector
+// Holds parameters for SearchEnginePreconnector connection keepalive and
+// retries.
 NET_EXPORT BASE_DECLARE_FEATURE(kSearchEnginePreconnect2);
 
 // The idle timeout for the SearchEnginePreconnector2 feature.
@@ -335,8 +323,8 @@ NET_EXPORT BASE_DECLARE_FEATURE_PARAM(int, kPingIntervalInSeconds);
 // (e.g. "ABCD,EFGH").
 NET_EXPORT BASE_DECLARE_FEATURE_PARAM(std::string, kQuicConnectionOptions);
 
-// Whether to fallback to the old preconnect interval when the device is in low
-// power mode.
+// Whether to use power-saving connection settings and retry intervals when the
+// device is in low power mode.
 NET_EXPORT BASE_DECLARE_FEATURE_PARAM(bool, kFallbackInLowPowerMode);
 
 // Enables Connection Keep-Alive feature for Http2
@@ -392,6 +380,10 @@ NET_EXPORT BASE_DECLARE_FEATURE(kCookieSameSiteConsidersRedirectChain);
 // Controls whether static key pinning is enforced.
 NET_EXPORT BASE_DECLARE_FEATURE(kStaticKeyPinningEnforcement);
 
+// Controls whether preloaded strong public key requirements are enforced in
+// certificate verification, connection pooling, and fatal SSL error checks.
+NET_EXPORT BASE_DECLARE_FEATURE(kEnforceStrongKeysPreloadList);
+
 // When enabled, cookies with a non-ASCII domain attribute will be rejected.
 NET_EXPORT BASE_DECLARE_FEATURE(kCookieDomainRejectNonASCII);
 
@@ -420,6 +412,12 @@ NET_EXPORT BASE_DECLARE_FEATURE(kEnableGetNetworkConnectivityHintAPI);
 NET_EXPORT BASE_DECLARE_FEATURE(kTcpPortRandomizationWin);
 NET_EXPORT BASE_DECLARE_FEATURE_PARAM(int,
                                       kTcpPortRandomizationWinVersionMinimum);
+
+// Retry Winsock connect() on WSAENOBUFS when SO_RANDOMIZE_PORT is enabled
+// (crbug.com/572515601).
+NET_EXPORT BASE_DECLARE_FEATURE(kRetryRandomPortConnectWin);
+NET_EXPORT BASE_DECLARE_FEATURE_PARAM(size_t,
+                                      kRetryRandomPortConnectWinMaxAttempts);
 
 // Whether or not TCP port reuse timing metrics are recorded.
 // See crbug.com/40744069 for more details.
@@ -537,9 +535,6 @@ NET_EXPORT BASE_DECLARE_FEATURE(kForceThirdPartyCookieBlocking);
 // Enables Early Hints on HTTP/1.1.
 NET_EXPORT BASE_DECLARE_FEATURE(kEnableEarlyHintsOnHttp11);
 
-// Enables draft-07 version of WebTransport over HTTP/3.
-NET_EXPORT BASE_DECLARE_FEATURE(kEnableWebTransportDraft07);
-
 // Enables a smarter throttling strategy based in the server's IP.
 NET_EXPORT BASE_DECLARE_FEATURE(kWebTransportFineGrainedThrottling);
 
@@ -625,6 +620,11 @@ NET_EXPORT BASE_DECLARE_FEATURE(kDeviceBoundSessionsPersistExpiryOnRefresh);
 // and refresh JWT payloads.
 NET_EXPORT BASE_DECLARE_FEATURE(kDeviceBoundSessionsIncludeAudienceClaim);
 
+// Controls whether DBSC accepts "ES384" (ECDSA with P-384 and SHA-384) in the
+// list of algorithms a server offers for session keys. Sessions are only bound
+// to an ES384 key if the platform's key provider supports it.
+NET_EXPORT BASE_DECLARE_FEATURE(kDeviceBoundSessionsEs384);
+
 // Kill switch for draining a session's deferred requests queue when every
 // request in it is destroyed while the session's binding key is being restored.
 // Without this, the abandoned queue entry looks like an in-flight refresh, so
@@ -632,6 +632,31 @@ NET_EXPORT BASE_DECLARE_FEATURE(kDeviceBoundSessionsIncludeAudienceClaim);
 // deleted, and proactive refreshes do not start.
 // TODO(crbug.com/509885112): Remove once this has shipped to stable.
 NET_EXPORT BASE_DECLARE_FEATURE(kDeviceBoundSessionsDrainDeferredOnAllCanceled);
+
+// Controls whether a DBSC refresh without a cached challenge sends its
+// unsigned request while the session binding key is still being restored,
+// instead of waiting for the restore to finish first. Has no effect if
+// `kDeviceBoundSessionsRequireSameSiteRefresh` is disabled.
+// TODO(crbug.com/562888709): Remove this flag and the refresh path it replaces
+// once the experiment has concluded.
+NET_EXPORT BASE_DECLARE_FEATURE(kDeviceBoundSessionsConcurrentKeyRestore);
+
+// Controls changes that make proactive DBSC refreshes more effective, which are
+// evaluated together in one experiment. With this:
+// - A proactive refresh can restore a session's binding key from the
+//   SessionStore when the key is kKeyNotReady, e.g. after a browser restart.
+// - An in-flight proactive or prewarm refresh is upgraded to user-blocking
+//   priority and the interactive timeout when a deferred request joins it.
+// TODO(crbug.com/591070118): Remove once the experiment has concluded.
+NET_EXPORT BASE_DECLARE_FEATURE(
+    kDeviceBoundSessionsProactiveRefreshImprovements);
+
+// Kill switch for ignoring DBSC operations (deferral, proactive refresh,
+// registration, challenge, and key generation) on requests carrying a nonced
+// `IsolationInfo` (e.g. credentialless iframes).
+//
+// TODO(crbug.com/577040284): Remove once this has shipped to Stable.
+NET_EXPORT BASE_DECLARE_FEATURE(kDeviceBoundSessionsIgnoreNoncedRequests);
 
 // Enables more checks when creating a SpdySession for proxy. These checks are
 // already applied to non-proxy SpdySession creations.
@@ -664,10 +689,6 @@ NET_EXPORT BASE_DECLARE_FEATURE(kDataUrlMimeTypeParameterPreservation);
 // If enabled, unrecognized keys in a No-Vary-Search header will be ignored.
 // Otherwise, unrecognized keys are treated as if the header was invalid.
 NET_EXPORT BASE_DECLARE_FEATURE(kNoVarySearchIgnoreUnrecognizedKeys);
-
-// Enables enforcement of One-RFC6962 policy for Certificate Transparency. When
-// disabled, Chrome does not distinguish between SCTs based on log type.
-NET_EXPORT BASE_DECLARE_FEATURE(kEnforceOneRfc6962CtPolicy);
 
 // When enabled, CRLSet stores blocked serials in a compact representation
 // instead of std::vector<std::vector<uint8_t>> per issuer.
@@ -832,12 +853,6 @@ NET_EXPORT BASE_DECLARE_FEATURE(kUseCertTransparencyAwareApiForOsCertVerify);
 // URLs.
 NET_EXPORT BASE_DECLARE_FEATURE(kSelfSignedLocalNetworkInterstitial);
 
-#if BUILDFLAG(CHROME_ROOT_STORE_SUPPORTED)
-// If enabled, server certificates that successfully verify and that identify
-// as QWACs will be verified against the 1-QWAC specification as well.
-NET_EXPORT BASE_DECLARE_FEATURE(kVerifyQWACs);
-#endif
-
 // Finch-controlled list of ports that should be blocked due to ongoing abuse.
 NET_EXPORT BASE_DECLARE_FEATURE(kRestrictAbusePorts);
 NET_EXPORT extern const base::FeatureParam<std::string>
@@ -848,17 +863,7 @@ NET_EXPORT extern const base::FeatureParam<std::string>
 // Finch-controlled list of ports that should be blocked on localhost.
 NET_EXPORT BASE_DECLARE_FEATURE(kRestrictAbusePortsOnLocalhost);
 
-// Enables TLS Trust Anchor IDs
-// (https://tlswg.org/tls-trust-anchor-ids/draft-ietf-tls-trust-anchor-ids.html),
-// a TLS extension to help the server serve a certificate that the client will
-// trust.
-NET_EXPORT BASE_DECLARE_FEATURE(kTLSTrustAnchorIDs);
-
-// Controls whether TLS Trust Anchor IDs that are not for MTCs are sent.
-NET_EXPORT BASE_DECLARE_FEATURE(kNonMtcTrustAnchorIDs);
-
-// Enables support for Merkle Tree Certificates. `kTLSTrustAnchorIDs` must also
-// be enabled for this to be useful.
+// Enables support for Merkle Tree Certificates.
 NET_EXPORT BASE_DECLARE_FEATURE(kVerifyMTCs);
 
 // Indicates if the client is participating in TCP socket pool limit
@@ -881,6 +886,12 @@ NET_EXPORT BASE_DECLARE_FEATURE(kNetTaskScheduler);
 
 // When enabled, HostResolver and its subtasks use the Net Task Scheduler.
 NET_EXPORT BASE_DECLARE_FEATURE(kNetTaskSchedulerHostResolver);
+
+// When enabled, Simple Disk Cache uses the Net Task Scheduler.
+NET_EXPORT BASE_DECLARE_FEATURE(kNetTaskSchedulerSimpleDiskCache);
+
+// When enabled, QUIC stream callbacks use the Net Task Scheduler.
+NET_EXPORT BASE_DECLARE_FEATURE(kNetTaskSchedulerQuic);
 
 // When enabled, Net Task Scheduler supports per-net::RequestPriority task
 // queues for each RequestPriority variant.
@@ -906,12 +917,9 @@ NET_EXPORT BASE_DECLARE_FEATURE_PARAM(bool, kNetTaskSchedulerURLRequestJob);
 NET_EXPORT BASE_DECLARE_FEATURE_PARAM(bool,
                                       kNetTaskSchedulerURLRequestRedirectJob);
 
-NET_EXPORT BASE_DECLARE_FEATURE(kNetTaskScheduler2);
-NET_EXPORT BASE_DECLARE_FEATURE_PARAM(bool, kNetTaskSchedulerHttpCache);
-NET_EXPORT BASE_DECLARE_FEATURE_PARAM(bool,
-                                      kNetTaskSchedulerHttpCacheTransaction);
-
-
+// When enabled, `HttpCache` and `HttpCache::Transaction` use the Net Task
+// Scheduler.
+NET_EXPORT BASE_DECLARE_FEATURE(kNetTaskSchedulerHttpCache);
 
 // If enabled, we will add an additional delay to the main job in
 // HttpStreamFactoryJobController.
@@ -953,6 +961,10 @@ NET_EXPORT BASE_DECLARE_FEATURE_PARAM(size_t, kQuicMaxPacketSize);
 
 // If enabled, QuicChromiumPacketReader will use ReadMultiple API.
 NET_EXPORT BASE_DECLARE_FEATURE(kQuicUseReadMultiple);
+
+// When enabled, `QuicHttpStream::SetPriority()` propagates priority to
+// `QuicChromiumClientStream`.
+NET_EXPORT BASE_DECLARE_FEATURE(kQuicSetPriorityToInternalStream);
 
 // When enabled, races QUIC connection attempts for the specified hostnames
 // even when there is no available ALPN information.
@@ -1048,6 +1060,13 @@ NET_EXPORT BASE_DECLARE_FEATURE(kPermitTcpSocketPoolConnectBackupJobs);
 // If enabled, examine why a network operation was blocked due to local network
 // permission.
 NET_EXPORT BASE_DECLARE_FEATURE(kLocalNetworkPermissionCheck);
+
+#if BUILDFLAG(IS_ANDROID)
+// If enabled, calls `android_getnetworkblockedreason()` via NDK weak-symbol
+// linking gated by `__builtin_available(android 37, *)` instead of
+// `dlopen()`/`dlsym()` to avoid dynamic linker lock contention during startup.
+NET_EXPORT BASE_DECLARE_FEATURE(kAvoidDlopenForNetworkBlockedReason);
+#endif  // BUILDFLAG(IS_ANDROID)
 
 // If enabled, QuicCryptoClientConfigOwner will ignore memory pressure events
 // for all network isolation partitions.
@@ -1201,6 +1220,14 @@ NET_EXPORT BASE_DECLARE_FEATURE(
 // with a shared dictionary) and TLS certificate compression.
 NET_EXPORT BASE_DECLARE_FEATURE(kRustBrotliInNet);
 
+// Decode zlib with the Rust `zlib-rs` crate instead of the C library in
+// //third_party/zlib. This covers the `gzip` and `deflate` content encodings.
+NET_EXPORT BASE_DECLARE_FEATURE(kRustZlibInNet);
+
+// Compress and decompress the permessage-deflate WebSocket extension with the
+// Rust `zlib-rs` crate instead of the C library in //third_party/zlib.
+NET_EXPORT BASE_DECLARE_FEATURE(kRustZlibInWebSockets);
+
 // If enabled, proxy server ports are checked against
 // `IsPortAllowedForScheme()`.
 // TODO(crbug.com/574902296): Remove the `base::Feature` once it has been
@@ -1237,6 +1264,88 @@ NET_EXPORT BASE_DECLARE_FEATURE(kValidateNegotiateCnameAllowlist);
 // with TCP (0ms main-job delay) and disables 0-RTT until a QUIC handshake
 // succeeds on the current network.
 NET_EXPORT BASE_DECLARE_FEATURE(kAssumeQuicBrokenUntilVerifiedOnCurrentNetwork);
+
+// If enabled, certificate parsing accepts serial numbers that are not valid DER
+// INTEGERs (e.g. empty or non-minimally encoded). This is disabled by default
+// and is available as an emergency restore switch.
+// TODO(crbug.com/533048005): Remove this flag once rejecting invalid serial
+// numbers has safely shipped to stable.
+NET_EXPORT BASE_DECLARE_FEATURE(kAllowInvalidCertificateSerialNumbers);
+
+// When enabled, QUIC defaults to Prague-Cubic (L4S) congestion control unless a
+// feature flag or connection option configures some other algorithm.
+// TODO(crbug.com/590261527): Remove this flag once it has been verified safe.
+NET_EXPORT BASE_DECLARE_FEATURE(kQuicDefaultPragueCubic);
+
+// If enabled, `PacFileFetcherImpl` blocks credentials (cookies, HTTP server
+// auth, and client certificates) when fetching PAC scripts.
+// TODO(crbug.com/588407199): Remove the `base::Feature` once it has been
+// verified safe.
+NET_EXPORT BASE_DECLARE_FEATURE(kBlockCredentialsInPacFileFetcher);
+
+// If enabled, CertVerifyProcBuiltin rejects certificate chains issued by a
+// known root if any non-leaf certificate in the chain has an ECDSA P-256 public
+// key and the verification time is on or after
+// `kRejectNonLeafEcdsaP256ForKnownRootsCutoffTime`.
+NET_EXPORT BASE_DECLARE_FEATURE(kRejectNonLeafEcdsaP256ForKnownRoots);
+// Cutoff time (in seconds since the Unix epoch) on or after which
+// `kRejectNonLeafEcdsaP256ForKnownRoots` is enforced. Defaults to
+// 2027-03-15 00:00:00 UTC.
+NET_EXPORT BASE_DECLARE_FEATURE_PARAM(
+    int,
+    kRejectNonLeafEcdsaP256ForKnownRootsCutoffTime);
+
+// Controls whether `ParseWebSocketExtensions()` uses the Rust implementation.
+NET_EXPORT BASE_DECLARE_FEATURE(kWebSocketExtensionParserInRust);
+
+// If enabled, cookie Max-Age attribute values with a leading '+' are ignored
+// per RFC 6265bis section 5.6.2 instead of being parsed as a positive integer.
+// TODO(crbug.com/583535430): Remove the `base::Feature` once it has been
+// verified safe.
+NET_EXPORT BASE_DECLARE_FEATURE(kCookieIgnoreMaxAgeWithLeadingPlus);
+
+// If enabled, fixes two bugs with scheme restrictions in
+// `SchemeHostPortMatcherIPBlockRule` (e.g., "http://10.0.0.0/8"):
+// * The scheme is lowercased, so rules with uppercase schemes match URLs with
+//   that scheme. When disabled, such rules never match any URL.
+// * `ToString()` includes the scheme. When disabled, the scheme is omitted, so
+//   rules lose their scheme restriction when serialized and then re-parsed
+//   (e.g., when sent over Mojo), and match URLs of all schemes.
+// Disabled by default while the change is announced, since some consumers may
+// depend on the old behavior.
+// TODO(crbug.com/593249508): Enable by default, and then remove the
+// `base::Feature` once it has been verified safe.
+NET_EXPORT BASE_DECLARE_FEATURE(kIPBlockRuleSchemeFixes);
+
+// When enabled, P-384 is preferred above other elliptic curve cryptography
+// (ECC) groups for key exchange in TLS, and a P-384 key share is sent in the
+// initial TLS 1.3 ClientHello.
+NET_EXPORT BASE_DECLARE_FEATURE(kTLSKeyExchangeECCPreferP384);
+
+// When enabled, AddressSorterAndroid is used to sort IP addresses via Android's
+// dnsproxyd instead of AddressSorterPosix. Only takes effect in builds where
+// `net::android::IsSortAddressesSupported()` is true (HttpEngine / Cronet in
+// AOSP); other Android builds continue using AddressSorterPosix.
+NET_EXPORT BASE_DECLARE_FEATURE(kOptimizedAndroidIPSorting);
+
+// If enabled, `SSLClientSocketImpl` suppresses TLS 1.2 False Start. This is a
+// killswitch for behavior that is enabled by default.
+// TODO(crbug.com/594371204): Clean up this killswitch after it is safely
+// deployed.
+NET_EXPORT BASE_DECLARE_FEATURE(kSuppressTLS12FalseStart);
+
+#if BUILDFLAG(IS_ANDROID)
+// When enabled, UDPSocketPosix::Close() offloads close(fd) for
+// non-explicitly-bound sockets to base::ThreadPool after detaching FD watchers
+// so the network thread does not block on synchronous IPC or socket teardown.
+NET_EXPORT BASE_DECLARE_FEATURE(kAsyncCloseUDPSocket);
+#endif  // BUILDFLAG(IS_ANDROID)
+
+// When enabled, `NetworkAnonymizationKey::FromValue()` rejects legacy 2-element
+// keys and non-canonical single-element kGeneral keys.
+// TODO(crbug.com/594266604): Clean up this feature flag once verified in the
+// field.
+NET_EXPORT BASE_DECLARE_FEATURE(kCleanupLegacyNetworkAnonymizationKeys);
 
 }  // namespace net::features
 

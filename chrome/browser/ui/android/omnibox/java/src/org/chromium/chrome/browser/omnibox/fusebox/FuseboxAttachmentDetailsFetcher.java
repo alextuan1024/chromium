@@ -52,6 +52,17 @@ import java.nio.ByteBuffer;
  */
 @NullMarked
 class FuseboxAttachmentDetailsFetcher extends AsyncTask<Boolean> {
+    /** Pairs a fetched local file attachment with transient upload bytes kept off the chip. */
+    static final class PendingFileAttachment {
+        public final FuseboxAttachment attachment;
+        public final byte[] data;
+
+        PendingFileAttachment(FuseboxAttachment attachment, byte[] data) {
+            this.attachment = attachment;
+            this.data = data;
+        }
+    }
+
     private static final String TAG = "FbAttachFetcher";
     private static final int THUMBNAIL_BITMAP_EDGE_SIZE = 256;
     @VisibleForTesting static final int MAX_IMAGE_AREA = 1600 * 1600;
@@ -76,7 +87,7 @@ class FuseboxAttachmentDetailsFetcher extends AsyncTask<Boolean> {
     private final Context mContext;
     private final ContentResolver mContentResolver;
     private final Uri mUri;
-    private final Callback<@Nullable FuseboxAttachment> mCallback;
+    private final Callback<@Nullable PendingFileAttachment> mCallback;
     private final long mStartTime = SystemClock.elapsedRealtime();
     private final @FuseboxAttachmentButtonType int mButtonType;
     private @Nullable Drawable mThumbnail;
@@ -88,7 +99,7 @@ class FuseboxAttachmentDetailsFetcher extends AsyncTask<Boolean> {
             Context context,
             ContentResolver contentResolver,
             Uri uri,
-            Callback<@Nullable FuseboxAttachment> callback,
+            Callback<@Nullable PendingFileAttachment> callback,
             @FuseboxAttachmentButtonType int buttonType) {
         mContext = context;
         mContentResolver = contentResolver;
@@ -99,7 +110,7 @@ class FuseboxAttachmentDetailsFetcher extends AsyncTask<Boolean> {
 
     @Override
     protected Boolean doInBackground() {
-        Long size;
+        Long size = null;
         try (Cursor cursor =
                 mContentResolver.query(
                         mUri,
@@ -109,6 +120,9 @@ class FuseboxAttachmentDetailsFetcher extends AsyncTask<Boolean> {
                         /* sortOrder= */ null)) {
             mTitle = fetchTitle(cursor);
             size = fetchSize(cursor);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Failed to query attachment metadata", e);
+            mTitle = fetchTitle(null);
         }
 
         mMimeType = fetchMimeType();
@@ -135,7 +149,9 @@ class FuseboxAttachmentDetailsFetcher extends AsyncTask<Boolean> {
         mData = fetchData(mMimeType, size);
         if (mData == null) return false;
 
-        mThumbnail = fetchThumbnail(mData, mMimeType);
+        if (MimeTypeUtils.getTypeFromMimeType(mMimeType) == MimeTypeUtils.Type.IMAGE) {
+            mThumbnail = fetchThumbnail(mData);
+        }
 
         return true;
     }
@@ -152,23 +168,16 @@ class FuseboxAttachmentDetailsFetcher extends AsyncTask<Boolean> {
                     case MimeTypeUtils.Type.IMAGE ->
                             mThumbnail != null
                                     ? FuseboxAttachment.forImage(
-                                            mThumbnail,
-                                            mTitle,
-                                            mMimeType,
-                                            mData,
-                                            mStartTime,
-                                            mButtonType)
+                                            mThumbnail, mTitle, mMimeType, mStartTime, mButtonType)
                                     : FuseboxAttachment.forImageNoThumbnail(
-                                            mTitle, mMimeType, mData, mStartTime, mButtonType);
+                                            mTitle, mMimeType, mStartTime, mButtonType);
                     case MimeTypeUtils.Type.PDF ->
-                            FuseboxAttachment.forPdf(
-                                    mThumbnail, mTitle, mMimeType, mData, mStartTime, mButtonType);
+                            FuseboxAttachment.forPdf(mTitle, mMimeType, mStartTime, mButtonType);
                     default ->
-                            FuseboxAttachment.forFile(
-                                    mThumbnail, mTitle, mMimeType, mData, mStartTime, mButtonType);
+                            FuseboxAttachment.forFile(mTitle, mMimeType, mStartTime, mButtonType);
                 };
 
-        mCallback.onResult(attachment);
+        mCallback.onResult(new PendingFileAttachment(attachment, mData));
     }
 
     private @Nullable String fetchTitle(@Nullable Cursor cursor) {
@@ -195,7 +204,14 @@ class FuseboxAttachmentDetailsFetcher extends AsyncTask<Boolean> {
     }
 
     private @Nullable String fetchMimeType() {
-        return mContentResolver.getType(mUri);
+        try {
+            return mContentResolver.getType(mUri);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Failed to query attachment mime type", e);
+            FuseboxMetrics.recordAttachmentReadResult(
+                    FuseboxAttachmentReadResult.PROVIDER_ERROR, MimeTypeUtils.Type.UNKNOWN);
+            return null;
+        }
     }
 
     private @Nullable Long fetchSize(@Nullable Cursor cursor) {
@@ -333,6 +349,10 @@ class FuseboxAttachmentDetailsFetcher extends AsyncTask<Boolean> {
                 Log.w(TAG, "Failed to read attachment data", e);
                 if (best != null && best.length > 0) break;
                 return new ReadOutcome(null, FuseboxAttachmentReadResult.OOM);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Provider failed while reading attachment data", e);
+                if (best != null && best.length > 0) break;
+                return new ReadOutcome(null, FuseboxAttachmentReadResult.PROVIDER_ERROR);
             }
 
             if (data != null && (best == null || data.length > best.length)) {
@@ -442,7 +462,7 @@ class FuseboxAttachmentDetailsFetcher extends AsyncTask<Boolean> {
         };
     }
 
-    private @Nullable Drawable fetchThumbnail(byte[] data, String mimeType) {
+    private @Nullable Drawable fetchThumbnail(byte[] data) {
         Drawable thumbnail = null;
         try {
             thumbnail =
@@ -452,16 +472,13 @@ class FuseboxAttachmentDetailsFetcher extends AsyncTask<Boolean> {
                                     mUri,
                                     new Size(
                                             THUMBNAIL_BITMAP_EDGE_SIZE, THUMBNAIL_BITMAP_EDGE_SIZE),
-                                    null));
-        } catch (IOException e) {
+                                    /* signal= */ null));
+        } catch (IOException | RuntimeException e) {
             // Ignore.
         }
 
         // If the thumbnail is still null, try to generate it directly from the loaded image data.
-        if (MimeTypeUtils.getTypeFromMimeType(mimeType) == MimeTypeUtils.Type.IMAGE
-                && thumbnail == null
-                && data != null
-                && data.length > 0) {
+        if (thumbnail == null && data.length > 0) {
             ImageDimensions dims = getBitmapDimensionsFromBytes(data);
 
             // Downsample the image to save memory. The downsampled image size should be no

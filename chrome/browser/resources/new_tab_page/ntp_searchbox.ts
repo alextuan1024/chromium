@@ -282,6 +282,7 @@ export class NtpSearchboxElement extends NtpSearchboxElementBase implements
       loadTimeData.getBoolean('composeboxContextDragAndDropEnabled');
   private onTabStripChangedListenerId_: number|null = null;
   private contextMenuOpened_: boolean = false;
+  private contextualEntrypoint_: HTMLElement|null = null;
   private pageHandler_: PageHandlerInterface;
   private autocompleteResultChangedListenerId_: number|null = null;
   private inputStateListenerId_: number|null = null;
@@ -378,9 +379,8 @@ export class NtpSearchboxElement extends NtpSearchboxElementBase implements
     }
   }
 
-  override firstUpdated() {
-    // After crbug.com/502367598, there is no super.firstUpdated() call, the new
-    // base chain does not override firstUpdated().
+  override firstUpdated(changedProperties: PropertyValues<this>) {
+    super.firstUpdated(changedProperties);
     if (performance.getEntriesByName('realbox-creation-start').length > 0) {
       performance.measure('realbox-creation', 'realbox-creation-start');
     }
@@ -401,6 +401,17 @@ export class NtpSearchboxElement extends NtpSearchboxElementBase implements
             Number(config.fadeTextAnimationDuration.microseconds / 1000n));
         this.placeholderCycler_.start();
       });
+    }
+  }
+
+  override updated(changedProperties: PropertyValues<this>) {
+    super.updated(changedProperties);
+
+    const changedPrivateProperties =
+        changedProperties as Map<PropertyKey, unknown>;
+    if (changedProperties.has('ntpRealboxNextEnabled') ||
+        changedPrivateProperties.has('inputState_')) {
+      this.updateContextualEntrypoint_();
     }
   }
 
@@ -425,14 +436,6 @@ export class NtpSearchboxElement extends NtpSearchboxElementBase implements
     if (this.composeButtonEnabled && e.key === 'Tab' &&
         this.$.input === this.shadowRoot.activeElement &&
         this.acceptInlineAutocomplete(e)) {
-      return;
-    }
-
-    if (!this.dropdownIsVisible &&
-        (e.key === 'ArrowUp' || e.key === 'ArrowDown') &&
-        this.multiLineEnabled &&
-        this.shouldSuppressDropdownForMultiline_(
-            this.result?.matches?.length || 0)) {
       return;
     }
 
@@ -489,11 +492,9 @@ export class NtpSearchboxElement extends NtpSearchboxElementBase implements
 
     // In multi-line mode, suppress the dropdown when text wraps or when the
     // only match is the mirror query.
-    if (this.multiLineEnabled && this.dropdownIsVisible) {
+    if (this.dropdownIsVisible) {
       const isUserTyping = this.result.input.trim().length > 0;
-      if (isUserTyping &&
-          this.shouldSuppressDropdownForMultiline_(
-              this.result.matches?.length || 0)) {
+      if (isUserTyping && this.shouldSuppressDropdownForMultiline()) {
         this.dropdownIsVisible = false;
       }
     }
@@ -690,14 +691,14 @@ export class NtpSearchboxElement extends NtpSearchboxElementBase implements
       });
 
       const {allowedTools, disabledTools} = this.inputState_;
-      allowedTools.forEach((tool: ToolMode) => {
+      allowedTools.forEach((tool: number) => {
         if (!disabledTools.includes(tool)) {
           recordToolModeShown(tool, this.composeboxSource, 'ClassicPopup');
         }
       });
 
       const {allowedModels, disabledModels} = this.inputState_;
-      allowedModels.forEach((model: ModelMode) => {
+      allowedModels.forEach((model: number) => {
         if (!disabledModels.includes(model)) {
           recordModelModeShown(model, this.composeboxSource, 'ClassicPopup');
         }
@@ -716,14 +717,14 @@ export class NtpSearchboxElement extends NtpSearchboxElementBase implements
 
     const {response} = await this.pageHandler().onDriveUploadClicked();
 
-    const driveUploads: DriveUpload[] =
-        response.files.map(file => ({
-                             token: file.token,
-                             mimeType: file.mimeType,
-                             fileName: file.fileName,
-                             thumbnailUrl: file.thumbnailUrl ?? null,
-                             iconUrl: file.iconUrl ?? null,
-                           }));
+    const driveUploads: DriveUpload[] = response.files.map(file => {
+      return {
+        token: file.token,
+        mimeType: file.mimeType,
+        fileName: file.fileName,
+        iconUrl: file.iconUrl ?? null,
+      };
+    });
 
     recordContextualElementClickedMetric(
         this.composeboxSource, 'ClassicPopup', ContextType.DRIVE);
@@ -744,7 +745,7 @@ export class NtpSearchboxElement extends NtpSearchboxElementBase implements
     this.refreshTabSuggestions_(/*forceRefresh=*/ true);
   }
 
-  protected onToolClick_(e: CustomEvent<{toolMode: ToolMode}>) {
+  protected onToolClick_(e: CustomEvent<{toolMode: number}>) {
     this.openComposebox_([], e.detail.toolMode);
   }
 
@@ -756,7 +757,7 @@ export class NtpSearchboxElement extends NtpSearchboxElementBase implements
     this.openComposebox_([], ToolMode.kImageGen);
   }
 
-  protected onModelClick_(e: CustomEvent<{model: ModelMode}>) {
+  protected onModelClick_(e: CustomEvent<{model: number}>) {
     this.openComposebox_([], ToolMode.kUnspecified, e.detail.model);
   }
 
@@ -813,8 +814,8 @@ export class NtpSearchboxElement extends NtpSearchboxElementBase implements
   }
 
   private openComposebox_(
-      uploads: ContextualUpload[] = [], mode: ToolMode = ToolMode.kUnspecified,
-      model: ModelMode = ModelMode.kUnspecified, error?: DriveUploadError,
+      uploads: ContextualUpload[] = [], mode: number = ToolMode.kUnspecified,
+      model: number = ModelMode.kUnspecified, error?: DriveUploadError,
       // Whether to force AI Mode. Ignored without dynamic AIM fulfillment
       // enabled.
       enterAimMode: boolean = false) {
@@ -905,8 +906,11 @@ export class NtpSearchboxElement extends NtpSearchboxElementBase implements
         this.result.matches.length > 0;
   }
 
-  private shouldSuppressDropdownForMultiline_(numMatches: number): boolean {
-    if (numMatches === 1) {
+  override shouldSuppressDropdownForMultiline(): boolean {
+    if (!this.multiLineEnabled) {
+      return false;
+    }
+    if (this.result?.matches?.length === 1) {
       return true;
     }
     if (this.initialInputScrollHeight === 0) {
@@ -942,6 +946,21 @@ export class NtpSearchboxElement extends NtpSearchboxElementBase implements
 
   protected computePlaceholderText_(placeholderText: string): string {
     return placeholderText || '';
+  }
+
+  // The app anchors the contextual entrypoint help bubble to the "+", which
+  // only renders once the input state allows an input.
+  private async updateContextualEntrypoint_() {
+    const context =
+        this.shadowRoot.querySelector<ContextualEntrypointAndMenuElement>(
+            '#context');
+    const entrypoint = context ? await context.getEntrypoint() : null;
+    if (entrypoint === this.contextualEntrypoint_) {
+      return;
+    }
+    this.contextualEntrypoint_ = entrypoint;
+    this.dispatchEvent(
+        new CustomEvent('contextual-entrypoint-changed', {detail: entrypoint}));
   }
 
   private async openTabPicker() {

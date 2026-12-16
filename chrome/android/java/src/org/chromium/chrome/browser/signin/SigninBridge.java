@@ -42,6 +42,7 @@ import org.chromium.chrome.browser.ui.signin.BottomSheetSigninAndHistorySyncCoor
 import org.chromium.chrome.browser.ui.signin.BottomSheetSigninAndHistorySyncCoordinatorSupplier;
 import org.chromium.chrome.browser.ui.signin.BottomSheetSigninAndHistorySyncCoordinatorSupplier.SupplierFlow;
 import org.chromium.chrome.browser.ui.signin.FullscreenSigninAndHistorySyncConfig;
+import org.chromium.chrome.browser.ui.signin.SigninAndHistorySyncActivityLauncher;
 import org.chromium.chrome.browser.ui.signin.SigninUtils;
 import org.chromium.chrome.browser.ui.signin.account_picker.AccountPickerBottomSheetCoordinator;
 import org.chromium.chrome.browser.ui.signin.account_picker.AccountPickerBottomSheetStrings;
@@ -89,6 +90,7 @@ final class SigninBridge {
                 WindowAndroid windowAndroid,
                 IdentityManager identityManager,
                 SigninManager signinManager,
+                SigninPreferencesManager signinPreferencesManager,
                 @Nullable AccountPreviewDataService accountPreviewDataService,
                 ModalDialogManager modalDialogManager,
                 BottomSheetController bottomSheetController,
@@ -103,6 +105,7 @@ final class SigninBridge {
                     windowAndroid,
                     identityManager,
                     signinManager,
+                    signinPreferencesManager,
                     accountPreviewDataService,
                     modalDialogManager,
                     bottomSheetController,
@@ -159,16 +162,23 @@ final class SigninBridge {
             return;
         }
         GURL initialTabURL = tab.getUrl();
+        // The SigninManager is looked up here, and not in the callback, because the tab's profile
+        // may be destroyed before the callback runs.
+        final SigninManager signinManager =
+                assertNonNull(
+                        IdentityServicesProvider.get()
+                                .getSigninManager(tab.getProfile().getOriginalProfile()));
         AccountManagerFacade accountManagerFacade = AccountManagerFacadeProvider.getInstance();
         accountManagerFacade.createAddAccountIntent(
                 prefilledEmail,
                 (@Nullable Intent intent) -> {
                     if (intent == null) {
                         // AccountManagerFacade couldn't create intent, use SigninUtils to open
-                        // settings instead.
+                        // settings instead, unless the device doesn't allow adding accounts.
                         Activity activity = windowAndroid.getActivity().get();
                         if (activity != null) {
-                            SigninUtils.openSettingsForAllAccounts(activity);
+                            SigninUtils.openDeviceSettingsForAllAccountsUnlessBlocked(
+                                    activity, signinManager);
                         }
                         return;
                     }
@@ -278,7 +288,7 @@ final class SigninBridge {
                         SigninFeatures.OPEN_SYSTEM_ACCOUNT_SETTINGS_DIRECTLY)) {
             Activity activity = windowAndroid.getActivity().get();
             if (activity != null) {
-                SigninUtils.openSettingsForAllAccounts(activity);
+                SigninUtils.openDeviceSettingsForAllAccounts(activity);
             }
             return;
         }
@@ -379,12 +389,13 @@ final class SigninBridge {
         }
 
         final boolean isWebSignin = extensionName.isEmpty();
+        SigninPreferencesManager signinPreferencesManager =
+                SigninPreferencesManager.getInstance(profile);
         // If the web requests a sign-in with a specific account that is present on the device the
         // impression limit is ignored.
         if (isWebSignin
                 && selectedAccountId == null
-                && SigninPreferencesManager.getInstance()
-                                .getWebSigninAccountPickerActiveDismissalCount()
+                && signinPreferencesManager.getWebSigninAccountPickerActiveDismissalCount()
                         >= ACCOUNT_PICKER_BOTTOM_SHEET_DISMISS_LIMIT) {
             SigninMetricsUtils.logAccountConsistencyPromoAction(
                     AccountConsistencyPromoAction.SUPPRESSED_CONSECUTIVE_DISMISSALS,
@@ -447,6 +458,7 @@ final class SigninBridge {
                 windowAndroid,
                 signinManager.getIdentityManager(),
                 signinManager,
+                signinPreferencesManager,
                 accountPreviewDataService,
                 assertNonNull(windowAndroid.getModalDialogManager()),
                 bottomSheetController,
@@ -595,6 +607,56 @@ final class SigninBridge {
         recordCrossDeviceFlowStart(
                 payload.getExternalEntryPoint(), primaryAccountInfo, targetAccountInfo);
         context.startActivity(intent);
+    }
+
+    /**
+     * Starts the bottom-sheet sign-in and history sync opt-in flow for the given access point.
+     *
+     * @param windowAndroid The window where the flow was initiated.
+     * @param profile The profile where the flow was initiated.
+     * @param accessPoint The access point from which the flow was triggered.
+     */
+    @CalledByNative
+    static void startSigninAndHistorySyncFlow(
+            WindowAndroid windowAndroid,
+            Profile profile,
+            @SigninAndHistorySyncActivityLauncher.AccessPoint int accessPoint) {
+        ThreadUtils.assertOnUiThread();
+        Context context = windowAndroid.getContext().get();
+        if (context == null) {
+            return;
+        }
+        AccountPickerBottomSheetStrings.Builder bottomSheetStringsBuilder =
+                new AccountPickerBottomSheetStrings.Builder(
+                        context.getString(R.string.signin_account_picker_bottom_sheet_title));
+        String historySyncTitle;
+        String historySyncSubtitle;
+        if (accessPoint == SigninAccessPoint.RECENT_TABS) {
+            historySyncTitle = context.getString(R.string.history_sync_recent_tabs_title);
+            historySyncSubtitle = context.getString(R.string.history_sync_recent_tabs_subtitle);
+        } else {
+            bottomSheetStringsBuilder.setSubtitleString(
+                    context.getString(
+                            R.string.signin_account_picker_bottom_sheet_benefits_subtitle));
+            historySyncTitle = context.getString(R.string.history_sync_title);
+            historySyncSubtitle = context.getString(R.string.history_sync_subtitle);
+        }
+        BottomSheetSigninAndHistorySyncConfig config =
+                new BottomSheetSigninAndHistorySyncConfig.Builder(
+                                bottomSheetStringsBuilder.build(),
+                                NoAccountSigninMode.BOTTOM_SHEET,
+                                WithAccountSigninMode.DEFAULT_ACCOUNT_BOTTOM_SHEET,
+                                HistorySyncConfig.OptInMode.REQUIRED,
+                                historySyncTitle,
+                                historySyncSubtitle)
+                        .build();
+        Intent intent =
+                SigninAndHistorySyncActivityLauncherImpl.get()
+                        .createBottomSheetSigninIntentOrShowError(
+                                context, profile, config, accessPoint);
+        if (intent != null) {
+            context.startActivity(intent);
+        }
     }
 
     /**

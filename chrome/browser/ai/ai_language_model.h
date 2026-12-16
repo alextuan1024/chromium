@@ -8,11 +8,14 @@
 #include <cstdint>
 #include <deque>
 #include <optional>
+#include <string>
 #include <string_view>
 
 #include "base/containers/flat_set.h"
 #include "base/containers/queue.h"
+#include "base/containers/span.h"
 #include "base/functional/callback_forward.h"
+#include "base/memory/raw_ref.h"
 #include "base/memory/weak_ptr.h"
 #include "base/types/expected.h"
 #include "chrome/browser/ai/ai_context_bound_object.h"
@@ -42,6 +45,19 @@ class AILanguageModel : public AIContextBoundObject,
   // The minimum version of the model execution config for prompt API that
   // starts using proto instead of string value for the request.
   static constexpr uint32_t kMinVersionUsingProto = 2;
+
+  // Outcome of the repetition guard for an unconstrained prompt generation.
+  // These values are persisted to logs. Entries should not be renumbered and
+  // numeric values should never be reused.
+  // LINT.IfChange(AILanguageModelRepetitionGuardOutcome)
+  enum class RepetitionGuardOutcome {
+    kNoRepeats = 0,
+    kRepeatsCompleted = 1,
+    kRepeatsTruncated = 2,
+    kHalted = 3,
+    kMaxValue = kHalted,
+  };
+  // LINT.ThenChange(//tools/metrics/histograms/metadata/ai/enums.xml:AILanguageModelRepetitionGuardOutcome)
 
   // The Context class manages the history of prompt input and output. Context
   // is stored in a FIFO and kept below a limited number of tokens when overflow
@@ -146,6 +162,16 @@ class AILanguageModel : public AIContextBoundObject,
   // Returns a set of BCP 47 base language codes that are supported by default.
   static base::flat_set<std::string> GetDefaultSupportedLanguageBaseCodes();
 
+  // Returns a bad-message reason if any prompt contains a tool call outside the
+  // assistant role or a tool response outside the user role.
+  static std::optional<std::string_view> GetInvalidToolRoleError(
+      const std::vector<blink::mojom::AILanguageModelPromptPtr>& prompts);
+
+  // Returns an error message if any tool declaration violates Prompt API or
+  // on-device model tool limits.
+  static std::optional<std::string> GetInvalidToolsError(
+      base::span<const blink::mojom::AILanguageModelToolDeclarationPtr> tools);
+
   // Format the initial prompts, gets the token count, updates the session,
   // and reports to `create_client`. `thinking_effort` is the default for
   // prompts, and `include_thoughts` controls whether thoughts are streamed.
@@ -179,7 +205,8 @@ class AILanguageModel : public AIContextBoundObject,
   void SetPriority(on_device_model::mojom::Priority priority) override;
 
   // on_device_model::mojom::ContextClient:
-  void OnComplete(uint32_t tokens_processed) override;
+  void OnComplete(uint32_t tokens_processed,
+                  std::optional<base::TimeDelta> execution_duration) override;
 
   blink::mojom::AILanguageModelInstanceInfoPtr GetLanguageModelInstanceInfo();
 
@@ -242,8 +269,8 @@ class AILanguageModel : public AIContextBoundObject,
   // remotes (e.g. a service crash).
   mojo::Remote<on_device_model::mojom::Session> initial_session_;
   on_device_model::mojom::InputPtr initial_input_;
-  // The tools declared for this session.
-  std::vector<blink::mojom::AILanguageModelToolDeclarationPtr> tools_;
+  // Names of tools declared for this session.
+  base::flat_set<std::string> declared_tool_names_;
   // The default thinking effort for prompts in this session.
   blink::mojom::AILanguageModelThinkingEffort thinking_effort_ =
       blink::mojom::AILanguageModelThinkingEffort::kNone;

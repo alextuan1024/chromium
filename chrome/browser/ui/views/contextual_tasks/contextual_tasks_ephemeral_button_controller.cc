@@ -29,6 +29,9 @@
 #include "chrome/browser/ui/browser_actions.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/lens/lens_overlay_controller.h"
+#include "chrome/browser/ui/lens/lens_overlay_entry_point_controller.h"
+#include "chrome/browser/ui/lens/lens_search_controller.h"
 #include "chrome/browser/ui/page_action/page_action_controller.h"
 #include "chrome/browser/ui/side_panel/side_panel_entry_id.h"
 #include "chrome/browser/ui/side_panel/side_panel_entry_key.h"
@@ -74,6 +77,14 @@ bool IsContextualTasksPage(const GURL& url) {
   return url.SchemeIs(content::kChromeUIScheme) &&
          url.host() == chrome::kChromeUIContextualTasksHost;
 }
+
+// Returns true if the Lens overlay is covering `tab`, or is about to.
+bool IsLensOverlayShowingOrInitializing(tabs::TabInterface* tab) {
+  LensOverlayController* const overlay_controller =
+      LensOverlayController::From(tab);
+  return overlay_controller && (overlay_controller->IsOverlayShowing() ||
+                                overlay_controller->IsOverlayInitializing());
+}
 }  // namespace
 
 DEFINE_USER_DATA(ContextualTasksEphemeralButtonController);
@@ -117,6 +128,24 @@ ContextualTasksEphemeralButtonController::
   }
   if (auto* pinned_model = PinnedToolbarActionsModel::Get(profile)) {
     pinned_toolbar_observation_.Observe(pinned_model);
+  }
+  if (contextual_tasks::IsContextualTasksPinningV2LensToolbarButtonEnabled()) {
+    // This toolbar button gives way to the Lens toolbar button.
+    if (auto* const lens_entry_point_controller =
+            lens::LensOverlayEntryPointController::From(
+                browser_window_interface_)) {
+      lens_toolbar_button_updated_subscription_ =
+          lens_entry_point_controller->RegisterToolbarEntrypointUpdatedCallback(
+              base::BindRepeating(&ContextualTasksEphemeralButtonController::
+                                      OnLensToolbarButtonUpdated,
+                                  base::Unretained(this)));
+    }
+    // `SidePanelToolbarPinningController` re-evaluates the active state of the
+    // open side panel's toolbar button on extension pin changes too, so follow
+    // those as well to keep the Lens override applied.
+    if (auto* const extensions_model = ToolbarActionsModel::Get(profile)) {
+      extensions_toolbar_observation_.Observe(extensions_model);
+    }
   }
   if (contextual_tasks::IsContextualTasksPinningV2Enabled()) {
     if (auto* const eligibility_manager =
@@ -247,6 +276,7 @@ void ContextualTasksEphemeralButtonController::OnWillBeDestroyed() {
   contextual_task_observation_.Reset();
   pinned_toolbar_observation_.Reset();
   tab_discard_subscription_ = base::CallbackListSubscription();
+  lens_overlay_will_open_subscription_ = base::CallbackListSubscription();
   Observe(nullptr);
   UpdatePinnedButtonActiveIndicator();
   UpdatePinButtonTooltip();
@@ -307,6 +337,7 @@ void ContextualTasksEphemeralButtonController::OnEntryShown(
     UpdatePinnedButtonActiveIndicator();
     UpdatePinButtonTooltip();
   }
+  UpdateActiveStateForLens();
 }
 
 void ContextualTasksEphemeralButtonController::OnEntryWillHide(
@@ -373,10 +404,12 @@ void ContextualTasksEphemeralButtonController::OnEntryHideCancelled(
     UpdatePinnedButtonActiveIndicator();
     UpdatePinButtonTooltip();
   }
+  UpdateActiveStateForLens();
 }
 
 void ContextualTasksEphemeralButtonController::OnEntryHidden(
-    SidePanelEntry* entry) {
+    SidePanelEntry* entry,
+    SidePanelEntryHideReason reason) {
   is_hiding_contextual_tasks_panel_ = false;
   is_contextual_tasks_panel_open_ = false;
   if (contextual_tasks::IsContextualTasksEphemeralEntryPointEnabled() ||
@@ -389,6 +422,10 @@ void ContextualTasksEphemeralButtonController::OnEntryHidden(
 }
 
 void ContextualTasksEphemeralButtonController::OnActionsChanged() {
+  // `SidePanelToolbarPinningController` observes the pinned actions after this
+  // controller does, and re-marks the open side panel's button active once
+  // this returns; the Lens update re-applies the Lens override afterwards.
+  ScheduleLensToolbarButtonUpdate();
   // `MaybeNotifyVisibilityShouldChange()` only syncs the ephemeral state when
   // the button is or was showing ephemerally. A button that was pinned while
   // popped out keeps its ephemeral state (see
@@ -402,6 +439,12 @@ void ContextualTasksEphemeralButtonController::OnActionsChanged() {
     UpdateEphemeralStateInToolbar(ShouldShowEphemeralButton());
   }
   MaybeNotifyVisibilityShouldChange();
+}
+
+void ContextualTasksEphemeralButtonController::OnToolbarPinnedActionsChanged() {
+  // Pinning or unpinning an extension makes `SidePanelToolbarPinningController`
+  // re-mark the open side panel's button active, as in `OnActionsChanged()`.
+  ScheduleLensToolbarButtonUpdate();
 }
 
 bool ContextualTasksEphemeralButtonController::ShouldShowEphemeralButton() {
@@ -435,6 +478,12 @@ bool ContextualTasksEphemeralButtonController::ShouldShowEphemeralButton() {
     return false;
   }
 
+  // The Lens toolbar button takes this button's place while the Lens overlay
+  // or the Lens results are showing.
+  if (IsSuppressedByLens()) {
+    return false;
+  }
+
   // The ephemeral toolbar button should show if the contextual task side panel
   // was shown or closed on this tab, or on any other tab sharing its task.
   bool should_show_button = IsActiveTabEligible();
@@ -447,6 +496,102 @@ bool ContextualTasksEphemeralButtonController::ShouldShowEphemeralButton() {
   }
 
   return should_show_button;
+}
+
+bool ContextualTasksEphemeralButtonController::IsSuppressedByLens() const {
+  if (!contextual_tasks::IsContextualTasksPinningV2LensToolbarButtonEnabled()) {
+    return false;
+  }
+  // A pinned button always shows.
+  Profile* const profile = browser_window_interface_->GetProfile();
+  if (!profile || contextual_tasks::GetEffectivePinState(profile)) {
+    return false;
+  }
+  const auto* const lens_entry_point_controller =
+      lens::LensOverlayEntryPointController::From(browser_window_interface_);
+  if (!lens_entry_point_controller) {
+    return false;
+  }
+  // Also honor the state as of the last Lens toolbar button update. The live
+  // state can flip before the side panel has caught up, e.g. switching away
+  // from a Lens results tab runs `OnActiveTabChange()` before the side panel
+  // coordinator closes the panel. The Lens toolbar button updates
+  // asynchronously once everything has settled and notifies
+  // `OnLensToolbarButtonUpdated()`, which re-evaluates this button.
+  return lens_entry_point_controller->IsLensOverlayOrResultsShowing() ||
+         lens_entry_point_controller->WasLensOverlayOrResultsShowing();
+}
+
+bool ContextualTasksEphemeralButtonController::IsInactiveForLens() const {
+  if (!contextual_tasks::IsContextualTasksPinningV2LensToolbarButtonEnabled()) {
+    return false;
+  }
+  // An active button is always shown, so a suppressed button is not active.
+  if (IsSuppressedByLens()) {
+    return true;
+  }
+  // On the Lens results page, the Lens toolbar button is the one that
+  // represents the side panel. See `IsSuppressedByLens()` for why the state as
+  // of the last Lens toolbar button update is consulted too.
+  const auto* const lens_entry_point_controller =
+      lens::LensOverlayEntryPointController::From(browser_window_interface_);
+  return lens_entry_point_controller &&
+         (lens_entry_point_controller->IsLensResultsShowing() ||
+          lens_entry_point_controller->WasLensResultsShowing());
+}
+
+void ContextualTasksEphemeralButtonController::OnLensToolbarButtonUpdated(
+    bool lens_state_changed) {
+  if (!contextual_tasks::IsContextualTasksPinningV2LensToolbarButtonEnabled()) {
+    return;
+  }
+  if (lens_state_changed) {
+    MaybeNotifyVisibilityShouldChange();
+  }
+  UpdateActiveStateForLens();
+}
+
+void ContextualTasksEphemeralButtonController::UpdateActiveStateForLens() {
+  // `SidePanelToolbarPinningController` marks this button active whenever the
+  // side panel opens or the pinned actions change, so re-apply the Lens
+  // override after each of those. When the side panel opens, this runs from
+  // `OnEntryShown()` / `OnEntryHideCancelled()` in the same call stack as the
+  // activation, before any layout: an unpinned button that was just popped out
+  // is hidden again before it is ever laid out or painted. Leave a closed panel
+  // alone: the button is already inactive, and under
+  // `WebUIPinnedToolbarActions` clearing the active state would also hide the
+  // ephemeral button.
+  if (!contextual_tasks::IsContextualTasksPinningV2LensToolbarButtonEnabled() ||
+      !IsPanelOpen()) {
+    return;
+  }
+  auto* const toolbar_button_provider =
+      ToolbarButtonProvider::From(browser_window_interface_);
+  auto* const pinned_toolbar_actions =
+      toolbar_button_provider
+          ? toolbar_button_provider->GetPinnedToolbarActions()
+          : nullptr;
+  if (!pinned_toolbar_actions) {
+    return;
+  }
+  const bool active = !IsInactiveForLens();
+  if (pinned_toolbar_actions->IsActionHighlighted(
+          kActionSidePanelShowContextualTasks) != active) {
+    pinned_toolbar_actions->UpdateActionState(
+        kActionSidePanelShowContextualTasks, active);
+  }
+}
+
+void ContextualTasksEphemeralButtonController::
+    ScheduleLensToolbarButtonUpdate() {
+  if (!contextual_tasks::IsContextualTasksPinningV2LensToolbarButtonEnabled()) {
+    return;
+  }
+  if (auto* const lens_entry_point_controller =
+          lens::LensOverlayEntryPointController::From(
+              browser_window_interface_)) {
+    lens_entry_point_controller->ScheduleToolbarEntrypointSessionStateUpdate();
+  }
 }
 
 bool ContextualTasksEphemeralButtonController::
@@ -873,9 +1018,27 @@ void ContextualTasksEphemeralButtonController::MaybeShowEphemeralButtonPromo() {
   if (!was_ephemeral_button_visible_ || was_ephemeral_panel_open_) {
     return;
   }
+  // The toast teaches the user how to reopen the side panel. Don't show it on
+  // top of the Lens overlay, e.g. when opening the overlay closed the side
+  // panel, since the user has not issued a query from the overlay yet. The
+  // toast is requested again the next time the side panel collapses.
+  if (IsLensOverlayShowingOrInitializing(
+          browser_window_interface_->GetActiveTabInterface())) {
+    return;
+  }
   if (auto* user_education =
           BrowserUserEducationInterface::From(browser_window_interface_)) {
     user_education->MaybeShowFeaturePromo(
+        feature_engagement::kIPHContextualTasksEphemeralToolbarButtonFeature);
+  }
+}
+
+void ContextualTasksEphemeralButtonController::OnLensOverlayWillOpen() {
+  // `MaybeShowEphemeralButtonPromo()` only keeps the toast from being shown
+  // once the overlay is opening. Dismiss a toast that is already showing.
+  if (auto* user_education =
+          BrowserUserEducationInterface::From(browser_window_interface_)) {
+    user_education->AbortFeaturePromo(
         feature_engagement::kIPHContextualTasksEphemeralToolbarButtonFeature);
   }
 }
@@ -1117,9 +1280,20 @@ void ContextualTasksEphemeralButtonController::UpdateActiveTabObservation() {
         active_tab->RegisterWillDiscardContents(base::BindRepeating(
             &ContextualTasksEphemeralButtonController::OnTabDiscarded,
             base::Unretained(this)));
+    LensSearchController* const lens_search_controller =
+        LensSearchController::From(active_tab);
+    lens_overlay_will_open_subscription_ =
+        lens_search_controller
+            ? lens_search_controller->RegisterWillOpenCallback(
+                  base::BindRepeating(
+                      &ContextualTasksEphemeralButtonController::
+                          OnLensOverlayWillOpen,
+                      base::Unretained(this)))
+            : base::CallbackListSubscription();
   } else {
     Observe(nullptr);
     tab_discard_subscription_ = base::CallbackListSubscription();
+    lens_overlay_will_open_subscription_ = base::CallbackListSubscription();
   }
 }
 

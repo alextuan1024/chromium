@@ -25,6 +25,9 @@
 #include "base/time/time.h"
 #include "base/version_info/channel.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/default_browser/default_browser_controller.h"
+#include "chrome/browser/default_browser/default_browser_manager.h"
+#include "chrome/browser/default_browser/default_browser_setter.h"
 #include "chrome/browser/enterprise/util/managed_browser_utils.h"
 #include "chrome/browser/glic/public/glic_feature.h"
 #include "chrome/browser/glic/public/glic_provider_spec.h"
@@ -80,6 +83,7 @@
 #include "media/base/audio_codecs.h"
 #include "net/base/url_util.h"
 #include "services/audio/public/cpp/sounds/sounds_manager.h"
+#include "ui/gfx/animation/animation.h"
 #include "url/gurl.h"
 
 #if BUILDFLAG(IS_WIN)
@@ -241,7 +245,10 @@ class IntroBasedAnimatedStepController : public IntroBasedStepController {
 
  protected:
   void SetupIntroUI(IntroUI& intro_ui) override {
-    if (!effects_button_shown_by_default_) {
+    // When not shown by default, the button only controls the animations of
+    // this step, which are not played if the user prefers reduced motion.
+    if (!effects_button_shown_by_default_ &&
+        !gfx::Animation::PrefersReducedMotion()) {
       host().SetNativeToolbarEffectsControlButtonVisible(true);
     }
     intro_ui.ToggleAnimations(query_effects_callback_.Run());
@@ -376,6 +383,7 @@ class DefaultBrowserStepController : public ProfileManagementStepController {
       browser_util::ShouldOfferToPin(
           ShellUtil::GetBrowserModelId(InstallUtil::IsPerUserInstall()),
           browser_util::PinAppToTaskbarChannel::kFirstRunExperience,
+          /*check_if_profiles_pinned=*/false,
           base::BindOnce(&DefaultBrowserStepController::OnCanPinToTaskbarResult,
                          weak_ptr_factory_.GetWeakPtr()));
       return;
@@ -413,11 +421,12 @@ class DefaultBrowserStepController : public ProfileManagementStepController {
 
   void OnStepCompleted(bool can_pin, DefaultBrowserChoice choice) {
     if (choice == DefaultBrowserChoice::kClickSetAsDefault) {
-      // The worker pointer is reference counted. While it is running, sequence
-      // it runs on will hold references to it and it will be automatically
-      // freed once all its tasks have finished.
-      base::MakeRefCounted<shell_integration::DefaultBrowserWorker>()
-          ->StartSetAsDefault(base::BindOnce(&MaybeLogSetAsDefaultSuccess));
+      CHECK_DEREF(
+          default_browser::DefaultBrowserManager::From(g_browser_process))
+          .CreateControllerFor(default_browser::DefaultBrowserEntrypointType::
+                                   kFirstRunDefaultBrowser)
+          ->OnAccepted(base::BindOnce(&MaybeLogSetAsDefaultSuccess),
+                       {.can_pin_to_taskbar = can_pin});
 #if BUILDFLAG(IS_WIN)
       if (can_pin) {
         browser_util::PinAppToTaskbar(
@@ -427,6 +436,7 @@ class DefaultBrowserStepController : public ProfileManagementStepController {
       }
 #endif  // BUILDFLAG(IS_WIN)
     }
+
     base::UmaHistogramEnumeration("ProfilePicker.FirstRun.DefaultBrowser",
                                   choice);
     CHECK(step_completed_callback_);
@@ -529,6 +539,7 @@ class FirstRunPostSignInAdapter : public ProfilePickerPostSignInAdapter {
       Profile* profile,
       const CoreAccountInfo& account_info,
       std::unique_ptr<content::WebContents> contents,
+      base::OnceClosure cancel_callback,
       IdentityStepsCompletedCallback step_completed_callback,
       base::OnceClosure play_celebration_sound_callback)
       : ProfilePickerPostSignInAdapter(host,
@@ -536,7 +547,8 @@ class FirstRunPostSignInAdapter : public ProfilePickerPostSignInAdapter {
                                        account_info,
                                        std::move(contents),
                                        kAccessPoint,
-                                       /*profile_color=*/std::nullopt),
+                                       /*profile_color=*/std::nullopt,
+                                       std::move(cancel_callback)),
         step_completed_callback_(std::move(step_completed_callback)),
         play_celebration_sound_callback_(
             std::move(play_celebration_sound_callback)) {
@@ -581,9 +593,21 @@ class FirstRunPostSignInAdapter : public ProfilePickerPostSignInAdapter {
     std::move(step_completed_callback_).Run(std::move(combined_callback));
   }
 
-  void ShowSignInCelebration(base::OnceClosure celebration_finished) override {
-    ProfilePickerPostSignInAdapter::ShowSignInCelebration(
-        std::move(celebration_finished));
+  void MaybeShowSignInCelebration(
+      base::OnceClosure celebration_finished) override {
+    if (!switches::IsFirstRunDesktopRevampEnabled(
+            IsProfileInSearchEngineChoiceRegion(profile())) ||
+        gfx::Animation::PrefersReducedMotion()) {
+      std::move(celebration_finished).Run();
+      return;
+    }
+    host()->ShowScreen(
+        contents(),
+        GURL(chrome::kChromeUIIntroURL)
+            .Resolve(chrome::kChromeUIIntroSignInCelebrationSubPage),
+        base::BindOnce(
+            &FirstRunPostSignInAdapter::SwitchToSignInCelebrationFinished,
+            weak_ptr_factory_.GetWeakPtr(), std::move(celebration_finished)));
     if (play_celebration_sound_callback_) {
       std::move(play_celebration_sound_callback_).Run();
     }
@@ -600,8 +624,19 @@ class FirstRunPostSignInAdapter : public ProfilePickerPostSignInAdapter {
   }
 
  private:
+  void SwitchToSignInCelebrationFinished(
+      base::OnceClosure celebration_finished) {
+    IntroUI* intro_ui =
+        contents()->GetWebUI()->GetController()->GetAs<IntroUI>();
+    CHECK(intro_ui);
+    intro_ui->SetSignInCelebrationFinishedCallback(
+        std::move(celebration_finished));
+  }
+
   IdentityStepsCompletedCallback step_completed_callback_;
   base::OnceClosure play_celebration_sound_callback_;
+
+  base::WeakPtrFactory<FirstRunPostSignInAdapter> weak_ptr_factory_{this};
 };
 
 class WelcomeStepController : public IntroBasedStepController {
@@ -749,6 +784,7 @@ class FeatureShowcaseStepController : public ProfileManagementStepController {
       browser_util::ShouldOfferToPin(
           ShellUtil::GetBrowserModelId(InstallUtil::IsPerUserInstall()),
           browser_util::PinAppToTaskbarChannel::kFirstRunExperience,
+          /*check_if_profiles_pinned=*/false,
           base::BindOnce(
               &FeatureShowcaseStepController::OnCanPinToTaskbarResult,
               weak_ptr_factory_.GetWeakPtr(), eligible_steps));
@@ -1034,7 +1070,7 @@ void FirstRunFlowController::Init() {
   PlaySound(kAmbientSoundKey);
 }
 
-void FirstRunFlowController::CancelSigninFlow() {
+void FirstRunFlowController::OnAccountManagementDeclined() {
   // Called when the user declines enterprise management. Unfortunately, for
   // some technical and historical reasons, management is already marked as
   // accepted before we show the prompt. So here we need to revert it.
@@ -1044,13 +1080,6 @@ void FirstRunFlowController::CancelSigninFlow() {
   signin::ClearProfileWithManagedAccounts(profile_);
 
   HandleIdentityStepsCompleted(profile_, PostHostClearedCallback());
-}
-
-void FirstRunFlowController::PickProfile(
-    const base::FilePath& profile_path,
-    ProfilePicker::ProfilePickingArgs args,
-    base::OnceCallback<void(bool)> pick_profile_complete_callback) {
-  NOTREACHED() << "FRE is not expected to handle this flow";
 }
 
 bool FirstRunFlowController::PreFinishWithBrowser() {
@@ -1104,6 +1133,8 @@ FirstRunFlowController::CreatePostSignInAdapter(
   CHECK_EQ(profile_, signed_in_profile, base::NotFatalUntil::M162);
   return std::make_unique<FirstRunPostSignInAdapter>(
       host(), signed_in_profile, account_info, std::move(contents),
+      base::BindOnce(&FirstRunFlowController::OnAccountManagementDeclined,
+                     weak_ptr_factory_.GetWeakPtr()),
       base::BindOnce(&FirstRunFlowController::HandleIdentityStepsCompleted,
                      // Unretained ok: the callback is passed to a step that
                      // the `this` will own and outlive.

@@ -90,10 +90,13 @@ public class WebViewResizingHelper implements ImeResizePredictor.Delegate {
     private boolean mPlaceholderInitialized;
     private @Px int mLastPlaceholderHeight = -1;
     private @Px int mLastPlaceholderBottomInsetPx = -1;
+    private @Px int mLastPlaceholderTopInsetPx = -1;
     private @Nullable Callback<Integer> mBottomSafeAreaInsetObserver;
     private @Px int mLastObservedBottomInsetPx = -1;
     private @Nullable ThinWebView mThinWebView;
     private @Nullable WebContents mWebContents;
+    // Set when attaching a ThinWebView so its first non-zero layout always resizes WebContents.
+    private boolean mNeedsThinWebViewResize;
     private boolean mIsViewportSizeFixed;
     private boolean mPauseInsetUpdates;
     private @Nullable TimeoutRunnable mPendingTimeoutRunnable;
@@ -215,6 +218,9 @@ public class WebViewResizingHelper implements ImeResizePredictor.Delegate {
                                 : getBottomSafeAreaInsetPx();
                 mLastPlaceholderBottomInsetPx = bottomInsetPx;
                 mPlaceholderCoordinator.updateBottomInset(bottomInsetPx);
+                mLastPlaceholderTopInsetPx =
+                        getWebUiTopSafeAreaPx(mWindowAndroid.getDisplay().getDipScale());
+                mPlaceholderCoordinator.updateTopInset(mLastPlaceholderTopInsetPx);
             }
             if (mLastPlaceholderHeight >= 0) {
                 mPlaceholderCoordinator.updateVisibleHeight(mLastPlaceholderHeight);
@@ -229,10 +235,10 @@ public class WebViewResizingHelper implements ImeResizePredictor.Delegate {
         }
         mLastPlaceholderHeight = -1;
         mLastPlaceholderBottomInsetPx = -1;
+        mLastPlaceholderTopInsetPx = -1;
         mLastSafeAreaInsets.set(0, 0, 0, -1);
         mBottomSafeAreaInsetObserver = null;
         resetInternal(/* reattachPlaceholder= */ false);
-        mWebContents = null;
         if (mInsetObserver != null) {
             mInsetObserver.removeWindowInsetsAnimationListener(mInsetAnimationListener);
             mInsetObserver.removeObserver(mWindowInsetObserver);
@@ -247,7 +253,9 @@ public class WebViewResizingHelper implements ImeResizePredictor.Delegate {
         mResizingContainer.removeOnLayoutChangeListener(mOnLayoutChangeListener);
     }
 
-    /** Resets the helper to its initial state without resetting the WebContents. */
+    /**
+     * Resets the helper to its initial state and clears its ThinWebView and WebContents references.
+     */
     public void reset() {
         resetInternal(/* reattachPlaceholder= */ true);
         updateSafeAreaInsets(/* ignoreCache= */ false);
@@ -257,10 +265,7 @@ public class WebViewResizingHelper implements ImeResizePredictor.Delegate {
         if (mPlaceholderCoordinator != null) {
             mPlaceholderCoordinator.setIsResizing(false);
         }
-        if (mPendingTimeoutRunnable != null) {
-            mPendingTimeoutRunnable.cancel();
-            mPendingTimeoutRunnable = null;
-        }
+        cancelPendingTimeoutRunnable();
         mAnimationHandler.forceFinishAnimation();
         mResizingContainer.removeAllViews();
         if (mResizingPlaceholder != null) {
@@ -275,8 +280,17 @@ public class WebViewResizingHelper implements ImeResizePredictor.Delegate {
         }
         mAwaitingDeferredFadeIn = false;
         mThinWebView = null;
+        mWebContents = null;
+        mNeedsThinWebViewResize = false;
         mIsViewportSizeFixed = false;
         mPauseInsetUpdates = false;
+    }
+
+    private void cancelPendingTimeoutRunnable() {
+        if (mPendingTimeoutRunnable != null) {
+            mPendingTimeoutRunnable.cancel();
+            mPendingTimeoutRunnable = null;
+        }
     }
 
     /** Sets the ThinWebView and WebContents which will be resized. */
@@ -298,6 +312,7 @@ public class WebViewResizingHelper implements ImeResizePredictor.Delegate {
         mLastSafeAreaInsets.set(0, 0, 0, -1);
         mWebContents = webContents;
         mThinWebView = thinWebView;
+        mNeedsThinWebViewResize = thinWebView != null;
 
         updateBounds();
     }
@@ -337,6 +352,7 @@ public class WebViewResizingHelper implements ImeResizePredictor.Delegate {
             return;
         }
 
+        float dipScale = mWindowAndroid.getDisplay().getDipScale();
         @Px
         int bottomInsetPx =
                 bottomSafeAreaOverridePx >= 0
@@ -346,6 +362,12 @@ public class WebViewResizingHelper implements ImeResizePredictor.Delegate {
                 && (ignoreCache || mLastPlaceholderBottomInsetPx != bottomInsetPx)) {
             mLastPlaceholderBottomInsetPx = bottomInsetPx;
             mPlaceholderCoordinator.updateBottomInset(bottomInsetPx);
+        }
+        @Px int topInsetPx = getWebUiTopSafeAreaPx(dipScale);
+        if (mPlaceholderCoordinator != null
+                && (ignoreCache || mLastPlaceholderTopInsetPx != topInsetPx)) {
+            mLastPlaceholderTopInsetPx = topInsetPx;
+            mPlaceholderCoordinator.updateTopInset(topInsetPx);
         }
         if (mBottomSafeAreaInsetObserver != null
                 && (ignoreCache || mLastObservedBottomInsetPx != bottomInsetPx)) {
@@ -357,15 +379,25 @@ public class WebViewResizingHelper implements ImeResizePredictor.Delegate {
             return;
         }
 
-        float dipScale = mWindowAndroid.getDisplay().getDipScale();
+        int topInsetDip = getWebUiTopSafeAreaDip(dipScale);
         int bottomInsetDip = (int) Math.ceil(bottomInsetPx / dipScale);
-        if (!ignoreCache && mLastSafeAreaInsets.bottom == bottomInsetDip) {
+        if (!ignoreCache
+                && mLastSafeAreaInsets.top == topInsetDip
+                && mLastSafeAreaInsets.bottom == bottomInsetDip) {
             return;
         }
 
-        int topInsetDip = (int) Math.ceil(mWebUiTopMarginPx / dipScale);
         mLastSafeAreaInsets.set(0, topInsetDip, 0, bottomInsetDip);
         mWebContents.setDisplayCutoutSafeArea(mLastSafeAreaInsets);
+    }
+
+    private int getWebUiTopSafeAreaDip(float dipScale) {
+        return (int) Math.ceil(mWebUiTopMarginPx / dipScale);
+    }
+
+    // Rounds through dips so the skeleton matches the top safe-area WebContents receives.
+    private @Px int getWebUiTopSafeAreaPx(float dipScale) {
+        return Math.round(getWebUiTopSafeAreaDip(dipScale) * dipScale);
     }
 
     private @Px int getBottomSafeAreaInsetPx() {
@@ -456,6 +488,7 @@ public class WebViewResizingHelper implements ImeResizePredictor.Delegate {
     private void enableResizingMode() {
         if (mThinWebView == null) return;
 
+        cancelPendingTimeoutRunnable();
         ensurePlaceholderCoordinator();
 
         View webView = mThinWebView.getView();
@@ -502,6 +535,7 @@ public class WebViewResizingHelper implements ImeResizePredictor.Delegate {
         if (mPlaceholderCoordinator != null) {
             mPlaceholderCoordinator.setIsResizing(false);
         }
+        cancelPendingTimeoutRunnable();
         mAnimationHandler.forceFinishAnimation();
 
         if (mImePredictor != null) {
@@ -517,6 +551,8 @@ public class WebViewResizingHelper implements ImeResizePredictor.Delegate {
     private void armPostResizeFadeIn(boolean sizeChanged) {
         if (mThinWebView == null) return;
 
+        cancelPendingTimeoutRunnable();
+
         View webView = mThinWebView.getView();
         webView.setAlpha(0f);
         webView.setVisibility(View.VISIBLE);
@@ -524,26 +560,29 @@ public class WebViewResizingHelper implements ImeResizePredictor.Delegate {
         if (sizeChanged) {
             mPendingTimeoutRunnable =
                     new TimeoutRunnable(
-                            this::onNextFrameAfterResize,
-                            this::onNextFrameAfterResize,
+                            () -> onNextFrameAfterResize(/* delayFadeIn= */ true),
+                            () -> onNextFrameAfterResize(/* delayFadeIn= */ true),
                             TIMEOUT_RUNNABLE_TIMEOUT_MS);
             mPendingTimeoutRunnable.startTimeout();
             mThinWebView.runOnNextFrame(mPendingTimeoutRunnable);
         } else {
-            onNextFrameAfterResize();
+            onNextFrameAfterResize(/* delayFadeIn= */ false);
         }
     }
 
-    private void onNextFrameAfterResize() {
+    private void onNextFrameAfterResize(boolean delayFadeIn) {
+        mPendingTimeoutRunnable = null;
         if (mThinWebView == null || mIsViewportSizeFixed) return;
 
         View webView = mThinWebView.getView();
 
         ValueAnimator valueAnimator = ValueAnimator.ofFloat(0.f, 1.f);
-        // TODO(crbug.com/540352621): Fix this via a synchronization mechanism between the WebUI and
-        // the Android UI.
-        // Delay to allow CSS/JS layout pass and reflow to settle.
-        valueAnimator.setStartDelay(FADE_ANIMATION_DELAY_MS);
+        if (delayFadeIn) {
+            // TODO(crbug.com/540352621): Fix this via a synchronization mechanism between the WebUI
+            // and the Android UI.
+            // Delay to allow CSS/JS layout pass and reflow to settle.
+            valueAnimator.setStartDelay(FADE_ANIMATION_DELAY_MS);
+        }
         valueAnimator.setDuration(RESIZING_ANIMATION_DURATION_MS);
         valueAnimator.addUpdateListener(
                 animator -> {
@@ -610,7 +649,8 @@ public class WebViewResizingHelper implements ImeResizePredictor.Delegate {
      *     use measured container height.
      * @param bottomSafeAreaOverridePx Explicit bottom safe area inset override in pixels, or {@link
      *     #NO_SAFE_AREA_OVERRIDE} to use the default inset from window insets.
-     * @return True if container dimensions changed, false otherwise.
+     * @return True if container dimensions changed or an initial ThinWebView resize was forced,
+     *     false otherwise.
      */
     @Override
     public boolean updateBounds(
@@ -673,18 +713,20 @@ public class WebViewResizingHelper implements ImeResizePredictor.Delegate {
         boolean sizeChanged =
                 !isApproxEqual(resizingContainerWidth, currentWidth, EPSILON_PX)
                         || !isApproxEqual(resizingContainerHeight, currentHeight, EPSILON_PX);
+        boolean forceThinWebViewResize = mThinWebView != null && mNeedsThinWebViewResize;
 
-        if (!ignoreCache && !sizeChanged) {
+        if (!ignoreCache && !sizeChanged && !forceThinWebViewResize) {
             return false;
         }
 
         if (mThinWebView != null) {
             mThinWebView.resizeWebContents(resizingContainerWidth, resizingContainerHeight);
+            mNeedsThinWebViewResize = false;
         } else {
             mWebContents.setSize(resizingContainerWidth, resizingContainerHeight);
         }
 
-        return sizeChanged;
+        return sizeChanged || forceThinWebViewResize;
     }
 
     private boolean hasWebContentsFocus() {

@@ -13,12 +13,6 @@ source_set("public") {
   ]
 }
 
-source_set("unit_tests") {
-  testonly = true
-  sources = [ "autofill_settings_navigator_unittest.mm" ]
-  deps = [
-    ":public",
-    "//components/autofill/core/browser",
-    "//testing/gtest",
-  ]
+source_set("scan_card_metrics") {
+  sources = [ "scan_card_metrics.h" ]
 }

@@ -110,9 +110,9 @@ class MetricsServiceClient {
   virtual std::string GetVersionString() = 0;
 
   // Called by the metrics service when a new environment has been recorded.
-  // Takes the serialized environment as a parameter. The contents of
-  // |serialized_environment| are consumed by the call, but the caller maintains
-  // ownership.
+  // Takes the serialized environment as a parameter, with UMA client and
+  // session identifiers stripped. The contents of |serialized_environment| are
+  // consumed by the call, but the caller maintains ownership.
   virtual void OnEnvironmentUpdate(std::string* serialized_environment) {}
 
   // Collects child process histograms and merges them into StatisticsRecorder.
@@ -178,9 +178,6 @@ class MetricsServiceClient {
   // shown during first-run.
   virtual EnableMetricsDefault GetMetricsReportingDefaultState();
 
-  // Return true iff the system is currently on a cellular connection.
-  virtual bool IsOnCellularConnection();
-
   // Returns true iff UKM is allowed for all profiles.
   // See //components/ukm/observers/ukm_consent_state_observer.h for details.
   virtual bool IsUkmAllowedForAllProfiles();
@@ -203,8 +200,10 @@ class MetricsServiceClient {
   // HMAC-SHA256 signature of an uploaded log.
   virtual std::string GetUploadSigningKey();
 
-  // Checks if the cloned install detector says that client ids should be reset.
-  virtual bool ShouldResetClientIdsOnClonedInstall();
+  // Checks if the cloned install detector says that the UKM client id should be
+  // reset. Consumes the UKM-specific cloned-install reset pref and should only
+  // be called by UkmService.
+  virtual bool ShouldResetUkmClientIdOnClonedInstall();
 
   virtual base::CallbackListSubscription AddOnClonedInstallDetectedCallback(
       base::OnceClosure callback);
@@ -221,9 +220,9 @@ class MetricsServiceClient {
   // Checks if the user has forced metrics collection on via the override flag.
   bool IsMetricsReportingForceEnabled() const;
 
-  // Returns whether UKM debug data (e.g., for chrome://ukm and
+  // Returns whether metrics debug data (e.g., for chrome://ukm and
   // chrome://metrics-internals) is allowed to be exposed.
-  virtual bool IsUkmDebugDataAllowed() const;
+  virtual bool IsMetricsDebugDataAllowed() const;
 
 // If expanding user-level metrics to other platforms, then, in addition to
 // implementing the functions below, remember to modify the callers of the

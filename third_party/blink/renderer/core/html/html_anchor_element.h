@@ -97,8 +97,6 @@ class CORE_EXPORT HTMLAnchorElementBase : public HTMLElement,
   void ParseAttribute(const AttributeModificationParams&) override;
   FocusableState SupportsFocus(UpdateBehavior update_behavior) const override;
 
-  void FinishParsingChildren() final;
-
  private:
   void AttributeChanged(const AttributeModificationParams&) override;
   FocusableState IsFocusableState(
@@ -143,7 +141,7 @@ class CORE_EXPORT HTMLAnchorElement : public HTMLAnchorElementBase {
   }
 
   void AttachLayoutTree(AttachContext& context) override;
-  void DetachLayoutTree(bool performing_reattach) override;
+  void DetachLayoutTree(DetachReason reason) override;
 
   // Updates the anchor's membership in scroll-target-group scopes.
   // Called when the href attribute changes to re-evaluate the scroll target.

@@ -4,10 +4,9 @@
 
 #include "chrome/browser/extensions/api/autofill_private/autofill_util.h"
 
-#include <stddef.h>
-
 #include <algorithm>
 #include <memory>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -23,10 +22,12 @@
 #include "base/synchronization/lock.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/extensions/api/settings_private/prefs_util.h"
+#include "chrome/browser/global_features.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/common/extensions/api/autofill_private.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/common/url_constants.h"
+#include "components/application_locale_storage/application_locale_storage.h"
 #include "components/autofill/core/browser/autofill_type.h"
 #include "components/autofill/core/browser/country_type.h"
 #include "components/autofill/core/browser/data_manager/addresses/address_data_manager.h"
@@ -269,15 +270,15 @@ autofill_private::WalletDirectOfferEntry
 WalletDirectOfferToWalletDirectOfferEntry(
     const autofill::AutofillOfferData& offer) {
   autofill_private::WalletDirectOfferEntry offer_entry;
-  offer_entry.offer_id = offer.GetOfferId();
+  offer_entry.offer_id = offer.offer_id();
   offer_entry.issuer_name = offer.issuer_name();
-  offer_entry.short_title = offer.GetOfferShortTitle();
-  offer_entry.promo_code = offer.GetPromoCode();
+  offer_entry.short_title = offer.offer_short_title();
+  offer_entry.promo_code = offer.promo_code();
   // Formatted the same way as the expiration date in the promo code
   // suggestions.
   offer_entry.expiration_date =
-      base::UTF16ToUTF8(base::TimeFormatShortDate(offer.GetExpiry()));
-  // TODO(crbug.com/546252995): Use `offer.GetOfferDetailsUrl()` once it
+      base::UTF16ToUTF8(base::TimeFormatShortDate(offer.expiry()));
+  // TODO(crbug.com/546252995): Use `offer.offer_details_url()` once it
   // redirects to wallet.google.com instead of pay.google.com.
   offer_entry.offer_details_url = chrome::kWalletPassesPageURL;
   return offer_entry;
@@ -292,17 +293,16 @@ AddressEntryList GenerateAddressList(const autofill::AddressDataManager& adm) {
       adm.GetProfilesForSettings();
 
   std::vector<std::u16string> labels =
-      autofill::AutofillProfile::CreateDifferentiatingLabels(
-          profiles, ExtensionsBrowserClient::Get()->GetApplicationLocale());
+      autofill::AutofillProfile::CreateDifferentiatingLabels(profiles,
+                                                             adm.app_locale());
   CHECK_EQ(labels.size(), profiles.size(), base::NotFatalUntil::M161);
 
-  AddressEntryList list;
-  list.reserve(profiles.size());
-  for (size_t i = 0; i < profiles.size(); ++i) {
-    list.push_back(ProfileToAddressEntry(*profiles[i], labels[i]));
-  }
-
-  return list;
+  return base::ToVector(std::views::zip_transform(
+      [](const autofill::AutofillProfile* profile,
+         const std::u16string& label) {
+        return ProfileToAddressEntry(*profile, label);
+      },
+      profiles, labels));
 }
 
 CountryEntryList GenerateCountryList() {
@@ -313,7 +313,7 @@ CountryEntryList GenerateCountryList() {
       autofill::GeoIpCountryCode(variations_service
                                      ? variations_service->GetLatestCountry()
                                      : std::string()),
-      extensions::ExtensionsBrowserClient::Get()->GetApplicationLocale());
+      g_browser_process->GetFeatures()->application_locale_storage()->GetTag());
   const std::vector<std::unique_ptr<autofill::AutofillCountry>>& countries =
       model.countries();
 
@@ -369,23 +369,24 @@ PayOverTimeIssuerEntryList GeneratePayOverTimeIssuerList(
 
 LoyaltyCardEntryList GenerateLoyaltyCardList(
     const autofill::ValuablesDataManager& vdm) {
-  return base::ToVector(
-      vdm.GetLoyaltyCards(), [](const autofill::LoyaltyCard& loyalty_card) {
-        autofill_private::LoyaltyCardEntry entry;
-        entry.id = loyalty_card.id().value();
-        entry.merchant_name = loyalty_card.merchant_name();
-        entry.loyalty_card_number = loyalty_card.loyalty_card_number();
-        // TODO(crbug.com/546252995): Use each card's `pass_view_url` when
-        // available.
-        entry.wallet_url = chrome::kWalletPassesPageURL;
-        return entry;
-      });
+  return base::ToVector(vdm.GetLoyaltyCardsForSettings(),
+                        [](const autofill::LoyaltyCard& loyalty_card) {
+                          autofill_private::LoyaltyCardEntry entry;
+                          entry.id = loyalty_card.id().value();
+                          entry.merchant_name = loyalty_card.merchant_name();
+                          entry.loyalty_card_number =
+                              loyalty_card.loyalty_card_number();
+                          // TODO(crbug.com/546252995): Use each card's
+                          // `pass_view_url` when available.
+                          entry.wallet_url = chrome::kWalletPassesPageURL;
+                          return entry;
+                        });
 }
 
 WalletDirectOfferEntryList GenerateWalletDirectOfferList(
     const autofill::PaymentsDataManager& paydm) {
   return base::ToVector(
-      paydm.GetActiveAutofillPromoCodeOffers(),
+      paydm.GetAutofillOffersForSettings(),
       [](const autofill::AutofillOfferData* offer) {
         return WalletDirectOfferToWalletDirectOfferEntry(*offer);
       });

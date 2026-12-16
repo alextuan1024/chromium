@@ -21,6 +21,7 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/ptr_util.h"
+#include "base/not_fatal_until.h"
 #include "base/notreached.h"
 #include "base/strings/stringprintf.h"
 #include "base/synchronization/waitable_event.h"
@@ -944,11 +945,6 @@ bool D3DImageBacking::CopyToStagingTexture() {
   // Flush any previously deferred Graphite commands to ensure the readback
   // doesn't contain stale data.
   FlushGraphiteCommandsIfNeeded();
-  if (!IsClearedInternal()) {
-    LOG(ERROR)
-        << "D3DImageBacking::CopyToStagingTexture: texture is not cleared";
-    return false;
-  }
   ID3D11Texture2D* staging_texture = GetOrCreateStagingTexture();
   if (!staging_texture) {
     return false;
@@ -1467,11 +1463,6 @@ wgpu::Texture D3DImageBacking::BeginAccessDawn(
     // and disable persistent access.
     InvalidatePersistentGraphiteDawnAccess();
   }
-  if (!write_access && !IsClearedInternal()) {
-    // This can happen if the deferred submission fails due to context loss.
-    LOG(ERROR) << "Attempt to read from an uninitialized SharedImage";
-    return nullptr;
-  }
 
   // The presence of d3d12_resource_ with D3D12 backend implies ProduceDawn
   // already took the graphite D3D11on12 path.
@@ -1598,6 +1589,12 @@ void D3DImageBacking::EndAccessDawn(const wgpu::Device& device,
     return;
   }
 
+  // Always balance TrackBeginAccessToWGPUTexture(), including when the shared
+  // texture memory was already evicted after device loss (below). Otherwise a
+  // stale WGPUTexture key stays in |wgpu_texture_ongoing_accesses_| and a later
+  // texture allocated at the same address skips BeginAccessCommon().
+  int num_outstanding_accesses = TrackEndAccessToWGPUTexture(texture);
+
   auto shared_texture_memory = GetSharedTextureMemory(device);
   // Shared texture memory is removed from cache on first EndAccess after device
   // is lost. It's ok to skip synchronization because it should've already been
@@ -1607,7 +1604,6 @@ void D3DImageBacking::EndAccessDawn(const wgpu::Device& device,
     return;
   }
 
-  int num_outstanding_accesses = TrackEndAccessToWGPUTexture(texture);
   // If there is still an ongoing Dawn access on this texture,
   // short-circuit out of doing any other work. In particular, do not consume
   // fences or end the access at the level of SharedTextureMemory. That work
@@ -1619,14 +1615,22 @@ void D3DImageBacking::EndAccessDawn(const wgpu::Device& device,
   // EndAccess returns a null fence handle if the device was lost, but that's
   // OK since we check for it explicitly below.
   wgpu::SharedTextureMemoryEndAccessState end_state = {};
-  if (shared_texture_memory.EndAccess(texture.Get(), &end_state) !=
-      wgpu::Status::Success) {
+  const bool success = shared_texture_memory.EndAccess(
+                           texture.Get(), &end_state) == wgpu::Status::Success;
+  if (!success) {
     LOG(ERROR) << "SharedTextureMemory::EndAccess() failed.";
   }
   CHECK(end_state.fenceCount == end_state.signaledValueCount);
 
   if (end_state.initialized) {
     SetClearedInternal();
+  }
+  // If Dawn failed to end the access it exports no fence for the commands
+  // submitted and reports the texture as uninitialized. In that case, don't
+  // leave the image marked cleared with no write fence, or the next reader on
+  // another device would read it unsynchronized.
+  if (in_write_access_ && (!success || !end_state.initialized)) {
+    SetClearedRectInternal(gfx::Rect());
   }
 
   D3DSharedFenceSet signaled_fences;
@@ -1808,11 +1812,6 @@ bool D3DImageBacking::BeginAccessD3D(const D3DAccessObject& access_device,
   }
 
   if (!ValidateBeginAccess(write_access)) {
-    return false;
-  }
-  if (!write_access && !IsClearedInternal()) {
-    // This can happen if the deferred submission fails due to context loss.
-    LOG(ERROR) << "Attempt to read from an uninitialized SharedImage";
     return false;
   }
 
@@ -2273,6 +2272,7 @@ void D3DImageBacking::EndAccessCommon(
                                    swap_chain_front_buffer_texture_.Get());
     }
   } else {
+    CHECK_GT(num_readers_, 0, base::NotFatalUntil::M162);
     num_readers_--;
     for (const auto& signaled_fence : signaled_fences) {
       read_fences_.insert(signaled_fence);
@@ -2295,8 +2295,6 @@ bool D3DImageBacking::PresentSwapChain() {
 
   // Flush any deferred Graphite submits before presentation.
   FlushGraphiteCommandsIfNeeded();
-  // The swapchain should already be cleared at creation.
-  CHECK(IsClearedInternal());
 
   TRACE_EVENT1("gpu", "D3DImageBacking::PresentSwapChain", "has_alpha",
                !SkAlphaTypeIsOpaque(alpha_type()));
@@ -2337,6 +2335,10 @@ D3DImageBacking::ProduceGLTexturePassthrough(SharedImageManager* manager,
   {
     AutoLock auto_lock(this);
     DCHECK_GE(gl_texture_holders_.size(), number_of_planes);
+
+    // Flush any previously deferred Graphite commands so that initializing
+    // writes are submitted before the GL texture can be sampled.
+    FlushGraphiteCommandsIfNeeded();
 
     // If DXGI shared handle is present, the |d3d11_texture_| might belong to a
     // different device with Graphite so retrieve the ANGLE specific D3D11
@@ -2494,9 +2496,10 @@ void D3DImageBacking::FlushGraphiteCommandsIfNeeded() {
     return;
   }
 
-  const bool initialized = dawn::native::IsTextureSubresourceInitialized(
-      persistent_graphite_dawn_access_->texture().Get(), 0, 1, 0, 1);
-  SetClearedRectInternal(initialized ? gfx::Rect(size()) : gfx::Rect());
+  if (dawn::native::IsTextureSubresourceInitialized(
+          persistent_graphite_dawn_access_->texture().Get(), 0, 1, 0, 1)) {
+    SetClearedRectInternal(gfx::Rect(size()));
+  }
 }
 
 void D3DImageBacking::InvalidatePersistentGraphiteDawnAccess() {

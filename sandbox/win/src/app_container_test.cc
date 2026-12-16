@@ -8,14 +8,15 @@
 #include <string>
 #include <vector>
 
+#include "base/base_switches.h"
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
+#include "base/containers/span.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/format_macros.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
-#include "base/hash/sha1.h"
 #include "base/logging.h"
 #include "base/memory/raw_ptr.h"
 #include "base/native_library.h"
@@ -38,6 +39,7 @@
 #include "base/win/win_util.h"
 #include "base/win/windows_version.h"
 #include "build/build_config.h"
+#include "crypto/obsolete/sha1.h"
 #include "sandbox/features.h"
 #include "sandbox/win/src/acl.h"
 #include "sandbox/win/src/app_container_base.h"
@@ -153,7 +155,8 @@ std::wstring GetAppContainerProfileName() {
   std::string appcontainer_id =
       base::StrCat({test_info->test_suite_name(), test_info->name(),
                     base::NumberToString(::GetCurrentProcessId())});
-  auto sha1 = base::SHA1HashString(appcontainer_id);
+  auto sha1 = crypto::obsolete::Sha1::HashForTesting(
+      base::as_byte_span(appcontainer_id));
   std::string profile_name =
       base::StrCat({sandbox_base_name, base::HexEncode(sha1)});
   // CreateAppContainerProfile requires that the profile name is at most 64
@@ -560,9 +563,10 @@ SBOX_TEST_COMMAND(CheckIsUser32AndGdi32Available) {
     return SBOX_TEST_FIRST_ERROR;
   }
 
-  // Force-enable pinning so this test exercises the user32.dll/gdi32.dll load
-  // path regardless of channel or trial group.
-  base::win::EnablePinUser32AndGdi32ForTesting();
+  // Enable pinning so this test exercises the user32.dll/gdi32.dll load path
+  // in IsUser32AndGdi32Available().
+  base::CommandLine::ForCurrentProcess()->AppendSwitch(
+      switches::kPinUser32AndGdi32InAvailabilityCheck);
 
   if (base::win::IsUser32AndGdi32Available() != expect_available) {
     return SBOX_TEST_SECOND_ERROR;

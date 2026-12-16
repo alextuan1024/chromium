@@ -15,6 +15,7 @@
 #include "base/containers/lru_cache.h"
 #include "base/files/file_path.h"
 #include "base/functional/callback.h"
+#include "base/i18n/language_tag.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/observer_list.h"
@@ -31,7 +32,6 @@
 #include "components/optimization_guide/core/delivery/prediction_model_store.h"
 #include "components/optimization_guide/optimization_guide_internals/webui/optimization_guide_internals.mojom.h"
 #include "components/optimization_guide/proto/models.pb.h"
-#include "url/origin.h"
 
 namespace network {
 class SharedURLLoaderFactory;
@@ -47,6 +47,7 @@ using UnzipperFactory =
     base::RepeatingCallback<mojo::PendingRemote<mojom::Unzipper>()>;
 }  // namespace unzip
 
+class GURL;
 class OptimizationGuideLogger;
 class PrefService;
 
@@ -69,7 +70,7 @@ class PredictionManager : public PredictionModelDownloadObserver,
       PredictionModelStore* prediction_model_store,
       scoped_refptr<network::SharedURLLoaderFactory> url_loader_factory,
       PrefService* local_state,
-      const std::string& application_locale,
+      const base::i18n::LanguageTag& application_locale,
       OptimizationGuideLogger* optimization_guide_logger,
       unzip::UnzipperFactory unzipper_factory);
 
@@ -234,7 +235,8 @@ class PredictionManager : public PredictionModelDownloadObserver,
   // version already exists in the model store.
   bool ShouldDownloadNewModel(const proto::PredictionModel& model) const;
 
-  // Starts the model download for |optimization_target| from |download_url|.
+  // Starts the model download for `optimization_target` from `download_url`,
+  // provided `download_url` is a valid HTTPS URL.
   void StartModelDownload(proto::OptimizationTarget optimization_target,
                           const GURL& download_url);
 
@@ -304,7 +306,7 @@ class PredictionManager : public PredictionModelDownloadObserver,
       GUARDED_BY_CONTEXT(sequence_checker_);
 
   // The locale of the application.
-  std::string application_locale_;
+  base::i18n::LanguageTag application_locale_;
 
   // Model cache key for the profile.
   ClientCacheKey model_cache_key_;

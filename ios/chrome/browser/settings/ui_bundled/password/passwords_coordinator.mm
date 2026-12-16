@@ -33,6 +33,8 @@
 #import "ios/chrome/browser/passwords/model/metrics/ios_password_manager_visits_recorder.h"
 #import "ios/chrome/browser/passwords/model/password_checkup_metrics.h"
 #import "ios/chrome/browser/passwords/model/password_checkup_utils.h"
+#import "ios/chrome/browser/settings/password/reauthentication/coordinator/local_reauthentication_coordinator.h"
+#import "ios/chrome/browser/settings/password/widget_promo_instructions/coordinator/widget_promo_instructions_coordinator.h"
 #import "ios/chrome/browser/settings/ui_bundled/cells/settings_check_item.h"
 #import "ios/chrome/browser/settings/ui_bundled/password/password_checkup/password_checkup_coordinator.h"
 #import "ios/chrome/browser/settings/ui_bundled/password/password_details/add_password_coordinator.h"
@@ -47,8 +49,6 @@
 #import "ios/chrome/browser/settings/ui_bundled/password/passwords_consumer.h"
 #import "ios/chrome/browser/settings/ui_bundled/password/passwords_mediator.h"
 #import "ios/chrome/browser/settings/ui_bundled/password/passwords_settings_commands.h"
-#import "ios/chrome/browser/settings/ui_bundled/password/reauthentication/local_reauthentication_coordinator.h"
-#import "ios/chrome/browser/settings/ui_bundled/password/widget_promo_instructions/widget_promo_instructions_coordinator.h"
 #import "ios/chrome/browser/shared/coordinator/alert/action_sheet_coordinator.h"
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
@@ -129,6 +129,9 @@ constexpr NSInteger kLevelUpPasswordCheckupWalkthroughTotalPages = 3;
   // Whether local authentication failed for a child coordinator and thus the
   // whole Password Manager UI is being dismissed.
   BOOL _authDidFailForChildCoordinator;
+
+  // Whether the automatic password check on startup has already been started.
+  BOOL _hasStartedPasswordCheck;
 
   // Displays the Trusted Vault reauthentication dialog.
   TrustedVaultReauthenticationCoordinator*
@@ -215,10 +218,10 @@ constexpr NSInteger kLevelUpPasswordCheckupWalkthroughTotalPages = 3;
       initWithPasswordManagerSurface:password_manager::PasswordManagerSurface::
                                          kPasswordList];
 
+  // Must be called last: if pushing the reauthentication view controller fails,
+  // `LocalReauthenticationCoordinator` synchronously notifies its delegate,
+  // which may stop and release `self`.
   [self startReauthCoordinatorWithAuthOnStart:YES];
-
-  // Start a password check.
-  [self checkSavedPasswords];
 }
 
 - (void)stop {
@@ -262,6 +265,7 @@ constexpr NSInteger kLevelUpPasswordCheckupWalkthroughTotalPages = 3;
   self.levelUpWalkthroughIPHPresenter = nil;
 
   [self.mediator disconnect];
+  self.mediator = nil;
 }
 
 #pragma mark - PasswordsSettingsCommands
@@ -578,6 +582,11 @@ constexpr NSInteger kLevelUpPasswordCheckupWalkthroughTotalPages = 3;
     }
   }
 
+  if (!_hasStartedPasswordCheck) {
+    _hasStartedPasswordCheck = YES;
+    [self checkSavedPasswords];
+  }
+
   [self.mediator askFETToShowPasswordManagerWidgetPromo];
 
   // Make sure that the Password Manager's toolbar is in the correct state once
@@ -760,6 +769,7 @@ constexpr NSInteger kLevelUpPasswordCheckupWalkthroughTotalPages = 3;
                                                      SigninContextStyle::
                                                          kDefault
                                                   accessPoint:accessPoint
+                                               prefilledEmail:nil
                                          confirmChangeProfile:nil
                                          prepareChangeProfile:nil
                                          continuationProvider:

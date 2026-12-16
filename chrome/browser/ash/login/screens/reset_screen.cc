@@ -4,6 +4,8 @@
 
 #include "chrome/browser/ash/login/screens/reset_screen.h"
 
+#include <optional>
+#include <string_view>
 #include <utility>
 
 #include "ash/constants/ash_pref_names.h"
@@ -59,10 +61,9 @@ constexpr const char kUserActionTPMFirmwareUpdateLearnMore[] =
 ResetScreen::TpmFirmwareUpdateAvailabilityChecker*
     g_tpm_firmware_update_checker = nullptr;
 
-void StartTPMFirmwareUpdate(
-    tpm_firmware_update::Mode requested_mode,
-    const std::set<tpm_firmware_update::Mode>& available_modes) {
-  if (available_modes.count(requested_mode) == 0) {
+void StartTPMFirmwareUpdate(tpm_firmware_update::Mode requested_mode,
+                            tpm_firmware_update::ModeSet available_modes) {
+  if (!available_modes.Has(requested_mode)) {
     // This should not happen, except for edge cases such as hijacked
     // UI, device policy changing while the dialog was up, etc.
     LOG(ERROR) << "Firmware update no longer available?";
@@ -98,11 +99,12 @@ void StartTPMFirmwareUpdate(
 void OnUpdateModesAvailable(
     base::OnceCallback<void(bool, std::optional<tpm_firmware_update::Mode>)>
         callback,
-    const std::set<tpm_firmware_update::Mode>& modes) {
+    tpm_firmware_update::ModeSet modes) {
   using tpm_firmware_update::Mode;
   for (Mode mode : {Mode::kPowerwash, Mode::kCleanup}) {
-    if (modes.count(mode) == 0)
+    if (!modes.Has(mode)) {
       continue;
+    }
 
     std::move(callback).Run(true, mode);
     return;
@@ -247,7 +249,7 @@ void ResetScreen::HideImpl() {
 }
 
 void ResetScreen::OnUserAction(const base::ListValue& args) {
-  const std::string& action_id = args[0].GetString();
+  std::string_view action_id = args[0].GetStr();
   if (action_id == kUserActionCancelReset) {
     OnCancel();
     return;
@@ -454,8 +456,8 @@ void ResetScreen::OnRollbackCheck(bool can_rollback) {
 }
 
 void ResetScreen::OnTPMFirmwareUpdateAvailableCheck(
-    const std::set<tpm_firmware_update::Mode>& modes) {
-  const bool available = modes.count(tpm_firmware_update::Mode::kPowerwash) > 0;
+    tpm_firmware_update::ModeSet modes) {
+  const bool available = modes.Has(tpm_firmware_update::Mode::kPowerwash);
   view_->SetIsTpmFirmwareUpdateAvailable(available);
   if (available) {
     SetTpmFirmwareUpdateMode(tpm_firmware_update::Mode::kPowerwash);

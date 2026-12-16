@@ -82,18 +82,6 @@ class MainThreadIPCMessageSender : public IPCMessageSender {
                        weak_ptr_factory_.GetWeakPtr(), request_id));
   }
 
-  void SendResponseAckIPC(ScriptContext* context,
-                          const base::Uuid& request_uuid) override {
-    CHECK(!context->IsForServiceWorker());
-    CHECK_EQ(kMainThreadId, content::WorkerThread::GetCurrentId());
-
-    content::RenderFrame* frame = context->GetRenderFrame();
-    CHECK(frame);
-
-    ExtensionFrameHelper::Get(frame)->GetLocalFrameHost()->ResponseAck(
-        request_uuid);
-  }
-
   mojom::EventListenerOwnerPtr GetEventListenerOwner(ScriptContext* context) {
     return !context->GetExtensionID().empty()
                ? mojom::EventListenerOwner::NewExtensionId(
@@ -275,6 +263,13 @@ class MainThreadIPCMessageSender : public IPCMessageSender {
 #endif
                 port_id, std::move(port), std::move(port_host));
         break;
+      case MessageTarget::DRIVER:
+        CHECK_EQ(mojom::ChannelType::kNative, channel_type);
+        ExtensionFrameHelper::Get(render_frame)
+            ->GetLocalFrameHost()
+            ->OpenChannelToDriver(port_id, std::move(port),
+                                  std::move(port_host));
+        break;
     }
   }
 
@@ -380,17 +375,6 @@ class WorkerThreadIPCMessageSender : public IPCMessageSender {
                                                    std::move(extra_data));
                             },
                             request_id));
-  }
-
-  void SendResponseAckIPC(ScriptContext* context,
-                          const base::Uuid& request_uuid) override {
-    CHECK(!context->GetRenderFrame());
-    CHECK(context->IsForServiceWorker());
-    CHECK_NE(kMainThreadId, content::WorkerThread::GetCurrentId());
-
-    WorkerThreadDispatcher::GetServiceWorkerData()
-        ->GetServiceWorkerHost()
-        ->WorkerResponseAck(request_uuid);
   }
 
   void SendAddUnfilteredEventListenerIPC(
@@ -580,6 +564,13 @@ class WorkerThreadIPCMessageSender : public IPCMessageSender {
                 ConvertCertificatesForMojom(target.android_certificates),
 #endif
                 port_id, std::move(port), std::move(port_host));
+        break;
+      case MessageTarget::DRIVER:
+        CHECK_EQ(mojom::ChannelType::kNative, channel_type);
+        WorkerThreadDispatcher::GetServiceWorkerData()
+            ->GetServiceWorkerHost()
+            ->OpenChannelToDriver(port_id, std::move(port),
+                                  std::move(port_host));
         break;
     }
   }

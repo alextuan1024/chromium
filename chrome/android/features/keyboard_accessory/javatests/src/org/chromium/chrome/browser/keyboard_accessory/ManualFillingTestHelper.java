@@ -5,7 +5,6 @@
 package org.chromium.chrome.browser.keyboard_accessory;
 
 import static androidx.test.espresso.contrib.RecyclerViewActions.actionOnItem;
-import static androidx.test.espresso.contrib.RecyclerViewActions.scrollTo;
 import static androidx.test.espresso.matcher.ViewMatchers.isAssignableFrom;
 import static androidx.test.espresso.matcher.ViewMatchers.isDisplayed;
 import static androidx.test.espresso.matcher.ViewMatchers.withId;
@@ -48,8 +47,10 @@ import org.junit.Assert;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.task.PostTask;
 import org.chromium.base.task.TaskTraits;
+import org.chromium.base.test.transit.TravelException;
 import org.chromium.base.test.util.Criteria;
 import org.chromium.base.test.util.CriteriaHelper;
+import org.chromium.base.test.util.CriteriaNotSatisfiedException;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.ChromeKeyboardVisibilityDelegate;
 import org.chromium.chrome.browser.ChromeWindow;
@@ -140,11 +141,6 @@ public class ManualFillingTestHelper {
         if (waitForNode) DOMUtils.waitForNonZeroNodeBounds(mWebContentsRef.get(), PASSWORD_NODE_ID);
 
         return page;
-    }
-
-    public void loadUrl(String url) {
-        mActivityTestRule.loadUrl(mActivityTestRule.getTestServer().getURL(url));
-        mWebContentsRef.set(mActivityTestRule.getWebContents());
     }
 
     public void updateWebContentsDependentState() {
@@ -240,10 +236,6 @@ public class ManualFillingTestHelper {
                 keyboard.showKeyboard(view);
             }
         }
-    }
-
-    public String getPasswordText() throws TimeoutException {
-        return DOMUtils.getNodeValue(mWebContentsRef.get(), PASSWORD_NODE_ID);
     }
 
     public String getFieldText(String nodeId) throws TimeoutException {
@@ -430,6 +422,7 @@ public class ManualFillingTestHelper {
 
     /**
      * Calls cacheCredentials with two simple credentials.
+     *
      * @see ManualFillingTestHelper#cacheCredentials(String, String)
      */
     public void cacheTestCredentials() {
@@ -521,9 +514,9 @@ public class ManualFillingTestHelper {
     // Generic helpers to match, check or wait for views.
     // --------------------------------------------------
 
-
     /**
      * Use in a |onView().perform| action to select the tab at |tabIndex| for the found tab layout.
+     *
      * @param tabIndex The index to be selected.
      * @return The action executed by |perform|.
      */
@@ -566,6 +559,7 @@ public class ManualFillingTestHelper {
 
     /**
      * Use in a |onView().perform| action to scroll to the end of a {@link RecyclerView}.
+     *
      * @return The action executed by |perform|.
      */
     public static ViewAction scrollToLastElement() {
@@ -616,26 +610,31 @@ public class ManualFillingTestHelper {
     }
 
     /**
-     * Waits for the keyboard accessory bar, scrolls to the tab switcher button group, and clicks
-     * the tab matching {@code descriptionResId}.
+     * Waits for the keyboard accessory bar, scrolls to the tab switcher button group, waits for the
+     * tab matching {@code descriptionResId} to be bound, and clicks it.
      */
     public static void scrollToAndSelectTab(@StringRes int descriptionResId) {
         var barItems = waitForView(withId(R.id.bar_items_view));
-        barItems.performViewAction(
-                scrollTo(isAssignableFrom(KeyboardAccessoryButtonGroupView.class)));
-        barItems.performViewAction(
-                actionOnItem(
-                        isAssignableFrom(KeyboardAccessoryButtonGroupView.class),
-                        selectTabWithDescription(descriptionResId)));
+        CriteriaHelper.pollInstrumentationThread(
+                () -> {
+                    try {
+                        barItems.performViewAction(
+                                actionOnItem(
+                                        isAssignableFrom(KeyboardAccessoryButtonGroupView.class),
+                                        selectTabWithDescription(descriptionResId)));
+                    } catch (TravelException e) {
+                        if (e.getCause() instanceof PerformException) {
+                            throw new CriteriaNotSatisfiedException(e);
+                        }
+                        throw e;
+                    }
+                },
+                5000L,
+                CriteriaHelper.DEFAULT_POLLING_INTERVAL);
     }
 
     public static void waitToBeHidden(Matcher<View> matcher) {
         waitForNoView(matcher);
-    }
-
-    public String getAttribute(String node, String attribute)
-            throws InterruptedException, TimeoutException {
-        return DOMUtils.getNodeAttribute(attribute, mWebContentsRef.get(), node, String.class);
     }
 
     // --------------------------------------------

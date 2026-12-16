@@ -4,16 +4,24 @@
 
 #include "chrome/browser/password_manager/android/all_passwords_bottom_sheet_controller.h"
 
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "base/android/device_info.h"
 #include "base/memory/raw_ptr.h"
 #include "base/run_loop.h"
 #include "base/test/gmock_callback_support.h"
+#include "base/test/gmock_move_support.h"
 #include "base/test/mock_callback.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/with_feature_override.h"
+#include "base/types/optional_ref.h"
 #include "base/types/pass_key.h"
 #include "chrome/browser/password_manager/password_manager_test_util.h"
 #include "chrome/browser/ui/android/passwords/all_passwords_bottom_sheet_view.h"
+#include "chrome/browser/ui/android/passwords/all_passwords_bottom_sheet_view_impl.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
 #include "components/autofill/core/common/mojom/autofill_types.mojom-forward.h"
 #include "components/device_reauth/device_authenticator.h"
@@ -30,15 +38,26 @@
 #include "components/password_manager/core/common/password_manager_features.h"
 #include "components/safe_browsing/core/browser/password_protection/stub_password_reuse_detection_manager_client.h"
 #include "components/signin/public/identity_manager/identity_test_environment.h"
+#include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_entry.h"
+#include "content/public/browser/ssl_status.h"
+#include "content/public/browser/web_contents.h"
 #include "content/public/test/browser_task_environment.h"
+#include "net/cert/cert_status_flags.h"
+#include "net/test/cert_test_util.h"
+#include "net/test/test_data_directory.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "ui/android/view_android.h"
+#include "url/gurl.h"
+#include "url/origin.h"
 
 namespace {
 
 using ::testing::_;
 using ::testing::ByMove;
 using ::testing::Eq;
+using ::testing::NiceMock;
 using ::testing::Pointee;
 using ::testing::Return;
 using ::testing::UnorderedElementsAre;
@@ -72,6 +91,9 @@ class MockPasswordManagerDriver
  public:
   MockPasswordManagerDriver() {
     ON_CALL(*this, CanShowAutofillUi).WillByDefault(testing::Return(true));
+    ON_CALL(*this, IsRenderFrameHostSupported)
+        .WillByDefault(testing::Return(true));
+    ON_CALL(*this, HasValidURL).WillByDefault(testing::Return(true));
     ON_CALL(*this, GetLastCommittedOrigin)
         .WillByDefault(testing::ReturnRef(origin_));
     ON_CALL(*this, GetLastCommittedURL).WillByDefault(testing::ReturnRef(url_));
@@ -82,6 +104,8 @@ class MockPasswordManagerDriver
               (bool, const std::u16string&),
               (override));
   MOCK_METHOD(bool, CanShowAutofillUi, (), (const, override));
+  MOCK_METHOD(bool, IsRenderFrameHostSupported, (), (override));
+  MOCK_METHOD(bool, HasValidURL, (bool), (override));
   MOCK_METHOD(const url::Origin&,
               GetLastCommittedOrigin,
               (),
@@ -108,6 +132,10 @@ class MockAllPasswordsBottomSheetView : public AllPasswordsBottomSheetView {
 class MockPasswordManagerClient
     : public password_manager::StubPasswordManagerClient {
  public:
+  MOCK_METHOD(bool,
+              IsFillingEnabled,
+              (const url::Origin&, base::optional_ref<const GURL>),
+              (const, override));
   MOCK_METHOD(bool,
               IsReauthBeforeFillingRequired,
               (device_reauth::DeviceAuthAvailabilityChecker*),
@@ -162,9 +190,24 @@ class AllPasswordsBottomSheetControllerTest
         {password_manager::features::kBiometricTouchToFill}, {});
   }
 
+  void SetUpValidHttpsPage() {
+    NavigateAndCommit(GURL(kExampleCom));
+    web_contents()->WasShown();
+    content::NavigationEntry* entry =
+        web_contents()->GetController().GetLastCommittedEntry();
+    ASSERT_TRUE(entry);
+    entry->GetSSL().certificate =
+        net::ImportCertFromFile(net::GetTestCertsDirectory(), "ok_cert.pem");
+    ASSERT_TRUE(entry->GetSSL().certificate);
+    driver_.SetLastCommittedOrigin(url::Origin::Create(GURL(kExampleCom)));
+    ON_CALL(*mock_pwd_manager_client_, IsFillingEnabled)
+        .WillByDefault(Return(true));
+  }
+
   void SetUp() override {
     ChromeRenderViewHostTestHarness::SetUp();
 
+    SetUpValidHttpsPage();
     profile_store_ = CreateAndUseTestPasswordStore(profile());
     profile_store_->Init();
     createAllPasswordsController(FocusedFieldType::kFillablePasswordField);
@@ -224,15 +267,16 @@ class AllPasswordsBottomSheetControllerTest
   }
 
  protected:
-  MockPasswordManagerDriver driver_;
+  NiceMock<MockPasswordManagerDriver> driver_;
   scoped_refptr<TestPasswordStore> profile_store_;
   scoped_refptr<TestPasswordStore> account_store_;
 
   raw_ptr<MockAllPasswordsBottomSheetView> mock_view_;
   DismissCallback dissmissal_callback_;
   std::unique_ptr<AllPasswordsBottomSheetController> all_passwords_controller_;
-  std::unique_ptr<MockPasswordManagerClient> mock_pwd_manager_client_ =
-      std::make_unique<MockPasswordManagerClient>();
+  std::unique_ptr<NiceMock<MockPasswordManagerClient>>
+      mock_pwd_manager_client_ =
+          std::make_unique<NiceMock<MockPasswordManagerClient>>();
   std::unique_ptr<MockPasswordReuseDetectionManagerClient>
       mock_pwd_reuse_detection_manager_client_ =
           std::make_unique<MockPasswordReuseDetectionManagerClient>();
@@ -394,6 +438,30 @@ TEST_P(AllPasswordsBottomSheetControllerReauthTest,
       kUsername1, kPassword, RequestsToFillPassword(true));
 }
 
+TEST_P(AllPasswordsBottomSheetControllerReauthTest,
+       DoesNotFillPasswordAfterReauthWhenCannotShowAutofillUi) {
+  auto authenticator = std::make_unique<MockDeviceAuthenticator>();
+  device_reauth::DeviceAuthenticator::AuthenticateCallback auth_callback;
+  ON_CALL(client(), IsReauthBeforeFillingRequired).WillByDefault(Return(true));
+  ON_CALL(client(), IsReauthBeforeFillingRequiredLegacy)
+      .WillByDefault(Return(true));
+  EXPECT_CALL(*authenticator, AuthenticateWithMessage)
+      .WillOnce(MoveArg<1>(&auth_callback));
+  EXPECT_CALL(client(), GetDeviceAuthenticator)
+      .WillOnce(Return(ByMove(std::move(authenticator))));
+
+  all_passwords_controller()->OnCredentialSelected(
+      kUsername1, kPassword, RequestsToFillPassword(true));
+  ASSERT_TRUE(auth_callback);
+
+  ON_CALL(driver(), CanShowAutofillUi).WillByDefault(Return(false));
+  EXPECT_CALL(driver(), FillIntoFocusedField).Times(0);
+  EXPECT_CALL(password_reuse_detection_manager_client(), OnPasswordSelected)
+      .Times(0);
+  EXPECT_CALL(dismissal_callback(), Run());
+  std::move(auth_callback).Run(true);
+}
+
 TEST_P(AllPasswordsBottomSheetControllerReauthTest, CancelsAuthIfDestroyed) {
   auto authenticator = std::make_unique<MockDeviceAuthenticator>();
   auto* authenticator_ptr = authenticator.get();
@@ -416,6 +484,87 @@ TEST_P(AllPasswordsBottomSheetControllerReauthTest, CancelsAuthIfDestroyed) {
       kUsername1, kPassword, RequestsToFillPassword(true));
 
   EXPECT_CALL(*authenticator_ptr, Cancel());
+}
+
+// Verifies that destroying the controller while reauthentication is in progress
+// cancels authentication without invoking `dismissal_callback_` when `Cancel()`
+// synchronously runs the authentication callback.
+TEST_P(AllPasswordsBottomSheetControllerReauthTest,
+       DoesNotInvokeDismissalCallbackWhenCanceledDuringDestruction) {
+  auto authenticator = std::make_unique<MockDeviceAuthenticator>();
+  auto* authenticator_ptr = authenticator.get();
+  device_reauth::DeviceAuthenticator::AuthenticateCallback auth_callback;
+
+  ON_CALL(client(), IsReauthBeforeFillingRequired).WillByDefault(Return(true));
+  ON_CALL(client(), IsReauthBeforeFillingRequiredLegacy)
+      .WillByDefault(Return(true));
+  EXPECT_CALL(client(), IsReauthBeforeFillingRequired)
+      .Times(is_refactor_enabled() ? 1 : 0);
+  EXPECT_CALL(client(), IsReauthBeforeFillingRequiredLegacy)
+      .Times(is_refactor_enabled() ? 0 : 1);
+  EXPECT_CALL(*authenticator_ptr, AuthenticateWithMessage)
+      .WillOnce(MoveArg<1>(&auth_callback));
+  EXPECT_CALL(client(), GetDeviceAuthenticator)
+      .WillOnce(Return(ByMove(std::move(authenticator))));
+
+  EXPECT_CALL(driver(), FillIntoFocusedField(/*is_password=*/true,
+                                             std::u16string(kPassword)))
+      .Times(0);
+  EXPECT_CALL(dismissal_callback(), Run()).Times(0);
+
+  all_passwords_controller()->OnCredentialSelected(
+      kUsername1, kPassword, RequestsToFillPassword(true));
+  ASSERT_TRUE(auth_callback);
+
+  testing::Mock::VerifyAndClearExpectations(authenticator_ptr);
+  EXPECT_CALL(*authenticator_ptr, Cancel()).WillOnce([&auth_callback]() {
+    EXPECT_TRUE(auth_callback.IsCancelled());
+    std::move(auth_callback).Run(/*success=*/false);
+  });
+
+  mock_view_ = nullptr;
+  all_passwords_controller_.reset();
+}
+
+TEST_P(AllPasswordsBottomSheetControllerReauthTest,
+       FillsPasswordWhenTabHiddenAfterAuth) {
+  auto authenticator = std::make_unique<MockDeviceAuthenticator>();
+  device_reauth::DeviceAuthenticator::AuthenticateCallback auth_callback;
+  ON_CALL(client(), IsReauthBeforeFillingRequired).WillByDefault(Return(true));
+  ON_CALL(client(), IsReauthBeforeFillingRequiredLegacy)
+      .WillByDefault(Return(true));
+  EXPECT_CALL(*authenticator, AuthenticateWithMessage)
+      .WillOnce(MoveArg<1>(&auth_callback));
+  EXPECT_CALL(client(), GetDeviceAuthenticator)
+      .WillOnce(Return(ByMove(std::move(authenticator))));
+
+  all_passwords_controller()->OnCredentialSelected(
+      kUsername1, kPassword, RequestsToFillPassword(true));
+  ASSERT_TRUE(auth_callback);
+
+  // Hiding the tab while the system reauth prompt is active must not block
+  // filling once authentication succeeds.
+  web_contents()->WasHidden();
+  EXPECT_CALL(driver(), FillIntoFocusedField(true, std::u16string(kPassword)));
+  EXPECT_CALL(dismissal_callback(), Run());
+  std::move(auth_callback).Run(true);
+}
+
+TEST_P(AllPasswordsBottomSheetControllerReauthTest,
+       DoesNotFillOrPromptWhenTabIsHiddenOnSelection) {
+  ON_CALL(client(), IsReauthBeforeFillingRequired).WillByDefault(Return(true));
+  ON_CALL(client(), IsReauthBeforeFillingRequiredLegacy)
+      .WillByDefault(Return(true));
+  web_contents()->WasHidden();
+
+  EXPECT_CALL(client(), IsReauthBeforeFillingRequired).Times(0);
+  EXPECT_CALL(client(), IsReauthBeforeFillingRequiredLegacy).Times(0);
+  EXPECT_CALL(client(), GetDeviceAuthenticator).Times(0);
+  EXPECT_CALL(driver(), FillIntoFocusedField).Times(0);
+  EXPECT_CALL(dismissal_callback(), Run());
+
+  all_passwords_controller()->OnCredentialSelected(
+      kUsername1, kPassword, RequestsToFillPassword(true));
 }
 
 INSTANTIATE_FEATURE_OVERRIDE_TEST_SUITE(
@@ -480,6 +629,7 @@ class AllPasswordsBottomSheetControllerAccountStoreTest
     : public AllPasswordsBottomSheetControllerTest {
   void SetUp() override {
     ChromeRenderViewHostTestHarness::SetUp();
+    SetUpValidHttpsPage();
     profile_store_ = CreateAndUseTestPasswordStore(profile());
     profile_store_->Init();
     account_store_ = CreateAndUseTestAccountPasswordStore(profile());
@@ -599,6 +749,18 @@ TEST_F(AllPasswordsBottomSheetControllerTest, DoesNotFillWhenOriginChanged) {
 }
 
 TEST_F(AllPasswordsBottomSheetControllerTest,
+       DoesNotFillWhenCannotShowAutofillUi) {
+  createAllPasswordsController(FocusedFieldType::kFillableNonSearchField);
+  EXPECT_CALL(driver(), CanShowAutofillUi).WillOnce(Return(false));
+
+  EXPECT_CALL(driver(), FillIntoFocusedField).Times(0);
+  EXPECT_CALL(dismissal_callback(), Run());
+
+  all_passwords_controller()->OnCredentialSelected(
+      kUsername1, kPassword, RequestsToFillPassword(false));
+}
+
+TEST_F(AllPasswordsBottomSheetControllerTest,
        GetFrameOriginUrlReturnsOriginUrlWhenDriverIsNull) {
   url::Origin expected_origin =
       url::Origin::Create(GURL("https://example.com/login"));
@@ -610,4 +772,93 @@ TEST_F(AllPasswordsBottomSheetControllerTest,
   local_driver.reset();
   EXPECT_EQ(expected_origin.GetURL(),
             all_passwords_controller()->GetFrameOriginUrl());
+}
+
+TEST_F(AllPasswordsBottomSheetControllerTest, DoesNotShowWhenTabIsHidden) {
+  base::RunLoop run_loop;
+  web_contents()->WasHidden();
+
+  EXPECT_CALL(view(), Show).Times(0);
+  EXPECT_CALL(dismissal_callback(), Run())
+      .WillOnce(base::test::RunClosure(run_loop.QuitClosure()));
+
+  all_passwords_controller()->Show();
+  run_loop.Run();
+}
+
+TEST_F(AllPasswordsBottomSheetControllerTest, DoesNotFillWhenSiteNotSecure) {
+  content::NavigationEntry* entry =
+      web_contents()->GetController().GetLastCommittedEntry();
+  ASSERT_TRUE(entry);
+  entry->GetSSL().cert_status = net::CERT_STATUS_DATE_INVALID;
+
+  EXPECT_CALL(driver(), FillIntoFocusedField).Times(0);
+  EXPECT_CALL(dismissal_callback(), Run());
+
+  all_passwords_controller()->OnCredentialSelected(
+      kUsername1, kPassword, RequestsToFillPassword(false));
+}
+
+TEST_F(AllPasswordsBottomSheetControllerTest, DoesNotFillWhenFillingDisabled) {
+  EXPECT_CALL(client(), IsFillingEnabled).WillOnce(Return(false));
+
+  EXPECT_CALL(driver(), FillIntoFocusedField).Times(0);
+  EXPECT_CALL(dismissal_callback(), Run());
+
+  all_passwords_controller()->OnCredentialSelected(
+      kUsername1, kPassword, RequestsToFillPassword(false));
+}
+
+TEST_F(AllPasswordsBottomSheetControllerTest,
+       DoesNotFillWhenFrameNotSupported) {
+  EXPECT_CALL(driver(), IsRenderFrameHostSupported).WillOnce(Return(false));
+
+  EXPECT_CALL(driver(), FillIntoFocusedField).Times(0);
+  EXPECT_CALL(dismissal_callback(), Run());
+
+  all_passwords_controller()->OnCredentialSelected(
+      kUsername1, kPassword, RequestsToFillPassword(false));
+}
+
+TEST_F(AllPasswordsBottomSheetControllerTest, DoesNotFillWhenUrlInvalid) {
+  EXPECT_CALL(driver(), HasValidURL(/*may_kill_renderer=*/false))
+      .WillOnce(Return(false));
+
+  EXPECT_CALL(driver(), FillIntoFocusedField).Times(0);
+  EXPECT_CALL(dismissal_callback(), Run());
+
+  all_passwords_controller()->OnCredentialSelected(
+      kUsername1, kPassword, RequestsToFillPassword(false));
+}
+
+TEST_F(AllPasswordsBottomSheetControllerTest,
+       DoesNotFillWhenFrameOriginIsNotCryptographic) {
+  // Main frame is SECURE HTTPS while the target frame has an http:// origin
+  // (e.g., an insecure iframe).
+  driver().SetLastCommittedOrigin(url::Origin::Create(GURL(kExampleOrg)));
+  createAllPasswordsController(FocusedFieldType::kFillablePasswordField);
+
+  EXPECT_CALL(driver(), FillIntoFocusedField).Times(0);
+  EXPECT_CALL(dismissal_callback(), Run());
+
+  all_passwords_controller()->OnCredentialSelected(
+      kUsername1, kPassword, RequestsToFillPassword(false));
+}
+
+TEST_F(AllPasswordsBottomSheetControllerTest,
+       DismissesWhenViewImplHasNoWindowAndroid) {
+  ASSERT_TRUE(!all_passwords_controller()->GetNativeView() ||
+              !all_passwords_controller()->GetNativeView()->GetWindowAndroid());
+  auto view = std::make_unique<AllPasswordsBottomSheetViewImpl>(
+      all_passwords_controller());
+
+  EXPECT_CALL(dismissal_callback(), Run()).WillOnce([this, &view]() {
+    view.reset();
+    mock_view_ = nullptr;
+    all_passwords_controller_.reset();
+  });
+
+  view->Show(/*credentials=*/{}, FocusedFieldType::kFillablePasswordField);
+  EXPECT_EQ(view, nullptr);
+  EXPECT_EQ(all_passwords_controller(), nullptr);
 }

@@ -8,6 +8,23 @@ import type {AppElement} from './app.js';
 
 export function getHtml(this: AppElement) {
   return html`<!--_html_template_start_-->
+${this.sidePanelHeaderEnabled_ ? html`
+  <header id="header">
+    ${this.headerShowsSubpage_() ? html`
+      <cr-icon-button id="backButton" iron-icon="cr:arrow-back"
+          aria-label="$i18n{backButton}" title="$i18n{backButton}"
+          @click="${this.onBackClick_}">
+      </cr-icon-button>
+    ` : html`
+      <div id="headerIcon" class="cr-icon icon-edit" aria-hidden="true"></div>
+    `}
+    <h1 aria-live="polite">${this.getHeaderTitle_()}</h1>
+    <cr-icon-button id="closeButton" iron-icon="cr:close"
+        aria-label="$i18n{close}" title="$i18n{close}"
+        @click="${this.onCloseClick_}">
+    </cr-icon-button>
+  </header>
+` : ''}
 <cr-page-selector id="container"
     class="sp-scroller sp-scroller-top-of-page sp-scroller-bottom-of-page"
     selected="${this.page_}" attr-for-selected="page-name">
@@ -34,17 +51,6 @@ export function getHtml(this: AppElement) {
         <cr-icon icon="cr:chevron-right" slot="suffix-icon"></cr-icon>
       </cr-button>
     ` : ''}
-    ${this.ntpNextFeaturesEnabled_ && this.ntpNextDisablementEnabled_ &&
-            this.aimPolicyEnabled_ && this.isSourceTabFirstPartyNtp_() ?
-        html`
-      <hr class="sp-cards-separator">
-      <div id="tools" class="section sp-card">
-        <sp-heading hide-back-button>
-          <h2 slot="heading">$i18n{toolsHeader}</h2>
-        </sp-heading>
-        <customize-chrome-tools></customize-chrome-tools>
-      </div>
-    ` : ''}
     ${this.isSourceTabFirstPartyNtp_() ? html`
       <hr class="sp-cards-separator">
       <div id="shortcuts" class="section sp-card">
@@ -52,6 +58,16 @@ export function getHtml(this: AppElement) {
           <h2 slot="heading">$i18n{shortcutsHeader}</h2>
         </sp-heading>
         <customize-chrome-shortcuts></customize-chrome-shortcuts>
+      </div>
+    ` : ''}
+    ${(this.widgetPlatformEnabled_ && this.attachedTabStateReceived_ &&
+       this.isSourceTabFirstPartyNtp_()) ? html`
+      <hr class="sp-cards-separator">
+      <div id="presets" class="section sp-card">
+        <sp-heading hide-back-button>
+          <h2 slot="heading">$i18n{presetsHeader}</h2>
+        </sp-heading>
+        <customize-chrome-presets></customize-chrome-presets>
       </div>
     ` : ''}
     ${(this.modulesEnabled_ && this.isSourceTabFirstPartyNtp_()) ? html`
@@ -105,13 +121,15 @@ export function getHtml(this: AppElement) {
     <customize-chrome-categories @back-click="${this.onBackClick_}"
         @collection-select="${this.onCollectionSelect_}" page-name="categories"
         id="categoriesPage" @local-image-upload="${this.onLocalImageUpload_}"
-        @wallpaper-search-select="${this.onWallpaperSearchSelect_}">
+        @wallpaper-search-select="${this.onWallpaperSearchSelect_}"
+        .hideHeading="${this.sidePanelHeaderEnabled_}">
     </customize-chrome-categories>
   ` : ''}
   ${this.showEditTheme_ ? html`
     <customize-chrome-themes @back-click="${this.onBackClick_}"
         page-name="themes" id="themesPage"
-        .selectedCollection="${this.selectedCollection_}">
+        .selectedCollection="${this.selectedCollection_}"
+        .hideHeading="${this.sidePanelHeaderEnabled_}">
     </customize-chrome-themes>
   ` : ''}
   ${this.wallpaperSearchEnabled_ && this.showEditTheme_ ? html`

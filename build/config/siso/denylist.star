@@ -23,17 +23,30 @@ def __step_config(ctx, step_config):
     #    - Fix this in the corresponding `BUILD.gn` (not in Siso star files) by adding the
     #      missing files to the `inputs` list of the action target.
     #      If the missing inputs are imported Python scripts, consider using
-    #      `action_with_pydeps` instead of manually listing them in `inputs`.
+    #      `python_binary` + `python_action` (or `action_with_pydeps` for one-off
+    #      actions) instead of manually listing them in `inputs`.
     # 4. Re-build and verify the action succeeds remotely.
     python_scripts = [
         "build/modules/unified/generate_system_modulemap.py",
         "build/private_code_test/ninja_parser.py",
         "chrome/installer/linux/debian/build.py",
+        # Invokes fakeroot, which is not present in the trimmed RBE worker
+        # container image.
+        "chrome/installer/linux/debian/build_repo_package.py",
         "chrome/installer/linux/debian/calculate_package_deps.py",
         "chrome/installer/linux/debian/merge_package_versions.py",
+        # Invokes flatpak (plus host packaging tools via common/installer.py)
+        # not present in the RBE worker container image.
+        "chrome/installer/linux/flatpak/build.py",
         "chrome/installer/linux/rpm/build.py",
         "chrome/installer/linux/rpm/calculate_package_deps.py",
         "chrome/installer/linux/rpm/merge_package_deps.py",
+        # Invokes mksquashfs (plus host packaging tools via common/installer.py)
+        # not present in the RBE worker container image.
+        "chrome/installer/linux/snap/build.py",
+        # Runs git, Copybara, and bare python3 against the local checkout and
+        # AOSP Gerrit, which cannot run inside RBE sandboxes.
+        "components/cronet/gn2bp/run_gn2bp.py",
         # Parses components_locale_settings.grd and dynamically reads multiple
         # translation .xtb files, making static input tracking too complex.
         "components/language/core/browser/generate_incognito_language_list_map.py",
@@ -45,7 +58,6 @@ def __step_config(ctx, step_config):
         # Invokes dpkg-buildpackage which requires debhelper (dh) not present in
         # the RBE worker container image.
         "remoting/host/installer/linux/build_deb.py",
-        "remoting/tools/build/remoting_copy_locales.py",
         "testing/libfuzzer/fuzzers/generate_v8_inspector_fuzzer_corpus.py",
         "testing/scripts/rust/generate_script.py",
         # Dynamically walks and loads 160+ translated grd files (xtb) and requires
@@ -79,6 +91,9 @@ def __step_config(ctx, step_config):
         "third_party/inspector_protocol/check_protocol_compatibility.py",
         "third_party/inspector_protocol/code_generator.py",
         "third_party/libei/scanner.py",
+        # Invokes perl on ads2gas.pl (which requires FindBin, absent from
+        # perl-base in the trimmed RBE worker container image).
+        "third_party/libvpx/run_perl.py",
         "third_party/lottie/minify_lottie.py",
         "third_party/perfetto/src/trace_processor/plugins/wattson/gen_wattson_curves.py",
         "third_party/perfetto/tools/gen_amalgamated_sql.py",
@@ -88,7 +103,6 @@ def __step_config(ctx, step_config):
         "third_party/webgpu-cts/scripts/compile_src.py",
         "third_party/webgpu-cts/scripts/gen_ts_dep_lists.py",
         "third_party/webgpu-cts/scripts/run_regenerate_internal_cts_html.py",
-        "tools/grit/grit_info.py",
         "tools/licenses/licenses.py",
 
         # merge_xml.py relies on expand_owners.py, which
@@ -123,7 +137,9 @@ def __step_config(ctx, step_config):
         })
 
     pyz_files = [
+        "obj/remoting/resources/remoting_copy_locales.pyz",
         "obj/tools/grit/grit.pyz",
+        "obj/tools/grit/grit_info.pyz",
     ]
 
     for pyz_file in pyz_files:

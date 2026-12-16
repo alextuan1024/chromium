@@ -361,6 +361,16 @@ TEST_P(It2MeConfirmationDialogChromeOSTestWithCrdUnattendedDisabled,
 class It2MeConfirmationDialogChromeOSTestWithCrdUnattendedEnabled
     : public It2MeConfirmationDialogChromeOSTest {
  public:
+  // It2MeConfirmationDialogChromeOSTest:
+  void SetUpInitParams(ash::AshTestHelper::InitParams& init_params) override {
+    It2MeConfirmationDialogChromeOSTest::SetUpInitParams(init_params);
+    // TODO(crbug.com/473653626): Migrate to AshTestHelper::LogIn(). Some
+    // tests simulate the login screen or a logout via ClearLogin() (e.g.
+    // SimulateDeviceOnLoginScreen()), which is not supported with LogIn(),
+    // as logging out is not supported in production.
+    init_params.use_legacy_login = true;
+  }
+
   void SetUp() override {
     EnableFeature(kEnableCrdSharedSessionToUnattendedDevice);
     It2MeConfirmationDialogChromeOSTest::SetUp();
@@ -424,8 +434,7 @@ TEST_P(It2MeConfirmationDialogChromeOSTestWithCrdUnattendedEnabled,
 
 TEST_P(It2MeConfirmationDialogChromeOSTestWithCrdUnattendedEnabled,
        ShowDialogOnUserSessionScreenDuringActiveUserSession) {
-  SimulateUserLogin(AccountId::FromUserEmail(kTestUserEmail));
-
+  // The default user is logged in and the session is active.
   CreateAndShowDialog(kTestingRemoteEmail, DoNothingCallback());
 
   ASSERT_TRUE(DialogVisibleInParentContainer(kUserSessionScreen));
@@ -448,8 +457,7 @@ TEST_P(It2MeConfirmationDialogChromeOSTestWithCrdUnattendedEnabled,
 
 TEST_P(It2MeConfirmationDialogChromeOSTestWithCrdUnattendedEnabled,
        DialogShouldMoveToLoginScreenOnUserLogout) {
-  SimulateUserLogin(AccountId::FromUserEmail(kTestUserEmail));
-
+  // The default user is logged in and the session is active.
   CreateAndShowDialog(kTestingRemoteEmail, DoNothingCallback());
 
   ASSERT_TRUE(DialogVisibleInParentContainer(kUserSessionScreen));
@@ -470,7 +478,7 @@ TEST_P(It2MeConfirmationDialogChromeOSTestWithCrdUnattendedEnabled,
   ASSERT_TRUE(DialogVisibleInParentContainer(kLockScreen));
   ASSERT_FALSE(DialogVisibleInParentContainer(kUserSessionScreen));
 
-  SimulateUserLogin(AccountId::FromUserEmail(kTestUserEmail));
+  UnblockUserSession();
 
   ASSERT_FALSE(DialogVisibleInParentContainer(kLockScreen));
   ASSERT_TRUE(DialogVisibleInParentContainer(kUserSessionScreen));
@@ -478,8 +486,7 @@ TEST_P(It2MeConfirmationDialogChromeOSTestWithCrdUnattendedEnabled,
 
 TEST_P(It2MeConfirmationDialogChromeOSTestWithCrdUnattendedEnabled,
        DialogShouldMoveToLockSessionScreenWhenSessionIsLocked) {
-  SimulateUserLogin(AccountId::FromUserEmail(kTestUserEmail));
-
+  // The default user is logged in and the session is active.
   CreateAndShowDialog(kTestingRemoteEmail, DoNothingCallback());
 
   ASSERT_TRUE(DialogVisibleInParentContainer(kUserSessionScreen));

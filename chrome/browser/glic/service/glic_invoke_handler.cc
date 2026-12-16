@@ -26,6 +26,7 @@
 #include "chrome/browser/glic/public/glic_side_panel_coordinator.h"
 #include "chrome/browser/glic/service/glic_instance_helper.h"
 #include "chrome/browser/glic/service/glic_instance_impl.h"
+#include "chrome/browser/glic/service/glic_invoke_preparation.h"
 #include "chrome/browser/glic/service/glic_invoke_task.h"
 #include "chrome/browser/glic/service/metrics/glic_invoke_metrics.h"
 #include "chrome/browser/profiles/profile.h"
@@ -65,6 +66,7 @@ ShowOptions CreateShowOptions(
             // from the invocation source.
             side_panel_options.pin_trigger = GlicPinTrigger::kInstanceCreation;
             side_panel_options.pin_on_bind = options.pin_on_bind;
+            side_panel_options.prefer_peek = options.prefer_peek;
             return ShowOptions(side_panel_options);
           },
           [&](Floating) {
@@ -180,10 +182,30 @@ std::string_view ClientLoadErrorReasonToDiagnosticString(
       return "CLIENT_LOAD_TIMEOUT_AFTER_ONLOAD";
     case ClientLoadErrorReason::kProviderSwitchNotice:
       return "PROVIDER_SWITCH_NOTICE";
+    case ClientLoadErrorReason::kGuestOriginBlockedGuestOrigin:
+      return "GUEST_ORIGIN_BLOCKED_GUEST_ORIGIN";
+    case ClientLoadErrorReason::kGuestOriginBlockedNonHttp:
+      return "GUEST_ORIGIN_BLOCKED_NON_HTTP";
+    case ClientLoadErrorReason::kGuestOriginBlockedGoogleDomain:
+      return "GUEST_ORIGIN_BLOCKED_GOOGLE_DOMAIN";
+    case ClientLoadErrorReason::kGuestErrorPage:
+      return "GUEST_ERROR_PAGE";
+    case ClientLoadErrorReason::kAssistantChoicePrompt:
+      return "ASSISTANT_CHOICE_PROMPT";
   }
   NOTREACHED();
 }
 // LINT.ThenChange(//chrome/browser/glic/glic_enums.h:ClientLoadErrorReason)
+
+GlicInvokeTerminalState CaptureTerminalState(GlicInstanceImpl& instance) {
+  const Host& host = instance.host();
+  return GlicInvokeTerminalState{
+      .client_load_state = host.client_load_state(),
+      .web_client_state = host.web_client_state(),
+      .guest_state = host.GetGuestState(),
+      .panel_visible = instance.IsShowing(),
+  };
+}
 
 }  // namespace
 
@@ -402,6 +424,15 @@ void GlicInvokeHandler::Invoke() {
   instance_->instance_metrics().MaybeSetInitialInvocationSource(
       options_.GetInvocationSource());
 
+  // Route eligible profiles to Android native FRE. Keep here (after all
+  // coordinator rejections): this logs, and can activate the Finch study.
+  const NativeFreSelectionOutcome fre_selection =
+      GetNativeFreSelectionOutcome(options_, instance_->profile());
+  instance_->instance_metrics().RecordNativeFreSelectionOutcome(fre_selection);
+  if (fre_selection == NativeFreSelectionOutcome::kNative) {
+    options_.fre_override = mojom::FreOverride::kNativeFre;
+  }
+
   timeout_timer_.Start(FROM_HERE, options_.timeout.value_or(kDefaultTimeout),
                        base::BindOnce(&GlicInvokeHandler::OnTimeout,
                                       weak_ptr_factory_.GetWeakPtr()));
@@ -529,20 +560,20 @@ void GlicInvokeHandler::Invoke() {
   // responsive. Unlike a bare connection wait, this fails the invocation if the
   // client never loads instead of hanging until the invocation times out.
   //
-  // A client stopped on a visible gate panel (sign-in, ineligible account,
-  // location mismatch, disabled by admin) is the exception: an invocation that
-  // only shows the panel is done at that point, while one that needs the client
-  // waits for the user to sign in while the sign-in panel is visible (see
-  // GatePanelBehavior and OnTimeout()). An invocation that reports the client
-  // connection or waits for the FRE after this also needs the client, so a
-  // gate panel must not complete it.
+  // A client stopped on a visible user action panel (sign-in panel or provider
+  // switch notice) or relaunch-required panel (pending provider change) is the
+  // exception: an invocation that only shows the panel is done at that point,
+  // while one that needs the client waits for the user to act on a user action
+  // panel and fails fast on a pending provider change (see
+  // ClientReadyRequirement and OnTimeout()). An invocation that reports the
+  // client connection or waits for the FRE after this also needs the client.
   const bool needs_ready_client = requires_client_invoke_ ||
                                   !options_.on_client_connected.is_null() ||
                                   NeedsFreCompletion();
   tasks.push_back(std::make_unique<WaitForClientReadyTask>(
       instance_->host(),
-      needs_ready_client ? GatePanelBehavior::kWaits
-                         : GatePanelBehavior::kCompletes,
+      needs_ready_client ? ClientReadyRequirement::kClientRequired
+                         : ClientReadyRequirement::kShowOnly,
       base::BindOnce(&GlicInvokeHandler::OnError,
                      weak_ptr_factory_.GetWeakPtr())));
   if (options_.on_client_connected) {
@@ -681,14 +712,16 @@ void GlicInvokeHandler::OnSuccess() {
     main_task_->NotifySequenceCompleted(/*success=*/true);
   }
 
-  // A show-only invocation completes when the host stops on a gate panel
-  // (`GatePanelBehavior::kCompletes`), leaving the host in `kError` with the
-  // gate as the reason. Record it so the success can be told apart.
+  // A show-only invocation completes when the host stops on the sign-in panel,
+  // provider switch notice, or relaunch-required panel
+  // (`ClientReadyRequirement::kShowOnly`), leaving the host in `kError`
+  // (`kSignIn`, `kProviderSwitchNotice`, or `kPendingProviderChange`).
   if (instance_->host().client_load_state() == ClientLoadState::kError &&
       instance_->host().client_load_error_reason().has_value()) {
     metrics_->SetClientLoadErrorReason(
         *instance_->host().client_load_error_reason());
   }
+  metrics_->SetTerminalState(CaptureTerminalState(*instance_));
   metrics_->RecordSuccess(GetLastActiveTaskType());
   instance_->instance_metrics().SetActiveInvocationId(std::nullopt);
 
@@ -703,9 +736,10 @@ void GlicInvokeHandler::OnSuccess() {
 
 void GlicInvokeHandler::OnTimeout() {
   // An invocation that needed the client and spent its time on a visible
-  // sign-in panel (GatePanelBehavior::kWaits) did not run out of time for
-  // anything the product did; the user did not sign in. Report that rather than
-  // a timeout.
+  // sign-in panel (`ClientReadyRequirement::kClientRequired`) did not run out
+  // of time for anything the product did; the user did not sign in. Report
+  // that rather than a timeout. (Time spent on the provider switch notice is
+  // still a kTimeout: there is no dedicated error for it.)
   const Host& host = instance_->host();
   OnError(instance_->IsShowing() &&
                   host.client_load_state() == ClientLoadState::kError &&
@@ -730,6 +764,7 @@ void GlicInvokeHandler::OnError(GlicInvokeError error) {
   if (client_load_error_reason.has_value()) {
     metrics_->SetClientLoadErrorReason(*client_load_error_reason);
   }
+  metrics_->SetTerminalState(CaptureTerminalState(*instance_));
   metrics_->RecordError(error, last_active_task);
   instance_->instance_metrics().SetActiveInvocationId(std::nullopt);
 
@@ -822,14 +857,17 @@ mojom::InvokeOptionsPtr GlicInvokeHandler::CreateMojoOptions() {
                  }},
              options_.target.actuation_target);
 
-  if (options_.skill_id) {
+  if (options_.skill_id && !options_.skill_id->empty()) {
     mojo_options->skill_id = *options_.skill_id;
   }
 
   if (options_.zss_config) {
     auto mojo_zss_config = mojom::ZssConfig::New();
-    mojo_zss_config->additional_content =
-        options_.zss_config->additional_content;
+    if (options_.zss_config->additional_content &&
+        !options_.zss_config->additional_content->empty()) {
+      mojo_zss_config->additional_content =
+          options_.zss_config->additional_content;
+    }
     mojo_options->zss_config = std::move(mojo_zss_config);
   }
 

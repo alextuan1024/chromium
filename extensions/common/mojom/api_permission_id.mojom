@@ -300,6 +300,8 @@ enum APIPermissionID {
   kPublicSuffix = 273,
   kEnterpriseWebrtc = 274,
   kMimeTypesHandlerPdf = 275,
+  kDriver = 276,
+  kAgentProvider = 277,
 
   // Add new entries at the end of the enum and be sure to update the
   // "ExtensionPermission3" enum in

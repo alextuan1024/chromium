@@ -8,6 +8,7 @@
 
 #include <sstream>
 
+#include "base/containers/flat_map.h"
 #include "base/logging.h"
 #include "base/strings/stringprintf.h"
 #include "components/viz/common/resources/shared_image_format_utils.h"
@@ -101,6 +102,12 @@ DisplaySnapshot::DisplaySnapshot(
 DisplaySnapshot::~DisplaySnapshot() = default;
 
 std::unique_ptr<DisplaySnapshot> DisplaySnapshot::Clone() const {
+  return CloneWithIds(display_id_, edid_display_id_);
+}
+
+std::unique_ptr<DisplaySnapshot> DisplaySnapshot::CloneWithIds(
+    int64_t display_id,
+    int64_t edid_display_id) const {
   DisplayModeList clone_modes;
   const DisplayMode* cloned_current_mode = nullptr;
   const DisplayMode* cloned_native_mode = nullptr;
@@ -116,8 +123,8 @@ std::unique_ptr<DisplaySnapshot> DisplaySnapshot::Clone() const {
   }
 
   auto clone = std::make_unique<DisplaySnapshot>(
-      display_id_, port_display_id_, edid_display_id_, connector_index_,
-      origin_, physical_size_, type_, base_connector_id_, path_topology_,
+      display_id, port_display_id_, edid_display_id, connector_index_, origin_,
+      physical_size_, type_, base_connector_id_, path_topology_,
       is_aspect_preserving_scaling_, has_overscan_, privacy_screen_state_,
       has_content_protection_key_, color_info_, display_name_, sys_path_,
       std::move(clone_modes), panel_orientation_, edid_, cloned_current_mode,
@@ -160,9 +167,27 @@ viz::SharedImageFormat DisplaySnapshot::PrimaryFormat() {
   return viz::SinglePlaneFormat::kBGRA_8888;
 }
 
-void DisplaySnapshot::AddIndexToDisplayId() {
-  // The EDID-based display ID occupies the first 32 bits of |edid_display_id_|.
-  edid_display_id_ |= static_cast<int64_t>(connector_index_) << 32;
+// static
+bool DisplaySnapshot::ClearCollidingEdidDisplayIds(
+    base::span<std::unique_ptr<DisplaySnapshot>> snapshots) {
+  base::flat_map<int64_t, size_t> counts;
+  for (const auto& snapshot : snapshots) {
+    if (snapshot->edid_display_id() != kInvalidDisplayId) {
+      ++counts[snapshot->edid_display_id()];
+    }
+  }
+  bool collision_detected = false;
+  for (auto& snapshot : snapshots) {
+    const int64_t edid_display_id = snapshot->edid_display_id();
+    if (edid_display_id != kInvalidDisplayId && counts[edid_display_id] > 1u) {
+      const int64_t display_id = snapshot->display_id() == edid_display_id
+                                     ? snapshot->port_display_id()
+                                     : snapshot->display_id();
+      snapshot = snapshot->CloneWithIds(display_id, kInvalidDisplayId);
+      collision_detected = true;
+    }
+  }
+  return collision_detected;
 }
 
 bool DisplaySnapshot::IsVrrCapable() const {

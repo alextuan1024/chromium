@@ -53,8 +53,13 @@ constexpr size_t kMaxTimestampsSupportable = 9;
 
 class EGLSyncControlVSyncProvider : public SyncControlVSyncProvider {
  public:
-  EGLSyncControlVSyncProvider(EGLSurface surface, GLDisplayEGL* display)
-      : surface_(surface), display_(display) {
+  EGLSyncControlVSyncProvider(
+      EGLSurface surface,
+      GLDisplayEGL* display,
+      std::unique_ptr<gfx::VSyncProvider> interval_provider)
+      : SyncControlVSyncProvider(std::move(interval_provider)),
+        surface_(surface),
+        display_(display) {
     DCHECK(display_);
   }
 
@@ -427,21 +432,16 @@ bool NativeViewGLSurfaceEGL::Initialize(GLSurfaceFormat format) {
     return false;
   }
 
-  if (display_->ext->b_EGL_NV_post_sub_buffer) {
-    EGLint surfaceVal;
-    EGLBoolean retVal =
-        eglQuerySurface(display_->GetDisplay(), surface_,
-                        EGL_POST_SUB_BUFFER_SUPPORTED_NV, &surfaceVal);
-    supports_post_sub_buffer_ = (surfaceVal && retVal) == EGL_TRUE;
-  }
-
   supports_swap_buffer_with_damage_ =
       display_->ext->b_EGL_KHR_swap_buffers_with_damage;
 
   if (!vsync_provider_external_ &&
       EGLSyncControlVSyncProvider::IsSupported(display_)) {
-    vsync_provider_internal_ =
-        std::make_unique<EGLSyncControlVSyncProvider>(surface_, display_);
+    // eglGetMscRateANGLE may report the rate of the screen rather than of
+    // the output showing the window (e.g. glXGetMscRateOML on Mesa), so use
+    // the platform's per-window interval when there is one.
+    vsync_provider_internal_ = std::make_unique<EGLSyncControlVSyncProvider>(
+        surface_, display_, CreateVsyncProviderInternal());
   }
 
   if (!vsync_provider_external_ && !vsync_provider_internal_)
@@ -790,10 +790,6 @@ EGLSurface NativeViewGLSurfaceEGL::GetHandle() {
   return surface_;
 }
 
-bool NativeViewGLSurfaceEGL::SupportsPostSubBuffer() {
-  return supports_post_sub_buffer_;
-}
-
 gfx::SurfaceOrigin NativeViewGLSurfaceEGL::GetOrigin() const {
   return surface_origin_;
 }
@@ -935,33 +931,6 @@ gfx::SwapResult NativeViewGLSurfaceEGL::SwapBuffersWithDamage(
                                    const_cast<EGLint*>(rects.data()),
                                    static_cast<EGLint>(rects.size() / 4))) {
     DVLOG(1) << "eglSwapBuffersWithDamageKHR failed with error "
-             << GetLastEGLErrorString();
-    scoped_swap_buffers.set_result(gfx::SwapResult::SWAP_FAILED);
-  }
-  return scoped_swap_buffers.result();
-}
-
-gfx::SwapResult NativeViewGLSurfaceEGL::PostSubBuffer(
-    int x,
-    int y,
-    int width,
-    int height,
-    PresentationCallback callback,
-    gfx::FrameData data) {
-  TRACE_EVENT2("gpu", "NativeViewGLSurfaceEGL:PostSubBuffer", "width", width,
-               "height", height);
-  DCHECK(supports_post_sub_buffer_);
-  if (surface_origin_ == gfx::SurfaceOrigin::kTopLeft) {
-    // With EGL_SURFACE_ORIENTATION_INVERT_Y_ANGLE the contents are rendered
-    // inverted, but the PostSubBuffer rectangle is still measured from the
-    // bottom left.
-    y = GetSize().height() - y - height;
-  }
-
-  GLSurfacePresentationHelper::ScopedSwapBuffers scoped_swap_buffers(
-      presentation_helper_.get(), std::move(callback));
-  if (!eglPostSubBufferNV(GetEGLDisplay(), surface_, x, y, width, height)) {
-    DVLOG(1) << "eglPostSubBufferNV failed with error "
              << GetLastEGLErrorString();
     scoped_swap_buffers.set_result(gfx::SwapResult::SWAP_FAILED);
   }

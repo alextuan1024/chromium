@@ -25,7 +25,7 @@ struct GridLanesItemPlacementData
         margin_block_start(margin_block_start),
         margin_block_end(margin_block_end) {}
 
-  void Trace(Visitor*) const {}
+  void Trace(Visitor* visitor) const { visitor->Trace(subgrid_layout_subtree); }
 
   GridItemPlacementData placement_data;
   LayoutUnit margin_block_start;
@@ -34,6 +34,9 @@ struct GridLanesItemPlacementData
   // Total border-box block size before fragmentation. Compare this with the
   // child's consumed block size to detect expansion without mutating placement.
   LayoutUnit total_block_size;
+
+  // Finalized inherited geometry, including any updates from item placement.
+  Member<const GridLayoutSubtree> subgrid_layout_subtree;
 
   // Border-box extent in the stacking axis before fragmentation. In column
   // grid-lanes this will match total_block_size, but in row grid-lanes it may
@@ -45,12 +48,16 @@ struct GridLanesItemPlacementData
   // value means no stretch, unlike a fixed size of zero.
   std::optional<LayoutUnit> stretch_size_in_stacking_axis;
 
-  // Start of the item's opening in forward stacking order. Self-alignment and
-  // fill-reverse may move the item without changing this position.
+  // Placement bounds in forward stacking order. `forward_stacking_end` is
+  // `forward_stacking_start` plus the item's margin-box size and trailing
+  // stacking-axis gap, clamped to be non-negative. Self-alignment and
+  // fill-reverse may move the item without changing these positions.
   LayoutUnit forward_stacking_start;
+  LayoutUnit forward_stacking_end;
 
   // Index of the item's fragment in the container builder during normal layout.
-  // Unset during fragmentation collection.
+  // During fragmentation collection there are no builder children, so this is
+  // the item's pre-fragmentation ordinal, used to index reading-flow data.
   wtf_size_t builder_child_index = kNotFound;
 
   // Cached by gap-decoration collection for spanners placed first in a lane.
@@ -79,6 +86,10 @@ struct GridLanesItemData : public GarbageCollected<GridLanesItemData> {
 
   LayoutUnit ForwardStackingStart() const {
     return grid_lanes_placement_data->forward_stacking_start;
+  }
+
+  LayoutUnit ForwardStackingEnd() const {
+    return grid_lanes_placement_data->forward_stacking_end;
   }
 
   void AddDenselyPackedItem(GridLanesItemData* packed_item) {

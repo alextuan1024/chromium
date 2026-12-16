@@ -15,6 +15,7 @@ class ContextualSearchSessionHandle;
 }  // namespace contextual_search
 
 class BrowserWindowInterface;
+class Profile;
 
 namespace tabs {
 class TabInterface;
@@ -24,9 +25,9 @@ namespace contextual_tasks {
 
 class ContextualTasksContextService;
 
-// A shared implementation of QueryContextualizer::Delegate.
-// It uses tabs::TabHandle to interact with tabs and delegates page context
-// fetching to TabContextualizationController.
+// A shared single-Profile implementation of QueryContextualizer::Delegate.
+// Resolves tabs via tabs::TabHandle gated to its owning Profile and delegates
+// page context fetching to TabContextualizationController.
 class DesktopQueryContextualizerDelegate
     : public QueryContextualizer::Delegate {
  public:
@@ -39,7 +40,10 @@ class DesktopQueryContextualizerDelegate
   using GetBrowserWindowInterfaceCallback =
       base::RepeatingCallback<BrowserWindowInterface*()>;
 
+  // `profile` must outlive this object. Only tabs that belong to `profile` are
+  // visible to the contextualizer; if `profile` is null, no tabs are returned.
   DesktopQueryContextualizerDelegate(
+      Profile* profile,
       GetSessionHandleCallback get_session_callback,
       GetViewportEncodingOptionsCallback get_viewport_options_callback,
       ContextualTasksContextService* service,
@@ -67,10 +71,14 @@ class DesktopQueryContextualizerDelegate
  private:
   tabs::TabInterface* GetTab(QueryContextualizer::TabId id);
 
+  raw_ptr<Profile> profile_;
   GetSessionHandleCallback get_session_callback_;
   GetViewportEncodingOptionsCallback get_viewport_options_callback_;
   raw_ptr<ContextualTasksContextService> service_;
   GetBrowserWindowInterfaceCallback get_browser_window_interface_callback_;
+
+  base::WeakPtrFactory<DesktopQueryContextualizerDelegate> weak_ptr_factory_{
+      this};
 };
 
 }  // namespace contextual_tasks

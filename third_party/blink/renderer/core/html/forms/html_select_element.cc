@@ -208,6 +208,7 @@ void HTMLSelectElement::SelectMultipleOptions(const Vector<int>& list_indices) {
   select_type_->UpdateTextStyleAndContent();
   SetNeedsValidityCheck();
   if (has_new_selection || !old_selection.empty()) {
+    UpdateSelectednessOfClonedOptions();
     DispatchInputEvent();
     DispatchChangeEvent();
   }
@@ -396,11 +397,6 @@ void HTMLSelectElement::SetSuggestedOption(HTMLOptionElement* option) {
   if (option && option->OwnerSelectElement() != this) {
     return;
   }
-  if (IsCanvasOrInCanvasSubtree()) {
-    // Hide suggested values when under canvas, to prevent leaking this
-    // information to javascript.
-    option = nullptr;
-  }
   if (suggested_option_ == option) {
     return;
   }
@@ -409,6 +405,9 @@ void HTMLSelectElement::SetSuggestedOption(HTMLOptionElement* option) {
                           : WebAutofillState::kNotFilled);
 
   select_type_->DidSetSuggestedOption(option);
+  SetNeedsStyleRecalc(
+      kLocalStyleChange,
+      StyleChangeReasonForTracing::Create(style_change_reason::kControlValue));
 }
 
 bool HTMLSelectElement::IsPresentationAttribute(
@@ -484,7 +483,7 @@ void HTMLSelectElement::ParseAttribute(
           DynamicTo<HTMLSelectedContentElement>(
               getElementByIdIncludingDisconnected(*this, params.new_value));
       if (old_selectedcontent != new_selectedcontent && new_selectedcontent) {
-        UpdateIndividualSelectedcontent(*new_selectedcontent);
+        UpdateNewlyAssociatedSelectedcontent(*new_selectedcontent);
       }
     }
   } else {
@@ -730,39 +729,36 @@ void HTMLSelectElement::RecalcListItems() const {
   for (Element* current_element = ElementTraversal::FirstWithin(*this);
        current_element && list_items_.size() < kMaxListItems;) {
     auto* current_html_element = DynamicTo<HTMLElement>(current_element);
-    if (!current_html_element) {
-      current_element = ElementTraversal::Next(*current_element, this);
-      continue;
-    }
-
-    // If there is a nested <select>, then its descendant <option>s belong to
-    // it, not this.
-    if (IsA<HTMLSelectElement>(current_html_element)) {
-      current_element =
-          ElementTraversal::NextSkippingChildren(*current_element, this);
-      continue;
-    }
-
     bool skip_children = false;
-    // If the parser is allowed to have more than just <option>s and
-    // <optgroup>s, then we need to iterate over all descendants.
-    if (auto* current_optgroup =
-            DynamicTo<HTMLOptGroupElement>(*current_html_element)) {
-      if (current_ancestor_optgroup) {
-        // For compat, don't look at descendants of a nested <optgroup>.
+    // Every element must go through the traversal below so that
+    // current_ancestor_optgroup is cleared once its end is reached.
+    if (!current_html_element) {
+      // Not a list item, but HTML descendants can still be.
+    } else if (IsA<HTMLSelectElement>(current_html_element)) {
+      // If there is a nested <select>, then its descendant <option>s belong to
+      // it, not this.
+      skip_children = true;
+    } else {
+      // If the parser is allowed to have more than just <option>s and
+      // <optgroup>s, then we need to iterate over all descendants.
+      if (auto* current_optgroup =
+              DynamicTo<HTMLOptGroupElement>(*current_html_element)) {
+        if (current_ancestor_optgroup) {
+          // For compat, don't look at descendants of a nested <optgroup>.
+          skip_children = true;
+        } else {
+          current_ancestor_optgroup = current_optgroup;
+          list_items_.push_back(current_html_element);
+        }
+      } else if (ShouldIgnoreDescendantsForElementTraversals(
+                     current_html_element)) {
         skip_children = true;
-      } else {
-        current_ancestor_optgroup = current_optgroup;
+      }
+
+      if (IsA<HTMLHRElement>(current_html_element) ||
+          IsA<HTMLOptionElement>(current_html_element)) {
         list_items_.push_back(current_html_element);
       }
-    } else if (ShouldIgnoreDescendantsForElementTraversals(
-                   current_html_element)) {
-      skip_children = true;
-    }
-
-    if (IsA<HTMLHRElement>(current_html_element) ||
-        IsA<HTMLOptionElement>(current_html_element)) {
-      list_items_.push_back(current_html_element);
     }
 
     Element* (*next_element_fn)(const Node&, const Node*) =
@@ -851,7 +847,7 @@ bool HTMLSelectElement::ResetToDefaultSelection(ResetReason reason) {
 void HTMLSelectElement::ResetSelectedness() {
   CHECK(RuntimeEnabledFeatures::SelectedcontentSpec2Enabled());
   if (ResetToDefaultSelection()) {
-    UpdateAllSelectedcontents();
+    UpdateSelectedcontentsAfterSelectionChange();
   }
 }
 
@@ -935,14 +931,18 @@ int HTMLSelectElement::SelectedListIndex() const {
   return -1;
 }
 
-void HTMLSelectElement::DidChangeIsInCanvasSubtree(
-    CanvasSubtreePropagation propagation_behavior) {
-  HTMLFormControlElementWithState::DidChangeIsInCanvasSubtree(
-      propagation_behavior);
-  if (IsInCanvasSubtree()) {
-    // Hide suggested values when under canvas, to prevent leaking this
-    // information to javascript.
-    SetSuggestedOption(nullptr);
+bool HTMLSelectElement::HasSuggestedValueForCanvas() const {
+  return suggested_option_ || IsPreviewed();
+}
+
+void HTMLSelectElement::ClearSuggestedValueForCanvas() {
+  SetSuggestedOption(nullptr);
+  // The element may be previewed without a suggested option, e.g. if the
+  // previewed value matches none of the options. End that preview too, so that
+  // whether `:autofill` stops matching doesn't reveal whether the previewed
+  // value is one of the options.
+  if (IsPreviewed()) {
+    SetAutofillState(WebAutofillState::kNotFilled);
   }
 }
 
@@ -962,7 +962,7 @@ void HTMLSelectElement::OptionSelectionStateChanged(HTMLOptionElement* option,
   } else {
     ResetToDefaultSelection();
     if (RuntimeEnabledFeatures::SelectedcontentSpec2Enabled()) {
-      UpdateAllSelectedcontents();
+      UpdateSelectedcontentsAfterSelectionChange();
     }
   }
 }
@@ -996,8 +996,13 @@ void HTMLSelectElement::OptionInserted(HTMLOptionElement& option,
       did_change = ResetToDefaultSelection(kResetReasonOptionInsertedOrRemoved);
     }
   }
+  // The selectedcontent elements of a multi-select hold a clone of every
+  // option, so they need to be updated when any option is inserted.
+  const bool clones_all_options =
+      IsMultiple() && RuntimeEnabledFeatures::SelectedcontentMultipleEnabled();
   if (RuntimeEnabledFeatures::SelectedcontentSpec3Enabled() &&
-      option.isConnected() && (option_is_selected || did_change)) {
+      option.isConnected() &&
+      (option_is_selected || did_change || clones_all_options)) {
     QueueSelectedcontentUpdate();
   }
   SetNeedsValidityCheck();
@@ -1021,34 +1026,49 @@ void HTMLSelectElement::OptionInserted(HTMLOptionElement& option,
 
 void HTMLSelectElement::QueueSelectedcontentUpdate() {
   DCHECK(RuntimeEnabledFeatures::SelectedcontentSpec3Enabled());
+  if (IsMultiple() &&
+      RuntimeEnabledFeatures::SelectedcontentMultipleEnabled() &&
+      !IsFinishedParsingChildren()) {
+    // While a multi-select is being parsed, nothing is cloned and no
+    // microtasks are queued. FinishParsingChildren() clones all of the options
+    // at once instead.
+    return;
+  }
   if (has_pending_selectedcontent_update_ ||
       !HasDescendantSelectedcontentElements()) {
     return;
   }
   has_pending_selectedcontent_update_ = true;
   GetDocument().GetAgent().event_loop()->EnqueueMicrotask(
-      BindOnce(&HTMLSelectElement::UpdateAllSelectedcontentsIfPending,
+      BindOnce(&HTMLSelectElement::PerformPendingSelectedcontentUpdate,
                WrapWeakPersistent(this)));
 }
 
-void HTMLSelectElement::UpdateAllSelectedcontentsIfPending() {
+void HTMLSelectElement::PerformPendingSelectedcontentUpdate() {
   DCHECK(RuntimeEnabledFeatures::SelectedcontentSpec3Enabled());
   if (!has_pending_selectedcontent_update_) {
     return;
   }
-  UpdateAllSelectedcontents();
+  if (IsMultiple() &&
+      RuntimeEnabledFeatures::SelectedcontentMultipleEnabled()) {
+    CloneAllOptionsIntoSelectedcontents();
+    return;
+  }
+  UpdateSelectedcontentsAfterSelectionChange();
 }
 
-void HTMLSelectElement::UpdateAllSelectedcontents() {
-  has_pending_selectedcontent_update_ = false;
+void HTMLSelectElement::UpdateSelectedcontentsAfterSelectionChange() {
   if (IsMultiple()) {
-    UpdateAllSelectedcontentsMultiple();
-  } else if (HasDescendantSelectedcontentElements()) {
+    UpdateSelectednessOfClonedOptions();
+    return;
+  }
+  has_pending_selectedcontent_update_ = false;
+  if (HasDescendantSelectedcontentElements()) {
     // Calling SelectedOption may be expensive, so we should avoid doing it
     // unless there are actually any selectedcontent elements to update. Using
     // last_on_change_option_ would probably be better, but I'm not sure if it's
     // guaranteed to be up to date here.
-    UpdateAllSelectedcontentsSingle(SelectedOption());
+    CloneSelectedOptionIntoSelectedcontents(SelectedOption());
   }
 }
 
@@ -1059,7 +1079,7 @@ void HTMLSelectElement::OptionRemoved(HTMLOptionElement& option,
   if (!RuntimeEnabledFeatures::SelectedcontentSpec2Enabled() &&
       option.Selected() && !descendant_selectedcontents_.IsEmpty()) {
     GetDocument().GetAgent().event_loop()->EnqueueMicrotask(
-        BindOnce(&HTMLSelectElement::UpdateAllSelectedcontents,
+        BindOnce(&HTMLSelectElement::UpdateSelectedcontentsAfterSelectionChange,
                  WrapWeakPersistent(this)));
   }
 
@@ -1073,27 +1093,36 @@ void HTMLSelectElement::OptionRemoved(HTMLOptionElement& option,
   }
 
   if (RuntimeEnabledFeatures::SelectedcontentSpec3Enabled()) {
-    if (option.Selected() || did_change) {
+    // The selectedcontent elements of a multi-select hold a clone of every
+    // option, so they need to be updated when any option is removed.
+    const bool clones_all_options =
+        IsMultiple() &&
+        RuntimeEnabledFeatures::SelectedcontentMultipleEnabled();
+    if (option.Selected() || did_change || clones_all_options) {
       QueueSelectedcontentUpdate();
     }
   } else if (RuntimeEnabledFeatures::SelectedcontentSpec2Enabled() &&
              (option.Selected() || did_change) &&
              HasDescendantSelectedcontentElements()) {
     GetDocument().GetAgent().event_loop()->EnqueueMicrotask(
-        BindOnce(&HTMLSelectElement::UpdateAllSelectedcontents,
+        BindOnce(&HTMLSelectElement::UpdateSelectedcontentsAfterSelectionChange,
                  WrapWeakPersistent(this)));
   }
   if (last_on_change_option_ == &option)
     last_on_change_option_.Clear();
   select_type_->OptionRemoved(option);
   // The autofill preview should be closed/ended and we should stop matching
-  // :autofill when any option is removed because only doing so when a specific
-  // option is removed could reveal to the page which option is being suggested
-  // to the user.
+  // `:autofill` when any option is removed because only doing so when a
+  // specific option is removed could reveal to the page which option is being
+  // suggested to the user. Similarly, also end a preview without a suggested
+  // option, e.g. if the previewed value matches none of the options, so that
+  // whether `:autofill` stops matching doesn't reveal whether the previewed
+  // value is one of the options.
   if (suggested_option_)
     SetSuggestedOption(nullptr);
-  if (option.Selected())
+  if (IsPreviewed() || option.Selected()) {
     SetAutofillState(WebAutofillState::kNotFilled);
+  }
   SetNeedsValidityCheck();
   select_type_->ClearLastOnChangeSelection();
 
@@ -1101,6 +1130,7 @@ void HTMLSelectElement::OptionRemoved(HTMLOptionElement& option,
     CountedElementRemoved(&option, nearest_ancestor_select_child);
     if (active_option_ == &option) {
       active_option_ = nullptr;
+      NotifyAXActiveOptionChanged();
     }
   }
 
@@ -1158,9 +1188,9 @@ void HTMLSelectElement::SelectOption(HTMLOptionElement* element,
 
   if (!(flags & kDontUpdateSelectedcontentFlag)) {
     if (IsMultiple()) {
-      UpdateAllSelectedcontentsMultiple();
+      UpdateSelectednessOfClonedOptions();
     } else {
-      UpdateAllSelectedcontentsSingle(element);
+      CloneSelectedOptionIntoSelectedcontents(element);
     }
   }
 
@@ -1206,14 +1236,18 @@ void HTMLSelectElement::SelectOptionFromPopoverPickerOrListbox(
       }
     }
     SetNeedsValidityCheck();
-    DispatchInputEvent();
-    DispatchChangeEvent();
+    if (UsesMenuList()) {
+      last_on_change_option_ = SelectedOption();
+    }
     if (!IsMultiple()) {
-      UpdateAllSelectedcontentsSingle(option->Selected() ? option : nullptr);
+      CloneSelectedOptionIntoSelectedcontents(option->Selected() ? option
+                                                                 : nullptr);
     } else if (RuntimeEnabledFeatures::SelectedcontentMultipleEnabled()) {
-      UpdateAllSelectedcontentsMultiple();
+      UpdateSelectednessOfClonedOptions();
     }
     select_type_->UpdateTextStyleAndContent();
+    DispatchInputEvent();
+    DispatchChangeEvent();
   } else {
     SelectOptionByPopup(option);
     HidePopup(SelectPopupHideBehavior::kNormal);
@@ -1334,7 +1368,7 @@ void HTMLSelectElement::RestoreFormControlState(const FormControlState& state) {
         option_element = nullptr;
       }
     }
-    UpdateAllSelectedcontentsSingle(last_on_change_option_);
+    CloneSelectedOptionIntoSelectedcontents(last_on_change_option_);
   } else {
     wtf_size_t start_index = 0;
     for (wtf_size_t i = 0; i < state.ValueSize(); i += 2) {
@@ -1360,7 +1394,7 @@ void HTMLSelectElement::RestoreFormControlState(const FormControlState& state) {
         start_index = found_index + 1;
       }
     }
-    UpdateAllSelectedcontentsMultiple();
+    UpdateSelectednessOfClonedOptions();
   }
 
   SetNeedsValidityCheck();
@@ -1391,8 +1425,15 @@ void HTMLSelectElement::ParseMultipleAttribute(const AtomicString& value) {
       if (RuntimeEnabledFeatures::SelectedcontentSpec2Enabled() &&
           (did_change ||
            RuntimeEnabledFeatures::SelectedcontentMultipleEnabled())) {
-        UpdateAllSelectedcontents();
+        UpdateSelectedcontentsAfterSelectionChange();
       }
+    }
+    if (is_multiple_ &&
+        RuntimeEnabledFeatures::SelectedcontentMultipleEnabled()) {
+      // Changing the selectedness of options only updates the selectedness of
+      // their existing clones, so the options have to be cloned when this
+      // element starts being a multi-select.
+      CloneAllOptionsIntoSelectedcontents();
     }
   }
   select_type_->UpdateTextStyleAndContent();
@@ -1440,7 +1481,7 @@ void HTMLSelectElement::ResetImpl() {
     option.UpdateMutationObserver(/*in_style_recalc=*/false);
   }
   if (RuntimeEnabledFeatures::SelectedcontentSpec2Enabled()) {
-    UpdateAllSelectedcontents();
+    UpdateSelectedcontentsAfterSelectionChange();
   }
   select_type_->UpdateTextStyleAndContent();
   SetNeedsValidityCheck();
@@ -1557,10 +1598,13 @@ void HTMLSelectElement::ChildrenChanged(const ChildrenChange& change) {
     if (IsA<HTMLButtonElement>(change.sibling_changed)) {
       button_changed = true;
     } else if (auto* option =
-                   DynamicTo<HTMLOptionElement>(change.sibling_changed)) {
+                   DynamicTo<HTMLOptionElement>(change.sibling_changed);
+               option && !GetDocument().IsNodeBeingAtomicallyMoved(*option)) {
       // OptionRemoved is normally called in HTMLOptionElement::RemovedFrom,
       // but as a direct child we call OptionRemoved here in order to avoid
-      // https://issues.chromium.org/issues/444330901
+      // https://issues.chromium.org/issues/444330901. For atomic moves,
+      // HTMLOptionElement::RemovedFrom already called OptionRemoved() before
+      // re-insertion.
       OptionRemoved(*option, option);
     }
   } else if (change.type == ChildrenChangeType::kAllChildrenRemoved) {
@@ -1641,17 +1685,20 @@ void HTMLSelectElement::SelectOptionByAccessKey(HTMLOptionElement* option) {
   if (!option || option->OwnerSelectElement() != this)
     return;
   EventQueueScope scope;
-  // If this index is already selected, unselect. otherwise update the
-  // selected index.
-  SelectOptionFlags flags = kDispatchInputAndChangeEventFlag |
-                            (IsMultiple() ? 0 : kDeselectOtherOptionsFlag);
-  if (option->Selected()) {
-    if (UsesMenuList())
-      SelectOption(nullptr, flags);
-    else
+  // https://html.spec.whatwg.org/multipage/interactive-elements.html#option-command
+  // Toggle the option in a select with multiple, otherwise pick it.
+  if (IsMultiple() && UsesMenuList()) {
+    SelectOptionFromPopoverPickerOrListbox(option);
+  } else if (IsMultiple()) {
+    if (option->Selected()) {
       option->SetSelectedState(false);
+      UpdateSelectednessOfClonedOptions();
+    } else {
+      SelectOption(option, kDispatchInputAndChangeEventFlag);
+    }
   } else {
-    SelectOption(option, flags);
+    SelectOption(option,
+                 kDispatchInputAndChangeEventFlag | kDeselectOtherOptionsFlag);
   }
   option->SetDirty(true);
 
@@ -1672,7 +1719,7 @@ void HTMLSelectElement::FinishParsingChildren() {
   HTMLFormControlElementWithState::FinishParsingChildren();
   if (RuntimeEnabledFeatures::SelectedcontentMultipleEnabled() &&
       IsMultiple()) {
-    UpdateAllSelectedcontentsMultiple();
+    CloneAllOptionsIntoSelectedcontents();
   }
   if (UsesMenuList())
     return;
@@ -1896,8 +1943,8 @@ void HTMLSelectElement::AttachLayoutTree(AttachContext& context) {
   }
 }
 
-void HTMLSelectElement::DetachLayoutTree(bool performing_reattach) {
-  HTMLFormControlElementWithState::DetachLayoutTree(performing_reattach);
+void HTMLSelectElement::DetachLayoutTree(DetachReason reason) {
+  HTMLFormControlElementWithState::DetachLayoutTree(reason);
   select_type_->DidDetachLayoutTree();
 }
 
@@ -1919,7 +1966,8 @@ void HTMLSelectElement::CloneNonAttributePropertiesFrom(const Element& source,
                                                         NodeCloningData& data) {
   const auto& source_element = static_cast<const HTMLSelectElement&>(source);
   interacted_state_ = source_element.interacted_state_;
-  HTMLFormControlElement::CloneNonAttributePropertiesFrom(source, data);
+  HTMLFormControlElementWithState::CloneNonAttributePropertiesFrom(source,
+                                                                   data);
 }
 
 void HTMLSelectElement::ChangeRendering() {
@@ -1989,7 +2037,8 @@ void HTMLSelectElement::showPicker(ExceptionState& exception_state) {
 
 bool HTMLSelectElement::IsValidBuiltinCommand(HTMLElement& invoker,
                                               CommandEventType command) {
-  bool parent_is_valid = HTMLElement::IsValidBuiltinCommand(invoker, command);
+  bool parent_is_valid =
+      HTMLFormControlElementWithState::IsValidBuiltinCommand(invoker, command);
   if (!RuntimeEnabledFeatures::HTMLCommandActionsV2Enabled()) {
     return parent_is_valid;
   }
@@ -2001,7 +2050,8 @@ bool HTMLSelectElement::HandleCommandInternal(HTMLElement& invoker,
                                               UIEvent* activate_event) {
   CHECK(IsValidBuiltinCommand(invoker, command));
 
-  if (HTMLElement::HandleCommandInternal(invoker, command, activate_event)) {
+  if (HTMLFormControlElementWithState::HandleCommandInternal(invoker, command,
+                                                             activate_event)) {
     return true;
   }
 
@@ -2191,11 +2241,11 @@ void HTMLSelectElement::setSelectedContentElement(
                       new_selectedcontent);
 
   if (old_selectedcontent != new_selectedcontent && new_selectedcontent) {
-    UpdateIndividualSelectedcontent(*new_selectedcontent);
+    UpdateNewlyAssociatedSelectedcontent(*new_selectedcontent);
   }
 }
 
-void HTMLSelectElement::UpdateAllSelectedcontentsSingle(
+void HTMLSelectElement::CloneSelectedOptionIntoSelectedcontents(
     HTMLOptionElement* selected_option) {
   has_pending_selectedcontent_update_ = false;
   CHECK(!IsMultiple());
@@ -2228,19 +2278,53 @@ void HTMLSelectElement::UpdateAllSelectedcontentsSingle(
   }
 }
 
-void HTMLSelectElement::UpdateAllSelectedcontentsMultiple() {
-  has_pending_selectedcontent_update_ = false;
+void HTMLSelectElement::UpdateSelectednessOfClonedOptions() {
   CHECK(IsMultiple());
   if (!RuntimeEnabledFeatures::SelectedcontentMultipleEnabled()) {
+    has_pending_selectedcontent_update_ = false;
     return;
   }
+  // This doesn't replace the clones of the options, so a pending update which
+  // will clone the options is left pending.
   for (HTMLSelectedContentElement* selectedcontent :
        descendant_selectedcontents_) {
+    selectedcontent->UpdateClonedOptionSelectedStates();
+  }
+}
+
+void HTMLSelectElement::CloneAllOptionsIntoSelectedcontents() {
+  if (!RuntimeEnabledFeatures::SelectedcontentMultipleEnabled() ||
+      !IsMultiple()) {
+    return;
+  }
+  has_pending_selectedcontent_update_ = false;
+  // While this element is being parsed, FinishParsingChildren() clones the
+  // options once the parser is done with them.
+  if (!IsFinishedParsingChildren()) {
+    return;
+  }
+  VectorOf<HTMLSelectedContentElement> enabled_selectedcontents;
+  for (HTMLSelectedContentElement* selectedcontent :
+       descendant_selectedcontents_) {
+    if (!selectedcontent->IsDisabled()) {
+      enabled_selectedcontents.push_back(selectedcontent);
+    }
+  }
+  for (HTMLSelectedContentElement* selectedcontent : enabled_selectedcontents) {
+    // Replacing the children of a selectedcontent element can run script, such
+    // as the unload handler of an iframe which the author put inside of it or
+    // the blur handler of a focused element which gets removed, and that script
+    // can remove the multiple attribute.
+    // TODO(crbug.com/483769482): Replace this with a CHECK if removing nodes
+    // ever stops being able to synchronously run script.
+    if (!IsMultiple()) {
+      return;
+    }
     selectedcontent->CloneMultipleOptionsFromSelectElement(*this);
   }
 }
 
-void HTMLSelectElement::UpdateIndividualSelectedcontent(
+void HTMLSelectElement::UpdateNewlyAssociatedSelectedcontent(
     HTMLSelectedContentElement& selectedcontent) {
   DCHECK(RuntimeEnabledFeatures::SelectedcontentelementAttributeEnabled() ||
          descendant_selectedcontents_.Contains(&selectedcontent));
@@ -2248,7 +2332,13 @@ void HTMLSelectElement::UpdateIndividualSelectedcontent(
     if (!RuntimeEnabledFeatures::SelectedcontentMultipleEnabled()) {
       return;
     }
-    selectedcontent.CloneMultipleOptionsFromSelectElement(*this);
+    if (descendant_selectedcontents_.Contains(&selectedcontent)) {
+      // The options of a multi-select are cloned into all of its descendant
+      // selectedcontent elements at once by the pending update.
+      QueueSelectedcontentUpdate();
+    } else {
+      selectedcontent.CloneMultipleOptionsFromSelectElement(*this);
+    }
   } else {
     selectedcontent.CloneContentsFromOptionElement(SelectedOption());
   }
@@ -2269,6 +2359,11 @@ HTMLSelectElement::WalkAncestorsForRelatedParts(const Element& element) {
     if (IsA<HTMLOptionElement>(ancestor)) {
       // Elements nested inside of an <option> are not associated with the
       // <select>.
+      return {.optgroup = ancestor_optgroup};
+    } else if (RuntimeEnabledFeatures::SelectedcontentMultipleEnabled() &&
+               IsA<HTMLSelectedContentElement>(ancestor)) {
+      // Elements nested inside of a <selectedcontent> are clones and are not
+      // associated with the <select>.
       return {.optgroup = ancestor_optgroup};
     } else if (auto* new_ancestor_optgroup =
                    DynamicTo<HTMLOptGroupElement>(ancestor)) {
@@ -2455,6 +2550,13 @@ bool HTMLSelectElement::ShouldIgnoreDescendantsForElementTraversals(
     return true;
   }
 
+  if (RuntimeEnabledFeatures::SelectedcontentMultipleEnabled() &&
+      IsA<HTMLSelectedContentElement>(element)) {
+    // The descendants of <selectedcontent> are clones of options, which should
+    // not be considered options of this select.
+    return true;
+  }
+
   if (auto* optgroup = DynamicTo<HTMLOptGroupElement>(element)) {
     // optgroup->OwnerElement() might be null because this method may
     // be called before InsertedInto is called on the optgroup. Like the
@@ -2473,28 +2575,15 @@ bool HTMLSelectElement::ShouldIgnoreDescendantsForElementTraversals(
   return false;
 }
 
-void HTMLSelectElement::StartFiltering() {
+void HTMLSelectElement::ClearActiveOption(HTMLInputElement* filtering_input) {
   CHECK(RuntimeEnabledFeatures::FilterableSelectEnabled());
-  // Call StopFiltering() to clear active_option_ in case a previously focused
-  // input lost its association with this select before blurring (skipping
-  // StopFiltering() on blur).
-  StopFiltering();
-  for (HTMLOptionElement& option : GetOptionList()) {
-    if (option.SupportsActiveOptionPseudo()) {
-      active_option_ = option;
-      active_option_->PseudoStateChanged(CSSSelector::kPseudoActiveOption);
-      break;
-    }
+  if (!active_option_) {
+    return;
   }
-}
-
-void HTMLSelectElement::StopFiltering() {
-  CHECK(RuntimeEnabledFeatures::FilterableSelectEnabled());
-  if (active_option_) {
-    HTMLOptionElement* old_active_option = active_option_;
-    active_option_ = nullptr;
-    old_active_option->PseudoStateChanged(CSSSelector::kPseudoActiveOption);
-  }
+  HTMLOptionElement* old_active_option = active_option_;
+  active_option_ = nullptr;
+  old_active_option->PseudoStateChanged(CSSSelector::kPseudoActiveOption);
+  NotifyAXActiveOptionChanged(filtering_input);
 }
 
 namespace {
@@ -2505,41 +2594,57 @@ bool SupportsActive(HTMLOptionElement& option) {
 
 }  // namespace
 
-void HTMLSelectElement::MoveActiveOptionForwards() {
-  CHECK(RuntimeEnabledFeatures::FilterableSelectEnabled());
-  if (!active_option_) {
-    StartFiltering();
-    if (active_option_) {
-      active_option_->scrollIntoViewIfNeeded(/*center_if_needed=*/false);
-    }
+void HTMLSelectElement::MoveActiveOptionTo(HTMLOptionElement* option) {
+  if (!option || option == active_option_) {
     return;
   }
-  if (HTMLOptionElement* new_option =
-          GetOptionList().FindNextElement(*active_option_, &SupportsActive)) {
-    HTMLOptionElement* old_active_option = active_option_;
-    active_option_ = new_option;
+  HTMLOptionElement* old_active_option = active_option_;
+  active_option_ = option;
+  if (old_active_option) {
     old_active_option->PseudoStateChanged(CSSSelector::kPseudoActiveOption);
-    active_option_->PseudoStateChanged(CSSSelector::kPseudoActiveOption);
-    active_option_->scrollIntoViewIfNeeded(/*center_if_needed=*/false);
+  }
+  active_option_->PseudoStateChanged(CSSSelector::kPseudoActiveOption);
+  active_option_->scrollIntoViewIfNeeded(/*center_if_needed=*/false);
+  NotifyAXActiveOptionChanged();
+}
+
+void HTMLSelectElement::MoveActiveOptionForwards() {
+  CHECK(RuntimeEnabledFeatures::FilterableSelectEnabled());
+  if (active_option_) {
+    MoveActiveOptionTo(
+        GetOptionList().FindNextElement(*active_option_, &SupportsActive));
+    return;
+  }
+  for (HTMLOptionElement& option : GetOptionList()) {
+    if (SupportsActive(option)) {
+      MoveActiveOptionTo(&option);
+      return;
+    }
   }
 }
 
 void HTMLSelectElement::MoveActiveOptionBackwards() {
   CHECK(RuntimeEnabledFeatures::FilterableSelectEnabled());
-  if (!active_option_) {
-    StartFiltering();
-    if (active_option_) {
-      active_option_->scrollIntoViewIfNeeded(/*center_if_needed=*/false);
-    }
+  if (active_option_) {
+    MoveActiveOptionTo(
+        GetOptionList().FindPreviousElement(*active_option_, &SupportsActive));
     return;
   }
-  if (HTMLOptionElement* new_option = GetOptionList().FindPreviousElement(
-          *active_option_, &SupportsActive)) {
-    HTMLOptionElement* old_active_option = active_option_;
-    active_option_ = new_option;
-    old_active_option->PseudoStateChanged(CSSSelector::kPseudoActiveOption);
-    active_option_->PseudoStateChanged(CSSSelector::kPseudoActiveOption);
-    active_option_->scrollIntoViewIfNeeded(/*center_if_needed=*/false);
+  // TODO(crbug.com/453705243): Consider making the last option active instead
+  // when pressing ArrowUp with no active option.
+  MoveActiveOptionForwards();
+}
+
+void HTMLSelectElement::NotifyAXActiveOptionChanged(
+    HTMLInputElement* filtering_input) {
+  if (AXObjectCache* cache = GetDocument().ExistingAXObjectCache()) {
+    if (!filtering_input) {
+      filtering_input =
+          DynamicTo<HTMLInputElement>(GetDocument().FocusedElement());
+    }
+    if (filtering_input && filtering_input->FilterTarget() == this) {
+      cache->MarkElementDirty(filtering_input);
+    }
   }
 }
 

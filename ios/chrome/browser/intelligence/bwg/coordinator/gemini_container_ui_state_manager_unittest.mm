@@ -57,6 +57,18 @@ class GeminiContainerUIStateManagerTest : public PlatformTest {
   }
 
  protected:
+  // Enables `kIOSGeminiBottomSheetMigration` with the given initial input plate
+  // focus param value.
+  void EnableBottomSheetWithInputPlateFocusMode(
+      base::test::ScopedFeatureList& feature_list,
+      const char* mode) {
+    feature_list.InitWithFeaturesAndParameters(
+        {{kAssistantContainer, {}},
+         {kIOSGeminiBottomSheetMigration,
+          {{kIOSGeminiBottomSheetMigrationInitialInputPlateFocusParam, mode}}}},
+        {});
+  }
+
   base::test::TaskEnvironment task_environment_;
   base::test::ScopedFeatureList scoped_feature_list_;
   GeminiContainerUIStateManager* state_manager_;
@@ -131,6 +143,26 @@ TEST_F(GeminiContainerUIStateManagerTest, TestWorklogDisplayMode) {
   EXPECT_FALSE(state.WorklogDisplayMode().has_value());
   state.detent = AssistantContainerDetent::kLarge;
   EXPECT_FALSE(state.WorklogDisplayMode().has_value());
+}
+
+// Tests that `InputPlateVisible()` is false only while actuating.
+TEST_F(GeminiContainerUIStateManagerTest, TestInputPlateVisible) {
+  EXPECT_TRUE(GeminiContainerUIState().InputPlateVisible());
+  EXPECT_TRUE(GeminiContainerUIState::ZeroState().InputPlateVisible());
+  EXPECT_TRUE(GeminiContainerUIState::ExpandedResponse().InputPlateVisible());
+  EXPECT_TRUE(GeminiContainerUIState::Minimized(/*has_grabber=*/YES)
+                  .InputPlateVisible());
+  EXPECT_FALSE(GeminiContainerUIState::Actuating().InputPlateVisible());
+}
+
+// Tests that `HeaderVisible()` is false only while actuating.
+TEST_F(GeminiContainerUIStateManagerTest, TestHeaderVisible) {
+  EXPECT_TRUE(GeminiContainerUIState().HeaderVisible());
+  EXPECT_TRUE(GeminiContainerUIState::ZeroState().HeaderVisible());
+  EXPECT_TRUE(GeminiContainerUIState::ExpandedResponse().HeaderVisible());
+  EXPECT_TRUE(
+      GeminiContainerUIState::Minimized(/*has_grabber=*/YES).HeaderVisible());
+  EXPECT_FALSE(GeminiContainerUIState::Actuating().HeaderVisible());
 }
 
 // Tests that initial state properties are correctly set upon initialization.
@@ -556,6 +588,7 @@ TEST_F(GeminiContainerUIStateManagerTest, TestReset) {
       transitionToProcessingStatus:ios::provider::GeminiClientMode::kThinking
                              error:nil];
   state_manager_.hasConversation = YES;
+  [state_manager_ handlePersonalizationNoticeVisibilityChanged:YES];
   [state_manager_ reset];
   EXPECT_EQ(ios::provider::GeminiViewMode::kUnknown, state_manager_.viewMode);
   EXPECT_EQ(ios::provider::GeminiViewMode::kUnknown,
@@ -563,6 +596,18 @@ TEST_F(GeminiContainerUIStateManagerTest, TestReset) {
   EXPECT_EQ(ios::provider::GeminiClientMode::kUnknown,
             state_manager_.processingStatus);
   EXPECT_FALSE(state_manager_.hasConversation);
+  EXPECT_FALSE(state_manager_.zeroStateSuggestionChipsSuppressed);
+}
+
+// Tests that `reset` ends actuation, so that the input plate is visible again.
+TEST_F(GeminiContainerUIStateManagerTest, TestResetEndsActuation) {
+  [state_manager_ setupInitialUIStateWithConversation:NO];
+  [state_manager_ handleActuationStateChanged:YES];
+  ASSERT_FALSE(state_manager_.currentUIState.InputPlateVisible());
+
+  [state_manager_ reset];
+  EXPECT_FALSE(state_manager_.currentUIState.actuating);
+  EXPECT_TRUE(state_manager_.currentUIState.InputPlateVisible());
 }
 
 // Tests that shouldBeDismissed returns YES only when Floaty is minimized in
@@ -646,6 +691,20 @@ TEST_F(GeminiContainerUIStateManagerTest, TestActuationDefersExpansion) {
   EXPECT_FALSE(state_manager_.currentUIState.actuating);
   EXPECT_EQ(AssistantContainerDetent::kMedium, delegate_.lastUIState.detent);
   EXPECT_FALSE(delegate_.lastUIState.actuating);
+}
+
+// Tests that actuation is ignored without the bottom sheet migration, as the
+// actuation UI doesn't exist without it.
+TEST_F(GeminiContainerUIStateManagerTest,
+       TestActuationIgnoredWithoutBottomSheetMigration) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitWithFeatures({kAssistantContainer},
+                                       {kIOSGeminiBottomSheetMigration});
+  [delegate_ reset];
+
+  [state_manager_ handleActuationStateChanged:YES];
+  EXPECT_EQ(0, delegate_.changeCount);
+  EXPECT_FALSE(state_manager_.currentUIState.actuating);
 }
 
 // Tests that shouldBeDismissed returns NO while actuating at minimized detent.
@@ -760,4 +819,292 @@ TEST_F(GeminiContainerUIStateManagerTest,
       transitionToProcessingStatus:ios::provider::GeminiClientMode::kDormant
                              error:error];
   EXPECT_EQ(0, delegate_.changeCount);
+}
+
+// Tests that an auto-submit flow starts minimized without a grabber, stays
+// minimized during `kThinking`, expands to medium on `kResponding`, and falls
+// back to zero state if an error arrives before `kThinking`.
+TEST_F(GeminiContainerUIStateManagerTest, TestAutoSubmitLifecycle) {
+  [state_manager_ setupInitialUIStateForAutoSubmit];
+  EXPECT_EQ(1, delegate_.changeCount);
+  EXPECT_EQ(AssistantContainerDetent::kMinimized, delegate_.lastUIState.detent);
+  EXPECT_FALSE(delegate_.lastUIState.hasGrabber);
+  EXPECT_FALSE(delegate_.lastUIState.zeroStateVisible);
+  EXPECT_FALSE(state_manager_.hasConversation);
+  EXPECT_EQ(ios::provider::GeminiViewMode::kFloaty, state_manager_.viewMode);
+  EXPECT_EQ(ios::provider::GeminiClientMode::kUnknown,
+            state_manager_.processingStatus);
+
+  [delegate_ reset];
+  [state_manager_
+      transitionToProcessingStatus:ios::provider::GeminiClientMode::kThinking
+                             error:nil];
+  EXPECT_EQ(1, delegate_.changeCount);
+  EXPECT_EQ(AssistantContainerDetent::kMinimized, delegate_.lastUIState.detent);
+  EXPECT_FALSE(delegate_.lastUIState.hasGrabber);
+  EXPECT_FALSE(delegate_.lastUIState.zeroStateVisible);
+  EXPECT_TRUE(state_manager_.hasConversation);
+
+  [delegate_ reset];
+  [state_manager_
+      transitionToProcessingStatus:ios::provider::GeminiClientMode::kResponding
+                             error:nil];
+  EXPECT_EQ(1, delegate_.changeCount);
+  EXPECT_EQ(AssistantContainerDetent::kMedium, delegate_.lastUIState.detent);
+  EXPECT_TRUE(delegate_.lastUIState.hasGrabber);
+  EXPECT_FALSE(delegate_.lastUIState.zeroStateVisible);
+
+  // If an error arrives before reaching `kThinking`, fall back to zero state.
+  [state_manager_ reset];
+  [delegate_ reset];
+  [state_manager_ setupInitialUIStateForAutoSubmit];
+  [delegate_ reset];
+  NSError* error = [NSError errorWithDomain:@"test" code:1 userInfo:nil];
+  [state_manager_
+      transitionToProcessingStatus:ios::provider::GeminiClientMode::kDormant
+                             error:error];
+  EXPECT_EQ(1, delegate_.changeCount);
+  EXPECT_EQ(AssistantContainerDetent::kMedium, delegate_.lastUIState.detent);
+  EXPECT_TRUE(delegate_.lastUIState.hasGrabber);
+  EXPECT_TRUE(delegate_.lastUIState.zeroStateVisible);
+}
+
+// Tests that starting minimized for auto-submit does not trigger dismissal
+// under `kChromeNextIa` while awaiting thinking, and resumes dismissing in
+// zero state after starting a new chat.
+TEST_F(GeminiContainerUIStateManagerTest,
+       TestAutoSubmitDoesNotDismissBeforeThinkingWithChromeNextIa) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitWithFeatures(
+      {kAssistantContainer, kIOSGeminiBottomSheetMigration, kChromeNextIa}, {});
+
+  [state_manager_ setupInitialUIStateForAutoSubmit];
+  ASSERT_EQ(AssistantContainerDetent::kMinimized,
+            state_manager_.currentUIState.detent);
+  EXPECT_FALSE([state_manager_ shouldBeDismissed]);
+
+  [state_manager_ handleNewChat];
+  EXPECT_TRUE([state_manager_ shouldBeDismissed]);
+}
+
+// Tests that entry-point and personalization-notice suggestion chip suppression
+// are independent and cleared by `handleNewChat` and `reset`.
+TEST_F(GeminiContainerUIStateManagerTest,
+       TestZeroStateSuggestionChipsSuppressionClearedByNewChatAndReset) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitWithFeatures(
+      {kAppSwitcherAISummarization, kPageActionMenu}, {});
+
+  ASSERT_FALSE(state_manager_.zeroStateSuggestionChipsSuppressed);
+
+  // Non-suppressing entry points do not suppress chips.
+  [state_manager_ updateSuggestionChipsSuppressionForEntryPoint:
+                      gemini::EntryPoint::OverflowMenu];
+  EXPECT_FALSE(state_manager_.zeroStateSuggestionChipsSuppressed);
+
+  // Entry-point suppression is cleared by `handleNewChat`.
+  [state_manager_ updateSuggestionChipsSuppressionForEntryPoint:
+                      gemini::EntryPoint::AppSwitcherAISummarization];
+  EXPECT_TRUE(state_manager_.zeroStateSuggestionChipsSuppressed);
+  [state_manager_ handleNewChat];
+  EXPECT_FALSE(state_manager_.zeroStateSuggestionChipsSuppressed);
+
+  // Dismissing the personalization notice does not clear entry-point
+  // suppression.
+  [state_manager_ updateSuggestionChipsSuppressionForEntryPoint:
+                      gemini::EntryPoint::AppSwitcherAISummarization];
+  [state_manager_ handlePersonalizationNoticeVisibilityChanged:YES];
+  EXPECT_TRUE(state_manager_.zeroStateSuggestionChipsSuppressed);
+  [state_manager_ handlePersonalizationNoticeVisibilityChanged:NO];
+  EXPECT_TRUE(state_manager_.zeroStateSuggestionChipsSuppressed);
+  [state_manager_ handleNewChat];
+  EXPECT_FALSE(state_manager_.zeroStateSuggestionChipsSuppressed);
+
+  // Starting a new chat does not clear personalization-notice suppression.
+  [state_manager_ updateSuggestionChipsSuppressionForEntryPoint:
+                      gemini::EntryPoint::AppSwitcherAISummarization];
+  [state_manager_ handlePersonalizationNoticeVisibilityChanged:YES];
+  [state_manager_ handleNewChat];
+  EXPECT_TRUE(state_manager_.zeroStateSuggestionChipsSuppressed);
+  [state_manager_ handlePersonalizationNoticeVisibilityChanged:NO];
+  EXPECT_FALSE(state_manager_.zeroStateSuggestionChipsSuppressed);
+
+  // `reset` clears entry-point suppression as well.
+  [state_manager_ updateSuggestionChipsSuppressionForEntryPoint:
+                      gemini::EntryPoint::AppSwitcherAISummarization];
+  EXPECT_TRUE(state_manager_.zeroStateSuggestionChipsSuppressed);
+  [state_manager_ reset];
+  EXPECT_FALSE(state_manager_.zeroStateSuggestionChipsSuppressed);
+}
+
+// Tests that `AppSwitcherAISummarization` does not suppress zero-state
+// suggestion chips when `kAppSwitcherAISummarization` is disabled.
+TEST_F(GeminiContainerUIStateManagerTest,
+       TestAppSwitcherDoesNotSuppressSuggestionChipsWhenDisabled) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitWithFeatures({kPageActionMenu},
+                                       {kAppSwitcherAISummarization});
+
+  [state_manager_ updateSuggestionChipsSuppressionForEntryPoint:
+                      gemini::EntryPoint::AppSwitcherAISummarization];
+  EXPECT_FALSE(state_manager_.zeroStateSuggestionChipsSuppressed);
+}
+
+// Tests that `shouldFocusInputPlateOnInitialInvocation` returns NO when
+// `kIOSGeminiBottomSheetMigration` is disabled.
+TEST_F(GeminiContainerUIStateManagerTest,
+       TestShouldFocusInputPlateOnInitialInvocationFeatureDisabled) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitWithFeatures({kAssistantContainer},
+                                       {kIOSGeminiBottomSheetMigration});
+
+  [state_manager_ setupInitialUIStateWithConversation:NO];
+  EXPECT_FALSE(state_manager_.shouldFocusInputPlateOnInitialInvocation);
+
+  [state_manager_ reset];
+  [state_manager_ setupInitialUIStateWithConversation:YES];
+  EXPECT_FALSE(state_manager_.shouldFocusInputPlateOnInitialInvocation);
+}
+
+// Tests that `shouldFocusInputPlateOnInitialInvocation` returns NO for all
+// initial states under the default `never` arm.
+TEST_F(GeminiContainerUIStateManagerTest,
+       TestShouldFocusInputPlateOnInitialInvocationDefaultNever) {
+  [state_manager_ setupInitialUIStateWithConversation:NO];
+  EXPECT_FALSE(state_manager_.shouldFocusInputPlateOnInitialInvocation);
+
+  [state_manager_ reset];
+  [state_manager_ setupInitialUIStateWithConversation:YES];
+  EXPECT_FALSE(state_manager_.shouldFocusInputPlateOnInitialInvocation);
+
+  [state_manager_ reset];
+  [state_manager_ setupInitialUIStateForAutoSubmit];
+  EXPECT_FALSE(state_manager_.shouldFocusInputPlateOnInitialInvocation);
+}
+
+// Tests that `shouldFocusInputPlateOnInitialInvocation` returns YES for
+// non-auto-submit initial states and NO for auto-submit and actuation under the
+// `always` arm.
+TEST_F(GeminiContainerUIStateManagerTest,
+       TestShouldFocusInputPlateOnInitialInvocationAlways) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  EnableBottomSheetWithInputPlateFocusMode(
+      scoped_feature_list,
+      kIOSGeminiBottomSheetMigrationInitialInputPlateFocusAlways);
+
+  [state_manager_ setupInitialUIStateWithConversation:NO];
+  EXPECT_TRUE(state_manager_.shouldFocusInputPlateOnInitialInvocation);
+
+  [state_manager_ reset];
+  [state_manager_ setupInitialUIStateWithConversation:YES];
+  EXPECT_TRUE(state_manager_.shouldFocusInputPlateOnInitialInvocation);
+
+  [state_manager_ reset];
+  [state_manager_ setupInitialUIStateForAutoSubmit];
+  EXPECT_FALSE(state_manager_.shouldFocusInputPlateOnInitialInvocation);
+
+  [state_manager_ reset];
+  [state_manager_ handleActuationStateChanged:YES];
+  [state_manager_ setupInitialUIStateWithConversation:YES];
+  EXPECT_FALSE(state_manager_.shouldFocusInputPlateOnInitialInvocation);
+}
+
+// Tests that `shouldFocusInputPlateOnInitialInvocation` returns YES only when
+// starting with a conversation (and not auto-submitting or actuating) under the
+// `with_conversation` arm.
+TEST_F(GeminiContainerUIStateManagerTest,
+       TestShouldFocusInputPlateOnInitialInvocationWithConversation) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  EnableBottomSheetWithInputPlateFocusMode(
+      scoped_feature_list,
+      kIOSGeminiBottomSheetMigrationInitialInputPlateFocusWithConversation);
+
+  [state_manager_ setupInitialUIStateWithConversation:NO];
+  EXPECT_FALSE(state_manager_.shouldFocusInputPlateOnInitialInvocation);
+
+  [state_manager_ reset];
+  [state_manager_ setupInitialUIStateWithConversation:YES];
+  EXPECT_TRUE(state_manager_.shouldFocusInputPlateOnInitialInvocation);
+
+  [state_manager_ reset];
+  [state_manager_ setupInitialUIStateForAutoSubmit];
+  EXPECT_FALSE(state_manager_.shouldFocusInputPlateOnInitialInvocation);
+
+  [state_manager_ reset];
+  [state_manager_ handleActuationStateChanged:YES];
+  [state_manager_ setupInitialUIStateWithConversation:YES];
+  EXPECT_FALSE(state_manager_.shouldFocusInputPlateOnInitialInvocation);
+}
+
+// Tests that `shouldFocusInputPlateOnInitialInvocation` returns YES only when
+// starting in zero state (and not auto-submitting or actuating) under the
+// `zero_state_only` arm.
+TEST_F(GeminiContainerUIStateManagerTest,
+       TestShouldFocusInputPlateOnInitialInvocationZeroStateOnly) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  EnableBottomSheetWithInputPlateFocusMode(
+      scoped_feature_list,
+      kIOSGeminiBottomSheetMigrationInitialInputPlateFocusZeroStateOnly);
+
+  [state_manager_ setupInitialUIStateWithConversation:NO];
+  EXPECT_TRUE(state_manager_.shouldFocusInputPlateOnInitialInvocation);
+
+  [state_manager_ reset];
+  [state_manager_ setupInitialUIStateWithConversation:YES];
+  EXPECT_FALSE(state_manager_.shouldFocusInputPlateOnInitialInvocation);
+
+  [state_manager_ reset];
+  [state_manager_ setupInitialUIStateForAutoSubmit];
+  EXPECT_FALSE(state_manager_.shouldFocusInputPlateOnInitialInvocation);
+
+  [state_manager_ reset];
+  [state_manager_ setupInitialUIStateWithConversation:NO];
+  [state_manager_ handleActuationStateChanged:YES];
+  EXPECT_FALSE(state_manager_.shouldFocusInputPlateOnInitialInvocation);
+}
+
+// Tests that when `kDormant` with an error arrives during actuation and
+// actuation subsequently stops, `_thinkingStartTime` is cleared so the next
+// prompt minimizes during `kThinking` and expands on `kResponding`.
+TEST_F(GeminiContainerUIStateManagerTest,
+       TestErrorDuringActuationClearsThinkingTimerForNextPrompt) {
+  [state_manager_ setupInitialUIStateWithConversation:NO];
+  [state_manager_
+      transitionToProcessingStatus:ios::provider::GeminiClientMode::kThinking
+                             error:nil];
+  [state_manager_ handleActuationStateChanged:YES];
+
+  NSError* error = [NSError errorWithDomain:@"TestDomain" code:1 userInfo:nil];
+  [state_manager_
+      transitionToProcessingStatus:ios::provider::GeminiClientMode::kDormant
+                             error:error];
+  ASSERT_TRUE(state_manager_.currentUIState.actuating);
+
+  // Stopping actuation after the error restores the expanded conversation UI.
+  [delegate_ reset];
+  [state_manager_ handleActuationStateChanged:NO];
+  EXPECT_EQ(1, delegate_.changeCount);
+  EXPECT_FALSE(state_manager_.currentUIState.actuating);
+  EXPECT_EQ(AssistantContainerDetent::kMedium, delegate_.lastUIState.detent);
+  EXPECT_TRUE(delegate_.lastUIState.hasGrabber);
+  EXPECT_FALSE(delegate_.lastUIState.zeroStateVisible);
+
+  // Sending a follow-up prompt minimizes during `kThinking` instead of hitting
+  // the stale-timer error branch, and auto-expands when `kResponding` arrives
+  // within the response-ready interval.
+  [delegate_ reset];
+  [state_manager_
+      transitionToProcessingStatus:ios::provider::GeminiClientMode::kThinking
+                             error:nil];
+  EXPECT_EQ(1, delegate_.changeCount);
+  EXPECT_EQ(AssistantContainerDetent::kMinimized, delegate_.lastUIState.detent);
+  EXPECT_FALSE(delegate_.lastUIState.hasGrabber);
+
+  [delegate_ reset];
+  [state_manager_
+      transitionToProcessingStatus:ios::provider::GeminiClientMode::kResponding
+                             error:nil];
+  EXPECT_EQ(1, delegate_.changeCount);
+  EXPECT_EQ(AssistantContainerDetent::kMedium, delegate_.lastUIState.detent);
+  EXPECT_TRUE(delegate_.lastUIState.hasGrabber);
 }

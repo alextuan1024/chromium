@@ -16,6 +16,7 @@
 #include "base/task/single_thread_task_runner.h"
 #include "base/threading/platform_thread.h"
 #include "base/time/time.h"
+#include "build/build_config.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/scheduler/web_scheduler_tracked_feature.h"
 #include "third_party/blink/public/common/tracing_support.h"
@@ -728,6 +729,17 @@ void FrameSchedulerImpl::DidCommitProvisionalLoad(
     unreported_task_time_ = params.previous_document_unreported_task_time;
   }
 
+#if BUILDFLAG(IS_ANDROID)
+  // A cross-document navigation committed in a visible ordinary outermost main
+  // frame. Prerendered pages (which commit while hidden and typically finish
+  // main-thread parsing before activation) and background-started loads are
+  // excluded in v1 to avoid tracking hidden-load state across settled tabs.
+  if (is_outermost_main_frame && !is_same_document && parent_page_scheduler_ &&
+      parent_page_scheduler_->IsOrdinary() &&
+      parent_page_scheduler_->IsPageVisible()) {
+    main_thread_scheduler_->OnVisibleOutermostMainFrameLoad();
+  }
+#endif
   main_thread_scheduler_->DidCommitProvisionalLoad(
       is_web_history_inert_commit, navigation_type == NavigationType::kReload,
       is_outermost_main_frame);
@@ -760,6 +772,32 @@ bool FrameSchedulerImpl::IsImportant() const {
   return is_visible_area_large_ || had_user_activation_;
 }
 
+bool FrameSchedulerImpl::ShouldThrottleForScroll() const {
+  if (!parent_page_scheduler_ || !IsCrossOriginToNearestMainFrame() ||
+      !AreFrameAndPageVisible() || parent_page_scheduler_->IsAudioPlaying()) {
+    return false;
+  }
+  const auto& settings = main_thread_scheduler_->scheduling_settings()
+                             .cross_origin_scroll_throttling_settings;
+  if (!settings) {
+    return false;
+  }
+  if (had_user_activation_ && settings->skip_user_activated) {
+    return false;
+  }
+  if (is_visible_area_large_ && settings->skip_large_frames) {
+    return false;
+  }
+  // Only throttle in-process cross-origin subframes (pages hosting an
+  // outermost local main frame); scrolling inside an OOPIF-only page should
+  // not throttle the OOPIF itself.
+  // TODO(crbug.com/571070466): Also detect when an in-process cross-origin
+  // subframe is itself the scroll target (e.g. via CC's scrolled ElementId) so
+  // scrolling inside an embedded widget does not throttle it.
+  return parent_page_scheduler_->HasOutermostLocalMainFrame() &&
+         main_thread_scheduler_->IsLocalScrollInProgress();
+}
+
 bool FrameSchedulerImpl::AreFrameAndPageVisible() const {
   return frame_visible_ && page_visibility_ == PageVisibilityState::kVisible;
 }
@@ -780,17 +818,6 @@ void FrameSchedulerImpl::OnStartedUsingNonStickyFeature(
   }
 
   if (feature == SchedulingPolicy::Feature::kWebRTC) {
-    // If kWebRtcUseMediaThreadTypes is enabled, we rely on WebRTC setting
-    // appropriate thread priorities for its tasks.
-    if (!base::FeatureList::IsEnabled(
-            blink::features::kWebRtcUseMediaThreadTypes) &&
-        base::FeatureList::IsEnabled(
-            blink::features::kRendererMainIsDefaultThreadTypeForWebRTC)) {
-      if (thread_type_throttled_to_default_count_++ == 0) {
-        main_thread_scheduler_->IncreaseDefaultThreadTypeUsageCount();
-      }
-    }
-
     if (auto* rc = delegate_->GetDocumentResourceCoordinator()) {
       rc->OnStartedUsingWebRTC();
     }
@@ -822,14 +849,6 @@ void FrameSchedulerImpl::OnStoppedUsingNonStickyFeature(
   }
 
   if (handle->GetFeature() == SchedulingPolicy::Feature::kWebRTC) {
-    if (!base::FeatureList::IsEnabled(
-            blink::features::kWebRtcUseMediaThreadTypes) &&
-        base::FeatureList::IsEnabled(
-            blink::features::kRendererMainIsDefaultThreadTypeForWebRTC)) {
-      if (--thread_type_throttled_to_default_count_ == 0) {
-        main_thread_scheduler_->DecreaseDefaultThreadTypeUsageCount();
-      }
-    }
     if (auto* rc = delegate_->GetDocumentResourceCoordinator()) {
       rc->OnStoppedUsingWebRTC();
     }
@@ -952,29 +971,58 @@ void FrameSchedulerImpl::UpdatePolicy() {
        frame_task_queue_controller_->GetAllTaskQueuesAndVoters()) {
     auto* task_queue = task_queue_and_voter.first;
     UpdateQueuePolicy(task_queue, task_queue_and_voter.second);
-
-    if (!task_queue->CanBeThrottled()) {
-      continue;
-    }
-
-    auto* new_wake_up_budget_pool = parent_page_scheduler_->GetWakeUpBudgetPool(
-        task_queue, frame_origin_type_, throttling_type_);
-    if (task_queue->GetWakeUpBudgetPool() != new_wake_up_budget_pool) {
-      parent_page_scheduler_->RemoveQueueFromWakeUpBudgetPool(task_queue,
-                                                              &lazy_now);
-      parent_page_scheduler_->AddQueueToWakeUpBudgetPool(
-          task_queue, new_wake_up_budget_pool, &lazy_now);
-    }
-
-    if (throttling_type_ != ThrottlingType::kNone &&
-        previous_throttling_type == ThrottlingType::kNone) {
-      MainThreadTaskQueue::ThrottleHandle handle =
-          task_queue_and_voter.first->Throttle();
-      throttled_task_queue_handles_.push_back(std::move(handle));
-    }
+    UpdateThrottlingForTaskQueue(task_queue, previous_throttling_type,
+                                 &lazy_now);
   }
 
   NotifyLifecycleObservers();
+}
+
+void FrameSchedulerImpl::OnScrollStateChanged() {
+  if (!IsCrossOriginToNearestMainFrame()) {
+    return;
+  }
+
+  ThrottlingType previous_throttling_type = throttling_type_;
+  throttling_type_ = ComputeThrottlingType();
+  if (throttling_type_ == previous_throttling_type) {
+    return;
+  }
+
+  base::LazyNow lazy_now(main_thread_scheduler_->GetTickClock());
+  if (throttling_type_ == ThrottlingType::kNone) {
+    throttled_task_queue_handles_.clear();
+  }
+
+  for (const auto& task_queue_and_voter :
+       frame_task_queue_controller_->GetAllTaskQueuesAndVoters()) {
+    UpdateThrottlingForTaskQueue(task_queue_and_voter.first,
+                                 previous_throttling_type, &lazy_now);
+  }
+}
+
+void FrameSchedulerImpl::UpdateThrottlingForTaskQueue(
+    MainThreadTaskQueue* task_queue,
+    ThrottlingType previous_throttling_type,
+    base::LazyNow* lazy_now) {
+  if (!task_queue->CanBeThrottled()) {
+    return;
+  }
+
+  auto* new_wake_up_budget_pool = parent_page_scheduler_->GetWakeUpBudgetPool(
+      task_queue, frame_origin_type_, throttling_type_);
+  if (task_queue->GetWakeUpBudgetPool() != new_wake_up_budget_pool) {
+    parent_page_scheduler_->RemoveQueueFromWakeUpBudgetPool(task_queue,
+                                                            lazy_now);
+    parent_page_scheduler_->AddQueueToWakeUpBudgetPool(
+        task_queue, new_wake_up_budget_pool, lazy_now);
+  }
+
+  if (throttling_type_ != ThrottlingType::kNone &&
+      previous_throttling_type == ThrottlingType::kNone) {
+    MainThreadTaskQueue::ThrottleHandle handle = task_queue->Throttle();
+    throttled_task_queue_handles_.push_back(std::move(handle));
+  }
 }
 
 void FrameSchedulerImpl::UpdateQueuePolicy(
@@ -1086,6 +1134,14 @@ bool FrameSchedulerImpl::IsOrdinary() const {
 ThrottlingType FrameSchedulerImpl::ComputeThrottlingType() {
   DCHECK(parent_page_scheduler_);
 
+  // Throttling and pausing virtual time both control the fences of throttleable
+  // task queues, so they can't be applied at the same time. Virtual time is
+  // meant to make execution deterministic anyway, so don't throttle while it is
+  // enabled. See crbug.com/583203332.
+  if (main_thread_scheduler_->IsVirtualTimeEnabled()) {
+    return ThrottlingType::kNone;
+  }
+
   const bool page_can_be_throttled_intensively =
       !parent_page_scheduler_->IsAudioPlaying() &&
       !parent_page_scheduler_->IsPageVisible();
@@ -1119,6 +1175,18 @@ ThrottlingType FrameSchedulerImpl::ComputeThrottlingType() {
       base::FeatureList::IsEnabled(
           features::kThrottleFullscreenVideoActiveTab)) {
     return ThrottlingType::kBackground;
+  }
+
+  if (ShouldThrottleForScroll()) {
+    const base::TimeDelta scroll_interval =
+        main_thread_scheduler_->scheduling_settings()
+            .cross_origin_scroll_throttling_settings->wake_up_interval;
+    if (!frame_can_be_throttled_foreground ||
+        scroll_interval >
+            parent_page_scheduler_
+                ->UnimportantTimersThrottledWakeUpInterval()) {
+      return ThrottlingType::kForegroundScroll;
+    }
   }
 
   if (frame_can_be_throttled_foreground) {
@@ -1347,8 +1415,8 @@ void FrameSchedulerImpl::OnIPCTaskPostedWhileInBackForwardCache(
       static_cast<int32_t>(ipc_hash));
 }
 
-HashSet<SchedulingPolicy::Feature>
-FrameSchedulerImpl::GetActiveFeaturesTrackedForBackForwardCacheMetrics() {
+base::EnumSet<SchedulingPolicy::Feature>
+FrameSchedulerImpl::GetActiveFeaturesTrackedForBackForwardCacheMetrics() const {
   return back_forward_cache_disabling_feature_tracker_
       .GetActiveFeaturesTrackedForBackForwardCacheMetrics();
 }

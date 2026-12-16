@@ -6,18 +6,22 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 
-#include "base/strings/strcat.h"
 #include "base/test/gmock_callback_support.h"
 #include "base/test/gmock_move_support.h"
+#include "base/test/metrics/histogram_tester.h"
+#include "base/test/metrics/user_action_tester.h"
 #include "base/test/test_future.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/glic/glic_pref_names.h"
 #include "chrome/browser/glic/selection/explain_fulfillment.mojom.h"
 #include "chrome/browser/optimization_guide/mock_optimization_guide_keyed_service.h"
 #include "chrome/browser/optimization_guide/optimization_guide_keyed_service_factory.h"
+#include "chrome/browser/selection/area_of_interest.h"
 #include "chrome/browser/selection/mojom/action.mojom.h"
+#include "chrome/browser/selection/page_context.h"
 #include "chrome/browser/selection/suggestion.h"
 #include "chrome/grit/generated_resources.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
@@ -66,6 +70,11 @@ optimization_guide::OptimizationMetadata MakeQuickAnswersMetadata(
 }
 
 class QuickAnswersToolTest : public ChromeRenderViewHostTestHarness {
+ public:
+  QuickAnswersToolTest()
+      : ChromeRenderViewHostTestHarness(
+            base::test::TaskEnvironment::TimeSource::MOCK_TIME) {}
+
  protected:
   TestingProfile::TestingFactories GetTestingFactories() const override {
     return {TestingProfile::TestingFactory{
@@ -117,6 +126,14 @@ class QuickAnswersToolNoServiceTest : public QuickAnswersToolTest {
   }
 };
 
+TEST_F(QuickAnswersToolTest, IsAllowedForEndpoint) {
+  QuickAnswersTool tool(mock_tab_);
+  EXPECT_TRUE(
+      tool.IsAllowedForEndpoint(::selection::mojom::PromptEndpointId::kGemini));
+  EXPECT_TRUE(tool.IsAllowedForEndpoint(
+      ::selection::mojom::PromptEndpointId::kGoogleSearch));
+}
+
 TEST_F(QuickAnswersToolTest, ExecutesQuickAnswersModelWithExpectedRequest) {
   content::NavigationSimulator::NavigateAndCommitFromBrowser(
       web_contents(), GURL("https://example.com/article"));
@@ -132,8 +149,9 @@ TEST_F(QuickAnswersToolTest, ExecutesQuickAnswersModelWithExpectedRequest) {
 
   QuickAnswersTool tool(mock_tab_);
   optimization_guide::proto::SmartSelectionSuggestion server_suggestion;
-  std::unique_ptr<::selection::Suggestion> suggestion =
-      tool.CreateSuggestion(aoi, server_suggestion);
+  std::unique_ptr<::selection::Suggestion> suggestion = tool.CreateSuggestion(
+      ::selection::PageContextWithSelection(::selection::PageContext(), aoi),
+      server_suggestion);
 
   ASSERT_NE(suggestion, nullptr);
   EXPECT_EQ(suggestion->GetLabel(), u"Explain");
@@ -167,30 +185,56 @@ TEST_F(QuickAnswersToolTest, ExecutesQuickAnswersModelWithExpectedRequest) {
                       g_browser_process->GetApplicationLocale());
             EXPECT_FALSE(qa_req->has_annotated_page_content());
 
+            task_environment()->FastForwardBy(base::Milliseconds(120));
             optimization_guide::proto::QuickAnswersResponse response_msg;
             response_msg.set_answer(
                 "Quantum computing processes information using qubits.");
-            optimization_guide::proto::Any any;
-            any.set_value(response_msg.SerializeAsString());
-            any.set_type_url(base::StrCat(
-                {"type.googleapis.com/", response_msg.GetTypeName()}));
-
             std::move(callback).Run(
                 optimization_guide::OptimizationGuideModelExecutionResult(
-                    std::move(any), nullptr),
+                    optimization_guide::AnyWrapProto(response_msg), nullptr),
                 nullptr);
           });
+
+  base::HistogramTester histogram_tester;
+  base::UserActionTester user_action_tester;
+  suggestion->OnSuggestionPresented();
+  EXPECT_EQ(user_action_tester.GetActionCount(
+                "SmartSelection.QuickAnswers.ExplainChipShown"),
+            1);
 
   mojo::AssociatedRemote<selection::ExplainFulfillment> fulfillment;
   suggestion->Execute(mojo::GenericPendingAssociatedReceiver(
       fulfillment.BindNewEndpointAndPassDedicatedReceiver()));
+  EXPECT_EQ(user_action_tester.GetActionCount(
+                "SmartSelection.QuickAnswers.ExplainChipClicked"),
+            1);
 
   base::test::TestFuture<const std::string&> explanation;
   fulfillment->GetExplanation(explanation.GetCallback());
 
-  EXPECT_EQ(explanation.Get(),
-            "Quantum computing processes information using qubits.");
+  static constexpr std::string_view kExpectedAnswer =
+      "Quantum computing processes information using qubits.";
+  EXPECT_EQ(explanation.Get(), kExpectedAnswer);
   EXPECT_TRUE(model_executed);
+  histogram_tester.ExpectTotalCount("SmartSelection.QuickAnswers.AnswerLatency",
+                                    0);
+  histogram_tester.ExpectTotalCount("SmartSelection.QuickAnswers.AnswerLength",
+                                    0);
+
+  task_environment()->FastForwardBy(base::Milliseconds(30));
+  fulfillment->OnExplanationShown(kExpectedAnswer.length(), 6, 2);
+  // Duplicate renderer reports for the same request are ignored.
+  fulfillment->OnExplanationShown(999, 99, 5);
+  fulfillment.FlushForTesting();
+
+  histogram_tester.ExpectUniqueTimeSample(
+      "SmartSelection.QuickAnswers.AnswerLatency", base::Milliseconds(150), 1);
+  histogram_tester.ExpectUniqueSample(
+      "SmartSelection.QuickAnswers.AnswerLength", kExpectedAnswer.length(), 1);
+  histogram_tester.ExpectUniqueSample(
+      "SmartSelection.QuickAnswers.AnswerWordCount", 6, 1);
+  histogram_tester.ExpectUniqueSample(
+      "SmartSelection.QuickAnswers.SearchLinksCount", 2, 1);
 }
 
 TEST_F(QuickAnswersToolTest, HandlesModelExecutionError) {
@@ -239,8 +283,63 @@ TEST_F(QuickAnswersToolTest, HandlesModelExecutionError) {
                 optimization_guide::OptimizationGuideModelExecutionResult(
                     base::unexpected(error), nullptr),
                 nullptr);
+          })
+      .WillOnce(
+          [](optimization_guide::ModelBasedCapabilityKey capability,
+             const google::protobuf::MessageLite& request,
+             const optimization_guide::ModelExecutionOptions& options,
+             optimization_guide::OptimizationGuideModelExecutionResultCallback
+                 callback) {
+            optimization_guide::proto::QuickAnswersResponse empty_response;
+            std::move(callback).Run(
+                optimization_guide::OptimizationGuideModelExecutionResult(
+                    optimization_guide::AnyWrapProto(empty_response), nullptr),
+                nullptr);
+          })
+      .WillOnce(
+          [](optimization_guide::ModelBasedCapabilityKey capability,
+             const google::protobuf::MessageLite& request,
+             const optimization_guide::ModelExecutionOptions& options,
+             optimization_guide::OptimizationGuideModelExecutionResultCallback
+                 callback) {
+            optimization_guide::proto::QuickAnswersResponse response_msg;
+            response_msg.set_answer("Unshown valid answer");
+            std::move(callback).Run(
+                optimization_guide::OptimizationGuideModelExecutionResult(
+                    optimization_guide::AnyWrapProto(response_msg), nullptr),
+                nullptr);
+          })
+      .WillOnce(
+          [](optimization_guide::ModelBasedCapabilityKey capability,
+             const google::protobuf::MessageLite& request,
+             const optimization_guide::ModelExecutionOptions& options,
+             optimization_guide::OptimizationGuideModelExecutionResultCallback
+                 callback) {
+            auto error = optimization_guide::
+                OptimizationGuideModelExecutionError::FromModelExecutionError(
+                    optimization_guide::OptimizationGuideModelExecutionError::
+                        ModelExecutionError::kGenericFailure);
+            std::move(callback).Run(
+                optimization_guide::OptimizationGuideModelExecutionResult(
+                    base::unexpected(error), nullptr),
+                nullptr);
+          })
+      .WillRepeatedly(
+          [](optimization_guide::ModelBasedCapabilityKey capability,
+             const google::protobuf::MessageLite& request,
+             const optimization_guide::ModelExecutionOptions& options,
+             optimization_guide::OptimizationGuideModelExecutionResultCallback
+                 callback) {
+            optimization_guide::proto::QuickAnswersResponse response_msg;
+            response_msg.set_answer("Unshown valid answer");
+            std::move(callback).Run(
+                optimization_guide::OptimizationGuideModelExecutionResult(
+                    optimization_guide::AnyWrapProto(response_msg), nullptr),
+                nullptr);
           });
 
+  base::HistogramTester histogram_tester;
+  base::UserActionTester user_action_tester;
   mojo::AssociatedRemote<selection::ExplainFulfillment> fulfillment;
   suggestion->Execute(mojo::GenericPendingAssociatedReceiver(
       fulfillment.BindNewEndpointAndPassDedicatedReceiver()));
@@ -250,6 +349,51 @@ TEST_F(QuickAnswersToolTest, HandlesModelExecutionError) {
 
   EXPECT_EQ(explanation.Get(), l10n_util::GetStringUTF8(IDS_GLIC_ERROR_NOTICE));
   EXPECT_TRUE(model_executed);
+  // Error notices rendered in the card must not record shown answer metrics.
+  fulfillment->OnExplanationShown(25, 4, 0);
+  fulfillment.FlushForTesting();
+  EXPECT_EQ(user_action_tester.GetActionCount(
+                "SmartSelection.QuickAnswers.ExplainChipClicked"),
+            1);
+
+  // Empty model answers also return the error notice without arming metrics.
+  base::test::TestFuture<const std::string&> empty_explanation;
+  fulfillment->GetExplanation(empty_explanation.GetCallback());
+  EXPECT_EQ(empty_explanation.Get(),
+            l10n_util::GetStringUTF8(IDS_GLIC_ERROR_NOTICE));
+  fulfillment->OnExplanationShown(25, 4, 0);
+  fulfillment.FlushForTesting();
+
+  // A subsequent `GetExplanation()` call clears an armed pending timer.
+  base::test::TestFuture<const std::string&> armed_explanation;
+  fulfillment->GetExplanation(armed_explanation.GetCallback());
+  EXPECT_EQ(armed_explanation.Get(), "Unshown valid answer");
+  base::test::TestFuture<const std::string&> second_error_explanation;
+  fulfillment->GetExplanation(second_error_explanation.GetCallback());
+  EXPECT_EQ(second_error_explanation.Get(),
+            l10n_util::GetStringUTF8(IDS_GLIC_ERROR_NOTICE));
+  fulfillment->OnExplanationShown(20, 3, 0);
+  fulfillment.FlushForTesting();
+
+  // Re-binding a new card before `OnExplanationShown()` clears the pending
+  // timer.
+  base::test::TestFuture<const std::string&> valid_explanation;
+  fulfillment->GetExplanation(valid_explanation.GetCallback());
+  EXPECT_EQ(valid_explanation.Get(), "Unshown valid answer");
+  mojo::AssociatedRemote<selection::ExplainFulfillment> rebound_fulfillment;
+  suggestion->Execute(mojo::GenericPendingAssociatedReceiver(
+      rebound_fulfillment.BindNewEndpointAndPassDedicatedReceiver()));
+  rebound_fulfillment->OnExplanationShown(20, 3, 0);
+  rebound_fulfillment.FlushForTesting();
+
+  histogram_tester.ExpectTotalCount("SmartSelection.QuickAnswers.AnswerLatency",
+                                    0);
+  histogram_tester.ExpectTotalCount("SmartSelection.QuickAnswers.AnswerLength",
+                                    0);
+  histogram_tester.ExpectTotalCount(
+      "SmartSelection.QuickAnswers.AnswerWordCount", 0);
+  histogram_tester.ExpectTotalCount(
+      "SmartSelection.QuickAnswers.SearchLinksCount", 0);
 }
 
 TEST_F(QuickAnswersToolTest, GetExplanationNeedsAcceptedFre) {

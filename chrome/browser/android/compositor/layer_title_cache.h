@@ -7,6 +7,8 @@
 
 #include <jni.h>
 
+#include <optional>
+
 #include "base/android/jni_android.h"
 #include "base/android/jni_weak_ref.h"
 #include "base/containers/id_map.h"
@@ -65,13 +67,18 @@ class LayerTitleCache {
 
   // Called from Java, updates a native cc::slim::Layer based on the new texture
   // information.
-  void UpdateGroupLayer(JNIEnv* env,
-                        const base::android::JavaRef<jobject>& group_token,
+  void UpdateGroupLayer(std::optional<tab_groups::TabGroupId> group_id,
                         int32_t title_resource_id,
                         int32_t avatar_resource_id,
                         int32_t avatar_padding,
                         bool is_incognito,
                         bool is_rtl);
+
+  // Called from Java, updates title without dirtying the icon.
+  void UpdateTitle(int32_t tab_id,
+                   int32_t title_resource_id,
+                   bool is_incognito,
+                   bool is_rtl);
 
   // Called from Java, updates icon.
   void UpdateIcon(int32_t tab_id, int32_t icon_resource_id);
@@ -84,10 +91,10 @@ class LayerTitleCache {
   // Returns NULL if no layer can be found.
   DecorationTabTitle* GetTitleLayer(int tab_id);
 
-  // Returns the layer that represents the title of group of group_token.
+  // Returns the layer that represents the title of group of group_id.
   // Returns NULL if no layer can be found.
   DecorationIconTitle* GetGroupTitleLayer(
-      const tab_groups::TabGroupId& group_token,
+      const tab_groups::TabGroupId& group_id,
       bool incognito);
 
  private:
@@ -117,5 +124,14 @@ class LayerTitleCache {
 };
 
 }  // namespace android
+
+namespace jni_zero {
+template <>
+inline android::LayerTitleCache* FromJniType<android::LayerTitleCache*>(
+    JNIEnv* env,
+    const JavaRef<jobject>& j_obj) {
+  return android::LayerTitleCache::FromJavaObject(j_obj);
+}
+}  // namespace jni_zero
 
 #endif  // CHROME_BROWSER_ANDROID_COMPOSITOR_LAYER_TITLE_CACHE_H_

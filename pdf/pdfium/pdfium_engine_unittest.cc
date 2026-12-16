@@ -13,12 +13,15 @@
 
 #include "base/check_op.h"
 #include "base/compiler_specific.h"
+#include "base/containers/flat_map.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/functional/callback.h"
 #include "base/functional/function_ref.h"
 #include "base/i18n/language_tag.h"
+#include "base/i18n/string_search.h"
 #include "base/i18n/tag_converters.h"
+#include "base/memory/weak_ptr.h"
 #include "base/path_service.h"
 #include "base/run_loop.h"
 #include "base/strings/string_number_conversions.h"
@@ -33,6 +36,7 @@
 #include "base/test/test_future.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
+#include "components/shared_highlighting/core/common/fragment_directives_constants.h"
 #include "crypto/hash.h"
 #include "pdf/accessibility_structs.h"
 #include "pdf/buildflags.h"
@@ -62,12 +66,15 @@
 #include "third_party/blink/public/common/input/web_keyboard_event.h"
 #include "third_party/blink/public/common/input/web_mouse_event.h"
 #include "third_party/blink/public/common/input/web_pointer_properties.h"
+#include "third_party/skia/include/core/SkBitmap.h"
+#include "third_party/skia/include/core/SkColor.h"
 #include "third_party/skia/include/core/SkFont.h"
 #include "third_party/skia/include/core/SkFontMgr.h"
 #include "third_party/skia/include/core/SkFontTypes.h"
 #include "third_party/skia/include/core/SkRefCnt.h"
 #include "third_party/skia/include/core/SkTypeface.h"
 #include "third_party/skia/include/core/SkTypes.h"
+#include "ui/base/mojom/window_open_disposition.mojom-shared.h"
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/point_f.h"
@@ -109,6 +116,7 @@ using ::testing::Optional;
 using ::testing::Pair;
 using ::testing::ResultOf;
 using ::testing::Return;
+using ::testing::SizeIs;
 using ::testing::StrictMock;
 
 constexpr char kSelectTextExpectedText[] =
@@ -178,7 +186,7 @@ class MockTestClient : public TestClient {
   MOCK_METHOD(void, ScrollToPage, (int), (override));
   MOCK_METHOD(void,
               NavigateTo,
-              (const std::string&, WindowOpenDisposition),
+              (const std::string&, ui::mojom::WindowOpenDisposition),
               (override));
   MOCK_METHOD(void,
               FormFieldFocusChange,
@@ -263,6 +271,33 @@ TestFont GetTestEmojiFont() {
       .serialized_font = typeface->serialize(),
       .font_id = static_cast<FontId>(typeface->uniqueID()),
   };
+}
+
+// Counts pixels in `bitmap` matching each non-white color.
+base::flat_map<SkColor, int> CountNonWhiteColors(const SkBitmap& bitmap) {
+  base::flat_map<SkColor, int> counts;
+  for (int y = 0; y < bitmap.height(); ++y) {
+    for (int x = 0; x < bitmap.width(); ++x) {
+      SkColor color = bitmap.getColor(x, y);
+      if (color != SK_ColorWHITE) {
+        ++counts[color];
+      }
+    }
+  }
+  return counts;
+}
+
+// Returns the bounding box of all non-white pixels in `bitmap`.
+gfx::Rect GetNonWhiteBounds(const SkBitmap& bitmap) {
+  gfx::Rect bounds;
+  for (int y = 0; y < bitmap.height(); ++y) {
+    for (int x = 0; x < bitmap.width(); ++x) {
+      if (bitmap.getColor(x, y) != SK_ColorWHITE) {
+        bounds.Union(gfx::Rect(x, y, 1, 1));
+      }
+    }
+  }
+  return bounds;
 }
 
 }  // namespace
@@ -1085,7 +1120,8 @@ TEST_P(PDFiumEngineTest, LinkNavigates) {
   // Plugin size chosen so all pages of the document are visible.
   engine->PluginSizeUpdated({1024, 4096});
 
-  EXPECT_CALL(client, NavigateTo("", WindowOpenDisposition::kCurrentTab));
+  EXPECT_CALL(client,
+              NavigateTo("", ui::mojom::WindowOpenDisposition::kCurrentTab));
   constexpr gfx::PointF kMiddlePosition(100, 230);
   EXPECT_TRUE(engine->HandleInputEvent(
       CreateLeftClickWebMouseEventAtPosition(kMiddlePosition)));
@@ -1543,7 +1579,8 @@ TEST_P(PDFiumEngineSelectionTest, SelectCroppedText) {
   ASSERT_TRUE(engine);
 
   engine->SelectAll();
-  constexpr char kExpectedText[] = "world!\n";
+  // 'y' is included because its descender overlaps /CropBox [55 7 190 97].
+  constexpr char kExpectedText[] = "world!\ny";
   EXPECT_EQ(GetPlatformTextExpectation(kExpectedText),
             engine->GetSelectedText());
 }
@@ -1565,6 +1602,143 @@ TEST_P(PDFiumEngineSelectionTest, SelectTextWithDoubleClick) {
   constexpr gfx::PointF kPosition(100, 120);
   SimulateMultiClick(*engine, kPosition, 2);
   EXPECT_EQ("Goodbye", engine->GetSelectedText());
+}
+
+TEST_P(PDFiumEngineSelectionTest, GetWordAtPoint) {
+  PDFiumEngine* engine = CreateEngine(FILE_PATH_LITERAL("hello_world2.pdf"));
+  ASSERT_TRUE(engine);
+
+  // The same position as in SelectTextWithDoubleClick.
+  constexpr gfx::PointF kPosition(100, 120);
+  std::optional<PDFiumEngine::TextInfo> word =
+      engine->GetWordAtPoint(kPosition);
+  ASSERT_TRUE(word);
+  EXPECT_EQ(u"Goodbye", word->text);
+  EXPECT_EQ("Helvetica", word->placement.font_name);
+  EXPECT_NEAR(21.3f, word->placement.font_size, 0.1f);
+  EXPECT_EQ(gfx::PointF(32, 136), word->placement.baseline_origin);
+
+  // Getting the word does not select it.
+  EXPECT_THAT(engine->GetSelectedText(), IsEmpty());
+
+  // The second character of the word gives the same result.
+  const std::vector<gfx::Rect> o_rects =
+      engine->GetScreenRectsForCaret({0, 16});
+  ASSERT_THAT(o_rects, SizeIs(1));
+  std::optional<PDFiumEngine::TextInfo> same_word =
+      engine->GetWordAtPoint(gfx::PointF(o_rects[0].CenterPoint()));
+  ASSERT_TRUE(same_word);
+  EXPECT_EQ(u"Goodbye", same_word->text);
+  EXPECT_EQ(word->placement.baseline_origin,
+            same_word->placement.baseline_origin);
+
+  // A double click selects the same word.
+  SimulateMultiClick(*engine, kPosition, 2);
+  EXPECT_EQ(base::UTF16ToUTF8(word->text), engine->GetSelectedText());
+
+  // There is no word at punctuation, or where there is no text.
+  const std::vector<gfx::Rect> exclamation_mark_rects =
+      engine->GetScreenRectsForCaret({0, 12});
+  ASSERT_THAT(exclamation_mark_rects, SizeIs(1));
+  EXPECT_FALSE(engine->GetWordAtPoint(
+      gfx::PointF(exclamation_mark_rects[0].CenterPoint())));
+  EXPECT_FALSE(engine->GetWordAtPoint(gfx::PointF(100, 20)));
+}
+
+TEST_P(PDFiumEngineSelectionTest, GetWordAtPointZoomed) {
+  PDFiumEngine* engine = CreateEngine(FILE_PATH_LITERAL("hello_world2.pdf"));
+  ASSERT_TRUE(engine);
+
+  constexpr gfx::PointF kPosition(100, 120);
+  std::optional<PDFiumEngine::TextInfo> word =
+      engine->GetWordAtPoint(kPosition);
+  ASSERT_TRUE(word);
+
+  engine->ZoomUpdated(2.0);
+  std::optional<PDFiumEngine::TextInfo> zoomed_word =
+      engine->GetWordAtPoint(gfx::ScalePoint(kPosition, 2.0f));
+  ASSERT_TRUE(zoomed_word);
+  EXPECT_EQ(word->text, zoomed_word->text);
+  EXPECT_NEAR(word->placement.font_size * 2, zoomed_word->placement.font_size,
+              0.1f);
+  EXPECT_NEAR(word->placement.baseline_origin.x() * 2,
+              zoomed_word->placement.baseline_origin.x(), 2.0f);
+  EXPECT_NEAR(word->placement.baseline_origin.y() * 2,
+              zoomed_word->placement.baseline_origin.y(), 2.0f);
+}
+
+TEST_P(PDFiumEngineSelectionTest, GetSelectionPlacement) {
+  PDFiumEngine* engine = CreateEngine(FILE_PATH_LITERAL("hello_world2.pdf"));
+  ASSERT_TRUE(engine);
+
+  EXPECT_FALSE(engine->GetSelectionPlacement());
+
+  // A selected word has the placement that GetWordAtPoint() returns for it.
+  constexpr gfx::PointF kPosition(100, 120);
+  SimulateMultiClick(*engine, kPosition, 2);
+  EXPECT_EQ("Goodbye", engine->GetSelectedText());
+  std::optional<PDFiumEngine::TextPlacement> word =
+      engine->GetSelectionPlacement();
+  ASSERT_TRUE(word);
+  EXPECT_EQ("Helvetica", word->font_name);
+  EXPECT_NEAR(21.3f, word->font_size, 0.1f);
+  EXPECT_EQ(gfx::PointF(32, 136), word->baseline_origin);
+
+  // So does the line that starts with that word.
+  SimulateMultiClick(*engine, kPosition, 3);
+  EXPECT_EQ("Goodbye, world!", engine->GetSelectedText());
+  std::optional<PDFiumEngine::TextPlacement> line =
+      engine->GetSelectionPlacement();
+  ASSERT_TRUE(line);
+  EXPECT_EQ(word->baseline_origin, line->baseline_origin);
+
+  // With several lines selected, the placement is the one of the line the
+  // text starts with. That is "Hello, world!", which is in a different font
+  // and drawn below the other line.
+  engine->SelectAll();
+  EXPECT_TRUE(engine->GetSelectedText().starts_with("Hello, world!"));
+  std::optional<PDFiumEngine::TextPlacement> all =
+      engine->GetSelectionPlacement();
+  ASSERT_TRUE(all);
+  EXPECT_EQ("Times-Roman", all->font_name);
+
+  const std::vector<gfx::Rect> e_rects = engine->GetScreenRectsForCaret({0, 1});
+  ASSERT_THAT(e_rects, SizeIs(1));
+  std::optional<PDFiumEngine::TextInfo> hello =
+      engine->GetWordAtPoint(gfx::PointF(e_rects[0].CenterPoint()));
+  ASSERT_TRUE(hello);
+  EXPECT_EQ(u"Hello", hello->text);
+  EXPECT_EQ(hello->placement.baseline_origin, all->baseline_origin);
+  EXPECT_EQ(hello->placement.font_size, all->font_size);
+}
+
+TEST_P(PDFiumEngineSelectionTest, GetSelectionPlacementBackwards) {
+  PDFiumEngine* engine = CreateEngine(FILE_PATH_LITERAL("hello_world2.pdf"));
+  ASSERT_TRUE(engine);
+
+  // Select from the second page back to the first page, as in
+  // SelectTextBackwards. The selection starts on the first page, at "bye".
+  constexpr gfx::PointF kSecondPageBeginPosition(105, 420);
+  constexpr gfx::PointF kFirstPageEndPosition(85, 120);
+  EXPECT_TRUE(engine->HandleInputEvent(
+      CreateLeftClickWebMouseEventAtPosition(kSecondPageBeginPosition)));
+  EXPECT_TRUE(engine->HandleInputEvent(
+      CreateMoveWebMouseEventToPosition(kFirstPageEndPosition)));
+
+  EXPECT_TRUE(engine->GetSelectedText().starts_with("bye, world!"));
+  std::optional<PDFiumEngine::TextPlacement> selection =
+      engine->GetSelectionPlacement();
+  ASSERT_TRUE(selection);
+  EXPECT_EQ("Helvetica", selection->font_name);
+
+  // "bye" is on the same line as "Goodbye", right of its start.
+  std::optional<PDFiumEngine::TextInfo> word =
+      engine->GetWordAtPoint(gfx::PointF(100, 120));
+  ASSERT_TRUE(word);
+  EXPECT_EQ(word->placement.baseline_origin.y(),
+            selection->baseline_origin.y());
+  EXPECT_GT(selection->baseline_origin.x(),
+            word->placement.baseline_origin.x());
 }
 
 TEST_P(PDFiumEngineSelectionTest, SelectTextWithTripleClick) {
@@ -1973,6 +2147,166 @@ TEST_P(PDFiumEngineDrawSelectionTest, DrawTextSelectionsBigtableMicro) {
       *engine, /*page_index=*/0, "bigtable_micro_selection.png");
 }
 
+// A block highlight is drawn exactly like a selection of the same text, so the
+// selection expectations are reused.
+TEST_P(PDFiumEngineDrawSelectionTest, DrawBlockHighlightLikeSelection) {
+  constexpr int kPageIndex = 0;
+  TestClient client(/*use_skia_renderer=*/GetParam());
+  std::unique_ptr<PDFiumEngine> engine =
+      InitializeEngine(&client, FILE_PATH_LITERAL("hello_world2.pdf"));
+  ASSERT_TRUE(engine);
+  engine->PluginSizeUpdated({500, 500});
+
+  engine->SetBlockHighlight({kPageIndex, 0}, {kPageIndex, 3});
+
+  // The selection isn't changed.
+  EXPECT_THAT(engine->GetSelectedText(), IsEmpty());
+  DrawSelectionAndCompareWithPlatformExpectations(
+      *engine, kPageIndex, "hello_world_selection_2.png");
+}
+
+TEST_P(PDFiumEngineDrawSelectionTest, DrawBlockHighlightBackward) {
+  constexpr int kPageIndex = 0;
+  TestClient client(/*use_skia_renderer=*/GetParam());
+  std::unique_ptr<PDFiumEngine> engine =
+      InitializeEngine(&client, FILE_PATH_LITERAL("hello_world2.pdf"));
+  ASSERT_TRUE(engine);
+  engine->PluginSizeUpdated({500, 500});
+
+  engine->SetBlockHighlight({kPageIndex, 3}, {kPageIndex, 0});
+
+  DrawSelectionAndCompareWithPlatformExpectations(
+      *engine, kPageIndex, "hello_world_selection_2.png");
+}
+
+TEST_P(PDFiumEngineDrawSelectionTest, DrawBlockHighlightMultipage) {
+  TestClient client(/*use_skia_renderer=*/GetParam());
+  std::unique_ptr<PDFiumEngine> engine =
+      InitializeEngine(&client, FILE_PATH_LITERAL("hello_world2.pdf"));
+  ASSERT_TRUE(engine);
+  engine->PluginSizeUpdated({500, 1000});
+
+  engine->SetBlockHighlight({0, 15}, {1, 13});
+
+  DrawSelectionAndCompareWithPlatformExpectations(
+      *engine, /*page_index=*/0, "hello_world_multipage_selection_page0.png");
+  DrawSelectionAndCompare(*engine, /*page_index=*/1,
+                          "hello_world_multipage_selection_page1.png");
+}
+
+TEST_P(PDFiumEngineDrawSelectionTest, DrawBlockHighlightSameAsSelection) {
+  constexpr int kPageIndex = 0;
+  TestClient client(/*use_skia_renderer=*/GetParam());
+  std::unique_ptr<PDFiumEngine> engine =
+      InitializeEngine(&client, FILE_PATH_LITERAL("hello_world2.pdf"));
+  ASSERT_TRUE(engine);
+  engine->PluginSizeUpdated({500, 500});
+
+  // The selection and the highlight are the same text. The highlight isn't
+  // drawn on top of the selection, so it looks the same as only selecting the
+  // text, rather than darker.
+  SetSelection(*engine, /*start_page_index=*/kPageIndex, /*start_char_index=*/0,
+               /*end_page_index=*/kPageIndex, /*end_char_index=*/3);
+  engine->SetBlockHighlight({kPageIndex, 0}, {kPageIndex, 3});
+
+  EXPECT_EQ("Hel", engine->GetSelectedText());
+  DrawSelectionAndCompareWithPlatformExpectations(
+      *engine, kPageIndex, "hello_world_selection_2.png");
+}
+
+TEST_P(PDFiumEngineDrawSelectionTest, DrawBlockHighlightContainingSelection) {
+  constexpr int kPageIndex = 0;
+  TestClient client(/*use_skia_renderer=*/GetParam());
+  std::unique_ptr<PDFiumEngine> engine =
+      InitializeEngine(&client, FILE_PATH_LITERAL("hello_world2.pdf"));
+  ASSERT_TRUE(engine);
+  engine->PluginSizeUpdated({500, 500});
+
+  // The highlight contains the selection, as when Reading mode highlights the
+  // whole block containing the selection. The highlight isn't drawn on top of
+  // the selection, so it looks the same as only highlighting the block.
+  SetSelection(*engine, /*start_page_index=*/kPageIndex, /*start_char_index=*/1,
+               /*end_page_index=*/kPageIndex, /*end_char_index=*/2);
+  engine->SetBlockHighlight({kPageIndex, 0}, {kPageIndex, 3});
+
+  EXPECT_EQ("e", engine->GetSelectedText());
+  DrawSelectionAndCompareWithPlatformExpectations(
+      *engine, kPageIndex, "hello_world_selection_2.png");
+}
+
+TEST_P(PDFiumEngineDrawSelectionTest, ClearBlockHighlight) {
+  constexpr int kPageIndex = 0;
+  TestClient client(/*use_skia_renderer=*/GetParam());
+  std::unique_ptr<PDFiumEngine> engine =
+      InitializeEngine(&client, FILE_PATH_LITERAL("hello_world2.pdf"));
+  ASSERT_TRUE(engine);
+  engine->PluginSizeUpdated({500, 500});
+  engine->SetBlockHighlight({kPageIndex, 0}, {kPageIndex, 3});
+
+  engine->ClearBlockHighlight();
+
+  DrawAndExpectBlank(*engine, kPageIndex,
+                     /*expected_visible_page_size=*/gfx::Size(266, 266));
+}
+
+TEST_P(PDFiumEngineDrawSelectionTest, EmptyBlockHighlightClearsBlockHighlight) {
+  constexpr int kPageIndex = 0;
+  TestClient client(/*use_skia_renderer=*/GetParam());
+  std::unique_ptr<PDFiumEngine> engine =
+      InitializeEngine(&client, FILE_PATH_LITERAL("hello_world2.pdf"));
+  ASSERT_TRUE(engine);
+  engine->PluginSizeUpdated({500, 500});
+  engine->SetBlockHighlight({kPageIndex, 0}, {kPageIndex, 3});
+
+  engine->SetBlockHighlight({kPageIndex, 2}, {kPageIndex, 2});
+
+  DrawAndExpectBlank(*engine, kPageIndex,
+                     /*expected_visible_page_size=*/gfx::Size(266, 266));
+}
+
+TEST_P(PDFiumEngineDrawSelectionTest, DrawBlockHighlightAfterRotation) {
+  constexpr int kPageIndex = 0;
+  TestClient client(/*use_skia_renderer=*/GetParam());
+  std::unique_ptr<PDFiumEngine> engine =
+      InitializeEngine(&client, FILE_PATH_LITERAL("hello_world2.pdf"));
+  ASSERT_TRUE(engine);
+  engine->PluginSizeUpdated({500, 500});
+  engine->SetBlockHighlight({kPageIndex, 0}, {kPageIndex, 3});
+  // Drawing caches the screen rects of the ranges.
+  gfx::Rect before_bounds =
+      GetNonWhiteBounds(DrawVisibleSelections(*engine, kPageIndex));
+  ASSERT_FALSE(before_bounds.IsEmpty());
+
+  // Rotating doesn't change the scroll position or the zoom, so the block
+  // highlight must not be drawn with the screen rects cached before rotating.
+  DocumentLayout::Options options;
+  options.RotatePagesClockwise();
+  engine->RotateClockwise();
+  engine->ApplyDocumentLayout(options);
+
+  gfx::Rect after_bounds =
+      GetNonWhiteBounds(DrawVisibleSelections(*engine, kPageIndex));
+  EXPECT_FALSE(after_bounds.IsEmpty());
+  EXPECT_FALSE(before_bounds.Intersects(after_bounds));
+}
+
+TEST_P(PDFiumEngineDrawSelectionTest, BlockHighlightOutOfBoundsDoesNothing) {
+  constexpr int kPageIndex = 0;
+  TestClient client(/*use_skia_renderer=*/GetParam());
+  std::unique_ptr<PDFiumEngine> engine =
+      InitializeEngine(&client, FILE_PATH_LITERAL("hello_world2.pdf"));
+  ASSERT_TRUE(engine);
+  engine->PluginSizeUpdated({500, 500});
+
+  // There are only 2 pages.
+  engine->SetBlockHighlight({kPageIndex, 0}, {2, 0});
+  // Past the end of the page's text.
+  engine->SetBlockHighlight({kPageIndex, 0}, {kPageIndex, 1000});
+
+  DrawAndExpectBlank(*engine, kPageIndex,
+                     /*expected_visible_page_size=*/gfx::Size(266, 266));
+}
+
 INSTANTIATE_TEST_SUITE_P(All, PDFiumEngineDrawSelectionTest, testing::Bool());
 
 using PDFiumEngineDeathTest = PDFiumEngineTest;
@@ -2004,12 +2338,60 @@ INSTANTIATE_TEST_SUITE_P(All, PDFiumEngineDeathTest, testing::Bool());
 
 class PDFiumEnginePageMutationTest : public PDFiumEngineTest {
  protected:
+  using ProgressivePaint = PDFiumEngine::ProgressivePaint;
+
   FPDF_FORMHANDLE GetFormHandle(PDFiumEngine* engine) { return engine->form(); }
 
   FPDF_DOCUMENT GetDoc(PDFiumEngine* engine) { return engine->doc(); }
 
   void InvalidateAllPages(PDFiumEngine* engine) {
     engine->InvalidateAllPages();
+  }
+
+  void LoadPageSizes(PDFiumEngine* engine,
+                     const DocumentLayout::Options& options) {
+    engine->LoadPageSizes(options);
+  }
+
+  int GetVisiblePageIndex(PDFiumEngine* engine, FPDF_PAGE page) {
+    return engine->GetVisiblePageIndex(page);
+  }
+
+  const std::vector<uint32_t>& GetVisiblePages(PDFiumEngine* engine) const {
+    return engine->visible_pages_;
+  }
+
+  base::WeakPtr<ProgressivePaint> StartPaint(PDFiumEngine* engine,
+                                             uint32_t page_index,
+                                             const gfx::Rect& dirty) {
+    return engine->StartPaint(page_index, dirty);
+  }
+
+  bool ContinuePaint(PDFiumEngine* engine,
+                     base::WeakPtr<ProgressivePaint> paint,
+                     SkBitmap& image_data) {
+    return engine->ContinuePaint(std::move(paint), image_data);
+  }
+
+  bool FinishPaint(PDFiumEngine* engine,
+                   base::WeakPtr<ProgressivePaint> paint,
+                   SkBitmap& image_data) {
+    return engine->FinishPaint(std::move(paint), image_data);
+  }
+
+  base::WeakPtr<ProgressivePaint> GetProgressiveForPage(
+      PDFiumEngine* engine,
+      uint32_t page_index) const {
+    return engine->GetProgressiveForPage(page_index);
+  }
+
+  bool IsPageScheduledForPaint(const PDFiumEngine* engine,
+                               uint32_t page_index) const {
+    return engine->IsPageScheduledForPaint(page_index);
+  }
+
+  std::vector<gfx::Rect> CancelPaints(PDFiumEngine* engine) {
+    return engine->CancelPaints();
   }
 
   void SetLastFocusedPage(PDFiumEngine* engine, int page_index) {
@@ -2168,6 +2550,188 @@ TEST_P(PDFiumEnginePageMutationTest, ForEachPageMidIterationPageDeletion) {
   // Iteration should complete safely without crashing or accessing deleted
   // page.
   EXPECT_EQ(1, visited_count);
+}
+
+TEST_P(PDFiumEnginePageMutationTest, CancelPaintsDoesNotLoadPage) {
+  NiceMock<MockTestClient> client(/*use_skia_renderer=*/GetParam());
+  std::unique_ptr<PDFiumEngine> engine = InitializeEngine(
+      &client, FILE_PATH_LITERAL("annotation_form_fields.pdf"));
+  ASSERT_TRUE(engine);
+  ASSERT_EQ(2, engine->GetNumberOfPages());
+  ASSERT_FALSE(GetPDFiumPage(*engine, 0).page());
+
+  constexpr gfx::Rect kDirtyRect(0, 0, 100, 100);
+  StartPaint(engine.get(), 0, kDirtyRect);
+  EXPECT_THAT(CancelPaints(engine.get()), ElementsAre(kDirtyRect));
+  EXPECT_FALSE(GetPDFiumPage(*engine, 0).page());
+}
+
+TEST_P(PDFiumEnginePageMutationTest, PostPaintDoesNotLoadPage) {
+  NiceMock<MockTestClient> client(/*use_skia_renderer=*/GetParam());
+  std::unique_ptr<PDFiumEngine> engine = InitializeEngine(
+      &client, FILE_PATH_LITERAL("annotation_form_fields.pdf"));
+  ASSERT_TRUE(engine);
+  ASSERT_EQ(2, engine->GetNumberOfPages());
+  ASSERT_FALSE(GetPDFiumPage(*engine, 0).page());
+
+  StartPaint(engine.get(), 0, gfx::Rect(0, 0, 100, 100));
+  engine->PostPaint();
+  EXPECT_FALSE(GetPDFiumPage(*engine, 0).page());
+  EXPECT_TRUE(CancelPaints(engine.get()).empty());
+}
+
+TEST_P(PDFiumEnginePageMutationTest, CancelPaintsAndPostPaintOutOfBounds) {
+  NiceMock<MockTestClient> client(/*use_skia_renderer=*/GetParam());
+  std::unique_ptr<PDFiumEngine> engine = InitializeEngine(
+      &client, FILE_PATH_LITERAL("annotation_form_fields.pdf"));
+  ASSERT_TRUE(engine);
+  ASSERT_EQ(2, engine->GetNumberOfPages());
+
+  constexpr gfx::Rect kDirtyRect(0, 0, 100, 100);
+  StartPaint(engine.get(), 1, kDirtyRect);
+
+  // Shrink `pages_` without canceling paints first, leaving an out-of-bounds
+  // page index in `progressive_paints_`.
+  FPDFPage_Delete(GetDoc(engine.get()), 1);
+  engine->RotateClockwise();
+  ASSERT_EQ(1, engine->GetNumberOfPages());
+
+  engine->PostPaint();
+  EXPECT_TRUE(CancelPaints(engine.get()).empty());
+
+  // Also test `CancelPaints()` directly with an out-of-bounds page index.
+  StartPaint(engine.get(), 1, kDirtyRect);
+  EXPECT_THAT(CancelPaints(engine.get()), ElementsAre(kDirtyRect));
+}
+
+TEST_P(PDFiumEnginePageMutationTest, GetVisiblePageIndexDoesNotLoadPages) {
+  NiceMock<MockTestClient> client(/*use_skia_renderer=*/GetParam());
+  std::unique_ptr<PDFiumEngine> engine = InitializeEngine(
+      &client, FILE_PATH_LITERAL("annotation_form_fields.pdf"));
+  ASSERT_TRUE(engine);
+  ASSERT_EQ(2, engine->GetNumberOfPages());
+
+  engine->PluginSizeUpdated({1024, 4096});
+  ASSERT_TRUE(engine->IsPageVisible(0));
+  ASSERT_TRUE(engine->IsPageVisible(1));
+  // `SetCurrentPage(0)` loads page 0; unload it so an earlier visible page is
+  // unloaded before looking up page 1.
+  ASSERT_TRUE(GetPDFiumPage(*engine, 0).Unload());
+  ASSERT_FALSE(GetPDFiumPage(*engine, 0).page());
+
+  // Load only page 1; looking it up must not load page 0.
+  FPDF_PAGE page1 = GetPDFiumPage(*engine, 1).GetPage();
+  ASSERT_TRUE(page1);
+  EXPECT_EQ(1, GetVisiblePageIndex(engine.get(), page1));
+  EXPECT_FALSE(GetPDFiumPage(*engine, 0).page());
+  EXPECT_EQ(-1, GetVisiblePageIndex(engine.get(), nullptr));
+  EXPECT_FALSE(GetPDFiumPage(*engine, 0).page());
+}
+
+TEST_P(PDFiumEnginePageMutationTest, LoadPageSizesPrunesVisiblePages) {
+  NiceMock<MockTestClient> client(/*use_skia_renderer=*/GetParam());
+  std::unique_ptr<PDFiumEngine> engine = InitializeEngine(
+      &client, FILE_PATH_LITERAL("annotation_form_fields.pdf"));
+  ASSERT_TRUE(engine);
+  ASSERT_EQ(2, engine->GetNumberOfPages());
+
+  engine->PluginSizeUpdated({1024, 4096});
+  ASSERT_THAT(GetVisiblePages(engine.get()), ElementsAre(0, 1));
+
+  // Deleting page 1 and calling `LoadPageSizes()` directly should prune
+  // out-of-bounds indices from `visible_pages_` immediately.
+  FPDFPage_Delete(GetDoc(engine.get()), 1);
+  LoadPageSizes(engine.get(), DocumentLayout::Options());
+  ASSERT_EQ(1, engine->GetNumberOfPages());
+  EXPECT_THAT(GetVisiblePages(engine.get()), ElementsAre(0));
+  EXPECT_TRUE(engine->IsPageVisible(0));
+  EXPECT_FALSE(engine->IsPageVisible(1));
+
+  // Deleting the remaining page should empty `visible_pages_`.
+  FPDFPage_Delete(GetDoc(engine.get()), 0);
+  LoadPageSizes(engine.get(), DocumentLayout::Options());
+  ASSERT_EQ(0, engine->GetNumberOfPages());
+  EXPECT_THAT(GetVisiblePages(engine.get()), IsEmpty());
+  EXPECT_FALSE(engine->IsPageVisible(0));
+}
+
+TEST_P(PDFiumEnginePageMutationTest, InvalidateAllPagesWithZeroPages) {
+  NiceMock<MockTestClient> client(/*use_skia_renderer=*/GetParam());
+  std::unique_ptr<PDFiumEngine> engine = InitializeEngine(
+      &client, FILE_PATH_LITERAL("annotation_form_fields.pdf"));
+  ASSERT_TRUE(engine);
+  ASSERT_EQ(2, engine->GetNumberOfPages());
+
+  engine->PluginSizeUpdated({1024, 4096});
+  ASSERT_THAT(GetVisiblePages(engine.get()), ElementsAre(0, 1));
+
+  // Delete all pages and trigger `InvalidateAllPages()`. Even though
+  // `CalculateVisiblePages()` returns early when `pages_` is empty,
+  // `LoadPageSizes()` must still have cleared `visible_pages_`.
+  FPDFPage_Delete(GetDoc(engine.get()), 1);
+  FPDFPage_Delete(GetDoc(engine.get()), 0);
+  InvalidateAllPages(engine.get());
+  ASSERT_EQ(0, engine->GetNumberOfPages());
+  EXPECT_THAT(GetVisiblePages(engine.get()), IsEmpty());
+}
+
+TEST_P(PDFiumEnginePageMutationTest, ProgressivePaintWeakPtrInvalidation) {
+  NiceMock<MockTestClient> client(/*use_skia_renderer=*/GetParam());
+  std::unique_ptr<PDFiumEngine> engine = InitializeEngine(
+      &client, FILE_PATH_LITERAL("annotation_form_fields.pdf"));
+  ASSERT_TRUE(engine);
+  ASSERT_EQ(2, engine->GetNumberOfPages());
+
+  constexpr gfx::Rect kDirtyRect(0, 0, 100, 100);
+  EXPECT_FALSE(IsPageScheduledForPaint(engine.get(), 0));
+  EXPECT_FALSE(GetProgressiveForPage(engine.get(), 0));
+
+  base::WeakPtr<ProgressivePaint> paint =
+      StartPaint(engine.get(), 0, kDirtyRect);
+  ASSERT_TRUE(paint);
+  EXPECT_TRUE(IsPageScheduledForPaint(engine.get(), 0));
+  EXPECT_EQ(paint.get(), GetProgressiveForPage(engine.get(), 0).get());
+
+  // Cancelling paints destroys `ProgressivePaint` and invalidates `WeakPtr`s.
+  EXPECT_THAT(CancelPaints(engine.get()), ElementsAre(kDirtyRect));
+  EXPECT_FALSE(paint);
+  EXPECT_FALSE(IsPageScheduledForPaint(engine.get(), 0));
+  EXPECT_FALSE(GetProgressiveForPage(engine.get(), 0));
+
+  // Unpainted entries discarded by `PostPaint()` also invalidate `WeakPtr`s.
+  paint = StartPaint(engine.get(), 0, kDirtyRect);
+  ASSERT_TRUE(paint);
+  engine->PostPaint();
+  EXPECT_FALSE(paint);
+  EXPECT_FALSE(IsPageScheduledForPaint(engine.get(), 0));
+
+  // Completing a paint via `ContinuePaint()` + `FinishPaint()` removes the
+  // entry and invalidates the `WeakPtr`.
+  engine->PluginSizeUpdated({1024, 4096});
+  SkBitmap image_data;
+  image_data.allocN32Pixels(1024, 4096);
+  paint = StartPaint(engine.get(), 0, engine->GetPageScreenRect(0));
+  ASSERT_TRUE(paint);
+  ASSERT_TRUE(ContinuePaint(engine.get(), paint, image_data));
+  ASSERT_TRUE(paint);
+  EXPECT_TRUE(FinishPaint(engine.get(), paint, image_data));
+  EXPECT_FALSE(paint);
+  EXPECT_FALSE(IsPageScheduledForPaint(engine.get(), 0));
+
+  // `FinishPaint()` with an already-invalidated `WeakPtr` safely returns false.
+  EXPECT_FALSE(FinishPaint(engine.get(), paint, image_data));
+
+  // Invalidating all pages after `ContinuePaint()` (while `ProgressivePaint`
+  // owns its bitmap/render state) destroys the pending paint, invalidates the
+  // `WeakPtr`, and causes `FinishPaint()` to return false.
+  paint = StartPaint(engine.get(), 0, engine->GetPageScreenRect(0));
+  ASSERT_TRUE(paint);
+  ASSERT_TRUE(ContinuePaint(engine.get(), paint, image_data));
+  ASSERT_TRUE(paint);
+  InvalidateAllPages(engine.get());
+  EXPECT_FALSE(paint);
+  EXPECT_FALSE(IsPageScheduledForPaint(engine.get(), 0));
+  EXPECT_FALSE(FinishPaint(engine.get(), paint, image_data));
 }
 
 INSTANTIATE_TEST_SUITE_P(All, PDFiumEnginePageMutationTest, testing::Bool());
@@ -3976,6 +4540,38 @@ TEST_P(PDFiumEngineInkDrawTextTest, DrawText) {
   const base::FilePath kAppliedTextFilePath(GetInkTestDataFilePath(
       GetTestDataPathWithPlatformSuffix("applied_text_hello.png")));
   CheckPdfRendering(page.GetPage(), kPageSizeInPoints, kAppliedTextFilePath);
+}
+
+TEST_P(PDFiumEngineInkDrawTextTest, DiscardTextClearsBlockHighlight) {
+  TestClient client(/*use_skia_renderer=*/GetParam());
+  std::unique_ptr<PDFiumEngine> engine =
+      InitializeEngine(&client, FILE_PATH_LITERAL("blank.pdf"));
+  ASSERT_TRUE(engine);
+  engine->PluginSizeUpdated({500, 500});
+
+  constexpr int kPageIndex = 0;
+  FontId font_id = AddDefaultFont(engine.get());
+  DrawTextData text_data = GetGlyphsForText("Hello!", /*font_size=*/10.0f);
+  const InkTextBoxAttributes attributes = SampleInkTextBoxAttributes();
+  engine->DrawText(kPageIndex, InkTextId(0),
+                   {InkTextLine(InkTextInfo(
+                       font_id, text_data.glyphs, text_data.glyph_positions,
+                       /*location=*/gfx::RectF(0.0f, 0.0f, 100.0f, 20.0f),
+                       /*is_horizontal=*/true, text_data.text))},
+                   FontAscent(engine.get(), font_id, attributes.css_font_size),
+                   /*pdf_zoom=*/1.0, attributes);
+  ASSERT_EQ(u"Hello!", engine->GetPageText(kPageIndex));
+  engine->SetBlockHighlight({kPageIndex, 0}, {kPageIndex, 6});
+
+  // Discarding the text removes the characters that the block highlight refers
+  // to, so the block highlight must be cleared.
+  engine->DiscardText(InkTextId(0));
+  ASSERT_THAT(engine->GetPageText(kPageIndex), IsEmpty());
+
+  // Changing the zoom makes highlights recalculate their screen rects, which
+  // would crash for ranges of removed characters.
+  engine->ZoomUpdated(2.0);
+  engine->ClearBlockHighlight();
 }
 
 TEST_P(PDFiumEngineInkDrawTextTest, DrawTextSyntheticBoldItalic) {
@@ -6228,12 +6824,13 @@ class SearchStringTestClient : public TestClient {
   SearchStringTestClient& operator=(const SearchStringTestClient&) = delete;
   ~SearchStringTestClient() override = default;
 
-  std::vector<SearchStringResult> SearchString(const std::u16string& needle,
-                                               const std::u16string& haystack,
-                                               bool case_sensitive) override {
+  std::vector<SearchStringResult> SearchString(
+      const std::u16string& needle,
+      const std::u16string& haystack,
+      base::i18n::StringSearchSensitivity sensitivity) override {
     EXPECT_FALSE(needle.empty());
     EXPECT_FALSE(haystack.empty());
-    return TextSearch(/*needle=*/needle, /*haystack=*/haystack, case_sensitive);
+    return TextSearch(/*needle=*/needle, /*haystack=*/haystack, sensitivity);
   }
 
   MOCK_METHOD(void, ScrollToX, (int, bool), (override));
@@ -6448,6 +7045,42 @@ TEST_P(PDFiumEngineHighlightTextFragmentTest, OnNewTextFragmentsSearchStarted) {
     EXPECT_CALL(client, OnNewTextFragmentsSearchStarted);
     engine->FindAndHighlightTextFragments({"Google"});
   }
+}
+
+TEST_P(PDFiumEngineHighlightTextFragmentTest,
+       DrawBlockHighlightOverlappingTextFragment) {
+  constexpr int kPageIndex = 0;
+  NiceMock<SearchStringTestClient> client(/*use_skia_renderer=*/GetParam());
+  std::unique_ptr<PDFiumEngine> engine =
+      InitializeEngine(&client, FILE_PATH_LITERAL("hello_world2.pdf"));
+  ASSERT_TRUE(engine);
+  engine->PluginSizeUpdated({500, 500});
+
+  // First draw only the text fragment "Hello".
+  ASSERT_TRUE(engine->FindAndHighlightTextFragments({"Hello"}));
+  base::flat_map<SkColor, int> fragment_only_colors =
+      CountNonWhiteColors(DrawVisibleSelections(*engine, kPageIndex));
+  ASSERT_EQ(1u, fragment_only_colors.size());
+  const auto [fragment_color, fragment_only_pixels] =
+      *fragment_only_colors.begin();
+  ASSERT_EQ(
+      static_cast<SkColor>(
+          shared_highlighting::kFragmentTextBackgroundColorARGB),
+      fragment_color);
+  ASSERT_GT(fragment_only_pixels, 400);
+
+  // Now block-highlight "Hel", which partially overlaps "Hello".
+  engine->SetBlockHighlight({kPageIndex, 0}, {kPageIndex, 3});
+  base::flat_map<SkColor, int> overlapped_colors =
+      CountNonWhiteColors(DrawVisibleSelections(*engine, kPageIndex));
+
+  // Both highlight colors should be visible: the overlapping "Hel" is drawn in
+  // the block highlight color instead of the text fragment color, while the
+  // non-overlapping "lo" stays in the text fragment color.
+  ASSERT_EQ(2u, overlapped_colors.size());
+  auto it = overlapped_colors.find(fragment_color);
+  ASSERT_NE(it, overlapped_colors.end());
+  EXPECT_LT(it->second, fragment_only_pixels);
 }
 
 INSTANTIATE_TEST_SUITE_P(All,

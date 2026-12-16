@@ -4,35 +4,25 @@
 
 /* #css_wrapper_metadata_start
  * #type=style-lit
- * #import=//read-anything-side-panel.top-chrome/shared/sp_shared_style.css.js
  * #import=//resources/cr_elements/cr_shared_vars.css.js
- * #include=sp-shared-style
+ * #import=./dialog_shared.css.js
+ * #include=dialog-shared
  * #scheme=relative
  * #css_wrapper_metadata_end */
 
-:host {
-  display: block;
-  /* Match the Reading Mode toolbar and its menus rather than the WebUI
-     default (Roboto). */
-  font-family: var(--immersive-menu-font,
-      'Google Sans Text', 'Google Sans', system-ui, sans-serif);
-}
-
 #aiFeedbackDialog {
-  --cr-dialog-background-color: var(--color-side-panel-content-background);
-  --cr-dialog-button-container-padding-bottom: 20px;
-  --cr-dialog-button-container-padding-top: 12px;
-  --cr-dialog-width: min(320px, calc(100vw - 32px));
+  --cr-dialog-title-slot-padding-bottom: 4px;
 }
 
-#aiFeedbackDialog::part(dialog) {
-  overflow-x: hidden;
-}
-
-.dialog-title-bar {
+.dialog-title-row {
+  align-items: center;
   display: flex;
-  flex-direction: column;
   gap: 4px;
+}
+
+#backButton {
+  margin-inline-end: 0;
+  margin-inline-start: -8px;
 }
 
 .dialog-title {
@@ -44,20 +34,25 @@
 
 .dialog-subtitle {
   color: var(--color-sys-on-surface-variant, var(--cr-secondary-text-color));
+  flex-shrink: 0;
   font-size: 12px;
   font-weight: 400;
   line-height: 16px;
+  padding: 0 20px 16px;
 }
 
 .feedback-body {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
   padding-block-end: 8px;
 }
 
-.reason-checkbox {
-  --cr-checkbox-label-padding-start: 12px;
+#reasonGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.reason-checkbox,
+#otherOptionRow {
   align-items: center;
   border-radius: 8px;
   box-sizing: border-box;
@@ -65,9 +60,59 @@
   min-height: 40px;
   transition: background-color 150ms ease;
   width: 100%;
+}
+
+.reason-checkbox:hover,
+#otherOptionRow:hover {
+  background-color: var(--cr-hover-background-color);
+}
+
+.reason-checkbox {
+  --cr-checkbox-label-padding-start: 12px;
   padding: 4px 8px;
 }
 
-.reason-checkbox:hover {
-  background-color: var(--cr-hover-background-color);
+#otherOptionRow {
+  background: transparent;
+  border: none;
+  color: var(--color-sys-on-surface, var(--cr-primary-text-color));
+  cursor: pointer;
+  font: inherit;
+  justify-content: space-between;
+  padding-block: 8px;
+  /* Aligns the "Other" label with the checkbox text column (8px row padding +
+     16px checkbox + 12px label gap + 2px optical inset). */
+  padding-inline: 38px 8px;
+  text-align: start;
+}
+
+#otherOptionRow:focus-visible {
+  outline: 2px solid var(--cr-focus-outline-color);
+  outline-offset: -2px;
+}
+
+#otherOptionRow cr-icon {
+  --iron-icon-fill-color:
+    var(--color-sys-on-surface-variant, var(--cr-secondary-text-color));
+  --iron-icon-height: 20px;
+  --iron-icon-width: 20px;
+}
+
+:host-context([dir=rtl]) #otherOptionRow cr-icon {
+  transform: scaleX(-1);
+}
+
+#otherFeedbackInput {
+  --cr-textarea-autogrow-max-height: min(240px, 40vh);
+  width: 100%;
+}
+
+@media (forced-colors: active) {
+  #backButton {
+    --cr-icon-button-fill-color: ButtonText;
+  }
+
+  #otherOptionRow cr-icon {
+    --iron-icon-fill-color: ButtonText;
+  }
 }

@@ -73,6 +73,8 @@ class HorizontalTabStripRegionViewOld : public TabStripRegionView {
   TabStripComboButton* combo_button() { return combo_button_; }
 
   // TabStripRegionView:
+  agents::AgentToolbarButtonsContainer* GetAgentToolbarButtonsContainer()
+      override;
   void InitializeTabStrip() override;
   void ResetTabStrip() override;
   gfx::Size GetMinimumSize() const override;
@@ -109,6 +111,11 @@ class HorizontalTabStripRegionViewOld : public TabStripRegionView {
   std::unique_ptr<ExpandOnHoverLock> GetExpandOnHoverLock(
       ExpandOnHoverLockType lock_type) override;
   void OnGlassFrameEligibilityChanged(bool is_eligible) override;
+
+  // TabHoverCardHost:
+  int GetShowDelayWidth(
+      const HoverCardAnchorTarget* anchor_target) const override;
+  bool IsTabStripFocused() const override;
 
   bool HasLeadingButtons() const;
 
@@ -166,6 +173,8 @@ class HorizontalTabStripRegionViewNew : public BaseTabStripRegionView {
   views::Button* new_tab_button_for_testing();
 
   // TabStripRegionView:
+  agents::AgentToolbarButtonsContainer* GetAgentToolbarButtonsContainer()
+      override;
   gfx::Size GetMinimumSize() const override;
   gfx::Size CalculatePreferredSize(
       const views::SizeBounds& available_size) const override;
@@ -174,6 +183,7 @@ class HorizontalTabStripRegionViewNew : public BaseTabStripRegionView {
   gfx::Point GetLinkDropArrowPosition(
       const BrowserRootView::DropIndex& drop_index,
       DropArrow::Direction* direction) override;
+  void OnGlassFrameEligibilityChanged(bool is_eligible) override;
 
  private:
   void AddTabStripView(std::unique_ptr<views::View> view) override;

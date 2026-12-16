@@ -41,6 +41,7 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/types/expected.h"
 #include "base/types/optional_ref.h"
+#include "build/build_config.h"
 #include "build/buildflag.h"
 #include "components/autofill/core/browser/autofill_field.h"
 #include "components/autofill/core/browser/autofill_format_string.h"
@@ -323,12 +324,11 @@ std::u16string GetLabelValueForCrowdsourcing(
 
 void PopulateRandomizedFieldMetadata(
     const RandomizedEncoder& encoder,
-    const FormStructure& form,
+    FormSignature form_signature,
     const AutofillField& field,
     AutofillRandomizedFieldMetadata* metadata) {
   // Shorthand for encoding values.
-  auto encode_value = [&, form_signature = form.form_signature(),
-                       field_signature = field.GetFieldSignature()](
+  auto encode_value = [&, field_signature = field.GetFieldSignature()](
                           std::string_view data_type, auto data_value,
                           AutofillRandomizedValue* output) {
     EncodeRandomizedValue(encoder, form_signature, field_signature, data_type,
@@ -504,13 +504,11 @@ bool IsSupportedInServerCommunication(FormControlType type) {
 // Encodes the fields of `upload_fields` in the in-out parameter `upload`.
 // Helper function for EncodeUploadRequest().
 void EncodeFormFieldsForUpload(
-    const FormStructure& form,
+    FormSignature metadata_form_signature,
     base::optional_ref<const RandomizedEncoder> encoder,
     const std::map<FieldGlobalId, EncodeUploadRequestOptions::Field>& fields,
     base::span<const AutofillField* const> upload_fields,
     AutofillUploadContents* upload) {
-  DCHECK(!IsMalformed(form));
-
   for (const AutofillField* const field : upload_fields) {
     const EncodeUploadRequestOptions::Field* field_options = nullptr;
     if (auto it = fields.find(field->global_id()); it != fields.end()) {
@@ -541,6 +539,11 @@ void EncodeFormFieldsForUpload(
                                              field->value());
     }
 
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+    added_field->mutable_traits()->set_triggers_javascript_autofill(
+        field->did_trigger_javascript_autofill());
+#endif
+
     if (field_options) {
       for (const auto& [type, string] : field_options->format_strings) {
         DCHECK(AutofillFormatString::IsValid(string, type));
@@ -558,7 +561,7 @@ void EncodeFormFieldsForUpload(
 
     if (encoder.has_value()) {
       PopulateRandomizedFieldMetadata(
-          *encoder, form, *field,
+          *encoder, metadata_form_signature, *field,
           added_field->mutable_randomized_field_metadata());
     }
 
@@ -1087,8 +1090,8 @@ std::vector<AutofillUploadContents> EncodeUploadRequest(
   std::erase_if(upload_fields, [](const AutofillField* field) {
     return !IsSupportedInServerCommunication(field->form_control_type());
   });
-  EncodeFormFieldsForUpload(form, options.encoder, options.fields,
-                            upload_fields, &upload);
+  EncodeFormFieldsForUpload(form.form_signature(), options.encoder,
+                            options.fields, upload_fields, &upload);
   std::vector<AutofillUploadContents> uploads = {std::move(upload)};
 
   // Build AutofillUploadContents for the renderer forms that have been
@@ -1128,9 +1131,15 @@ std::vector<AutofillUploadContents> EncodeUploadRequest(
                        return field->renderer_form_id() !=
                               (*subform_begin)->renderer_form_id();
                      });
+    const FormSignature metadata_form_signature =
+        options.encoder.has_value() &&
+                base::FeatureList::IsEnabled(
+                    features::kAutofillBetterMetadataRandomizationAndThrottling)
+            ? FormSignature(upload_content.form_signature())
+            : form.form_signature();
     // SAFETY: The iterators are from the same container.
     EncodeFormFieldsForUpload(
-        form, options.encoder, options.fields,
+        metadata_form_signature, options.encoder, options.fields,
         base::span(upload_fields)
             .subspan(
                 static_cast<size_t>(
@@ -1181,8 +1190,7 @@ ServerPredictions::ServerPredictions(
     std::map<std::pair<FormSignature, FieldSignature>,
              std::deque<FieldSuggestion>>& field_signature_map,
     const FormData& form)
-    : version_(form.version()),
-      may_run_autofill_ai_model_(may_run_autofill_ai_model) {
+    : may_run_autofill_ai_model_(may_run_autofill_ai_model) {
   predictions_ =
       base::MakeFlatMap<FieldGlobalId, std::optional<FieldSuggestion>>(
           form.fields(), {}, [&](const FormFieldData& field) {
@@ -1204,10 +1212,6 @@ ServerPredictions& ServerPredictions::operator=(ServerPredictions&&) = default;
 ServerPredictions::~ServerPredictions() = default;
 
 void ServerPredictions::ApplyTo(FormStructure& form) const {
-  if (version_ < form.last_successfully_queried_version()) {
-    return;
-  }
-  form.set_last_successfully_queried_version(version_);
   form.set_may_run_autofill_ai_model(may_run_autofill_ai_model_);
 
   // Fields can share the same field signature. This map records for each
@@ -1282,8 +1286,7 @@ std::vector<ServerPredictions> ParseServerPredictionsFromQueryResponse(
     std::string_view payload,
     base::span<const FormData> forms,
     const std::vector<FormSignature>& queried_form_signatures,
-    LogManager* log_manager,
-    bool ignore_small_forms) {
+    LogManager* log_manager) {
   std::string decoded_payload;
   if (!base::Base64Decode(payload, &decoded_payload)) {
     DVLOG(1) << "Could not decode payload from base64 to bytes";
@@ -1305,8 +1308,7 @@ std::vector<ServerPredictions> ParseServerPredictionsFromQueryResponse(
   // Suppress crowdsourced suggestions for small forms if the form does
   // not contain non-address fields (meaning it is an address-only
   // form).
-  if (ignore_small_forms &&
-      base::FeatureList::IsEnabled(
+  if (base::FeatureList::IsEnabled(
           features::kAutofillMoveSmallFormLogicToClient)) {
     for (AutofillQueryResponse::FormSuggestion& form_suggestion :
          *response.mutable_form_suggestions()) {

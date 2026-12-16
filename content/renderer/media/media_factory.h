@@ -6,6 +6,7 @@
 #define CONTENT_RENDERER_MEDIA_MEDIA_FACTORY_H_
 
 #include <memory>
+#include <string>
 
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
@@ -14,9 +15,7 @@
 #include "build/buildflag.h"
 #include "build/chromecast_buildflags.h"
 #include "components/viz/common/surfaces/surface_id.h"
-#include "media/base/key_system_info.h"
 #include "media/base/key_systems.h"
-#include "media/base/key_systems_support_registration.h"
 #include "media/base/media_player_logging_id.h"
 #include "media/base/renderer_factory_selector.h"
 #include "media/base/routing_token_callback.h"
@@ -61,6 +60,7 @@ namespace media {
 class CdmFactory;
 class DecoderFactory;
 class DefaultDecoderFactory;
+class KeySystemsImpl;
 class MediaLog;
 class MediaObserver;
 class RemotePlaybackClientWrapper;
@@ -69,6 +69,7 @@ class RendererWebMediaPlayerDelegate;
 
 namespace content {
 
+class KeySystemSupportClient;
 class RenderFrameImpl;
 class MediaInterfaceFactory;
 struct RenderFrameMediaPlaybackOptions;
@@ -119,6 +120,11 @@ class MediaFactory {
   // Can be dereferenced only on the media thread.
   base::WeakPtr<media::DecoderFactory> GetDecoderFactory();
 
+  // Called when a new document commits in `render_frame_`. Drops the
+  // connection to the old document's `KeySystemSupport` in the browser, which
+  // is per document. The next EME query connects to the new document's one.
+  void ResetKeySystemSupport();
+
  private:
   // Initializes `decoder_factory_` if it hasn't been initialized yet.
   void EnsureDecoderFactory();
@@ -152,11 +158,12 @@ class MediaFactory {
   media::mojom::RemoterFactory* GetRemoterFactory();
 #endif
 
-  // Initializes the key systems remote and receivers.
-  std::unique_ptr<media::KeySystemSupportRegistration> GetSupportedKeySystems(
-      media::GetSupportedKeySystemsCB cb);
-
   media::KeySystems* GetKeySystems();
+
+  // Requests the capabilities of `key_system` from the browser, on the
+  // connection that set the observer. The first request in a document also
+  // starts observing.
+  void RequestKeySystemCapabilities(const std::string& key_system);
 
   media::CdmFactory* GetCdmFactory();
 
@@ -181,10 +188,18 @@ class MediaFactory {
   raw_ptr<media::RendererWebMediaPlayerDelegate, DanglingUntriaged>
       media_player_delegate_ = nullptr;
 
-  // The `KeySystems` to be used by `web_encrypted_media_client_`. This object
-  // must outlive `web_encrypted_media_client_` and `cdm_factory_` since they
-  // reference it.
-  std::unique_ptr<media::KeySystems> key_systems_;
+  // The `KeySystemsImpl` to be used by `web_encrypted_media_client_`. This
+  // object must outlive `web_encrypted_media_client_` and `cdm_factory_` since
+  // they reference it.
+  std::unique_ptr<media::KeySystemsImpl> key_systems_;
+
+  // Initialized on the first `RequestKeySystemCapabilities()` in each document,
+  // and reset when a new document commits. `key_system_support_client_` may be
+  // null for embedders that report key systems synchronously without Mojo, so
+  // `is_key_system_support_initialized_` tracks whether initialization has
+  // already run. Declared after `key_systems_`, which it pushes updates to.
+  bool is_key_system_support_initialized_ = false;
+  std::unique_ptr<KeySystemSupportClient> key_system_support_client_;
 
   // The CDM and decoder factory attached to this frame, lazily initialized.
   std::unique_ptr<media::DefaultDecoderFactory> decoder_factory_;

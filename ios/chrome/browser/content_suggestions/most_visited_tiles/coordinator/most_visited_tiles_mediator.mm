@@ -250,10 +250,6 @@ NSUInteger CountCustomLinksBefore(NSArray<MostVisitedItem*>* items,
 
 #pragma mark - Accessors & Mutators
 
-- (MostVisitedTilesConfig*)mostVisitedTilesConfig {
-  return _mostVisitedConfig;
-}
-
 - (void)setConsumer:(id<ContentSuggestionsConsumer>)consumer {
   _consumer = consumer;
   if (IsNTPRedesignEnabled() && _consumer && _mostVisitedConfig) {
@@ -520,6 +516,28 @@ NSUInteger CountCustomLinksBefore(NSArray<MostVisitedItem*>* items,
                      [weakSelf undoPinOrEditSiteWithOldAimIndex:oldAimIndex];
                    }];
   return PinnedSiteMutationResult::kSuccess;
+}
+
+- (void)reactivateAIMTile {
+  CHECK(IsAimAsMvtDebugReactivateEnabled());
+  if (!_aiModeButtonService->IsButtonAvailable()) {
+    return;
+  }
+  if (_prefService->GetInteger(prefs::kIosMostVisitedAiModeTileIndex) >= 0) {
+    return;
+  }
+  if (_lastMostVisitedTiles.has_value()) {
+    for (const ntp_tiles::NTPTile& tile : _lastMostVisitedTiles.value()) {
+      if (tile.source == TileSource::CUSTOM_LINKS &&
+          IsAimZeroStateURL(tile.url)) {
+        return;
+      }
+    }
+  }
+  _prefService->SetInteger(prefs::kIosMostVisitedAiModeTileIndex, 0);
+  if (_lastMostVisitedTiles.has_value()) {
+    [self buildMostVisitedItemsFromTiles:_lastMostVisitedTiles.value()];
+  }
 }
 
 #pragma mark - Private

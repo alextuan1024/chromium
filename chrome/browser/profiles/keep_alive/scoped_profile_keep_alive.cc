@@ -9,6 +9,7 @@
 #include "base/debug/crash_logging.h"
 #include "base/debug/dump_without_crashing.h"
 #include "base/feature_list.h"
+#include "base/memory/ptr_util.h"
 #include "base/memory/weak_ptr.h"
 #include "chrome/browser/browser_features.h"
 #include "chrome/browser/browser_process.h"
@@ -52,7 +53,7 @@ ScopedProfileKeepAlive::ScopedProfileKeepAlive(Profile* profile,
 }
 
 ScopedProfileKeepAlive::~ScopedProfileKeepAlive() {
-  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
+  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M164);
   if (!base::FeatureList::IsEnabled(features::kDestroyProfileOnBrowserClose)) {
     // Decrementing the refcount won't cause Profile destruction in this
     // configuration, so we don't need to post a task.

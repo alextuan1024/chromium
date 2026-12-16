@@ -31,7 +31,6 @@ import org.chromium.base.Log;
 import org.chromium.base.ResettersForTesting;
 import org.chromium.base.metrics.RecordHistogram;
 import org.chromium.base.metrics.RecordUserAction;
-import org.chromium.base.shared_preferences.SharedPreferencesManager;
 import org.chromium.base.supplier.NullableObservableSupplier;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
@@ -48,13 +47,9 @@ import org.chromium.chrome.browser.ntp_customization.theme.theme_collections.Cus
 import org.chromium.chrome.browser.ntp_customization.theme.upload_image.BackgroundImageInfo;
 import org.chromium.chrome.browser.ntp_customization.theme_sync.CrossDeviceThemeTracker;
 import org.chromium.chrome.browser.ntp_customization.theme_sync.data.NtpBackgroundDataBase;
-import org.chromium.chrome.browser.ntp_customization.theme_sync.data.NtpBackgroundDataColor;
-import org.chromium.chrome.browser.ntp_customization.theme_sync.data.NtpBackgroundDataCustomizedColor;
 import org.chromium.chrome.browser.ntp_customization.theme_sync.data.NtpBackgroundDataImageBase;
 import org.chromium.chrome.browser.ntp_customization.theme_sync.data.NtpBackgroundDataThemeCollection;
 import org.chromium.chrome.browser.ntp_customization.theme_sync.data.PlatformType;
-import org.chromium.chrome.browser.preferences.ChromePreferenceKeys;
-import org.chromium.chrome.browser.preferences.ChromeSharedPreferences;
 import org.chromium.chrome.browser.preferences.Pref;
 import org.chromium.chrome.browser.prefs.LocalStatePrefs;
 import org.chromium.chrome.browser.profiles.Profile;
@@ -137,30 +132,6 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
             return mTheme;
         }
 
-        SyncedSetupSettings rebindContext(Context context) {
-            if (mTheme instanceof NtpBackgroundDataColor color) {
-                return new SyncedSetupSettings(
-                        mPrefs,
-                        new NtpBackgroundDataColor(
-                                context,
-                                color.getPlatformType(),
-                                color.getThemeColorId(),
-                                color.isChromeColorDailyRefreshEnabled()));
-            }
-            if (mTheme instanceof NtpBackgroundDataCustomizedColor customColor) {
-                return new SyncedSetupSettings(
-                        mPrefs,
-                        new NtpBackgroundDataCustomizedColor(
-                                context,
-                                customColor.getPlatformType(),
-                                customColor.getPrimaryColorLight(),
-                                customColor.getPrimaryColorDark(),
-                                customColor.getNtpBackgroundColorLight(),
-                                customColor.getNtpBackgroundColorDark()));
-            }
-            return this;
-        }
-
         @Override
         public boolean equals(@Nullable Object o) {
             if (this == o) return true;
@@ -198,9 +169,8 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
      *       CrossDeviceSettingImporter} instance.
      *   <li>We also cannot rely on the new {@link Activity} re-running the import from scratch,
      *       because {@link #showSnackbarAfterDialogs} has already marked {@code
-     *       CROSS_DEVICE_IMPORTED_*} as {@code true} in {@link SharedPreferencesManager} (and for
-     *       Undo/Redo, {@link #applySettings} has already overwritten the user's prior
-     *       preferences/theme).
+     *       CROSS_DEVICE_IMPORT_FINISHED_*} prefs as {@code true} (and for Undo/Redo, {@link
+     *       #applySettings} has already overwritten the user's prior preferences/theme).
      * </ul>
      *
      * <p>Lifecycle:
@@ -339,10 +309,11 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
     /**
      * Returns whether {@link CrossDeviceSettingImporter} has any pending import or snackbar work
      * and should be instantiated.
+     *
+     * @param profile The regular {@link Profile} whose import state should be checked.
      */
-    public static boolean shouldCreateImporter() {
-        return sPendingSnackbar != null
-                || !hasImportedAllSettings(ChromeSharedPreferences.getInstance());
+    public static boolean shouldCreateImporter(Profile profile) {
+        return sPendingSnackbar != null || !hasImportedAllSettings(UserPrefs.get(profile));
     }
 
     /**
@@ -463,16 +434,15 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
         ensureNtpCustomizationConfigManagerInitialized();
         PendingSnackbar pending = sPendingSnackbar;
         setPendingSnackbar(null);
-        SyncedSetupSettings settingsToApply = pending.settingsToApply.rebindContext(mContext);
+        SyncedSetupSettings settingsToApply = pending.settingsToApply;
         mIsRestoringPendingSnackbar = true;
         if (pending.isRedo) {
             showOfferRedoSnackbarAfterDialogs(
                     profile, settingsToApply, pending.hadThemeChange, pending.nonNtp);
         } else if (pending.previousSettings != null) {
-            SyncedSetupSettings previousSettings = pending.previousSettings.rebindContext(mContext);
             settingsToApply = maybeUpdateSettingsWithDownloadedTheme(settingsToApply);
             showOfferUndoSnackbarAfterDialogs(
-                    profile, previousSettings, settingsToApply, pending.nonNtp);
+                    profile, pending.previousSettings, settingsToApply, pending.nonNtp);
         } else {
             showOfferApplySnackbarAfterDialogs(profile, settingsToApply, pending.nonNtp);
         }
@@ -496,7 +466,7 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
         @Nullable Profile profile = currentTab.getProfile();
         if (profile == null || profile.isOffTheRecord()) return;
 
-        SharedPreferencesManager sharedPrefManager = ChromeSharedPreferences.getInstance();
+        PrefService prefService = UserPrefs.get(profile);
         boolean isCurrentTabNtp = UrlUtilities.isNtpUrl(currentTab.getUrl());
 
         if (sPendingSnackbar != null && matchesCurrentTask(sPendingSnackbar.taskId)) {
@@ -511,7 +481,7 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
                 return;
             }
             boolean needsNtpImport =
-                    isCurrentTabNtp && wasNonNtp && !hasImportedAllSettings(sharedPrefManager);
+                    isCurrentTabNtp && wasNonNtp && !hasImportedAllSettings(prefService);
             if (!needsNtpImport) {
                 return;
             }
@@ -527,9 +497,7 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
             }
             return;
         }
-        if (nonNtp
-                ? hasImportedNonNtpSettings(sharedPrefManager)
-                : hasImportedAllSettings(sharedPrefManager)) {
+        if (nonNtp ? hasImportedNonNtpSettings(prefService) : hasImportedAllSettings(prefService)) {
             return;
         }
 
@@ -731,10 +699,8 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
                     availableImmediately);
         }
         boolean nonNtp = !UrlUtilities.isNtpUrl(tab.getUrl());
-        SharedPreferencesManager sharedPrefManager = ChromeSharedPreferences.getInstance();
-        if (nonNtp
-                ? hasImportedNonNtpSettings(sharedPrefManager)
-                : hasImportedAllSettings(sharedPrefManager)) {
+        PrefService prefService = UserPrefs.get(profile);
+        if (nonNtp ? hasImportedNonNtpSettings(prefService) : hasImportedAllSettings(prefService)) {
             return;
         }
 
@@ -759,7 +725,7 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
             // Neither "Settings" sync nor "Themes" sync is configured in the user's account.
             // We already know that dependencies became "ready", so we are now done.
             markCrossDeviceSettingImportComplete(
-                    nonNtp, CrossDeviceSettingImportOutcome.SYNC_NOT_CONFIGURED);
+                    profile, nonNtp, CrossDeviceSettingImportOutcome.SYNC_NOT_CONFIGURED);
             return;
         }
 
@@ -788,46 +754,28 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
         }
     }
 
-    private static boolean hasImportedAllSettings(SharedPreferencesManager sharedPrefManager) {
-        return sharedPrefManager.readBoolean(
-                ChromePreferenceKeys.CROSS_DEVICE_IMPORTED_ALL_SETTINGS, /* defaultValue= */ true);
+    private static boolean hasImportedAllSettings(PrefService prefService) {
+        return prefService.getBoolean(Pref.CROSS_DEVICE_IMPORT_FINISHED_ALL_SETTINGS);
     }
 
-    private static boolean hasImportedNonNtpSettings(SharedPreferencesManager sharedPrefManager) {
-        if (hasImportedAllSettings(sharedPrefManager)) {
-            return true;
-        }
-        if (sharedPrefManager.contains(
-                ChromePreferenceKeys.CROSS_DEVICE_IMPORTED_NON_NTP_SETTINGS)) {
-            return sharedPrefManager.readBoolean(
-                    ChromePreferenceKeys.CROSS_DEVICE_IMPORTED_NON_NTP_SETTINGS,
-                    /* defaultValue= */ true);
-        }
-        boolean oldValue =
-                sharedPrefManager.readBoolean(
-                        ChromePreferenceKeys.CROSS_DEVICE_IMPORTED_BOTTOM_OMNIBOX,
-                        /* defaultValue= */ false);
-        sharedPrefManager.writeBoolean(
-                ChromePreferenceKeys.CROSS_DEVICE_IMPORTED_NON_NTP_SETTINGS, oldValue);
-        sharedPrefManager.removeKey(ChromePreferenceKeys.CROSS_DEVICE_IMPORTED_BOTTOM_OMNIBOX);
-        return oldValue;
+    private static boolean hasImportedNonNtpSettings(PrefService prefService) {
+        return hasImportedAllSettings(prefService)
+                || prefService.getBoolean(Pref.CROSS_DEVICE_IMPORT_FINISHED_NON_NTP_SETTINGS);
     }
 
     /**
      * Marks (possibly only some of the) cross-device setting imports as complete.
      *
+     * @param profile The regular {@link Profile} whose import state should be updated.
      * @param nonNtp Whether only settings that affect non-NTP pages are in scope.
      */
     private static void markCrossDeviceSettingImportComplete(
-            boolean nonNtp, @CrossDeviceSettingImportOutcome int reason) {
+            Profile profile, boolean nonNtp, @CrossDeviceSettingImportOutcome int reason) {
         recordOutcome(reason);
-        SharedPreferencesManager sharedPrefManager = ChromeSharedPreferences.getInstance();
-
-        sharedPrefManager.writeBoolean(
-                ChromePreferenceKeys.CROSS_DEVICE_IMPORTED_NON_NTP_SETTINGS, true);
+        PrefService prefService = UserPrefs.get(profile);
+        prefService.setBoolean(Pref.CROSS_DEVICE_IMPORT_FINISHED_NON_NTP_SETTINGS, true);
         if (!nonNtp) {
-            sharedPrefManager.writeBoolean(
-                    ChromePreferenceKeys.CROSS_DEVICE_IMPORTED_ALL_SETTINGS, true);
+            prefService.setBoolean(Pref.CROSS_DEVICE_IMPORT_FINISHED_ALL_SETTINGS, true);
         }
     }
 
@@ -835,11 +783,12 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
      * Shows {@code snackbar} now if there are no dialogs, or waits until the last dialog is
      * dismissed and then shows it.
      *
+     * @param profile The {@link Profile} whose import state is marked complete.
      * @param snackbar The {@link Snackbar} to show.
      * @param nonNtp Whether this snackbar only encompasses settings that affect non-NTP pages.
      */
     @VisibleForTesting
-    public void showSnackbarAfterDialogs(Snackbar snackbar, boolean nonNtp) {
+    public void showSnackbarAfterDialogs(Profile profile, Snackbar snackbar, boolean nonNtp) {
         ModalDialogManager modalDialogManager = mModalDialogManagerSupplier.get();
         if (modalDialogManager == null) return;
 
@@ -859,14 +808,16 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
                             mModalDialogManagerBeingObserved = null;
                             snackbarManager.showSnackbar(snackbar);
                             markCrossDeviceSettingImportComplete(
-                                    nonNtp, CrossDeviceSettingImportOutcome.SNACKBAR_SHOWN);
+                                    profile,
+                                    nonNtp,
+                                    CrossDeviceSettingImportOutcome.SNACKBAR_SHOWN);
                         }
                     };
             modalDialogManager.addObserver(mModalDialogObserver);
         } else {
             snackbarManager.showSnackbar(snackbar);
             markCrossDeviceSettingImportComplete(
-                    nonNtp, CrossDeviceSettingImportOutcome.SNACKBAR_SHOWN);
+                    profile, nonNtp, CrossDeviceSettingImportOutcome.SNACKBAR_SHOWN);
         }
     }
 
@@ -893,6 +844,7 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
      *       Snackbar}.
      * </ul>
      *
+     * @param profile The {@link Profile} whose import state is marked complete.
      * @param messageResId String resource ID for the snackbar body text.
      * @param actionResId String resource ID for the snackbar action button ("Apply", "Undo",
      *     "Redo").
@@ -904,6 +856,7 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
      *     available.
      */
     private void showActionSnackbarAfterDialogs(
+            Profile profile,
             @StringRes int messageResId,
             @StringRes int actionResId,
             int umaIdentifier,
@@ -934,7 +887,7 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
                                 umaIdentifier)
                         .setAction(mContext.getString(actionResId), Map.of())
                         .setAnimateIn(!mIsRestoringPendingSnackbar);
-        showSnackbarAfterDialogs(snackbar, nonNtp);
+        showSnackbarAfterDialogs(profile, snackbar, nonNtp);
     }
 
     /**
@@ -954,7 +907,7 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
             showOfferApplySnackbarAfterDialogs(profile, settingsToApply, nonNtp);
         } else {
             markCrossDeviceSettingImportComplete(
-                    nonNtp, CrossDeviceSettingImportOutcome.NO_SETTINGS_TO_IMPORT);
+                    profile, nonNtp, CrossDeviceSettingImportOutcome.NO_SETTINGS_TO_IMPORT);
         }
     }
 
@@ -962,18 +915,18 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
     void showOfferApplySnackbarAfterDialogs(
             Profile profile, SyncedSetupSettings settingsToApply, boolean nonNtp) {
         int taskId = getTaskId();
-        Context contextToRebind = getContextForPendingSnackbar();
         @Nullable PendingSnackbar pendingSnackbar =
                 taskId != INVALID_TASK_ID
                         ? new PendingSnackbar(
                                 /* isRedo= */ false,
                                 /* previousSettings= */ null,
-                                settingsToApply.rebindContext(contextToRebind),
+                                settingsToApply,
                                 /* hadThemeChange= */ false,
                                 nonNtp,
                                 taskId)
                         : null;
         showActionSnackbarAfterDialogs(
+                profile,
                 R.string.synced_set_up_snackbar_ask_to_apply,
                 R.string.apply,
                 UMA_CROSS_DEVICE_SETTING_IMPORT,
@@ -1005,7 +958,7 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
             Profile profile, SyncedSetupSettings settingsToApply, boolean nonNtp) {
         if (!shouldShowSnackbar(profile, settingsToApply, nonNtp)) {
             markCrossDeviceSettingImportComplete(
-                    nonNtp, CrossDeviceSettingImportOutcome.NO_SETTINGS_TO_IMPORT);
+                    profile, nonNtp, CrossDeviceSettingImportOutcome.NO_SETTINGS_TO_IMPORT);
             return;
         }
 
@@ -1069,7 +1022,8 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
                     nonNtp);
             return;
         }
-        @Nullable ImageFetcher imageFetcher = NtpCustomizationUtils.createImageFetcher(profile);
+        @Nullable ImageFetcher imageFetcher =
+                NtpCustomizationUtils.createNetworkImageFetcher(profile);
         if (imageFetcher == null) {
             applyAndNotifySettingImport(
                     profile,
@@ -1102,7 +1056,7 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
                                         ? candidateCollection.getPrimaryColor()
                                         : NtpCustomizationUtils.getContentBasedSeedColor(bitmap);
                         @Nullable String fileIdHash =
-                                NtpCustomizationUtils.getFileName(info.backgroundUrl.getPath());
+                                NtpCustomizationUtils.getFileIdHashFromUrl(info.backgroundUrl);
                         // TODO(crbug.com/517615321): Preserve seed color and browser color variant
                         // from candidateCollection (or set UNSPECIFIED when extracted from bitmap)
                         // once NtpBackgroundDataThemeCollection stores them.
@@ -1113,7 +1067,8 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
                                         backgroundImageInfo,
                                         bitmap,
                                         primaryColor,
-                                        fileIdHash);
+                                        fileIdHash,
+                                        profile.getBaseName());
                     }
                     // Re-enter with the decoded bitmap (or null theme if the fetch failed) so
                     // needsCrossOsThemeImageFetch is false and the Undo snackbar caches the
@@ -1123,11 +1078,6 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
                             new SyncedSetupSettings(settingsToApply.getPrefs(), resolvedTheme),
                             effectiveNonNtp);
                 });
-    }
-
-    private Context getContextForPendingSnackbar() {
-        Context appContext = mContext.getApplicationContext();
-        return appContext != null ? appContext : mContext;
     }
 
     /**
@@ -1255,6 +1205,7 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
         // non-null once NtpSyncedThemeManager extracts the seed color from the bitmap, so the
         // bitmap is only rejected when both colors are non-null and differ. With daily refresh the
         // color isn't compared, since it follows the image.
+        // TODO(crbug.com/595240120): Also check that both use the same profile base name.
         if (!targetCollection.isSameThemeAcrossDevices(downloadedCollection)
                 || !targetCollection.hasSameImage(downloadedCollection)) {
             return null;
@@ -1275,7 +1226,8 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
                 targetCollection.getPrimaryColor() != null
                         ? targetCollection.getPrimaryColor()
                         : downloadedCollection.getPrimaryColor(),
-                downloadedCollection.getFileIdHash());
+                downloadedCollection.getFileIdHash(),
+                downloadedCollection.getProfileBaseName());
     }
 
     @VisibleForTesting
@@ -1285,18 +1237,18 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
             SyncedSetupSettings settingsToApply,
             boolean nonNtp) {
         int taskId = getTaskId();
-        Context contextToRebind = getContextForPendingSnackbar();
         @Nullable PendingSnackbar pendingSnackbar =
                 taskId != INVALID_TASK_ID
                         ? new PendingSnackbar(
                                 /* isRedo= */ false,
-                                currentSettings.rebindContext(contextToRebind),
-                                settingsToApply.rebindContext(contextToRebind),
+                                currentSettings,
+                                settingsToApply,
                                 /* hadThemeChange= */ false,
                                 nonNtp,
                                 taskId)
                         : null;
         showActionSnackbarAfterDialogs(
+                profile,
                 R.string.synced_set_up_snackbar_applied_confirmation,
                 R.string.undo,
                 UMA_CROSS_DEVICE_SETTING_UNDO,
@@ -1383,18 +1335,18 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
             boolean hadThemeChange,
             boolean nonNtp) {
         int taskId = getTaskId();
-        Context contextToRebind = getContextForPendingSnackbar();
         @Nullable PendingSnackbar pendingSnackbar =
                 taskId != INVALID_TASK_ID
                         ? new PendingSnackbar(
                                 /* isRedo= */ true,
                                 /* previousSettings= */ null,
-                                settingsToApply.rebindContext(contextToRebind),
+                                settingsToApply,
                                 hadThemeChange,
                                 nonNtp,
                                 taskId)
                         : null;
         showActionSnackbarAfterDialogs(
+                profile,
                 R.string.synced_set_up_snackbar_removed_confirmation,
                 R.string.redo,
                 UMA_CROSS_DEVICE_SETTING_REDO,
@@ -1453,7 +1405,7 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
     boolean isThemeFeatureEnabled() {
         return ChromeFeatureList.sXplatSyncedSetupThemes.isEnabled()
                 && ChromeFeatureList.sNewTabPageCustomizationThemeSync.isEnabled()
-                && NtpCustomizationUtils.isNtpThemeCustomizationEnabledByPolicy();
+                && NtpCustomizationUtils.isNtpThemeEditableByUser();
     }
 
     /**
@@ -1671,7 +1623,7 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
         configManager.onBackgroundDataChanged(mContext, themeToApply);
         // Persist the user's selected background type so the imported theme survives app restarts.
         if (themeToApply != null) {
-            configManager.maybeSaveUserSelectedBackgroundTypeToSharedPreference(mContext);
+            configManager.maybeSaveUserSelectedBackgroundTypeToSharedPreference();
         }
         notifyApplyThemeChanges();
     }
@@ -1692,7 +1644,8 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
         PrefService userPrefs = UserPrefs.get(profile);
         if (userPrefs == null) return;
 
-        HomeModulesConfigManager homeModulesConfigManager = HomeModulesConfigManager.getInstance();
+        HomeModulesConfigManager homeModulesConfigManager =
+                HomeModulesConfigManager.getForProfile(profile);
 
         String allCardsPref = Pref.MAGIC_STACK_HOME_MODULE_ENABLED;
         @Nullable Object allCardsPrefValue = preferencesToApply.get(allCardsPref);
@@ -1790,7 +1743,6 @@ public class CrossDeviceSettingImporter implements TopResumedActivityChangedObse
             }
         }
         return themeTracker.getThemeForOsTypeAndFormFactor(
-                mContext,
                 bestMatch == null ? null : bestMatch.osType,
                 bestMatch == null ? null : bestMatch.formFactor);
     }

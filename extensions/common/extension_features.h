@@ -5,6 +5,8 @@
 #ifndef EXTENSIONS_COMMON_EXTENSION_FEATURES_H_
 #define EXTENSIONS_COMMON_EXTENSION_FEATURES_H_
 
+#include <string>
+
 #include "base/feature_list.h"
 #include "base/metrics/field_trial_params.h"
 #include "extensions/buildflags/buildflags.h"
@@ -37,14 +39,6 @@ namespace extensions_features {
 // NOTE(devlin): If there are consistently enough of these in flux, it might
 // make sense to have their own file.
 
-// Controls the return value of alarms.clearAll() API. If enabled,
-// alarms.clearAll() returns undefined, matching the new proposed behavior.
-// If disabled, alarms.clearAll() always returns true, matching legacy Chrome
-// behavior.
-// TODO(crbug.com/541711725): Remove after M160 and update alarms.clearAll()
-// in extensions/common/api/alarms.webidl to return Promise<undefined>.
-BASE_DECLARE_FEATURE(kApiAlarmsClearAllReturnUndefined);
-
 // Controls the availability of SplitView Extension APIs.
 BASE_DECLARE_FEATURE(kApiTabsSplitView);
 
@@ -75,6 +69,27 @@ BASE_DECLARE_FEATURE(kApiContextualTasksPrivateAba);
 
 // Controls the availability of the glicPrivate API.
 BASE_DECLARE_FEATURE(kApiGlicPrivate);
+
+// Controls the availability of conversation management and tab sharing in the
+// `glicPrivate` API.
+// TODO(b/584328556): Complete Extensions API review and Security/Privacy
+// sign-off before launching, enabling by default, or running any non-trivial
+// Finch experiment (such as on the Stable channel).
+BASE_DECLARE_FEATURE(kApiGlicPrivateTabSharing);
+
+// Feature parameters configuring the tab-sharing upload endpoints for
+// `kApiGlicPrivateTabSharing`. Consumers must validate any overridden URLs
+// (HTTPS and Google domain) before attaching an OAuth2 token.
+//
+// ProcessFile gRPC endpoint URL for uploading tab context metadata.
+extern const base::FeatureParam<std::string> kGlicTabSharingUploadGrpcUrlParam;
+// Scotty blob upload endpoint URL for uploading page context payloads.
+extern const base::FeatureParam<std::string>
+    kGlicTabSharingUploadScottyUrlParam;
+// Comma- or newline-separated URL substrings (with optional leading `*.`)
+// blocked from tab sharing and context extraction.
+extern const base::FeatureParam<std::string>
+    kGlicTabSharingDisableContextSharingListParam;
 
 // Controls the availability of the
 // `enterprise.reportingPrivate.onDataMaskingRulesTriggered` API.
@@ -140,6 +155,13 @@ BASE_DECLARE_FEATURE(kApiDesktopAndroidNativeMessagingBypassExtensionAllowlist);
 // `chrome.sidebar` API.
 BASE_DECLARE_FEATURE(kApiSidebar);
 
+// Controls the availability of the `agent` manifest key and the `chrome.agent`
+// API.
+BASE_DECLARE_FEATURE(kApiAgent);
+
+// Controls the availability of the experimental `chrome.agentProvider` API.
+BASE_DECLARE_FEATURE(kApiAgentProvider);
+
 ///////////////////////////////////////////////////////////////////////////////
 // Other Features
 ///////////////////////////////////////////////////////////////////////////////
@@ -190,6 +212,10 @@ BASE_DECLARE_FEATURE(kCWSReviewPromptingNativeUI);
 // requests the extension does not have host permissions for.
 BASE_DECLARE_FEATURE(kDeclarativeNetRequestRestrictResponseHeaderValueMatching);
 
+// Defers starting non-blocking extension service workers during initial
+// browser startup while the embedder reports startup deferral is active.
+BASE_DECLARE_FEATURE(kDeferExtensionServiceWorkerStartup);
+
 // If enabled, <webview>s will be allowed to request permission from an
 // embedding Chrome App to request access to Human Interface Devices.
 BASE_DECLARE_FEATURE(kEnableWebHidInWebView);
@@ -229,12 +255,23 @@ BASE_DECLARE_FEATURE(kExtensionDebuggerStrictPolicyRestrictions);
 // implications.
 BASE_DECLARE_FEATURE(kExtensionDownloaderPublisherProofByUpdateUrl);
 
+// If enabled, declarativeNetRequest.getDynamicRules() filters and serializes
+// rules to JSON on the extension file task runner, instead of building and
+// serializing a base::Value response on the UI thread.
+BASE_DECLARE_FEATURE(kExtensionGetDynamicRulesOffThread);
+
 // Allow e.g. .css files to use default_locale messages in WAR files via GUID.
 // TODO(crbug.com/435609878): Remove after m142. It's for safe m141 back merge.
 BASE_DECLARE_FEATURE(kExtensionLocalizationGuid);
 
 // A replacement key for declaring icons, in addition to supporting dark mode.
 BASE_DECLARE_FEATURE(kExtensionIconVariants);
+
+// Enables the `IsolatedModeForceInstalledExtensionsSettings` and
+// `IsolatedModeUserInstalledExtensionsSettings` policies in Enterprise Isolated
+// Mode. When disabled, extensions default to off and can be toggled by the
+// user, matching Incognito behavior.
+BASE_DECLARE_FEATURE(kExtensionIsolatedModeSettings);
 
 // Enables the "Allow site access" section in the extension install dialog which
 // lets the user choose site permissions.
@@ -253,6 +290,11 @@ BASE_DECLARE_FEATURE(kExtensionOpenTabSetInitiatorOrigin);
 // the 'registerProtocolHandler' Web API, defined in the Custom Handlers
 // section of the HTML specification.
 BASE_DECLARE_FEATURE(kExtensionProtocolHandlers);
+
+// If enabled, the response to a storage.get() call on an area backed by a
+// ValueStore is built and serialized to JSON on the backend task runner,
+// instead of being built and serialized as a base::Value on the UI thread.
+BASE_DECLARE_FEATURE(kExtensionStorageGetOffThread);
 
 // Enables extension support for the "tab" context menu, allowing extensions
 // to add custom items when right-clicking a tab.
@@ -291,6 +333,13 @@ BASE_DECLARE_FEATURE(kLaunchWindowsNativeHostsDirectly);
 // Controls whether omnibox extensions can use the new capability to intercept
 // input without needing keyword mode.
 BASE_DECLARE_FEATURE(kExperimentalOmniboxLabs);
+
+// Lets only the MIME handler extension, and extensions allowed to script
+// every page, inject scripts into the host document that embeds the
+// handler's viewer. Turning it off reports no owner for that document, so
+// every extension may script it as before.
+// TODO(crbug.com/587040704): Remove once the restriction has shipped.
+BASE_DECLARE_FEATURE(kRestrictScriptInjectionInMimeHandlerHostDocument);
 
 // Reports Extensions.WebRequest.KeepaliveRequestFinished when enabled.
 // Automatically disable extensions not included in the Safe Browsing CRX
@@ -415,14 +464,6 @@ BASE_DECLARE_FEATURE(kWebRequestSecurityInfo);
 // avoids unnecessary performance overhead and restores navigation
 // optimizations like preconnect.
 BASE_DECLARE_FEATURE(kOptimizeWebRequestProxy);
-
-// When enabled, the browser dispatches blocking webRequest events once per
-// renderer context (using the parent event name) instead of once per listener
-// (using per-listener synthetic sub-event names). The renderer matches
-// listeners itself, reports each blocking listener's response via the
-// `webRequestInternal.eventHandled` function, and signals completion with a
-// single `WebRequestHost.EventHandlingDone` mojo call per target.
-BASE_DECLARE_FEATURE(kWebRequestPerContextEventDispatch);
 
 // If enabled, `HashedExtensionId` uses SHA-256 hashes instead of SHA-1.
 BASE_DECLARE_FEATURE(kUseSha256ForExtensionHashes);

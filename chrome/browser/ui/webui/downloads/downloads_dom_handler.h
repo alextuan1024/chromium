@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 
+#include <memory>
 #include <set>
 #include <vector>
 
@@ -14,9 +15,9 @@
 #include "base/memory/weak_ptr.h"
 #include "base/time/time.h"
 #include "chrome/browser/download/download_danger_prompt.h"
-#include "chrome/browser/download/download_warning_desktop_hats_utils.h"
 #include "chrome/browser/ui/webui/downloads/downloads.mojom-forward.h"
 #include "chrome/browser/ui/webui/downloads/downloads_list_tracker.h"
+#include "chrome/browser/ui/webui/downloads/downloads_ui_platform_handlers.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "mojo/public/cpp/bindings/pending_receiver.h"
 #include "mojo/public/cpp/bindings/pending_remote.h"
@@ -47,7 +48,10 @@ enum class SafeBrowsingEsbDownloadRowPromoOutcome {
 // LINT.ThenChange(//tools/metrics/histograms/metadata/safe_browsing/enums.xml:SafeBrowsingEsbDownloadRowPromoOutcome)
 
 // The handler for Javascript messages related to the "downloads" view,
-// also observes changes to the download manager.
+// also observes changes to the download manager. Shared across desktop and
+// Android desktop; desktop-only dependencies (e.g. Views, `BrowserView`,
+// `BrowserWindowInterface`, `TabInterface`, desktop HaTS) must go behind
+// `downloads_ui_platform_handlers.h`.
 // TODO(calamity): Remove WebUIMessageHandler.
 class DownloadsDOMHandler : public content::WebContentsObserver,
                             public downloads::mojom::PageHandler {
@@ -124,7 +128,7 @@ class DownloadsDOMHandler : public content::WebContentsObserver,
   // ignored (if all preconditions are met).
   void MaybeTriggerDownloadWarningHatsSurvey(
       download::DownloadItem* item,
-      DownloadWarningHatsType survey_type);
+      downloads::WarningSurveyType survey_type);
 
   // Called when the downloads page is dismissed by closing the tab, or
   // navigating the tab to another page.
@@ -155,6 +159,8 @@ class DownloadsDOMHandler : public content::WebContentsObserver,
   bool render_process_gone_ = false;
 
   raw_ptr<content::WebUI> web_ui_;
+
+  std::unique_ptr<downloads::CujTracker> cuj_tracker_;
 
   mojo::Receiver<downloads::mojom::PageHandler> receiver_;
 

@@ -10,6 +10,7 @@
 #include "base/strings/string_util.h"
 #include "base/task/current_thread.h"
 #include "base/test/mock_callback.h"
+#include "base/test/run_until.h"
 #include "base/test/test_future.h"
 #include "base/test/with_feature_override.h"
 #include "build/build_config.h"
@@ -40,6 +41,8 @@
 #include "components/policy/core/common/policy_pref_names.h"
 #include "components/policy/core/common/policy_types.h"
 #include "components/policy/core/common/policy_utils.h"
+#include "components/policy/core/common/schema.h"
+#include "components/policy/core/common/schema_registry.h"
 #include "components/policy/policy_constants.h"
 #include "components/policy/resources/webui/mojom/policy.mojom-forward.h"
 #include "components/prefs/pref_service.h"
@@ -49,6 +52,7 @@
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "content/public/test/test_web_ui.h"
+#include "testing/gtest/include/gtest/gtest.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "url/gurl.h"
 
@@ -254,11 +258,11 @@ class PolicyTestHandlerTest : public base::test::WithFeatureOverride,
   content::EvalJsResult GetNumberOfRows() {
     const std::string getNumRowsJs =
         R"(
-          document
-            .querySelector('policy-test-table')
-            .shadowRoot
-            .querySelectorAll('policy-test-row')
-            .length;
+          (async () => {
+            const table = document.querySelector('policy-test-table');
+            await table.updateComplete;
+            return table.shadowRoot.querySelectorAll('policy-test-row').length;
+          })();
         )";
     return content::EvalJs(web_contents(), getNumRowsJs);
   }
@@ -313,6 +317,8 @@ class PolicyTestHandlerTest : public base::test::WithFeatureOverride,
       base::flat_map<std::string, policy::mojom::PolicyGroupNamesPtr>
           policy_names,
       policy::mojom::PolicyGroupsResponsePtr policy_values) override {}
+
+  void SchemaUpdated(const policy::utils::PolicySchemaMap& schema) override {}
 
  private:
   content::TestWebUI web_ui_;
@@ -439,7 +445,7 @@ IN_PROC_BROWSER_TEST_P(PolicyTestHandlerTest,
                                      GURL(chrome::kChromeUIChromeURLsURL)));
   ASSERT_TRUE(content::NavigateToURL(web_contents(),
                                      GURL(chrome::kChromeUIPolicyTestURL)));
-  base::test::RunUntil([&]() { return GetNumberOfRows() == 2; });
+  ASSERT_TRUE(base::test::RunUntil([&]() { return GetNumberOfRows() == 2; }));
 
   EXPECT_EQ(
       content::EvalJs(web_contents(), revertAppliedPoliciesButtonDisabledJs),
@@ -605,7 +611,7 @@ IN_PROC_BROWSER_TEST_P(PolicyTestHandlerTest,
   EXPECT_EQ(entry->value(base::Value::Type::INTEGER)->GetInt(), 100);
 
   // Restart the browser.
-  chrome::AttemptRestart();
+  chrome::AttemptRestart(chrome::RestartReason::kConfigurationChanged);
 }
 
 IN_PROC_BROWSER_TEST_P(PolicyTestHandlerTest, ApplyTestPoliciesAfterRestart) {
@@ -694,7 +700,7 @@ IN_PROC_BROWSER_TEST_P(PolicyTestHandlerTestDisabledByPolicy,
   handler.reset();
 
   // Restart the browser.
-  chrome::AttemptRestart();
+  chrome::AttemptRestart(chrome::RestartReason::kConfigurationChanged);
 }
 
 IN_PROC_BROWSER_TEST_P(PolicyTestHandlerTestDisabledByPolicy,
@@ -719,7 +725,7 @@ IN_PROC_BROWSER_TEST_P(PolicyTestHandlerTestDisabledByPolicy,
   EXPECT_FALSE(entry);
 
   // Restart the browser.
-  chrome::AttemptRestart();
+  chrome::AttemptRestart(chrome::RestartReason::kConfigurationChanged);
 }
 
 IN_PROC_BROWSER_TEST_P(PolicyTestHandlerTestDisabledByPolicy,
@@ -834,11 +840,11 @@ class PolicyTestUITest : public base::test::WithFeatureOverride,
   content::EvalJsResult GetNumberOfRows() {
     const std::string getNumRowsJs =
         R"(
-          document
-            .querySelector('policy-test-table')
-            .shadowRoot
-            .querySelectorAll('policy-test-row')
-            .length;
+          (async () => {
+            const table = document.querySelector('policy-test-table');
+            await table.updateComplete;
+            return table.shadowRoot.querySelectorAll('policy-test-row').length;
+          })();
         )";
     return content::EvalJs(web_contents(), getNumRowsJs);
   }
@@ -855,6 +861,45 @@ class PolicyTestUITest : public base::test::WithFeatureOverride,
     return content::ExecJs(web_contents(), clickAddPolicyJs);
   }
 
+  // Wait for async `initialize()` in `policy_test.ts` to finish and initial
+  // Lit updates on `policy-test-table` and its `policy-test-row` elements to
+  // settle.
+  bool WaitForPolicyTestPageReady() {
+    return content::ExecJs(web_contents(), R"JS(
+      (async () => {
+        if (document.body.dataset['initialized'] !== 'true') {
+          await new Promise((r) => new MutationObserver((_, obs) => {
+            if (document.body.dataset['initialized'] === 'true') {
+              obs.disconnect();
+              r();
+            }
+          }).observe(document.body, {
+            attributes: true,
+            attributeFilter: ['data-initialized'],
+          }));
+        }
+        const table = document.querySelector('policy-test-table');
+        await table.updateComplete;
+        await Promise.all(Array.from(
+            table.shadowRoot.querySelectorAll('policy-test-row'),
+            row => row.updateComplete));
+      })();
+    )JS");
+  }
+
+  testing::AssertionResult NavigateToPolicyTestPage() {
+    if (!content::NavigateToURL(web_contents(),
+                                GURL(chrome::kChromeUIPolicyTestURL))) {
+      return testing::AssertionFailure()
+             << "Failed to navigate to " << chrome::kChromeUIPolicyTestURL;
+    }
+    if (!WaitForPolicyTestPageReady()) {
+      return testing::AssertionFailure()
+             << "Policy test page failed to become ready";
+    }
+    return testing::AssertionSuccess();
+  }
+
  private:
   policy::Schema extension_schema_;
   testing::NiceMock<policy::MockConfigurationPolicyProvider> provider_;
@@ -868,11 +913,49 @@ IN_PROC_BROWSER_TEST_P(PolicyTestUITest, TestRowAddedWhenAddPolicyClicked) {
                                              chrome::GetChannel())) {
     GTEST_SKIP() << "chrome://policy/test not allowed on this build.";
   }
-  ASSERT_TRUE(content::NavigateToURL(web_contents(),
-                                     GURL(chrome::kChromeUIPolicyTestURL)));
+  ASSERT_TRUE(NavigateToPolicyTestPage());
   EXPECT_EQ(GetNumberOfRows(), 1);
   EXPECT_TRUE(ClickAddPolicy());
   EXPECT_EQ(GetNumberOfRows(), 2);
+}
+
+IN_PROC_BROWSER_TEST_P(PolicyTestUITest, NameDropdownButtonOpensListAndPicks) {
+  if (!policy::utils::IsPolicyTestingEnabled(/*pref_service=*/nullptr,
+                                             chrome::GetChannel())) {
+    GTEST_SKIP() << "chrome://policy/test not allowed on this build.";
+  }
+  ASSERT_TRUE(NavigateToPolicyTestPage());
+  const std::string clickDropdownBtnJs = R"(
+    (async () => {
+      const row = document.querySelector('policy-test-table')
+                      .shadowRoot.querySelector('policy-test-row');
+      await row.updateComplete;
+      const btn = row.shadowRoot.querySelector('.name-dropdown-btn');
+      btn.dispatchEvent(new MouseEvent('click',
+          {bubbles: true, composed: true}));
+      await row.updateComplete;
+      const list = row.shadowRoot.querySelector('.name-dropdown-list');
+      return list ? list.children.length : 0;
+    })();
+  )";
+  EXPECT_GT(content::EvalJs(web_contents(), clickDropdownBtnJs).ExtractInt(),
+            0);
+
+  const std::string pickFirstOptionJs = R"(
+    (async () => {
+      const row = document.querySelector('policy-test-table')
+                      .shadowRoot.querySelector('policy-test-row');
+      const li = row.shadowRoot.querySelector('.name-dropdown-list li');
+      window.__pickedName = li.dataset.name;
+      li.dispatchEvent(new MouseEvent('click',
+          {bubbles: true, composed: true}));
+      await row.updateComplete;
+      return row.policyName === window.__pickedName &&
+             row.shadowRoot.querySelector('input.name').value ===
+                 window.__pickedName;
+    })();
+  )";
+  EXPECT_EQ(true, content::EvalJs(web_contents(), pickFirstOptionJs));
 }
 
 IN_PROC_BROWSER_TEST_P(PolicyTestUITest, TestRowDeletedWhenRemoveClicked) {
@@ -880,8 +963,7 @@ IN_PROC_BROWSER_TEST_P(PolicyTestUITest, TestRowDeletedWhenRemoveClicked) {
                                              chrome::GetChannel())) {
     GTEST_SKIP() << "chrome://policy/test not allowed on this build.";
   }
-  ASSERT_TRUE(content::NavigateToURL(web_contents(),
-                                     GURL(chrome::kChromeUIPolicyTestURL)));
+  ASSERT_TRUE(NavigateToPolicyTestPage());
   EXPECT_EQ(GetNumberOfRows(), 1);
   const std::string clickRemoveJs =
       R"(
@@ -902,8 +984,7 @@ IN_PROC_BROWSER_TEST_P(PolicyTestUITest, TestPresetAutofill) {
                                              chrome::GetChannel())) {
     GTEST_SKIP() << "chrome://policy/test not allowed on this build.";
   }
-  ASSERT_TRUE(content::NavigateToURL(web_contents(),
-                                     GURL(chrome::kChromeUIPolicyTestURL)));
+  ASSERT_TRUE(NavigateToPolicyTestPage());
   // Async helper to wait for LitElement update before reading preset.
   const std::string getSelectedPresetId =
       R"(
@@ -956,6 +1037,36 @@ IN_PROC_BROWSER_TEST_P(PolicyTestUITest, GetSchema) {
                 .Set("normal_boolean", "boolean")
                 .Set("normal_number", "number"),
             *schema.GetDict().FindDict(kExtensionId));
+
+  policy::utils::PolicySchemaMap mojo_schema =
+      PolicyUI::GetSchemaMojo(GetProfile());
+  ASSERT_TRUE(mojo_schema.contains(kExtensionId));
+  EXPECT_EQ((policy::utils::PolicyNameToTypeMap{
+                {"normal_boolean", policy::mojom::PolicyValueType::kBoolean},
+                {"normal_number", policy::mojom::PolicyValueType::kNumber},
+            }),
+            mojo_schema.at(kExtensionId));
+}
+
+IN_PROC_BROWSER_TEST_P(PolicyTestUITest, GetSchemaSkipsInvalidExtensionSchema) {
+  constexpr char kInvalidExtensionId[] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  policy::SchemaRegistry* registry =
+      GetProfile()->GetPolicySchemaRegistryService()->registry();
+  registry->RegisterComponent(
+      policy::PolicyNamespace(policy::POLICY_DOMAIN_EXTENSIONS,
+                              kInvalidExtensionId),
+      policy::Schema());
+
+  base::Value schema = PolicyUI::GetSchema(GetProfile());
+  EXPECT_EQ(nullptr, schema.GetDict().Find(kInvalidExtensionId));
+  EXPECT_NE(nullptr, schema.GetDict().FindDict("chrome"));
+  EXPECT_NE(nullptr, schema.GetDict().FindDict(kExtensionId));
+
+  policy::utils::PolicySchemaMap mojo_schema =
+      PolicyUI::GetSchemaMojo(GetProfile());
+  EXPECT_FALSE(mojo_schema.contains(kInvalidExtensionId));
+  EXPECT_TRUE(mojo_schema.contains("chrome"));
+  EXPECT_TRUE(mojo_schema.contains(kExtensionId));
 }
 
 IN_PROC_BROWSER_TEST_P(PolicyTestUITest, TestExtensionPoliciesIncluded) {
@@ -964,8 +1075,7 @@ IN_PROC_BROWSER_TEST_P(PolicyTestUITest, TestExtensionPoliciesIncluded) {
     GTEST_SKIP() << "chrome://policy/test not allowed on this build.";
   }
 
-  ASSERT_TRUE(content::NavigateToURL(web_contents(),
-                                     GURL(chrome::kChromeUIPolicyTestURL)));
+  ASSERT_TRUE(NavigateToPolicyTestPage());
 
   base::Value schema = PolicyUI::GetSchema(GetProfile());
   base::Value chrome_policy_names(base::Value::Type::LIST);
@@ -1039,8 +1149,7 @@ IN_PROC_BROWSER_TEST_P(PolicyTestUITest, TestSchemaChangeReflected) {
     GTEST_SKIP() << "chrome://policy/test not allowed on this build.";
   }
 
-  ASSERT_TRUE(content::NavigateToURL(web_contents(),
-                                     GURL(chrome::kChromeUIPolicyTestURL)));
+  ASSERT_TRUE(NavigateToPolicyTestPage());
 
   base::Value schema = PolicyUI::GetSchema(GetProfile());
   base::Value chrome_policy_names(base::Value::Type::LIST);
@@ -1075,8 +1184,10 @@ IN_PROC_BROWSER_TEST_P(PolicyTestUITest, TestSchemaChangeReflected) {
   auto* registry = GetProfile()->GetPolicySchemaRegistryService()->registry();
   registry->UnregisterComponent(
       policy::PolicyNamespace(policy::POLICY_DOMAIN_EXTENSIONS, kExtensionId));
-  EXPECT_EQ(base::Value(base::ListValue().Append("Chrome")),
-            content::EvalJs(web_contents(), getNamespacesFromSelect));
+  ASSERT_TRUE(base::test::RunUntil([&]() {
+    return content::EvalJs(web_contents(), getNamespacesFromSelect) ==
+           base::Value(base::ListValue().Append("Chrome"));
+  }));
 }
 
 IN_PROC_BROWSER_TEST_P(PolicyTestUITest, TestPolicyNameChangesInputType) {
@@ -1084,17 +1195,15 @@ IN_PROC_BROWSER_TEST_P(PolicyTestUITest, TestPolicyNameChangesInputType) {
                                              chrome::GetChannel())) {
     GTEST_SKIP() << "chrome://policy/test not allowed on this build.";
   }
-  ASSERT_TRUE(content::NavigateToURL(web_contents(),
-                                     GURL(chrome::kChromeUIPolicyTestURL)));
+  ASSERT_TRUE(NavigateToPolicyTestPage());
   const std::string getValueInputType =
       R"(
-        document
-          .querySelector('policy-test-table')
-          .shadowRoot
-          .querySelector('policy-test-row')
-          .shadowRoot
-          .querySelector('.value')
-          .type
+        (async () => {
+          const table = document.querySelector('policy-test-table');
+          const row = table.shadowRoot.querySelector('policy-test-row');
+          await row.updateComplete;
+          return row.shadowRoot.querySelector('.value').type;
+        })();
       )";
   EXPECT_EQ(content::EvalJs(web_contents(), getValueInputType), "text");
 
@@ -1121,8 +1230,7 @@ IN_PROC_BROWSER_TEST_P(PolicyTestUITest, TestErrorStateWhenNameNotSelected) {
                                              chrome::GetChannel())) {
     GTEST_SKIP() << "chrome://policy/test not allowed on this build.";
   }
-  ASSERT_TRUE(content::NavigateToURL(web_contents(),
-                                     GURL(chrome::kChromeUIPolicyTestURL)));
+  ASSERT_TRUE(NavigateToPolicyTestPage());
   const std::string getNameDropdownInErrorStateJs =
       R"(
         (async () => {
@@ -1168,19 +1276,16 @@ IN_PROC_BROWSER_TEST_P(PolicyTestUITest, TestIncorrectValueTypeRaisesError) {
                                              chrome::GetChannel())) {
     GTEST_SKIP() << "chrome://policy/test not allowed on this build.";
   }
-  ASSERT_TRUE(content::NavigateToURL(web_contents(),
-                                     GURL(chrome::kChromeUIPolicyTestURL)));
+  ASSERT_TRUE(NavigateToPolicyTestPage());
   EXPECT_TRUE(ClickAddPolicy());
   const std::string getValueCellInErrorStateJs =
       R"(
-        document
-          .querySelector('policy-test-table')
-          .shadowRoot
-          .querySelector('policy-test-row')
-          .shadowRoot
-          .querySelector('.value')
-          .classList
-          .contains('error');
+        (async () => {
+          const table = document.querySelector('policy-test-table');
+          const row = table.shadowRoot.querySelector('policy-test-row');
+          await row.updateComplete;
+          return row.shadowRoot.querySelector('.value').classList.contains('error');
+        })();
       )";
   EXPECT_EQ(content::EvalJs(web_contents(), getValueCellInErrorStateJs), false);
 
@@ -1248,8 +1353,7 @@ IN_PROC_BROWSER_TEST_P(PolicyTestUITest, TestClearPoliciesButton) {
                                              chrome::GetChannel())) {
     GTEST_SKIP() << "chrome://policy/test not allowed on this build.";
   }
-  ASSERT_TRUE(content::NavigateToURL(web_contents(),
-                                     GURL(chrome::kChromeUIPolicyTestURL)));
+  ASSERT_TRUE(NavigateToPolicyTestPage());
   for (int i = 0; i < 4; i++) {
     EXPECT_TRUE(ClickAddPolicy());
   }

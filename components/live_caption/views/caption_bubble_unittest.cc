@@ -11,35 +11,51 @@
 #include "base/functional/callback_helpers.h"
 #include "base/i18n/language_tag.h"
 #include "base/memory/raw_ptr.h"
+#include "base/metrics/field_trial_params.h"
+#include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
+#include "base/test/metrics/histogram_tester.h"
 #include "base/test/scoped_feature_list.h"
 #include "build/build_config.h"
 #include "components/live_caption/caption_bubble_context.h"
 #include "components/live_caption/caption_bubble_session_observer.h"
 #include "components/live_caption/live_caption_bubble_settings.h"
 #include "components/live_caption/pref_names.h"
+#include "components/live_caption/views/caption_bubble_controller_views.h"
 #include "components/live_caption/views/caption_bubble_model.h"
 #include "components/live_caption/views/format_constants.h"
 #include "components/live_caption/views/translation_view_wrapper.h"
 #include "components/prefs/pref_registry_simple.h"
 #include "components/prefs/testing_pref_service.h"
+#include "components/translate/core/browser/translate_download_manager.h"
+#include "media/base/media_switches.h"
+#include "media/mojo/mojom/speech_recognition.mojom.h"
+#include "media/mojo/mojom/speech_recognition_result.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/skia/include/core/SkBitmap.h"
+#include "ui/accessibility/ax_action_data.h"
+#include "ui/accessibility/ax_enums.mojom.h"
 #include "ui/compositor/canvas_painter.h"
 #include "ui/compositor/layer.h"
 #include "ui/events/base_event_utils.h"
 #include "ui/events/event.h"
+#include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/events/test/event_generator.h"
+#include "ui/gfx/color_utils.h"
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rect.h"
+#include "ui/views/accessibility/ax_virtual_view.h"
+#include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/bubble/bubble_dialog_delegate_view.h"
 #include "ui/views/bubble/bubble_frame_view.h"
 #include "ui/views/controls/button/md_text_button.h"
 #include "ui/views/controls/label.h"
 #include "ui/views/controls/scroll_view.h"
 #include "ui/views/controls/scrollbar/scroll_bar.h"
+#include "ui/views/focus/focus_manager.h"
 #include "ui/views/paint_info.h"
 #include "ui/views/test/button_test_api.h"
+#include "ui/views/test/mock_activation_controller.h"
 #include "ui/views/test/test_views_delegate.h"
 #include "ui/views/test/views_test_base.h"
 #include "ui/views/test/views_test_utils.h"
@@ -76,16 +92,27 @@ class FakeCaptionBubbleContext : public CaptionBubbleContext {
 
 class CaptionBubbleTest : public views::ViewsTestBase {
  protected:
-  CaptionBubbleTest()
+  explicit CaptionBubbleTest(
+      const base::FieldTrialParams& scrollable_params = {})
       : views::ViewsTestBase(
             base::test::TaskEnvironment::TimeSource::MOCK_TIME) {
-    scoped_feature_list_.InitWithFeatures({kLiveCaptionScrollable}, {});
+    scoped_feature_list_.InitWithFeaturesAndParameters(
+        {{media::kLiveCaptionScrollable, scrollable_params},
+         {media::kFeatureManagementLiveTranslateCrOS, {}}},
+        {});
     // The caption bubble is a top-level widget with no parent.
     set_native_widget_type(NativeWidgetType::kDesktop);
   }
 
+  virtual bool InitialExpandedState() const { return true; }
+
   void SetUp() override {
     views::ViewsTestBase::SetUp();
+    // The bubble shows language names in the application locale of Translate.
+    translate::TranslateDownloadManager* download_manager =
+        translate::TranslateDownloadManager::GetInstance();
+    original_translate_locale_ = download_manager->application_locale();
+    download_manager->set_application_locale("en-US");
     pref_service_.registry()->RegisterBooleanPref(
         prefs::kLiveCaptionBubbleExpanded, false);
     pref_service_.registry()->RegisterBooleanPref(prefs::kLiveTranslateEnabled,
@@ -100,7 +127,12 @@ class CaptionBubbleTest : public views::ViewsTestBase {
 
     model_ = std::make_unique<CaptionBubbleModel>(&context_, base::DoNothing());
     settings_ = std::make_unique<LiveCaptionBubbleSettings>(&pref_service_);
-    settings_->SetLiveCaptionBubbleExpanded(true);
+    settings_->SetLiveCaptionBubbleExpanded(InitialExpandedState());
+
+#if defined(USE_MOCK_ACTIVATION_CONTROLLER)
+    activation_controller_ =
+        std::make_unique<views::test::MockActivationController>();
+#endif
 
     auto bubble = std::make_unique<CaptionBubble>(
         settings_.get(),
@@ -124,8 +156,13 @@ class CaptionBubbleTest : public views::ViewsTestBase {
     bubble_ = nullptr;
     widget_ = nullptr;
     widget->CloseNow();
+#if defined(USE_MOCK_ACTIVATION_CONTROLLER)
+    activation_controller_.reset();
+#endif
     model_.reset();
     settings_.reset();
+    translate::TranslateDownloadManager::GetInstance()->set_application_locale(
+        original_translate_locale_);
     views::ViewsTestBase::TearDown();
   }
 
@@ -134,11 +171,31 @@ class CaptionBubbleTest : public views::ViewsTestBase {
     model_->CommitPartialText();
   }
 
+  void SyncWidgetSizeAndLayout() {
+    if (widget_->GetRootView()->size() !=
+        widget_->GetWindowBoundsInScreen().size()) {
+      widget_->OnNativeWidgetSizeChanged(
+          widget_->GetWindowBoundsInScreen().size());
+    }
+    views::test::RunScheduledLayout(widget_);
+  }
+
+  void AddOverflowingLines(const char* prefix = "ABCDEF") {
+    for (int i = 0; i < 64; ++i) {
+      AddLine(base::StringPrintf("%s %d ", prefix, i));
+    }
+    SyncWidgetSizeAndLayout();
+  }
+
   base::test::ScopedFeatureList scoped_feature_list_;
+  std::string original_translate_locale_;
   TestingPrefServiceSimple pref_service_;
   FakeCaptionBubbleContext context_;
   std::unique_ptr<CaptionBubbleModel> model_;
   std::unique_ptr<LiveCaptionBubbleSettings> settings_;
+#if defined(USE_MOCK_ACTIVATION_CONTROLLER)
+  std::unique_ptr<views::test::MockActivationController> activation_controller_;
+#endif
   raw_ptr<CaptionBubble> bubble_ = nullptr;
   raw_ptr<views::Widget> widget_ = nullptr;
 };
@@ -154,6 +211,188 @@ TEST_F(CaptionBubbleTest, NoWiggleOnResize) {
 
   gfx::Point new_origin = widget_->GetWindowBoundsInScreen().origin();
   EXPECT_EQ(initial_origin, new_origin);
+}
+
+// The source language button is shared by all models, so it has to show the
+// language of the model being displayed rather than the language that was
+// detected last. Regression test for crbug.com/573614372.
+TEST_F(CaptionBubbleTest, SourceLanguageFollowsModel) {
+  views::MdTextButton* source_language_button =
+      bubble_->GetTranslationViewWrapperForTesting()
+          ->GetSourceLanguageButtonForTesting();
+  EXPECT_EQ(u"English", source_language_button->GetText());
+
+  CaptionBubbleModel french_model(&context_, base::DoNothing());
+  CaptionBubbleModel german_model(&context_, base::DoNothing());
+  CaptionBubbleModel undetected_model(&context_, base::DoNothing());
+
+  // A language that is detected while a model is not displayed is not lost.
+  french_model.SetLanguage("fr-FR");
+  EXPECT_EQ(u"English", source_language_button->GetText());
+  bubble_->SetModel(&french_model);
+  EXPECT_EQ(u"French (auto-detected)", source_language_button->GetText());
+
+  // A model is in the Live Caption language until another one is detected.
+  bubble_->SetModel(&german_model);
+  EXPECT_EQ(u"English", source_language_button->GetText());
+  german_model.SetLanguage("de-DE");
+  EXPECT_EQ(u"German (auto-detected)", source_language_button->GetText());
+
+  // Going back to a model shows its language without a new detection.
+  bubble_->SetModel(&french_model);
+  EXPECT_EQ(u"French (auto-detected)", source_language_button->GetText());
+  bubble_->SetModel(&undetected_model);
+  EXPECT_EQ(u"English", source_language_button->GetText());
+  bubble_->SetModel(&german_model);
+  EXPECT_EQ(u"German (auto-detected)", source_language_button->GetText());
+
+  // The previous language is not kept while the bubble has no model.
+  bubble_->SetModel(nullptr);
+  EXPECT_EQ(u"English", source_language_button->GetText());
+
+  // Speech recognition restarts when the Live Caption language changes, so the
+  // language that was detected before no longer applies to the model.
+  bubble_->SetModel(&german_model);
+  EXPECT_EQ(u"German (auto-detected)", source_language_button->GetText());
+  pref_service_.SetString(prefs::kLiveCaptionLanguageCode, "es-ES");
+  EXPECT_EQ(u"Spanish", source_language_button->GetText());
+  bubble_->SetModel(&undetected_model);
+  EXPECT_EQ(u"Spanish", source_language_button->GetText());
+  bubble_->SetModel(&german_model);
+  EXPECT_EQ(u"Spanish", source_language_button->GetText());
+}
+
+// The Live Caption language applies to all media streams, so changing it also
+// resets the languages that were detected for the models that are not
+// displayed.
+TEST_F(CaptionBubbleTest, LiveCaptionLanguageChangeResetsAllModels) {
+  FakeCaptionBubbleContext other_context;
+  LiveCaptionBubbleSettings settings(&pref_service_);
+  CaptionBubbleControllerViews controller(
+      &settings, /*application_locale=*/std::string(),
+      std::make_unique<TranslationViewWrapper>(&settings));
+  views::MdTextButton* source_language_button =
+      controller.GetCaptionBubbleForTesting()
+          ->GetTranslationViewWrapperForTesting()
+          ->GetSourceLanguageButtonForTesting();
+  const media::SpeechRecognitionResult result("Text", /*is_final=*/false);
+
+  // German is detected for a media stream before another one is displayed.
+  auto event = media::mojom::LanguageIdentificationEvent::New();
+  event->language = "de-DE";
+  event->asr_switch_result = media::mojom::AsrSwitchResult::kSwitchSucceeded;
+  controller.OnLanguageIdentificationEvent(/*rfh=*/nullptr, &context_, event);
+  EXPECT_EQ(u"German (auto-detected)", source_language_button->GetText());
+  controller.OnTranscription(/*rfh=*/nullptr, &other_context, result);
+  EXPECT_EQ(u"English", source_language_button->GetText());
+
+  pref_service_.SetString(prefs::kLiveCaptionLanguageCode, "es-ES");
+  EXPECT_EQ(u"Spanish", source_language_button->GetText());
+  controller.OnTranscription(/*rfh=*/nullptr, &context_, result);
+  EXPECT_EQ(u"Spanish", source_language_button->GetText());
+}
+
+// Pressing Escape while the caption bubble is focused must not close or destroy
+// the bubble. Regression test for b/595188435.
+TEST_F(CaptionBubbleTest, EscapeKeyDoesNotCloseBubble) {
+  pref_service_.SetBoolean(prefs::kLiveCaptionEnabled, true);
+  AddLine("Caption text");
+  ASSERT_TRUE(widget_->IsVisible());
+
+  base::HistogramTester histogram_tester;
+  widget_->Activate();
+  for (int i = 0; i < 2; ++i) {
+    ui::KeyEvent esc_event(ui::EventType::kKeyPressed, ui::VKEY_ESCAPE,
+                           ui::EF_NONE);
+    widget_->OnKeyEvent(&esc_event);
+    EXPECT_TRUE(esc_event.handled());
+    EXPECT_FALSE(widget_->IsClosed());
+    EXPECT_TRUE(widget_->IsVisible());
+    EXPECT_FALSE(model_->IsClosed());
+    EXPECT_TRUE(pref_service_.GetBoolean(prefs::kLiveCaptionEnabled));
+  }
+  histogram_tester.ExpectBucketCount("Accessibility.LiveCaption.Session2",
+                                     SessionEvent::kCloseButtonClicked, 0);
+}
+
+// With Live Translate enabled, switching between models must update both the
+// language labels and the visibility of the translation header views when the
+// source language matches or differs from the target language.
+TEST_F(CaptionBubbleTest, LiveTranslateHeaderFollowsModel) {
+  TranslationViewWrapperBase* translation_view =
+      bubble_->GetTranslationViewWrapperForTesting();
+  views::MdTextButton* source_language_button =
+      translation_view->GetSourceLanguageButtonForTesting();
+  views::MdTextButton* target_language_button =
+      translation_view->GetTargetLanguageButtonForTesting();
+  views::View* translate_indicator =
+      translation_view->GetTranslateIconAndTextForTesting();
+  views::View* translate_arrow =
+      translation_view->GetTranslateArrowIconForTesting();
+
+  pref_service_.SetBoolean(prefs::kLiveTranslateEnabled, true);
+  EXPECT_FALSE(source_language_button->GetVisible());
+  EXPECT_FALSE(translate_indicator->GetVisible());
+  EXPECT_FALSE(translate_arrow->GetVisible());
+  EXPECT_TRUE(target_language_button->GetVisible());
+  EXPECT_EQ(u"English", target_language_button->GetText());
+
+  CaptionBubbleModel french_model(&context_, base::DoNothing());
+  CaptionBubbleModel undetected_model(&context_, base::DoNothing());
+  french_model.SetLanguage("fr-FR");
+
+  // Switching to an auto-detected model whose language differs from the target
+  // shows the full translation header.
+  bubble_->SetModel(&french_model);
+  EXPECT_TRUE(source_language_button->GetVisible());
+  EXPECT_EQ(u"French (auto-detected)", source_language_button->GetText());
+  EXPECT_TRUE(translate_indicator->GetVisible());
+  EXPECT_TRUE(translate_arrow->GetVisible());
+  EXPECT_TRUE(target_language_button->GetVisible());
+  EXPECT_EQ(u"English", target_language_button->GetText());
+
+  // Switching back to an undetected model matching the target hides the source
+  // language and translation indicator again.
+  bubble_->SetModel(&undetected_model);
+  EXPECT_FALSE(source_language_button->GetVisible());
+  EXPECT_FALSE(translate_indicator->GetVisible());
+  EXPECT_FALSE(translate_arrow->GetVisible());
+  EXPECT_TRUE(target_language_button->GetVisible());
+  EXPECT_EQ(u"English", target_language_button->GetText());
+
+  // When the Live Caption language differs from the target, an auto-detected
+  // model matching the target shows "(auto-detected)" on the target button,
+  // and switching back to an undetected model restores the full header.
+  pref_service_.SetString(prefs::kLiveCaptionLanguageCode, "fr-FR");
+  EXPECT_TRUE(source_language_button->GetVisible());
+  EXPECT_EQ(u"French", source_language_button->GetText());
+  EXPECT_TRUE(translate_indicator->GetVisible());
+  EXPECT_TRUE(translate_arrow->GetVisible());
+  EXPECT_EQ(u"English", target_language_button->GetText());
+
+  CaptionBubbleModel english_model(&context_, base::DoNothing());
+  bubble_->SetModel(&english_model);
+  english_model.SetLanguage("en-US");
+  EXPECT_FALSE(source_language_button->GetVisible());
+  EXPECT_FALSE(translate_indicator->GetVisible());
+  EXPECT_FALSE(translate_arrow->GetVisible());
+  EXPECT_TRUE(target_language_button->GetVisible());
+  EXPECT_EQ(u"English (auto-detected)", target_language_button->GetText());
+
+  bubble_->SetModel(&undetected_model);
+  EXPECT_TRUE(source_language_button->GetVisible());
+  EXPECT_EQ(u"French", source_language_button->GetText());
+  EXPECT_TRUE(translate_indicator->GetVisible());
+  EXPECT_TRUE(translate_arrow->GetVisible());
+  EXPECT_TRUE(target_language_button->GetVisible());
+  EXPECT_EQ(u"English", target_language_button->GetText());
+
+  bubble_->SetModel(&english_model);
+  EXPECT_FALSE(source_language_button->GetVisible());
+  EXPECT_FALSE(translate_indicator->GetVisible());
+  EXPECT_FALSE(translate_arrow->GetVisible());
+  EXPECT_TRUE(target_language_button->GetVisible());
+  EXPECT_EQ(u"English (auto-detected)", target_language_button->GetText());
 }
 
 // With scrolling enabled, a long transcript shows a vertical scroll bar that
@@ -174,15 +413,7 @@ TEST_F(CaptionBubbleTest, ScrollsLongText) {
       bubble_->GetJumpToBottomButtonForTesting();
   ASSERT_TRUE(jump_to_bottom);
 
-  for (int i = 0; i < 64; ++i) {
-    AddLine(base::StringPrintf("ABCDEF %d ", i));
-  }
-  if (widget_->GetRootView()->size() !=
-      widget_->GetWindowBoundsInScreen().size()) {
-    widget_->OnNativeWidgetSizeChanged(
-        widget_->GetWindowBoundsInScreen().size());
-  }
-  views::test::RunScheduledLayout(widget_);
+  AddOverflowingLines();
 
   EXPECT_TRUE(scroll_bar->GetVisible());
   EXPECT_EQ(scroll_bar->GetMaxPosition(), scroll_view->CurrentOffset().y());
@@ -344,10 +575,25 @@ TEST_F(CaptionBubbleTest, ScrollsLongText) {
     return sb_bitmap.getColor(thumb_center.x(), thumb_center.y());
   };
   const SkColor thumb_color = get_thumb_color();
-  const int red_delta = static_cast<int>(SkColorGetR(thumb_color)) -
-                        static_cast<int>(SkColorGetR(bg_color));
-  EXPECT_GT(red_delta, 30);
-  EXPECT_LT(red_delta, 50);
+  EXPECT_GE(color_utils::GetContrastRatio(thumb_color, bg_color),
+            color_utils::kMinimumVisibleContrastRatio);
+
+  {
+    gfx::Point thumb_point = thumb->GetLocalBounds().CenterPoint();
+    views::View::ConvertPointToTarget(thumb, widget_->GetRootView(),
+                                      &thumb_point);
+    ui::MouseEvent mouse_move(ui::EventType::kMouseMoved, thumb_point,
+                              thumb_point, ui::EventTimeForNow(), ui::EF_NONE,
+                              ui::EF_NONE);
+    widget_->OnMouseEvent(&mouse_move);
+    const SkColor hovered_thumb_color = get_thumb_color();
+    EXPECT_GT(color_utils::GetContrastRatio(hovered_thumb_color, bg_color),
+              color_utils::GetContrastRatio(thumb_color, bg_color));
+    ui::MouseEvent mouse_exit(ui::EventType::kMouseExited, gfx::Point(),
+                              gfx::Point(), ui::EventTimeForNow(), ui::EF_NONE,
+                              ui::EF_NONE);
+    widget_->OnMouseEvent(&mouse_exit);
+  }
 
   ui::CaptionStyle caption_style;
   caption_style.text_color = "rgba(0, 255, 0, 1)";
@@ -402,6 +648,425 @@ TEST_F(CaptionBubbleTest, ScrollsLongText) {
   task_environment()->FastForwardBy(base::Milliseconds(200));
   EXPECT_EQ(1.0f, scroll_bar->layer()->opacity());
 #endif
+}
+
+TEST_F(CaptionBubbleTest, KeyboardScrollingWithoutFocus) {
+  views::ScrollView* scroll_view = bubble_->GetScrollViewForTesting();
+  ASSERT_TRUE(scroll_view);
+  views::ScrollBar* scroll_bar = scroll_view->vertical_scroll_bar();
+  ASSERT_TRUE(scroll_bar);
+  views::MdTextButton* jump_to_bottom =
+      bubble_->GetJumpToBottomButtonForTesting();
+  ASSERT_TRUE(jump_to_bottom);
+
+  // When text does not overflow (scrollbar not visible), scroll accelerators
+  // must not consume navigation keys.
+  AddLine("Short caption.");
+  views::test::RunScheduledLayout(widget_);
+  ASSERT_FALSE(scroll_bar->GetVisible());
+  // Simulate macOS Full Keyboard Access OFF (`keyboard_accessible == false`)
+  // and no focused child view (`GetFocusedView() == nullptr`).
+  widget_->Activate();
+  widget_->GetFocusManager()->SetKeyboardAccessible(false);
+  widget_->GetFocusManager()->ClearFocus();
+  {
+    ui::KeyEvent up_event(ui::EventType::kKeyPressed, ui::VKEY_UP, ui::EF_NONE);
+    widget_->OnKeyEvent(&up_event);
+    EXPECT_FALSE(up_event.handled());
+  }
+
+  AddOverflowingLines();
+  const int max_pos = scroll_bar->GetMaxPosition();
+  ASSERT_GT(max_pos, 0);
+  ASSERT_EQ(max_pos, scroll_view->CurrentOffset().y());
+  ASSERT_EQ(nullptr, widget_->GetFocusManager()->GetFocusedView());
+
+  auto dispatch_key = [&](ui::KeyboardCode key_code, int flags = ui::EF_NONE) {
+    ui::KeyEvent event(ui::EventType::kKeyPressed, key_code, flags);
+    widget_->OnKeyEvent(&event);
+    views::test::RunScheduledLayout(widget_);
+    return event.handled();
+  };
+
+  const int line_height = bubble_->GetLabelForTesting()->GetLineHeight();
+  EXPECT_TRUE(dispatch_key(ui::VKEY_UP));
+  EXPECT_EQ(max_pos - line_height, scroll_view->CurrentOffset().y());
+  EXPECT_TRUE(jump_to_bottom->GetVisible());
+  EXPECT_EQ(nullptr, widget_->GetFocusManager()->GetFocusedView());
+
+  // Repeated key events (`EF_IS_REPEAT`) continue scrolling.
+  EXPECT_TRUE(dispatch_key(ui::VKEY_UP, ui::EF_IS_REPEAT));
+  EXPECT_EQ(max_pos - 2 * line_height, scroll_view->CurrentOffset().y());
+
+  EXPECT_TRUE(dispatch_key(ui::VKEY_HOME));
+  EXPECT_EQ(0, scroll_view->CurrentOffset().y());
+
+  EXPECT_TRUE(dispatch_key(ui::VKEY_DOWN));
+  EXPECT_EQ(line_height, scroll_view->CurrentOffset().y());
+
+  EXPECT_TRUE(dispatch_key(ui::VKEY_END));
+  EXPECT_EQ(max_pos, scroll_view->CurrentOffset().y());
+  EXPECT_FALSE(jump_to_bottom->GetVisible());
+
+  EXPECT_TRUE(dispatch_key(ui::VKEY_PRIOR));
+  EXPECT_LT(scroll_view->CurrentOffset().y(), max_pos);
+  EXPECT_TRUE(dispatch_key(ui::VKEY_NEXT));
+  EXPECT_EQ(max_pos, scroll_view->CurrentOffset().y());
+
+  // Modified keys must not be swallowed by scroll accelerators.
+  EXPECT_FALSE(dispatch_key(ui::VKEY_UP, ui::EF_CONTROL_DOWN));
+  EXPECT_EQ(max_pos, scroll_view->CurrentOffset().y());
+}
+
+TEST_F(CaptionBubbleTest, KeyboardScrollingWithFocusedButtonNoDoubleScroll) {
+  views::ScrollView* scroll_view = bubble_->GetScrollViewForTesting();
+  ASSERT_TRUE(scroll_view);
+  views::ScrollBar* scroll_bar = scroll_view->vertical_scroll_bar();
+  ASSERT_TRUE(scroll_bar);
+
+  AddOverflowingLines();
+  const int max_pos = scroll_bar->GetMaxPosition();
+  ASSERT_GT(max_pos, 0);
+
+  widget_->Activate();
+  widget_->GetFocusManager()->SetKeyboardAccessible(true);
+  bubble_->GetCloseButtonForTesting()->RequestFocus();
+  ASSERT_TRUE(bubble_->GetCloseButtonForTesting()->HasFocus());
+
+  const int line_height = bubble_->GetLabelForTesting()->GetLineHeight();
+  ui::KeyEvent up_event(ui::EventType::kKeyPressed, ui::VKEY_UP, ui::EF_NONE);
+  widget_->OnKeyEvent(&up_event);
+  views::test::RunScheduledLayout(widget_);
+  EXPECT_TRUE(up_event.handled());
+  EXPECT_EQ(max_pos - line_height, scroll_view->CurrentOffset().y());
+}
+
+class CaptionBubbleTruncationTest : public CaptionBubbleTest {
+ protected:
+  CaptionBubbleTruncationTest()
+      : CaptionBubbleTest({{"live_caption_scrollable_max_lines", "30"}}) {}
+};
+
+TEST_F(CaptionBubbleTruncationTest,
+       TruncatesMultibyteUtf8AndPreservesScrollAnchor) {
+  ASSERT_EQ(30u, media::kLiveCaptionScrollableMaxLines.Get());
+  views::ScrollView* scroll_view = bubble_->GetScrollViewForTesting();
+  ASSERT_TRUE(scroll_view);
+  views::MdTextButton* jump_to_bottom =
+      bubble_->GetJumpToBottomButtonForTesting();
+  ASSERT_TRUE(jump_to_bottom);
+  const int line_height = bubble_->GetLabelForTesting()->GetLineHeight();
+
+  // Fill with pure 3-byte UTF-8 Japanese text up to just below the configured
+  // line buffer limit.
+  std::string cjk_chunk;
+  for (int i = 0; i < 20; ++i) {
+    cjk_chunk += "日本語";
+  }
+  for (int i = 0;
+       i < 100 && bubble_->GetLabelForTesting()
+                          ->GetViewAccessibility()
+                          .virtual_children()
+                          .size() <
+                      media::kLiveCaptionScrollableMaxLines.Get() - size_t{2};
+       ++i) {
+    AddLine(cjk_chunk);
+  }
+  SyncWidgetSizeAndLayout();
+
+  // Pause auto-scroll above the bottom before triggering truncation.
+  const int max_pos_before_trunc =
+      scroll_view->vertical_scroll_bar()->GetMaxPosition();
+  ASSERT_GT(max_pos_before_trunc, 2 * line_height);
+  scroll_view->ScrollToOffset(
+      gfx::PointF(0, max_pos_before_trunc - 2 * line_height));
+  views::test::RunScheduledLayout(widget_);
+  ASSERT_TRUE(jump_to_bottom->GetVisible());
+
+  // Continue committing pure multi-byte CJK past the buffer limit and verify
+  // valid UTF-8, absence of replacement chars, bounded line count, and
+  // preserved scroll anchoring while paused.
+  bool checked_scroll_anchor = false;
+  for (int i = 0; i < 5; ++i) {
+    const float offset_before = scroll_view->CurrentOffset().y();
+    const int height_before =
+        bubble_->GetLabelForTesting()->GetPreferredSize({}).height();
+    AddLine(cjk_chunk);
+    views::test::RunScheduledLayout(widget_);
+    EXPECT_TRUE(base::IsStringUTF8(model_->GetFullText()));
+    EXPECT_EQ(std::u16string::npos,
+              bubble_->GetLabelForTesting()->GetText().find(u'\uFFFD'));
+    EXPECT_LE(bubble_->GetLabelForTesting()
+                  ->GetViewAccessibility()
+                  .virtual_children()
+                  .size(),
+              media::kLiveCaptionScrollableMaxLines.Get());
+    EXPECT_TRUE(jump_to_bottom->GetVisible());
+    const int height_after =
+        bubble_->GetLabelForTesting()->GetPreferredSize({}).height();
+    if (height_after == height_before) {
+      // Truncated by the exact height of the newly committed lines: viewport
+      // must shift up rather than staying unanchored.
+      EXPECT_LT(scroll_view->CurrentOffset().y(), offset_before);
+      checked_scroll_anchor = true;
+    }
+  }
+  EXPECT_TRUE(checked_scroll_anchor);
+}
+
+class CaptionBubbleCollapsedTest : public CaptionBubbleTest {
+ protected:
+  bool InitialExpandedState() const override { return false; }
+};
+
+TEST_F(CaptionBubbleCollapsedTest, FractionalScaleNoSpuriousOverflow) {
+  views::ScrollView* scroll_view = bubble_->GetScrollViewForTesting();
+  ASSERT_TRUE(scroll_view);
+  views::ScrollBar* scroll_bar = scroll_view->vertical_scroll_bar();
+  ASSERT_TRUE(scroll_bar);
+
+  AddLine("One line.");
+  for (const char* scale :
+       {"80%", "100%", "110%", "120%", "130%", "160%", "180%"}) {
+    SCOPED_TRACE(scale);
+    ui::CaptionStyle style;
+    style.text_size = scale;
+    bubble_->UpdateCaptionStyle(style);
+    views::test::RunScheduledLayout(widget_);
+    EXPECT_FALSE(scroll_bar->GetVisible());
+    EXPECT_EQ(0, scroll_bar->GetMaxPosition());
+  }
+}
+
+TEST_F(CaptionBubbleTest, FractionalScaleExpandedExactHeight) {
+  views::ScrollView* scroll_view = bubble_->GetScrollViewForTesting();
+  ASSERT_TRUE(scroll_view);
+  const std::string filler(60, 'a');
+  for (int i = 0; i < 16; ++i) {
+    AddLine(base::StringPrintf("Expanded line %d %s ", i, filler.c_str()));
+  }
+  ui::CaptionStyle style;
+  style.text_size = "120%";
+  bubble_->UpdateCaptionStyle(style);
+  views::test::RunScheduledLayout(widget_);
+  EXPECT_EQ(8 * static_cast<int>(kLineHeightDip * 1.2), scroll_view->height());
+}
+
+TEST_F(CaptionBubbleTest, AccessibleScrollToMakeVisibleScrollsVirtualLine) {
+  views::ScrollView* scroll_view = bubble_->GetScrollViewForTesting();
+  ASSERT_TRUE(scroll_view);
+  views::Label* label = bubble_->GetLabelForTesting();
+  ASSERT_TRUE(label);
+
+  AddOverflowingLines("Accessible virtual line");
+  ASSERT_GT(scroll_view->CurrentOffset().y(), 0);
+
+  // Focus-triggered full-bounds ScrollRectToVisible must still be ignored so
+  // it does not jump back to the top.
+  const float offset_before_full = scroll_view->CurrentOffset().y();
+  label->ScrollRectToVisible(label->GetLocalBounds());
+  EXPECT_EQ(offset_before_full, scroll_view->CurrentOffset().y());
+
+  // Line-targeted kScrollToMakeVisible on virtual child 0 must scroll line 0
+  // into view and pause auto-scroll.
+  const auto& ax_lines = label->GetViewAccessibility().virtual_children();
+  ASSERT_FALSE(ax_lines.empty());
+  ui::AXActionData action_data;
+  action_data.action = ax::mojom::Action::kScrollToMakeVisible;
+  EXPECT_TRUE(ax_lines.front()->HandleAccessibleAction(action_data));
+  views::test::RunScheduledLayout(widget_);
+  EXPECT_EQ(0, scroll_view->CurrentOffset().y());
+  EXPECT_TRUE(bubble_->GetJumpToBottomButtonForTesting()->GetVisible());
+}
+
+TEST_F(CaptionBubbleTest, ScrollInteractionHistogramManualScroll) {
+  views::ScrollView* scroll_view = bubble_->GetScrollViewForTesting();
+  ASSERT_TRUE(scroll_view);
+  views::ScrollBar* scroll_bar = scroll_view->vertical_scroll_bar();
+  ASSERT_TRUE(scroll_bar);
+
+  base::HistogramTester histogram_tester;
+  AddOverflowingLines("Histogram scroll line");
+
+  // Auto-scrolling while tailing live captions must not emit interactions.
+  histogram_tester.ExpectTotalCount(
+      "Accessibility.LiveCaption.ScrollInteraction", 0);
+
+  const int max_pos = scroll_bar->GetMaxPosition();
+  const int line_height = bubble_->GetLabelForTesting()->GetLineHeight();
+  ASSERT_GT(max_pos, 2 * line_height);
+
+  // Scrolling away from the bottom records `kScrolledAwayFromBottom` once.
+  scroll_view->ScrollToOffset(gfx::PointF(0, max_pos - line_height));
+  views::test::RunScheduledLayout(widget_);
+  histogram_tester.ExpectBucketCount(
+      "Accessibility.LiveCaption.ScrollInteraction",
+      ScrollInteraction::kScrolledAwayFromBottom, 1);
+
+  // Scrolling further up while already paused must not duplicate the sample.
+  scroll_view->ScrollToOffset(gfx::PointF(0, max_pos - 2 * line_height));
+  views::test::RunScheduledLayout(widget_);
+  histogram_tester.ExpectBucketCount(
+      "Accessibility.LiveCaption.ScrollInteraction",
+      ScrollInteraction::kScrolledAwayFromBottom, 1);
+
+  // Manually scrolling back to the bottom records `kReturnedToBottomByScroll`.
+  scroll_view->ScrollToOffset(gfx::PointF(0, max_pos));
+  views::test::RunScheduledLayout(widget_);
+  histogram_tester.ExpectBucketCount(
+      "Accessibility.LiveCaption.ScrollInteraction",
+      ScrollInteraction::kReturnedToBottomByScroll, 1);
+  histogram_tester.ExpectTotalCount(
+      "Accessibility.LiveCaption.ScrollInteraction", 2);
+}
+
+TEST_F(CaptionBubbleTest, ScrollInteractionHistogramJumpToBottom) {
+  views::ScrollView* scroll_view = bubble_->GetScrollViewForTesting();
+  ASSERT_TRUE(scroll_view);
+  views::MdTextButton* jump_to_bottom =
+      bubble_->GetJumpToBottomButtonForTesting();
+  ASSERT_TRUE(jump_to_bottom);
+
+  AddOverflowingLines("Histogram scroll line");
+
+  base::HistogramTester histogram_tester;
+  // Scrolling up and clicking Jump to bottom records `kJumpToBottomClicked`
+  // without also recording `kReturnedToBottomByScroll`.
+  scroll_view->ScrollToOffset(gfx::PointF(0, 0));
+  views::test::RunScheduledLayout(widget_);
+  ASSERT_TRUE(jump_to_bottom->GetVisible());
+  views::test::ButtonTestApi(jump_to_bottom)
+      .NotifyClick(ui::MouseEvent(ui::EventType::kMousePressed, gfx::Point(),
+                                  gfx::Point(), ui::EventTimeForNow(),
+                                  ui::EF_LEFT_MOUSE_BUTTON,
+                                  ui::EF_LEFT_MOUSE_BUTTON));
+  views::test::RunScheduledLayout(widget_);
+  histogram_tester.ExpectBucketCount(
+      "Accessibility.LiveCaption.ScrollInteraction",
+      ScrollInteraction::kScrolledAwayFromBottom, 1);
+  histogram_tester.ExpectBucketCount(
+      "Accessibility.LiveCaption.ScrollInteraction",
+      ScrollInteraction::kJumpToBottomClicked, 1);
+  histogram_tester.ExpectBucketCount(
+      "Accessibility.LiveCaption.ScrollInteraction",
+      ScrollInteraction::kReturnedToBottomByScroll, 0);
+  histogram_tester.ExpectTotalCount(
+      "Accessibility.LiveCaption.ScrollInteraction", 2);
+}
+
+TEST_F(CaptionBubbleTest, ScrollInteractionHistogramShrinkingPartialText) {
+  views::ScrollView* scroll_view = bubble_->GetScrollViewForTesting();
+  ASSERT_TRUE(scroll_view);
+  views::ScrollBar* scroll_bar = scroll_view->vertical_scroll_bar();
+  ASSERT_TRUE(scroll_bar);
+  views::MdTextButton* jump_to_bottom =
+      bubble_->GetJumpToBottomButtonForTesting();
+  ASSERT_TRUE(jump_to_bottom);
+
+  AddOverflowingLines("Histogram scroll line");
+  const int max_pos = scroll_bar->GetMaxPosition();
+  const int line_height = bubble_->GetLabelForTesting()->GetLineHeight();
+
+  // Shrinking partial text while paused near the bottom clamps the scroll
+  // offset to the new bottom while the scrollbar stays visible, and must not
+  // emit `kReturnedToBottomByScroll`.
+  base::HistogramTester histogram_tester;
+  model_->SetPartialText(
+      "Temporary partial text wrapping across multiple lines "
+      "Temporary partial text wrapping across multiple lines "
+      "Temporary partial text wrapping across multiple lines "
+      "Temporary partial text wrapping across multiple lines ");
+  views::test::RunScheduledLayout(widget_);
+  const int max_pos_with_partial = scroll_bar->GetMaxPosition();
+  ASSERT_GE(max_pos_with_partial, max_pos + line_height);
+  scroll_view->ScrollToOffset(
+      gfx::PointF(0, max_pos_with_partial - line_height));
+  views::test::RunScheduledLayout(widget_);
+  ASSERT_TRUE(jump_to_bottom->GetVisible());
+  model_->SetPartialText("");
+  views::test::RunScheduledLayout(widget_);
+  EXPECT_TRUE(scroll_bar->GetVisible());
+  EXPECT_FALSE(jump_to_bottom->GetVisible());
+  histogram_tester.ExpectBucketCount(
+      "Accessibility.LiveCaption.ScrollInteraction",
+      ScrollInteraction::kScrolledAwayFromBottom, 1);
+  histogram_tester.ExpectBucketCount(
+      "Accessibility.LiveCaption.ScrollInteraction",
+      ScrollInteraction::kReturnedToBottomByScroll, 0);
+  histogram_tester.ExpectTotalCount(
+      "Accessibility.LiveCaption.ScrollInteraction", 1);
+}
+
+TEST_F(CaptionBubbleTest, ScrollInteractionHistogramClearText) {
+  views::ScrollView* scroll_view = bubble_->GetScrollViewForTesting();
+  ASSERT_TRUE(scroll_view);
+  views::ScrollBar* scroll_bar = scroll_view->vertical_scroll_bar();
+  ASSERT_TRUE(scroll_bar);
+  views::MdTextButton* jump_to_bottom =
+      bubble_->GetJumpToBottomButtonForTesting();
+  ASSERT_TRUE(jump_to_bottom);
+
+  AddOverflowingLines("Histogram scroll line");
+
+  // Clearing text while paused resets scroll state and hides the scrollbar
+  // without emitting `kReturnedToBottomByScroll`.
+  base::HistogramTester histogram_tester;
+  scroll_view->ScrollToOffset(gfx::PointF(0, 0));
+  views::test::RunScheduledLayout(widget_);
+  ASSERT_TRUE(jump_to_bottom->GetVisible());
+  model_->ClearText();
+  views::test::RunScheduledLayout(widget_);
+  EXPECT_FALSE(scroll_bar->GetVisible());
+  EXPECT_FALSE(jump_to_bottom->GetVisible());
+  histogram_tester.ExpectBucketCount(
+      "Accessibility.LiveCaption.ScrollInteraction",
+      ScrollInteraction::kScrolledAwayFromBottom, 1);
+  histogram_tester.ExpectBucketCount(
+      "Accessibility.LiveCaption.ScrollInteraction",
+      ScrollInteraction::kReturnedToBottomByScroll, 0);
+  histogram_tester.ExpectTotalCount(
+      "Accessibility.LiveCaption.ScrollInteraction", 1);
+}
+
+TEST_F(CaptionBubbleTest, TruncatesAtDefault250Lines) {
+  EXPECT_EQ(250u, media::kLiveCaptionScrollableMaxLines.Get());
+  views::Label* label = bubble_->GetLabelForTesting();
+  ASSERT_TRUE(label);
+
+  std::string text;
+  for (int i = 0; i < 260; ++i) {
+    if (i > 0) {
+      text += '\n';
+    }
+    text += base::StringPrintf("Trunc line %03d", i);
+  }
+  AddLine(text);
+  SyncWidgetSizeAndLayout();
+
+  EXPECT_EQ(label->GetRequiredLines(), 250u);
+  EXPECT_EQ(label->GetViewAccessibility().virtual_children().size(), 250u);
+  EXPECT_EQ(std::u16string::npos, label->GetText().find(u"Trunc line 009"));
+  EXPECT_NE(std::u16string::npos, label->GetText().find(u"Trunc line 010"));
+  EXPECT_NE(std::u16string::npos, label->GetText().find(u"Trunc line 259"));
+}
+
+// Updating caption style after the bubble widget has been destroyed must not
+// crash. Regression test for b/595188435.
+TEST_F(CaptionBubbleTest, UpdateCaptionStyleAfterBubbleDestroyed) {
+  LiveCaptionBubbleSettings settings(&pref_service_);
+  CaptionBubbleControllerViews controller(
+      &settings, /*application_locale=*/std::string(),
+      std::make_unique<TranslationViewWrapper>(&settings));
+  views::Widget* caption_widget = controller.GetCaptionWidgetForTesting();
+  ASSERT_TRUE(caption_widget);
+
+  caption_widget->CloseNow();
+  EXPECT_EQ(nullptr, controller.GetCaptionBubbleForTesting());
+  EXPECT_EQ(nullptr, controller.GetCaptionWidgetForTesting());
+
+  ui::CaptionStyle style;
+  style.text_size = "150%";
+  controller.UpdateCaptionStyle(style);
 }
 
 }  // namespace

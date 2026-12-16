@@ -8,7 +8,7 @@
 #include <memory>
 #include <string>
 
-#include "base/containers/flat_set.h"
+#include "base/containers/enum_set.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/ref_counted.h"
 #include "base/memory/scoped_refptr.h"
@@ -40,7 +40,7 @@ struct ProtobufHttpRequestConfig {
     base::TimeDelta retry_timeout;
 
     // The list of error codes that trigger a retry.
-    base::flat_set<HttpStatus::Code> retriable_error_codes = {
+    base::EnumSet<HttpStatus::Code> retriable_error_codes = {
         HttpStatus::Code::ABORTED, HttpStatus::Code::INTERNAL,
         HttpStatus::Code::UNAVAILABLE, HttpStatus::Code::NETWORK_ERROR};
 
@@ -59,13 +59,18 @@ struct ProtobufHttpRequestConfig {
       const net::NetworkTrafficAnnotationTag& traffic_annotation);
   ~ProtobufHttpRequestConfig();
 
-  // Runs DCHECK's on the fields to make sure all fields have been set up.
+  // Runs CHECKs on the fields to make sure all fields have been set up.
   void Validate() const;
+
+  // Returns true if `method` carries a serialized protobuf request body.
+  bool HasRequestBody() const;
 
   // This is equivalent to setting `retry_policy` to GetSimpleRetryPolicy().
   void UseSimpleRetryPolicy();
 
   const net::NetworkTrafficAnnotationTag traffic_annotation;
+  // Must be non-null when HasRequestBody() is true (e.g. POST, PATCH), and
+  // must be null for GET requests.
   std::unique_ptr<google::protobuf::MessageLite> request_message;
   std::string path;
   bool authenticated = true;

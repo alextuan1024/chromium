@@ -53,6 +53,7 @@ export const defaultConfig = [
       '@webui-eslint/no-re-exports': 'error',
       '@webui-eslint/polymer-property-declare': 'error',
       '@webui-eslint/polymer-property-class-member': 'error',
+      '@webui-eslint/use-assert-not-reached-case': 'error',
     },
   },
   {
@@ -70,6 +71,7 @@ export const defaultConfig = [
       '@webui-eslint/lit-element-expressions': 'error',
       '@webui-eslint/lit-reactive-properties': 'error',
       '@webui-eslint/lit-element-template-structure': 'error',
+      '@webui-eslint/no-unsafe-i18n-html': 'error',
     },
   },
 ];
@@ -109,6 +111,10 @@ export const noChromeSendConfig = {
           },
           {
             name: 'chrome://resources/js/cr.js',
+            message: 'Use Mojo instead.',
+          },
+          {
+            name: 'ui/webui/resources/js/cr.js',
             message: 'Use Mojo instead.',
           },
         ],

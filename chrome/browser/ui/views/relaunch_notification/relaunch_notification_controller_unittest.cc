@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <utility>
 
 #include "ash/public/cpp/update_types.h"
@@ -22,6 +23,7 @@
 #include "base/time/time.h"
 #include "base/values.h"
 #include "chrome/browser/global_features.h"
+#include "chrome/browser/lifetime/application_lifetime.h"
 #include "chrome/browser/upgrade_detector/upgrade_detector.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/test/base/testing_browser_process.h"
@@ -98,6 +100,10 @@ class FakeRelaunchNotificationController
     return RelaunchNotificationController::IncreaseRelaunchDeadlineOnShow();
   }
 
+  std::optional<chrome::RestartReason> last_relaunch_reason() const {
+    return last_relaunch_reason_;
+  }
+
  private:
   void DoNotifyRelaunchRecommended(bool /*past_deadline*/) override {
     delegate_->NotifyRelaunchRecommended();
@@ -112,11 +118,13 @@ class FakeRelaunchNotificationController
 
   void Close() override { delegate_->Close(); }
 
-  void OnRelaunchDeadlineExpired() override {
+  void DoRelaunchIgnoreUnloadHandlers(chrome::RestartReason reason) override {
+    last_relaunch_reason_ = reason;
     delegate_->OnRelaunchDeadlineExpired();
   }
 
   raw_ptr<ControllerDelegate> delegate_;
+  std::optional<chrome::RestartReason> last_relaunch_reason_;
 };
 
 // A mock delegate for testing.
@@ -954,7 +962,8 @@ class RelaunchNotificationControllerPlatformImplTest : public ::testing::Test {
 
     // Set up Ash global instances.
     ash_test_helper_ = std::make_unique<ash::AshTestHelper>();
-    ash_test_helper_->SetUp(ash::AshTestHelper::InitParams());
+    ash_test_helper_->SetUp(
+        {.local_state = TestingBrowserProcess::GetGlobal()->local_state()});
 
     auto* session_manager = session_manager::SessionManager::Get();
     session_manager->OnUserManagerCreated(user_manager_.Get());
@@ -980,6 +989,12 @@ class RelaunchNotificationControllerPlatformImplTest : public ::testing::Test {
     ash::Shell::Get()->display_configurator()->SetDelegateForTesting(
         std::unique_ptr<display::NativeDisplayDelegate>(
             native_display_delegate_));
+    // Shell loads the display prefs from LocalState on its initialization,
+    // which schedules a display configuration. Run it now, so that the display
+    // power changes in tests are applied synchronously.
+    std::ignore = display::DisplayConfigurator::TestApi(
+                      ash::Shell::Get()->display_configurator())
+                      .TriggerConfigureTimeout();
   }
 
   void TearDown() override {
@@ -1357,6 +1372,48 @@ TEST_F(RelaunchNotificationControllerTest,
   fake_upgrade_detector().BroadcastLevelChange(
       UpgradeDetector::UPGRADE_ANNOYANCE_GRACE);
   ::testing::Mock::VerifyAndClearExpectations(&mock_controller_delegate);
+}
+
+TEST_F(RelaunchNotificationControllerTest,
+       RequiredDeadlineExpiredPassesAdminDeadlineReason) {
+  SetNotificationPref(2);
+  ::testing::StrictMock<MockControllerDelegate> mock_controller_delegate;
+
+  FakeRelaunchNotificationController controller(
+      upgrade_detector(), GetMockClock(), GetMockTickClock(),
+      &mock_controller_delegate);
+
+  EXPECT_CALL(mock_controller_delegate, NotifyRelaunchRequired(false));
+  fake_upgrade_detector().BroadcastLevelChange(
+      UpgradeDetector::UPGRADE_ANNOYANCE_LOW);
+  ::testing::Mock::VerifyAndClearExpectations(&mock_controller_delegate);
+
+  EXPECT_CALL(mock_controller_delegate, OnRelaunchDeadlineExpired());
+  FastForwardBy(fake_upgrade_detector().high_threshold());
+  EXPECT_EQ(controller.last_relaunch_reason(),
+            chrome::RestartReason::kAdminDeadline);
+}
+
+TEST_F(RelaunchNotificationControllerTest,
+       RequiredDeadlineExpiredPassesAdvancedProtectionReason) {
+  base::test::ScopedFeatureList feature_list(
+      safe_browsing::kRelaunchNotificationForAdvancedProtection);
+  SetAdvancedProtection(true);
+  ::testing::StrictMock<MockControllerDelegate> mock_controller_delegate;
+
+  FakeRelaunchNotificationController controller(
+      upgrade_detector(), GetMockClock(), GetMockTickClock(),
+      &mock_controller_delegate);
+
+  EXPECT_CALL(mock_controller_delegate, NotifyRelaunchRequired(true));
+  fake_upgrade_detector().BroadcastLevelChange(
+      UpgradeDetector::UPGRADE_ANNOYANCE_LOW);
+  ::testing::Mock::VerifyAndClearExpectations(&mock_controller_delegate);
+
+  EXPECT_CALL(mock_controller_delegate, OnRelaunchDeadlineExpired());
+  FastForwardBy(fake_upgrade_detector().high_threshold());
+  EXPECT_EQ(controller.last_relaunch_reason(),
+            chrome::RestartReason::kAdvancedProtectionRequired);
 }
 
 class RelaunchNotificationControllerPlatformImplTest

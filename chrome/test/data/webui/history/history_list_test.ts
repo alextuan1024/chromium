@@ -13,7 +13,7 @@ import {pressAndReleaseKeyOn} from 'chrome://webui-test/keyboard_mock_interactio
 import {eventToPromise, microtasksFinished} from 'chrome://webui-test/test_util.js';
 
 import {TestHistoryBrowserProxy} from './test_browser_proxy.js';
-import {createHistoryEntry, createHistoryInfo, shiftClick, waitForEvent} from './test_util.js';
+import {createHistoryEntry, createHistoryInfo, createSearchEntry, shiftClick, waitForEvent} from './test_util.js';
 
 suite('HistoryListTest', function() {
   let app: HistoryAppElement;
@@ -52,6 +52,10 @@ suite('HistoryListTest', function() {
     CrRouter.resetForTesting();
     testProxy = new TestHistoryBrowserProxy();
     BrowserProxyImpl.setInstance(testProxy);
+    // Don't depend on the browser-side default; tests that need action-level
+    // chat linkouts opt in via enableActionLevelChatLinkouts().
+    loadTimeData.overrideValues(
+        {isCriticalActionsActionLevelChatLinkoutsEnabled: false});
 
     app = document.createElement('history-app');
   });
@@ -277,6 +281,62 @@ suite('HistoryListTest', function() {
     assertTrue(items[7]!.isCardEnd);
   });
 
+  test('SessionBoundaries', async function() {
+    await finishSetup([
+      // A day with a single visit.
+      createHistoryEntry('2016-03-15 10:00', 'https://www.google.com'),
+      // A day with two visits more than 15 minutes apart.
+      createHistoryEntry('2016-03-14 10:00', 'https://www.example.com'),
+      createHistoryEntry('2016-03-14 9:00', 'https://www.google.com'),
+      // A day with three visits in one session.
+      createHistoryEntry('2016-03-13 10:05', 'https://en.wikipedia.org'),
+      createHistoryEntry('2016-03-13 10:00', 'https://en.wikipedia.org'),
+      createHistoryEntry('2016-03-13 9:50', 'https://www.youtube.com'),
+    ]);
+    const items = element.shadowRoot.querySelectorAll('history-item');
+    assertTrue(items[0]!.isSessionStart);
+    assertTrue(items[0]!.isSessionEnd);
+
+    assertTrue(items[1]!.isSessionStart);
+    assertTrue(items[1]!.isSessionEnd);
+    assertTrue(items[2]!.isSessionStart);
+    assertTrue(items[2]!.isSessionEnd);
+
+    assertTrue(items[3]!.isSessionStart);
+    assertFalse(items[3]!.isSessionEnd);
+    assertFalse(items[4]!.isSessionStart);
+    assertFalse(items[4]!.isSessionEnd);
+    assertFalse(items[5]!.isSessionStart);
+    assertTrue(items[5]!.isSessionEnd);
+
+    // Deleting the first and the last visit of that session makes the visit
+    // between them both the start and the end of the session.
+    element.removeItemsByIndexForTesting([3, 5]);
+    await microtasksFinished();
+    const remainingItems = element.shadowRoot.querySelectorAll('history-item');
+    assertEquals(4, remainingItems.length);
+    assertTrue(remainingItems[3]!.isSessionStart);
+    assertTrue(remainingItems[3]!.isSessionEnd);
+  });
+
+  test('SessionBoundariesInSearchResults', async function() {
+    await finishSetup([
+      createSearchEntry('2016-03-14 11:00', 'https://www.google.com'),
+      createSearchEntry('2016-03-14 10:00', 'https://www.google.com'),
+      createSearchEntry('2016-03-13 10:00', 'https://www.google.com'),
+    ]);
+    element.searchedTerm = 'Google';
+    await microtasksFinished();
+    const items = element.shadowRoot.querySelectorAll('history-item');
+    // The results of a day form one session however far apart they are.
+    assertTrue(items[0]!.isSessionStart);
+    assertFalse(items[0]!.isSessionEnd);
+    assertFalse(items[1]!.isSessionStart);
+    assertTrue(items[1]!.isSessionEnd);
+    assertTrue(items[2]!.isSessionStart);
+    assertTrue(items[2]!.isSessionEnd);
+  });
+
   test('DeletingMultipleItemsFromView', async function() {
     await loadWithAdditionalResults();
     element.removeItemsByIndexForTesting([2, 5, 7]);
@@ -379,61 +439,56 @@ suite('HistoryListTest', function() {
         loadTimeData.getString('noResults'),
         element.$.noResults.textContent.trim());
 
+    interface ChangeQueryPayload {
+      search: string;
+      includeUserVisits: boolean;
+      includeActorVisits: boolean;
+      clientIds: string[];
+      timePeriodOptionId: TimePeriodOptionId;
+      domain: string;
+    }
+
+    async function applyQuery(
+        {
+          search = '',
+          includeUserVisits = true,
+          includeActorVisits = true,
+          clientIds = [],
+          timePeriodOptionId = TimePeriodOptionId.kAllTime,
+          domain = '',
+        }: Partial<ChangeQueryPayload>,
+        expectedStringId: string) {
+      testProxy.handler.resetResolver('queryHistory');
+      testProxy.handler.setResultFor('queryHistory', Promise.resolve({
+        results: {info: createHistoryInfo(search), value: []},
+      }));
+      app.fire('change-query', {
+        search,
+        includeUserVisits,
+        includeActorVisits,
+        clientIds,
+        timePeriodOptionId,
+        domain,
+      });
+      await testProxy.handler.whenCalled('queryHistory');
+      await microtasksFinished();
+      assertFalse(element.$.noResults.hidden);
+      assertEquals(
+          loadTimeData.getString(expectedStringId),
+          element.$.noResults.textContent.trim());
+    }
+
     // Filtering by search query alone.
-    element.searchedTerm = 'test query';
-    element.queryState = {
-      ...element.queryState,
-      includeUserVisits: true,
-      includeActorVisits: true,
-      clientIds: [],
-    };
-    await microtasksFinished();
-    assertFalse(element.$.noResults.hidden);
-    assertEquals(
-        loadTimeData.getString('noMatchingResults'),
-        element.$.noResults.textContent.trim());
+    await applyQuery({search: 'test query'}, 'noMatchingResults');
 
     // Filtering by device alone.
-    element.searchedTerm = '';
-    element.queryState = {
-      ...element.queryState,
-      includeUserVisits: true,
-      includeActorVisits: true,
-      clientIds: ['device_1'],
-    };
-    await microtasksFinished();
-    assertFalse(element.$.noResults.hidden);
-    assertEquals(
-        loadTimeData.getString('noMatchingResults'),
-        element.$.noResults.textContent.trim());
+    await applyQuery({clientIds: ['device_1']}, 'noMatchingResults');
 
     // Filtering by user visits alone.
-    element.searchedTerm = '';
-    element.queryState = {
-      ...element.queryState,
-      includeUserVisits: true,
-      includeActorVisits: false,
-      clientIds: [],
-    };
-    await microtasksFinished();
-    assertFalse(element.$.noResults.hidden);
-    assertEquals(
-        loadTimeData.getString('noMatchingResults'),
-        element.$.noResults.textContent.trim());
+    await applyQuery({includeActorVisits: false}, 'noMatchingResults');
 
     // Filtering by actor visits alone.
-    element.searchedTerm = '';
-    element.queryState = {
-      ...element.queryState,
-      includeUserVisits: false,
-      includeActorVisits: true,
-      clientIds: [],
-    };
-    await microtasksFinished();
-    assertFalse(element.$.noResults.hidden);
-    assertEquals(
-        loadTimeData.getString('noMatchingResults'),
-        element.$.noResults.textContent.trim());
+    await applyQuery({includeUserVisits: false}, 'noMatchingResults');
 
     // Filtering by time period alone when only time-period filtering is
     // enabled.
@@ -443,30 +498,10 @@ suite('HistoryListTest', function() {
       isBrowsingHistoryFilterByTimePeriodEnabled: true,
       isBrowsingHistoryFilterByDomainEnabled: false,
     });
-    element.searchedTerm = '';
-    element.queryState = {
-      ...element.queryState,
-      includeUserVisits: true,
-      includeActorVisits: true,
-      clientIds: [],
-      timePeriodOptionId: TimePeriodOptionId.kAllTime,
-      domain: '',
-    };
-    await microtasksFinished();
-    assertFalse(element.$.noResults.hidden);
-    assertEquals(
-        loadTimeData.getString('noResults'),
-        element.$.noResults.textContent.trim());
-
-    element.queryState = {
-      ...element.queryState,
-      timePeriodOptionId: TimePeriodOptionId.kYesterday,
-    };
-    await microtasksFinished();
-    assertFalse(element.$.noResults.hidden);
-    assertEquals(
-        loadTimeData.getString('noMatchingResults'),
-        element.$.noResults.textContent.trim());
+    await applyQuery({}, 'noResults');
+    await applyQuery(
+        {timePeriodOptionId: TimePeriodOptionId.kYesterday},
+        'noMatchingResults');
 
     // Filtering by domain alone when only domain filtering is enabled.
     loadTimeData.overrideValues({
@@ -475,47 +510,12 @@ suite('HistoryListTest', function() {
       isBrowsingHistoryFilterByTimePeriodEnabled: false,
       isBrowsingHistoryFilterByDomainEnabled: true,
     });
-    element.searchedTerm = '';
-    element.queryState = {
-      ...element.queryState,
-      includeUserVisits: true,
-      includeActorVisits: true,
-      clientIds: [],
-      timePeriodOptionId: TimePeriodOptionId.kAllTime,
-      domain: '',
-    };
-    await microtasksFinished();
-    assertFalse(element.$.noResults.hidden);
-    assertEquals(
-        loadTimeData.getString('noResults'),
-        element.$.noResults.textContent.trim());
-
-    element.queryState = {
-      ...element.queryState,
-      domain: 'example.com',
-    };
-    await microtasksFinished();
-    assertFalse(element.$.noResults.hidden);
-    assertEquals(
-        loadTimeData.getString('noMatchingResults'),
-        element.$.noResults.textContent.trim());
+    await applyQuery({}, 'noResults');
+    await applyQuery({domain: 'example.com'}, 'noMatchingResults');
 
     // Resetting all filters and the search query restores the default
     // empty-state message.
-    element.searchedTerm = '';
-    element.queryState = {
-      ...element.queryState,
-      includeUserVisits: true,
-      includeActorVisits: true,
-      clientIds: [],
-      timePeriodOptionId: TimePeriodOptionId.kAllTime,
-      domain: '',
-    };
-    await microtasksFinished();
-    assertFalse(element.$.noResults.hidden);
-    assertEquals(
-        loadTimeData.getString('noResults'),
-        element.$.noResults.textContent.trim());
+    await applyQuery({}, 'noResults');
   });
 
   test('MoreFromThisSiteSendsAndSetsCorrectData', async function() {
@@ -741,6 +741,7 @@ suite('HistoryListTest', function() {
     loadTimeData.overrideValues({
       myActivityGeminiAppsUrl: 'https://myactivity.google.com/product/gemini',
       isCriticalActionsEnabled: true,
+      isGlicEnabled: true,
     });
     const historyEntry =
         createHistoryEntry('2025-08-26 10:00', 'http://www.google.com');
@@ -770,12 +771,14 @@ suite('HistoryListTest', function() {
   });
 
   test(
-      'ReviewGeminiActivityHiddenWhenCriticalActionsDisabled',
+      'ReviewGeminiActivityHiddenWhenGlicDisabled',
       async function() {
         loadTimeData.overrideValues({
           myActivityGeminiAppsUrl:
               'https://myactivity.google.com/product/gemini',
-          isCriticalActionsEnabled: false,
+          isCriticalActionsEnabled: true,
+          isCriticalActionsChatLinkoutsEnabled: false,
+          isGlicEnabled: false,
         });
         const historyEntry =
             createHistoryEntry('2025-08-26 10:00', 'http://www.google.com');
@@ -793,8 +796,37 @@ suite('HistoryListTest', function() {
         assertTrue(!!reviewButton);
         assertTrue(reviewButton.hidden);
 
-        const hr =
-            element.shadowRoot.querySelector<HTMLElement>('#sharedMenu .hr');
+        const hr = element.shadowRoot.querySelector<HTMLElement>('.hr');
+        assertTrue(!!hr);
+        assertTrue(hr.hidden);
+      });
+
+  test(
+      'ReviewGeminiActivityHiddenWhenCriticalActionsDisabled',
+      async function() {
+        loadTimeData.overrideValues({
+          myActivityGeminiAppsUrl:
+              'https://myactivity.google.com/product/gemini',
+          isCriticalActionsEnabled: false,
+          isGlicEnabled: true,
+        });
+        const historyEntry =
+            createHistoryEntry('2025-08-26 10:00', 'http://www.google.com');
+        historyEntry.isActorVisit = true;
+        await finishSetup([historyEntry]);
+
+        const item = element.shadowRoot.querySelector('history-item');
+        assertTrue(!!item);
+        item.$.menuButton.click();
+        await microtasksFinished();
+
+        element.$.sharedMenu.get();
+        const reviewButton = element.shadowRoot.querySelector<HTMLElement>(
+            '#menuReviewGeminiActivityButton');
+        assertTrue(!!reviewButton);
+        assertTrue(reviewButton.hidden);
+
+        const hr = element.shadowRoot.querySelector<HTMLElement>('.hr');
         assertTrue(!!hr);
         assertTrue(hr.hidden);
       });
@@ -803,6 +835,7 @@ suite('HistoryListTest', function() {
     loadTimeData.overrideValues({
       myActivityGeminiAppsUrl: 'https://myactivity.google.com/product/gemini',
       isCriticalActionsEnabled: true,
+      isGlicEnabled: true,
     });
     const historyEntry =
         createHistoryEntry('2025-08-26 10:00', 'http://www.google.com');
@@ -833,6 +866,7 @@ suite('HistoryListTest', function() {
               'https://myactivity.google.com/product/gemini',
           isCriticalActionsEnabled: true,
           isCriticalActionsChatLinkoutsEnabled: false,
+          isGlicEnabled: true,
         });
         const historyEntry =
             createHistoryEntry('2025-08-26 10:00', 'http://www.google.com');
@@ -842,9 +876,11 @@ suite('HistoryListTest', function() {
             id: 'action-123',
             label: 'Password filled',
             tooltip: 'Saved passwords',
-            linkoutUrl: 'chrome://password-manager',
+            serviceLinkoutUrl: 'chrome://password-manager',
             actionType: CriticalActionType.kCredentialAccess,
             canOpenChat: false,
+            visitTime: new Date('2016-03-16T10:00:00'),
+            isFirstInVisit: true,
           },
         ];
         await finishSetup([historyEntry]);
@@ -884,9 +920,11 @@ suite('HistoryListTest', function() {
         id: 'action-123',
         label: 'Downloaded item',
         tooltip: 'Downloads',
-        linkoutUrl: 'chrome://downloads',
+        serviceLinkoutUrl: 'chrome://downloads',
         actionType: CriticalActionType.kDownload,
         canOpenChat: true,
+        visitTime: new Date('2016-03-16T10:00:00'),
+        isFirstInVisit: true,
       },
     ];
     await finishSetup([historyEntry]);
@@ -938,9 +976,11 @@ suite('HistoryListTest', function() {
         id: 'action-123',
         label: 'Downloaded item',
         tooltip: 'Downloads',
-        linkoutUrl: 'chrome://downloads',
+        serviceLinkoutUrl: 'chrome://downloads',
         actionType: CriticalActionType.kDownload,
         canOpenChat: true,
+        visitTime: new Date('2016-03-16T10:00:00'),
+        isFirstInVisit: true,
       },
     ];
     await finishSetup([historyEntry]);
@@ -971,6 +1011,7 @@ suite('HistoryListTest', function() {
     loadTimeData.overrideValues({
       isCriticalActionsEnabled: true,
       isCriticalActionsChatLinkoutsEnabled: false,
+      isGlicEnabled: true,
       myActivityGeminiAppsUrl: 'https://myactivity.google.com/product/gemini',
     });
     const historyEntry =
@@ -981,9 +1022,11 @@ suite('HistoryListTest', function() {
         id: 'action-123',
         label: 'Downloaded item',
         tooltip: 'Downloads',
-        linkoutUrl: 'chrome://downloads',
+        serviceLinkoutUrl: 'chrome://downloads',
         actionType: CriticalActionType.kDownload,
         canOpenChat: true,
+        visitTime: new Date('2016-03-16T10:00:00'),
+        isFirstInVisit: true,
       },
     ];
     await finishSetup([historyEntry]);
@@ -1022,9 +1065,11 @@ suite('HistoryListTest', function() {
         id: 'action-123',
         label: 'Password filled',
         tooltip: 'Saved passwords',
-        linkoutUrl: 'chrome://password-manager',
+        serviceLinkoutUrl: 'chrome://password-manager',
         actionType: CriticalActionType.kCredentialAccess,
         canOpenChat: true,
+        visitTime: new Date('2016-03-16T10:00:00'),
+        isFirstInVisit: true,
       },
     ];
     await finishSetup([historyEntry]);
@@ -1048,6 +1093,204 @@ suite('HistoryListTest', function() {
     assertEquals('action-123', actionId);
     assertEquals(OpenConversationSource.kEntryMenu, source);
     assertFalse(element.$.errorToast.open);
+  });
+
+  // Enables critical actions with action-level chat linkouts. Returns a
+  // function that restores the overridden loadTimeData values.
+  function enableActionLevelChatLinkouts(): () => void {
+    const previousValues = {
+      isCriticalActionsEnabled:
+          loadTimeData.getBoolean('isCriticalActionsEnabled'),
+      isCriticalActionsChatLinkoutsEnabled:
+          loadTimeData.getBoolean('isCriticalActionsChatLinkoutsEnabled'),
+      isCriticalActionsActionLevelChatLinkoutsEnabled: loadTimeData.getBoolean(
+          'isCriticalActionsActionLevelChatLinkoutsEnabled'),
+    };
+    loadTimeData.overrideValues({
+      isCriticalActionsEnabled: true,
+      isCriticalActionsChatLinkoutsEnabled: true,
+      isCriticalActionsActionLevelChatLinkoutsEnabled: true,
+    });
+    return () => loadTimeData.overrideValues(previousValues);
+  }
+
+  test(
+      'GoToGeminiChatHiddenWhenActionLevelChatLinkoutsEnabled',
+      async function() {
+        const restoreFlags = enableActionLevelChatLinkouts();
+        try {
+          const historyEntry =
+              createHistoryEntry('2025-08-26 10:00', 'http://www.google.com');
+          historyEntry.isActorVisit = true;
+          historyEntry.criticalActions = [
+            {
+              id: 'action-123',
+              label: 'Downloaded item',
+              tooltip: 'Downloads',
+              serviceLinkoutUrl: 'chrome://downloads',
+              actionType: CriticalActionType.kDownload,
+              canOpenChat: true,
+              visitTime: new Date('2016-03-16T10:00:00'),
+              isFirstInVisit: true,
+            },
+          ];
+          await finishSetup([historyEntry]);
+
+          const item = element.shadowRoot.querySelector('history-item');
+          assertTrue(!!item);
+          item.$.menuButton.click();
+          await microtasksFinished();
+
+          element.$.sharedMenu.get();
+          const goToGeminiChatButton =
+              element.shadowRoot.querySelector<HTMLElement>(
+                  '#menuGoToGeminiChatButton');
+          assertTrue(!!goToGeminiChatButton);
+          assertTrue(goToGeminiChatButton.hidden);
+
+          const reviewButton = element.shadowRoot.querySelector<HTMLElement>(
+              '#menuReviewGeminiActivityButton');
+          assertTrue(!!reviewButton);
+          assertTrue(reviewButton.hidden);
+
+          const hr = element.shadowRoot.querySelector<HTMLElement>('.hr');
+          assertTrue(!!hr);
+          assertTrue(hr.hidden);
+        } finally {
+          restoreFlags();
+        }
+      });
+
+  test('OpenCriticalActionChatFromRow', async function() {
+    const restoreFlags = enableActionLevelChatLinkouts();
+    try {
+      const historyEntry =
+          createHistoryEntry('2025-08-26 10:00', 'http://www.google.com');
+      historyEntry.isActorVisit = true;
+      historyEntry.criticalActions = [
+        {
+          id: 'action-456',
+          label: 'Contact info filled',
+          tooltip: 'Go to contact info',
+          serviceLinkoutUrl: 'chrome://settings/addresses',
+          actionType: CriticalActionType.kFormFill,
+          canOpenChat: true,
+          visitTime: new Date('2016-03-16T10:00:00'),
+          isFirstInVisit: true,
+        },
+      ];
+      await finishSetup([historyEntry]);
+
+      const item = element.shadowRoot.querySelector('history-item');
+      assertTrue(!!item);
+      const expandButton =
+          item.shadowRoot.querySelector<HTMLElement>('#expand-button');
+      assertTrue(!!expandButton);
+      expandButton.click();
+      await microtasksFinished();
+
+      const openChatButton = item.shadowRoot.querySelector<HTMLElement>(
+          '.critical-action-chat-linkout-button');
+      assertTrue(!!openChatButton);
+      openChatButton.click();
+      await microtasksFinished();
+
+      const [actionId, source] =
+          await testProxy.handler.whenCalled('openCriticalActionConversation');
+      assertEquals('action-456', actionId);
+      assertEquals(OpenConversationSource.kCriticalActionRow, source);
+      assertFalse(element.$.errorToast.open);
+    } finally {
+      restoreFlags();
+    }
+  });
+
+  test('OpenCriticalActionChatShowsErrorToastOnFailure', async function() {
+    const restoreFlags = enableActionLevelChatLinkouts();
+    testProxy.handler.setResultFor(
+        'openCriticalActionConversation', Promise.resolve({
+          result: OpenConversationResult.kErrorInternal,
+        }));
+    try {
+      const historyEntry =
+          createHistoryEntry('2025-08-26 10:00', 'http://www.google.com');
+      historyEntry.isActorVisit = true;
+      historyEntry.criticalActions = [
+        {
+          id: 'action-789',
+          label: 'Contact info filled',
+          tooltip: 'Go to contact info',
+          serviceLinkoutUrl: 'chrome://settings/addresses',
+          actionType: CriticalActionType.kFormFill,
+          canOpenChat: true,
+          visitTime: new Date('2016-03-16T10:00:00'),
+          isFirstInVisit: true,
+        },
+      ];
+      await finishSetup([historyEntry]);
+
+      const item = element.shadowRoot.querySelector('history-item');
+      assertTrue(!!item);
+      item.shadowRoot.querySelector<HTMLElement>('#expand-button')!.click();
+      await microtasksFinished();
+
+      assertFalse(element.$.errorToast.open);
+      item.shadowRoot
+          .querySelector<HTMLElement>(
+              '.critical-action-chat-linkout-button')!.click();
+      await microtasksFinished();
+
+      const [actionId, source] =
+          await testProxy.handler.whenCalled('openCriticalActionConversation');
+      assertEquals('action-789', actionId);
+      assertEquals(OpenConversationSource.kCriticalActionRow, source);
+      assertTrue(element.$.errorToast.open);
+    } finally {
+      restoreFlags();
+    }
+  });
+
+  test('OpenCriticalActionChatShowsErrorToastOnRejection', async function() {
+    const restoreFlags = enableActionLevelChatLinkouts();
+    // The Mojo call rejects when the page handler is disconnected. Create the
+    // rejection lazily so it isn't reported as unhandled before the call.
+    testProxy.handler.setResultMapperFor(
+        'openCriticalActionConversation',
+        () => Promise.reject(new Error('handler disconnected')));
+    try {
+      const historyEntry =
+          createHistoryEntry('2025-08-26 10:00', 'http://www.google.com');
+      historyEntry.isActorVisit = true;
+      historyEntry.criticalActions = [
+        {
+          id: 'action-790',
+          label: 'Contact info filled',
+          tooltip: 'Go to contact info',
+          serviceLinkoutUrl: 'chrome://settings/addresses',
+          actionType: CriticalActionType.kFormFill,
+          canOpenChat: true,
+          visitTime: new Date('2016-03-16T10:00:00'),
+          isFirstInVisit: true,
+        },
+      ];
+      await finishSetup([historyEntry]);
+
+      const item = element.shadowRoot.querySelector('history-item');
+      assertTrue(!!item);
+      item.shadowRoot.querySelector<HTMLElement>('#expand-button')!.click();
+      await microtasksFinished();
+
+      assertFalse(element.$.errorToast.open);
+      item.shadowRoot
+          .querySelector<HTMLElement>(
+              '.critical-action-chat-linkout-button')!.click();
+      await testProxy.handler.whenCalled('openCriticalActionConversation');
+      await microtasksFinished();
+
+      assertTrue(element.$.errorToast.open);
+    } finally {
+      restoreFlags();
+    }
   });
 
   test('DeleteDisabledWhilePending', async function() {
@@ -1291,17 +1534,15 @@ suite('HistoryListTest', function() {
     // side effects, such as addition of the color theme CSS file.
     document.body.innerHTML = window.trustedTypes!.emptyHTML;
     await finishSetup(results, /*finished=*/ false);
+    // Wait two animation frames so the first frame's rendering lifecycle
+    // unlocks cr-lazy-list's content-visibility: auto chunk from
+    // contain-intrinsic-size, and the second frame observes the settled
+    // scrollHeight before scrolling.
+    await new Promise(
+        resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     testProxy.handler.reset();
-    // Make scroll debounce shorter to shorten some wait times below.
-    element.setScrollDebounceForTest(1);
-
-    // Scroll to just under the threshold to make sure more results don't load.
-    scrollToDistanceFromBottom(510);
-    // Wait for the scroll observer to trigger.
-    await eventToPromise('scroll-timeout-for-test', element);
-    assertEquals(0, testProxy.handler.getCallCount('queryHistoryContinuation'));
-
-    // Set up more results.
+    // Set up more results before scrolling so any unexpected continuation call
+    // resolves cleanly and fails the call-count assertion below.
     testProxy.handler.setResultFor('queryHistoryContinuation', Promise.resolve({
       results: {
         info: {finished: false, term: ''},
@@ -1313,6 +1554,14 @@ suite('HistoryListTest', function() {
         ],
       },
     }));
+    // Make scroll debounce shorter to shorten some wait times below.
+    element.setScrollDebounceForTest(1);
+
+    // Scroll to just under the threshold to make sure more results don't load.
+    scrollToDistanceFromBottom(510);
+    // Wait for the scroll observer to trigger.
+    await eventToPromise('scroll-timeout-for-test', element);
+    assertEquals(0, testProxy.handler.getCallCount('queryHistoryContinuation'));
 
     // Scroll to within 500px of the scroll height. More results should be
     // requested.
@@ -1393,6 +1642,46 @@ suite('HistoryListTest', function() {
     await microtasksFinished();
 
     assertEquals(0, testProxy.handler.getCallCount('queryHistoryContinuation'));
+  });
+
+  // While a continuation is pending (e.g. the browser is waiting to retry a
+  // failed Web History request), a user scroll asks the browser to retry right
+  // away instead of sending another continuation. The scroll event is
+  // dispatched directly, so that the test doesn't depend on scrolling the page,
+  // which is flaky on Desktop Android (see ScrollingLoadsMore).
+  test('ScrollingWhileContinuationPendingRetriesWebHistory', async () => {
+    // The short list requests the next page by itself, which never completes.
+    testProxy.handler.setResultFor(
+        'queryHistoryContinuation', new PromiseResolver().promise);
+    await finishSetup(TEST_HISTORY_RESULTS, /*finished=*/ false);
+    await testProxy.handler.whenCalled('queryHistoryContinuation');
+    await microtasksFinished();
+    assertEquals(
+        0, testProxy.handler.getCallCount('retryPendingWebHistoryNow'));
+    element.setScrollDebounceForTest(1);
+
+    // The short list ends within 500px of the bottom, so a scroll asks for an
+    // immediate retry instead of another continuation.
+    app.getScrollTargetForTesting().dispatchEvent(new Event('scroll'));
+    await testProxy.handler.whenCalled('retryPendingWebHistoryNow');
+    assertEquals(1, testProxy.handler.getCallCount('queryHistoryContinuation'));
+  });
+
+  // Automatic loading must never skip the retry delay, or a short list would
+  // send requests in a loop while Web History keeps failing.
+  test('AutoLoadWhileContinuationPendingDoesNotRetryWebHistory', async () => {
+    // The short list requests the next page by itself, which never completes.
+    testProxy.handler.setResultFor(
+        'queryHistoryContinuation', new PromiseResolver().promise);
+    await finishSetup(TEST_HISTORY_RESULTS, /*finished=*/ false);
+    await testProxy.handler.whenCalled('queryHistoryContinuation');
+
+    // The list still doesn't fill the viewport, but a continuation is pending.
+    element.$.infiniteList.dispatchEvent(new CustomEvent('viewport-filled'));
+    await microtasksFinished();
+    assertEquals(1, testProxy.handler.getCallCount('queryHistoryContinuation'));
+    assertEquals(
+        0, testProxy.handler.getCallCount('retryPendingWebHistoryNow'));
   });
 
   test('SharedMenuClosesOnFocusout', async () => {
@@ -1482,10 +1771,47 @@ suite('HistoryListTest', function() {
   // </if>
 
   // <if expr="not is_android">
-  test('EmptyStateNonAndroid', async () => {
+  test('EmptyStateIllustrationDesktop', async () => {
+    assertTrue(loadTimeData.getBoolean('isHistoryPageRefreshEnabled'));
+    loadTimeData.overrideValues({
+      isBrowsingHistoryFilterByActorEnabled: false,
+      isBrowsingHistoryFilterByDeviceEnabled: false,
+      isBrowsingHistoryFilterByTimePeriodEnabled: false,
+      isBrowsingHistoryFilterByDomainEnabled: false,
+    });
+    await finishSetup([]);
+    assertFalse(element.$.noResults.hidden);
+    const svg = element.$.noResults.querySelector('svg');
+    assertTrue(!!svg);
+    assertEquals('true', svg.getAttribute('aria-hidden'));
+    assertEquals(
+        loadTimeData.getString('noResults'),
+        element.$.noResults.textContent.trim());
+
+    testProxy.handler.resetResolver('queryHistory');
+    testProxy.handler.setResultFor('queryHistory', Promise.resolve({
+      results: {info: createHistoryInfo('foo'), value: []},
+    }));
+    app.fire('change-query', {search: 'foo'});
+    await testProxy.handler.whenCalled('queryHistory');
+    await microtasksFinished();
+    assertEquals('foo', element.searchedTerm);
+    assertFalse(element.$.noResults.hidden);
+    assertEquals(
+        loadTimeData.getString('noSearchResults'),
+        element.$.noResults.textContent.trim());
+    // On Desktop, search without results shows no illustration.
+    assertEquals(null, element.$.noResults.querySelector('svg'));
+  });
+
+  test('EmptyStateHistoryPageRefreshDisabled', async () => {
+    assertFalse(loadTimeData.getBoolean('isHistoryPageRefreshEnabled'));
     await finishSetup([]);
     assertFalse(element.$.noResults.hidden);
     assertEquals(null, element.$.noResults.querySelector('svg'));
+    assertEquals(
+        loadTimeData.getString('noResults'),
+        element.$.noResults.textContent.trim());
   });
   // </if>
 

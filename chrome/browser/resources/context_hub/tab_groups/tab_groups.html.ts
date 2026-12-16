@@ -7,7 +7,7 @@ import {html} from '//resources/lit/v3_0/lit.rollup.js';
 
 import type {TabInfo} from '../context_hub.mojom-webui.js';
 
-import {DEFECT_CATEGORIES, UNGROUPED_INDEX} from './tab_groups.js';
+import {DEFECT_CATEGORIES, MAX_PREFERENCES_WORDS, UNGROUPED_INDEX} from './tab_groups.js';
 import type {TabGroupsElement} from './tab_groups.js';
 
 export function getHtml(this: TabGroupsElement) {
@@ -44,14 +44,14 @@ export function getHtml(this: TabGroupsElement) {
       </p>
       ${this.tabs_.length > 0 ? html`
         <div class="group-tabs-list landing-tabs">
-          ${this.tabs_.map(tab => html`
-            <button class="tab-row" data-id="${tab.id}" title="${tab.url}"
+          ${this.tabs_.map(item => html`
+            <button class="tab-row" data-id="${item.id}" title="${item.url}"
                 @click="${this.onTabClick_}">
               <span class="favicon"
                   style="background-image: ${
-                      getFaviconForPageURL(tab.url, false)}">
+                      getFaviconForPageURL(item.url, false)}">
               </span>
-              <span class="tab-title">${tab.title}</span>
+              <span class="tab-title">${item.title}</span>
             </button>
           `)}
         </div>
@@ -145,22 +145,22 @@ export function getHtml(this: TabGroupsElement) {
         </cr-expand-button>
         <cr-collapse ?opened="${this.ungroupedExpanded_}">
           <div class="group-tabs-list">
-            ${this.ungroupedTabs_.map(tab => html`
-              <div class="tab-item" draggable="true" data-id="${tab.id}"
+            ${this.ungroupedTabs_.map(item => html`
+              <div class="tab-item" draggable="true" data-id="${item.id}"
                   data-group="${UNGROUPED_INDEX}"
                   @dragstart="${this.onTabDragstart_}"
                   @dragend="${this.onDragend_}">
-                <button class="tab-row" data-id="${tab.id}" title="${tab.url}"
+                <button class="tab-row" data-id="${item.id}" title="${item.url}"
                     @click="${this.onTabClick_}">
                   <span class="favicon"
                       style="background-image: ${
-                          getFaviconForPageURL(tab.url, false)}">
+                          getFaviconForPageURL(item.url, false)}">
                   </span>
-                  <span class="tab-title">${tab.title}</span>
+                  <span class="tab-title">${item.title}</span>
                 </button>
                 ${this.groups_.length > 0 ? html`
                   <cr-icon-button class="move-tab-btn" iron-icon="cr:more-vert"
-                      title="Move to a group" data-id="${tab.id}"
+                      title="Move to a group" data-id="${item.id}"
                       data-group="${UNGROUPED_INDEX}"
                       @click="${this.onMoveTabClick_}">
                   </cr-icon-button>
@@ -173,11 +173,21 @@ export function getHtml(this: TabGroupsElement) {
     ` : ''}
   ` : ''}
 
-  ${this.isGrouped_ ? html`
+  ${this.isGrouped_ && !this.showPreferencesEditor_() ? html`
     <div class="card" id="prompt-card">
-      <label class="prompt-label" for="change-input">
-        Describe any changes
-      </label>
+      <div class="prompt-header">
+        <label class="prompt-label" for="change-input">
+          Describe any changes
+        </label>
+        ${this.autoTabGroupsEnabled_ ? html`
+          <cr-button id="preferences-toggle-button"
+              ?disabled="${this.isBusy_()}"
+              @click="${this.onOpenPreferencesClick_}">
+            <cr-icon slot="prefix-icon" icon="context-hub:tune"></cr-icon>
+            Preferences
+          </cr-button>
+        ` : ''}
+      </div>
       <cr-textarea id="change-input" autogrow rows="2"
           placeholder="Ex: Group by task, split large groups, etc."
           ?disabled="${this.isBusy_()}" .value="${this.inputValue_}"
@@ -219,6 +229,64 @@ export function getHtml(this: TabGroupsElement) {
               @click="${this.onCanvasThumbsDownClick_}">
           </cr-icon-button>
         </div>
+      </div>
+    </div>
+  ` : ''}
+
+  ${this.showPreferencesEditor_() ? html`
+    <div class="card" id="preferences-editor" role="region"
+        aria-labelledby="preferences-title"
+        @keydown="${this.onPreferencesKeydown_}">
+      <div class="preferences-header">
+        ${this.isGrouped_ ? html`
+          <cr-icon-button id="preferences-back-button" iron-icon="cr:arrow-back"
+              title="Back" aria-label="Back to describing changes"
+              @click="${this.onClosePreferencesClick_}">
+          </cr-icon-button>
+        ` : ''}
+        <h2 class="card-title" id="preferences-title">Preferences</h2>
+        <cr-icon-button id="preferences-close-button" iron-icon="cr:close"
+            title="Close" aria-label="Close preferences"
+            @click="${this.onClosePreferencesClick_}">
+        </cr-icon-button>
+      </div>
+      <cr-textarea id="preferences-input" autogrow rows="4"
+          label="Chrome updates this after you create groups; edit it any time."
+          placeholder="Ex: Group by project rather than by website."
+          ?readonly="${this.isSavingPreferences_}"
+          ?invalid="${!!this.preferencesFooter_()}"
+          first-footer="${this.preferencesFooter_()}"
+          .value="${this.preferencesDraft_}"
+          @value-changed="${this.onPreferencesValueChanged_}">
+      </cr-textarea>
+      <div class="footer-actions">
+        <cr-button id="reset-preferences-button"
+            ?disabled="${this.isSavingPreferences_}"
+            @click="${this.onResetPreferencesClick_}">
+          Reset to defaults
+        </cr-button>
+        <span
+            class="preferences-count ${
+                this.isPreferencesOverLimit_() ? 'over' : ''}"
+            id="preferences-word-count">
+          ${this.preferencesWordCount_()} / ${MAX_PREFERENCES_WORDS} words
+        </span>
+        <span class="spacer"></span>
+        <cr-button id="discard-preferences-button"
+            ?disabled="${
+                this.isSavingPreferences_ || !this.isPreferencesDirty_()}"
+            @click="${this.onDiscardPreferencesClick_}">
+          Discard
+        </cr-button>
+        <cr-button class="action-button" id="save-preferences-button"
+            ?disabled="${!this.canSavePreferences_()}"
+            @click="${this.onSavePreferencesClick_}">
+          Save
+        </cr-button>
+      </div>
+      <div class="disclaimer">
+        Preferences shape suggestions but never override what you type in
+        "Describe any changes".
       </div>
     </div>
   ` : ''}
@@ -293,14 +361,25 @@ export function getHtml(this: TabGroupsElement) {
       </cr-collapse>
     </div>
   ` : ''}
+
+  ${this.autoTabGroupsEnabled_ ? html`
+    <cr-toast id="preferences-toast" .duration="${5000}">
+      <cr-icon icon="context-hub:auto-awesome"></cr-icon>
+      <span>Preferences updated from your last session</span>
+      <cr-button id="view-preferences-button" ?disabled="${this.isBusy_()}"
+          @click="${this.onOpenPreferencesClick_}">
+        View preferences
+      </cr-button>
+    </cr-toast>
+  ` : ''}
 </main>
 
 <cr-action-menu id="moveMenu" role-description="Move to"
     @close="${this.onMoveMenuClose_}">
-  ${this.getMoveTargets_().map(target => html`
-    <button class="dropdown-item" data-group="${target.index}"
+  ${this.getMoveTargets_().map(item => html`
+    <button class="dropdown-item" data-group="${item.index}"
         @click="${this.onMoveToClick_}">
-      ${target.label}
+      ${item.label}
     </button>
   `)}
 </cr-action-menu>
@@ -318,7 +397,7 @@ ${this.feedbackDialogOpen_ ? html`
       <div class="feedback-section">
         <div class="feedback-section-header">
           <span class="feedback-section-label">
-            Quality Score (1–10)
+            Quality Score (1-10)
           </span>
           <span
               class="rating-grade-pill ${
@@ -391,7 +470,7 @@ ${this.feedbackDialogOpen_ ? html`
     <div slot="button-container">
       ${this.copiedRowSuccess_ ? html`
         <span class="copy-success-pill">
-          ✓ Copied row for Sheet!
+          &#x2713; Copied row for Sheet!
         </span>
       ` : ''}
       <cr-button class="cancel-button"

@@ -6,15 +6,22 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "base/containers/flat_map.h"
 #include "base/functional/bind.h"
 #include "base/i18n/number_formatting.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/test/bind.h"
+#include "base/test/scoped_command_line.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/time/time.h"
 #include "build/build_config.h"
 #include "content/browser/embedder_isolation_info.h"
+#include "content/browser/renderer_host/frame_navigation_entry.h"
+#include "content/browser/renderer_host/navigation_entry_impl.h"
 #include "content/browser/renderer_host/navigation_throttle_runner.h"
 #include "content/browser/site_info.h"
 #include "content/browser/site_shard.h"
@@ -22,6 +29,7 @@
 #include "content/browser/url_info.h"
 #include "content/browser/web_exposed_isolation_info.h"
 #include "content/common/features.h"
+#include "content/common/navigation_client.mojom.h"
 #include "content/public/browser/navigation_throttle.h"
 #include "content/public/browser/origin_trials_controller_delegate.h"
 #include "content/public/browser/process_selection_user_data.h"
@@ -41,19 +49,35 @@
 #include "content/test/navigation_simulator_impl.h"
 #include "content/test/test_render_frame_host.h"
 #include "content/test/test_web_contents.h"
+#include "mojo/public/cpp/bindings/pending_associated_remote.h"
+#include "mojo/public/cpp/bindings/pending_receiver.h"
+#include "mojo/public/cpp/bindings/pending_remote.h"
 #include "net/base/features.h"
+#include "net/base/ip_endpoint.h"
+#include "net/base/load_flags.h"
+#include "net/cookies/cookie_util.h"
+#include "net/cookies/site_for_cookies.h"
 #include "net/disk_cache/buildflags.h"
+#include "net/http/http_response_headers.h"
 #include "net/ssl/ssl_connection_status_flags.h"
 #include "services/network/public/cpp/content_security_policy/content_security_policy.h"
 #include "services/network/public/cpp/features.h"
 #include "services/network/public/mojom/device_bound_sessions.mojom.h"
+#include "services/network/public/mojom/service_worker_router_info.mojom.h"
+#include "services/network/public/mojom/url_response_head.mojom.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/navigation/navigation_params.h"
 #include "third_party/blink/public/common/navigation/navigation_params_mojom_traits.h"
 #include "third_party/blink/public/common/origin_trials/scoped_test_origin_trial_policy.h"
+#include "third_party/blink/public/common/page_state/page_state.h"
 #include "third_party/blink/public/common/runtime_feature_state/runtime_feature_state_context.h"
+#include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/mojom/fetch/fetch_api_request.mojom.h"
+#include "third_party/blink/public/mojom/lcp_critical_path_predictor/lcp_critical_path_predictor.mojom.h"
+#include "third_party/blink/public/mojom/loader/transferrable_url_loader.mojom.h"
+#include "third_party/blink/public/mojom/navigation/prefetched_signed_exchange_info.mojom.h"
+#include "ui/base/page_transition_types.h"
 #include "url/url_constants.h"
 
 namespace content {
@@ -111,6 +135,10 @@ class NavigationRequestTest : public RenderViewHostImplTestHarness {
   void CancelDeferredNavigation(
       NavigationThrottle::ThrottleCheckResult result) {
     GetNavigationRequest()->CancelDeferredNavigationInternal(result);
+  }
+
+  static bool HasCommitNavigationClient(const NavigationRequest* request) {
+    return request->commit_navigation_client_.is_bound();
   }
 
   // Helper function to call WillStartRequest on |handle|. If this function
@@ -295,7 +323,8 @@ class NavigationRequestTest : public RenderViewHostImplTestHarness {
         TestRenderFrameHost::CreateStubAssociatedInterfaceProviderReceiver(),
         blink::mojom::TreeScopeType::kDocument, std::string(), "uniqueName0",
         false, blink::LocalFrameToken(), base::UnguessableToken::Create(),
-        blink::DocumentToken(), blink::InitiatorStateToken(), frame_policy,
+        blink::DocumentToken(), base::UnguessableToken::Create(),
+        blink::InitiatorStateToken(), frame_policy,
         blink::mojom::FrameOwnerProperties(), false, owner_type,
         /*is_dummy_frame_for_inner_tree=*/false);
   }
@@ -441,6 +470,50 @@ TEST_F(NavigationRequestTest, SimpleDataCheckNoRedirect) {
   navigation->ReadyToCommit();
   EXPECT_EQ(net::HttpConnectionInfo::kQUIC_35,
             navigation->GetNavigationHandle()->GetConnectionInfo());
+}
+
+namespace {
+
+class NoStatePrefetchBrowserClient : public TestContentBrowserClient {
+ public:
+  bool IsNoStatePrefetch(WebContents* web_contents) override { return true; }
+};
+
+}  // namespace
+
+// Tests that navigations are only marked as prefetches in NoStatePrefetch
+// WebContents.
+TEST_F(NavigationRequestTest, PrefetchLoadFlag) {
+  const GURL kUrl("http://chromium.org");
+
+  for (bool no_state_prefetch : {false, true}) {
+    SCOPED_TRACE(no_state_prefetch);
+    NoStatePrefetchBrowserClient browser_client;
+    std::optional<ScopedContentBrowserClientSetting> setting;
+    if (no_state_prefetch) {
+      setting.emplace(&browser_client);
+    }
+
+    auto renderer_initiated =
+        NavigationSimulatorImpl::CreateRendererInitiated(kUrl, main_rfh());
+    renderer_initiated->Start();
+    EXPECT_EQ(
+        no_state_prefetch,
+        !!(NavigationRequest::From(renderer_initiated->GetNavigationHandle())
+               ->begin_params()
+               .load_flags &
+           net::LOAD_PREFETCH));
+
+    auto browser_initiated =
+        NavigationSimulatorImpl::CreateBrowserInitiated(kUrl, contents());
+    browser_initiated->Start();
+    EXPECT_EQ(
+        no_state_prefetch,
+        !!(NavigationRequest::From(browser_initiated->GetNavigationHandle())
+               ->begin_params()
+               .load_flags &
+           net::LOAD_PREFETCH));
+  }
 }
 
 TEST_F(NavigationRequestTest, SimpleDataChecksFailure) {
@@ -961,13 +1034,279 @@ TEST_F(NavigationRequestTest, SanitizeRedirectsForCommit) {
   EXPECT_EQ(GURL("https://c.com"), commit_params->redirects[2]);
 }
 
-// Test to ensure that relative Location headers are handled correctly during
-// sanitization (not cleared if same-origin, and sanitized to origin if
-// cross-origin).
+TEST_F(NavigationRequestTest, SanitizeRedirectsForCommitUsesAllowlist) {
+  base::test::ScopedFeatureList feature_list(
+      features::kSanitizeRedirectParamsDuringNavigation);
+
+  const GURL start_url("https://a.com/start?secret=1");
+  const GURL mid_url("https://a.com/mid?secret=2");
+  const GURL final_url("https://b.com/final?ok=3");
+  const base::TimeTicks hop0_ch_time =
+      base::TimeTicks() + base::Milliseconds(10);
+  const base::TimeTicks hop1_ch_time =
+      base::TimeTicks() + base::Milliseconds(20);
+
+  auto navigation =
+      NavigationSimulator::CreateRendererInitiated(start_url, main_test_rfh());
+  navigation->Start();
+  navigation->Redirect(mid_url);
+  navigation->Redirect(final_url);
+
+  NavigationRequest* request =
+      NavigationRequest::From(navigation->GetNavigationHandle());
+  auto base_common_params = request->common_params().Clone();
+  // Simulate PAGE_TRANSITION_CLIENT_REDIRECT where `common_params->referrer`
+  // retains the pre-redirect URL while the last redirect entry carries the
+  // sanitized referrer.
+  base_common_params->referrer = blink::mojom::Referrer::New(
+      GURL("https://a.com/client-redirect-source?secret=1"),
+      network::mojom::ReferrerPolicy::kDefault);
+  auto base_commit_params = request->commit_params().Clone();
+  ASSERT_EQ(2u, base_commit_params->redirect_params.size());
+
+  auto populate_entry = [](blink::mojom::NavigationRedirectParams& entry,
+                           std::string_view referrer,
+                           base::TimeTicks ch_restart_time) {
+    entry.redirect_info.new_referrer = std::string(referrer);
+    entry.redirect_info.critical_ch_restart_time = ch_restart_time;
+
+    auto headers = base::MakeRefCounted<net::HttpResponseHeaders>(
+        "HTTP/1.1 302 Secret Reason");
+    headers->SetHeader("Location", "https://a.com/mid?secret=2");
+    headers->SetHeader("Link",
+                       "<https://a.com/preload?secret=2>; rel=preload, "
+                       "<https://a.com/sub,res.sxg>; rel=\"alternate\"; "
+                       "type=\"application/signed-exchange;v=b3\"; "
+                       "anchor=\"https://b.com/sub.js\"");
+    headers->SetHeader("Timing-Allow-Origin", "https://b.com");
+    headers->SetHeader("X-Secret", "sensitive");
+
+    entry.response_head->headers = std::move(headers);
+    entry.response_head->url_list_via_service_worker = {
+        GURL("https://a.com/sw?secret=2")};
+  };
+
+  populate_entry(*base_commit_params->redirect_params[0],
+                 "https://a.com/private?token=secret", hop0_ch_time);
+  populate_entry(*base_commit_params->redirect_params[1], "https://a.com/",
+                 hop1_ch_time);
+
+  auto common_params = base_common_params.Clone();
+  auto commit_params = base_commit_params.Clone();
+  request->SanitizeRedirectsForCommit(common_params, commit_params);
+
+  EXPECT_EQ(GURL("https://a.com/"), common_params->referrer->url);
+  EXPECT_EQ(GURL("https://a.com/"),
+            commit_params->redirect_params[0]->redirect_info.new_url);
+  EXPECT_EQ(final_url,
+            commit_params->redirect_params[1]->redirect_info.new_url);
+  EXPECT_EQ(base::TimeTicks(), commit_params->redirect_params[0]
+                                   ->redirect_info.critical_ch_restart_time);
+  EXPECT_EQ(hop1_ch_time, commit_params->redirect_params[1]
+                              ->redirect_info.critical_ch_restart_time);
+
+  for (const auto& entry : commit_params->redirect_params) {
+    EXPECT_EQ("https://a.com/", entry->redirect_info.new_referrer);
+    EXPECT_TRUE(entry->response_head->url_list_via_service_worker.empty());
+    ASSERT_TRUE(entry->response_head->headers);
+    EXPECT_EQ("Found", entry->response_head->headers->GetStatusText());
+    EXPECT_EQ("https://b.com",
+              entry->response_head->headers->GetNormalizedHeader(
+                  "Timing-Allow-Origin"));
+    EXPECT_FALSE(entry->response_head->headers->HasHeader("Location"));
+    EXPECT_FALSE(entry->response_head->headers->HasHeader("Link"));
+    EXPECT_FALSE(entry->response_head->headers->HasHeader("X-Secret"));
+  }
+
+  // Empty final redirect referrer (e.g. Referrer-Policy: no-referrer) clears
+  // `common_params->referrer->url` rather than preserving the client redirect.
+  auto no_referrer_common_params = base_common_params.Clone();
+  auto no_referrer_commit_params = base_commit_params.Clone();
+  no_referrer_commit_params->redirect_params[1]->redirect_info.new_referrer =
+      "";
+  request->SanitizeRedirectsForCommit(no_referrer_common_params,
+                                      no_referrer_commit_params);
+  EXPECT_TRUE(no_referrer_common_params->referrer->url.is_empty());
+  EXPECT_TRUE(no_referrer_commit_params->redirect_params[1]
+                  ->redirect_info.new_referrer.empty());
+
+  auto sxg_common_params = base_common_params.Clone();
+  auto sxg_commit_params = base_commit_params.Clone();
+  auto sxg_info = blink::mojom::PrefetchedSignedExchangeInfo::New();
+  sxg_info->outer_url = GURL("https://a.com/sub,res.sxg");
+  sxg_info->inner_url = GURL("https://b.com/sub.js");
+  sxg_commit_params->prefetched_signed_exchanges.push_back(std::move(sxg_info));
+  request->SanitizeRedirectsForCommit(sxg_common_params, sxg_commit_params);
+  EXPECT_FALSE(
+      sxg_commit_params->redirect_params[0]->response_head->headers->HasHeader(
+          "Link"));
+  EXPECT_EQ(
+      "<https://a.com/sub,res.sxg>; rel=\"alternate\"; "
+      "type=\"application/signed-exchange;v=b3\"; "
+      "anchor=\"https://b.com/sub.js\"",
+      sxg_commit_params->redirect_params[1]
+          ->response_head->headers->GetNormalizedHeader("Link"));
+}
+
+TEST_F(NavigationRequestTest,
+       SanitizeRedirectsForCommitSameOriginIntoSandboxedSiteInstance) {
+  SiteIsolationPolicy::DisableFlagCachingForTesting();
+  base::test::ScopedCommandLine scoped_command_line;
+  scoped_command_line.GetProcessCommandLine()->RemoveSwitch(
+      switches::kDisableSiteIsolation);
+#if BUILDFLAG(IS_ANDROID)
+  scoped_command_line.GetProcessCommandLine()->RemoveSwitch(
+      switches::kDisableSiteIsolationForPolicy);
+#endif
+  IsolateAllSitesForTesting(scoped_command_line.GetProcessCommandLine());
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures(
+      /*enabled_features=*/{features::kSanitizeRedirectParamsDuringNavigation,
+                            blink::features::kIsolateSandboxedIframes},
+      /*disabled_features=*/{});
+
+  const GURL start_url("https://a.com/auth?secret=1");
+  const GURL mid_url("https://a.com/mid?secret=2");
+  const GURL final_url("https://a.com/sandboxed");
+
+  auto navigation = NavigationSimulatorImpl::CreateRendererInitiated(
+      start_url, main_test_rfh());
+  navigation->Start();
+
+  auto lcpp_hint =
+      blink::mojom::LCPCriticalPathPredictorNavigationTimeHint::New();
+  lcpp_hint->lcp_element_locators = {"locator"};
+  lcpp_hint->lcp_influencer_scripts = {GURL("https://a.com/private.js")};
+  navigation->GetNavigationHandle()->SetLCPPNavigationHint(
+      std::move(lcpp_hint));
+
+  auto redirect_headers1 =
+      base::MakeRefCounted<net::HttpResponseHeaders>("HTTP/1.1 302 Found");
+  redirect_headers1->SetHeader("Location", mid_url.spec());
+  redirect_headers1->SetHeader("X-Secret", "sensitive1");
+  navigation->SetRedirectHeaders(redirect_headers1);
+  navigation->Redirect(mid_url);
+
+  auto redirect_headers2 =
+      base::MakeRefCounted<net::HttpResponseHeaders>("HTTP/1.1 302 Found");
+  redirect_headers2->SetHeader("Location", final_url.spec());
+  redirect_headers2->SetHeader("X-Secret", "sensitive2");
+  navigation->SetRedirectHeaders(redirect_headers2);
+  navigation->Redirect(final_url);
+
+  NavigationRequest* request =
+      NavigationRequest::From(navigation->GetNavigationHandle());
+  ASSERT_TRUE(request->GetLCPPNavigationHint());
+
+  navigation->set_response_postprocess_hook(
+      base::BindLambdaForTesting([](network::mojom::URLResponseHead& response) {
+        response.was_fetched_via_service_worker = true;
+        response.url_list_via_service_worker = {
+            GURL("https://a.com/internal/secret?token=1")};
+        response.cache_storage_cache_name = "private-cache";
+        response.service_worker_router_info =
+            network::mojom::ServiceWorkerRouterInfo::New();
+      }));
+  auto response_headers =
+      base::MakeRefCounted<net::HttpResponseHeaders>("HTTP/1.1 200 OK");
+  response_headers->SetHeader("Content-Security-Policy",
+                              "sandbox allow-scripts");
+  navigation->SetResponseHeaders(response_headers);
+  navigation->ReadyToCommit();
+
+  ASSERT_TRUE(request->GetOriginToCommit()->opaque());
+  auto* committing_rfh =
+      static_cast<TestRenderFrameHost*>(request->GetRenderFrameHost());
+  ASSERT_TRUE(committing_rfh->GetSiteInstance()->GetSiteInfo().IsSandboxed());
+  EXPECT_FALSE(request->commit_params().lcpp_hint);
+
+  const network::mojom::URLResponseHead* sent_response_head =
+      committing_rfh->last_commit_response_head();
+  ASSERT_TRUE(sent_response_head);
+  EXPECT_TRUE(sent_response_head->was_fetched_via_service_worker);
+  EXPECT_TRUE(sent_response_head->url_list_via_service_worker.empty());
+  EXPECT_TRUE(sent_response_head->cache_storage_cache_name.empty());
+  EXPECT_FALSE(sent_response_head->service_worker_router_info);
+
+  ASSERT_TRUE(request->response());
+  EXPECT_EQ(1u, request->response()->url_list_via_service_worker.size());
+  EXPECT_EQ("private-cache", request->response()->cache_storage_cache_name);
+  EXPECT_TRUE(request->response()->service_worker_router_info);
+
+  const blink::mojom::CommitNavigationParams* sent_commit_params =
+      committing_rfh->last_commit_params();
+  ASSERT_TRUE(sent_commit_params);
+  EXPECT_FALSE(sent_commit_params->lcpp_hint);
+  ASSERT_EQ(2u, sent_commit_params->redirect_params.size());
+  EXPECT_EQ(GURL("https://a.com/"),
+            sent_commit_params->redirect_params[0]->redirect_info.new_url);
+  EXPECT_EQ(final_url,
+            sent_commit_params->redirect_params[1]->redirect_info.new_url);
+  for (const auto& entry : sent_commit_params->redirect_params) {
+    ASSERT_TRUE(entry->response_head && entry->response_head->headers);
+    EXPECT_FALSE(entry->response_head->headers->HasHeader("Location"));
+    EXPECT_FALSE(entry->response_head->headers->HasHeader("X-Secret"));
+  }
+}
+
+TEST_F(NavigationRequestTest, SanitizeRedirectsForCommitKillSwitchDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      features::kSanitizeRedirectParamsDuringNavigation);
+
+  const GURL start_url("https://a.com/start?secret=1");
+  const GURL mid_url("https://a.com/mid?secret=2");
+  const GURL final_url("https://b.com/final");
+  auto navigation =
+      NavigationSimulator::CreateRendererInitiated(start_url, main_test_rfh());
+  navigation->Start();
+  navigation->Redirect(mid_url);
+  navigation->Redirect(final_url);
+
+  NavigationRequest* request =
+      NavigationRequest::From(navigation->GetNavigationHandle());
+  auto common_params = request->common_params().Clone();
+  auto commit_params = request->commit_params().Clone();
+  commit_params->redirect_params[0]->redirect_info.new_referrer =
+      "https://a.com/private?token=secret";
+  commit_params->redirect_params[0]->response_head->headers->SetHeader(
+      "Location", "https://a.com/mid?secret=2");
+  commit_params->redirect_params[0]->response_head->headers->SetHeader(
+      "X-Secret", "sensitive");
+  commit_params->redirect_params[0]
+      ->response_head->url_list_via_service_worker = {
+      GURL("https://a.com/sw?secret=2")};
+  commit_params->redirect_params[1]->response_head->headers->SetHeader(
+      "Location", "https://b.com/final");
+
+  request->SanitizeRedirectsForCommit(common_params, commit_params);
+
+  EXPECT_EQ(GURL("https://a.com/"), commit_params->redirects[0]);
+  EXPECT_EQ(GURL("https://a.com/"),
+            commit_params->redirect_params[0]->redirect_info.new_url);
+  size_t iter = 0;
+  EXPECT_EQ("https://a.com/",
+            commit_params->redirect_params[0]
+                ->response_head->headers->EnumerateHeader(&iter, "Location"));
+  iter = 0;
+  EXPECT_EQ("https://b.com/final",
+            commit_params->redirect_params[1]
+                ->response_head->headers->EnumerateHeader(&iter, "Location"));
+  EXPECT_EQ("https://a.com/private?token=secret",
+            commit_params->redirect_params[0]->redirect_info.new_referrer);
+  EXPECT_TRUE(
+      commit_params->redirect_params[0]->response_head->headers->HasHeader(
+          "X-Secret"));
+  EXPECT_EQ(1u, commit_params->redirect_params[0]
+                    ->response_head->url_list_via_service_worker.size());
+}
+
+// Test that Location headers are dropped from redirect entries during
+// sanitization while original_url is sanitized to its origin.
 TEST_F(NavigationRequestTest, SanitizeRedirectsForCommitRelativeLocation) {
   base::test::ScopedFeatureList feature_list;
   feature_list.InitWithFeatures(
-      /*enabled_features=*/{features::kSanitizeLocationHeadersDuringNavigation,
+      /*enabled_features=*/{features::kSanitizeRedirectParamsDuringNavigation,
                             features::kSanitizeOriginalUrlDuringNavigation},
       /*disabled_features=*/{});
   const GURL start_url("https://a.com/start");
@@ -1013,31 +1352,15 @@ TEST_F(NavigationRequestTest, SanitizeRedirectsForCommitRelativeLocation) {
 
   EXPECT_EQ(4u, commit_params->redirect_params.size());
 
-  size_t iter = 0;
-  std::optional<std::string_view> location;
-
-  // 1. "Location: /foo" resolves to cross-origin URL. Should be sanitized to
-  // origin.
-  location = commit_params->redirect_params[0]
-                 ->response_head->headers->EnumerateHeader(&iter, "Location");
-  ASSERT_TRUE(location.has_value());
-  EXPECT_EQ("https://a.com/", location.value());
-
-  // 2. "Location: https://b.com/bar" is same-origin to final URL. Should be
-  // left alone.
-  iter = 0;
-  location = commit_params->redirect_params[1]
-                 ->response_head->headers->EnumerateHeader(&iter, "Location");
-  ASSERT_TRUE(location.has_value());
-  EXPECT_EQ("https://b.com/bar", location.value());
-
-  // 3. "Location: /baz" resolves to same-origin URL. Should be left alone as
-  // relative URL.
-  iter = 0;
-  location = commit_params->redirect_params[2]
-                 ->response_head->headers->EnumerateHeader(&iter, "Location");
-  ASSERT_TRUE(location.has_value());
-  EXPECT_EQ("/baz", location.value());
+  EXPECT_FALSE(
+      commit_params->redirect_params[0]->response_head->headers->HasHeader(
+          "Location"));
+  EXPECT_FALSE(
+      commit_params->redirect_params[1]->response_head->headers->HasHeader(
+          "Location"));
+  EXPECT_FALSE(
+      commit_params->redirect_params[2]->response_head->headers->HasHeader(
+          "Location"));
 
   // The original navigation URL should be sanitized to origin when
   // kSanitizeOriginalUrlDuringNavigation is enabled.
@@ -1050,7 +1373,7 @@ TEST_F(NavigationRequestTest, SanitizeRedirectsForCommitRelativeLocation) {
 TEST_F(NavigationRequestTest, SanitizeRedirectsForCommitNonStandardRelative) {
   base::test::ScopedFeatureList feature_list;
   feature_list.InitWithFeatures(
-      /*enabled_features=*/{features::kSanitizeLocationHeadersDuringNavigation,
+      /*enabled_features=*/{features::kSanitizeRedirectParamsDuringNavigation,
                             features::kSanitizeOriginalUrlDuringNavigation},
       /*disabled_features=*/{});
 
@@ -1092,23 +1415,12 @@ TEST_F(NavigationRequestTest, SanitizeRedirectsForCommitNonStandardRelative) {
 
   EXPECT_EQ(3u, commit_params->redirect_params.size());
 
-  size_t iter = 0;
-  std::optional<std::string_view> location;
-
-  // 1. "Location: /foo" resolves to cross-origin URL. Should be sanitized to
-  // origin.
-  location = commit_params->redirect_params[0]
-                 ->response_head->headers->EnumerateHeader(&iter, "Location");
-  ASSERT_TRUE(location.has_value());
-  EXPECT_EQ("chrome-foo://history/", location.value());
-
-  // 2. "Location: chrome-foo://newtab/bar" is same-origin to final URL.
-  // Should be left alone.
-  iter = 0;
-  location = commit_params->redirect_params[1]
-                 ->response_head->headers->EnumerateHeader(&iter, "Location");
-  ASSERT_TRUE(location.has_value());
-  EXPECT_EQ("chrome-foo://newtab/bar", location.value());
+  EXPECT_FALSE(
+      commit_params->redirect_params[0]->response_head->headers->HasHeader(
+          "Location"));
+  EXPECT_FALSE(
+      commit_params->redirect_params[1]->response_head->headers->HasHeader(
+          "Location"));
 
   // The original navigation URL should be sanitized to origin when
   // kSanitizeOriginalUrlDuringNavigation is enabled.
@@ -1121,7 +1433,7 @@ TEST_F(NavigationRequestTest, SanitizeRedirectsForCommitNonStandardRelative) {
 TEST_F(NavigationRequestTest, SanitizeRedirectsForCommitHostlessNonStandard) {
   base::test::ScopedFeatureList feature_list;
   feature_list.InitWithFeatures(
-      /*enabled_features=*/{features::kSanitizeLocationHeadersDuringNavigation,
+      /*enabled_features=*/{features::kSanitizeRedirectParamsDuringNavigation,
                             features::kSanitizeOriginalUrlDuringNavigation},
       /*disabled_features=*/{});
 
@@ -1152,16 +1464,9 @@ TEST_F(NavigationRequestTest, SanitizeRedirectsForCommitHostlessNonStandard) {
 
   EXPECT_EQ(2u, commit_params->redirect_params.size());
 
-  size_t iter = 0;
-  std::optional<std::string_view> location;
-
-  // "Location: data:text/html,foo" resolves to cross-origin URL (since data:
-  // has no origin). Should be sanitized to empty string because
-  // GetOriginForSanitization returns empty!
-  location = commit_params->redirect_params[0]
-                 ->response_head->headers->EnumerateHeader(&iter, "Location");
-  ASSERT_TRUE(location.has_value());
-  EXPECT_EQ("", location.value());
+  EXPECT_FALSE(
+      commit_params->redirect_params[0]->response_head->headers->HasHeader(
+          "Location"));
 
   // The original navigation URL should be sanitized to origin when
   // kSanitizeOriginalUrlDuringNavigation is enabled.
@@ -1260,7 +1565,7 @@ TEST_F(NavigationRequestWithoutSubframeErrorPageIsolationTest,
   base::test::ScopedFeatureList feature_list;
   feature_list.InitWithFeatures(
       /*enabled_features=*/{features::kSanitizeFailedSubframeNavigationUrls,
-                            features::kSanitizeLocationHeadersDuringNavigation},
+                            features::kSanitizeRedirectParamsDuringNavigation},
       /*disabled_features=*/{});
 
   // Commit an initial page so the subframe has a parent document.
@@ -1298,16 +1603,9 @@ TEST_F(NavigationRequestWithoutSubframeErrorPageIsolationTest,
   ASSERT_EQ(1u, request->commit_params().redirects.size());
   EXPECT_EQ(GURL("https://b.com/"), request->commit_params().redirects[0]);
 
-  if (base::FeatureList::IsEnabled(
-          features::kSanitizeLocationHeadersDuringNavigation)) {
-    size_t iter = 0;
-    std::optional<std::string_view> location =
-        request->commit_params()
-            .redirect_params[0]
-            ->response_head->headers->EnumerateHeader(&iter, "Location");
-    ASSERT_TRUE(location.has_value());
-    EXPECT_EQ("https://c.com/", location.value());
-  }
+  EXPECT_FALSE(request->commit_params()
+                   .redirect_params[0]
+                   ->response_head->headers->HasHeader("Location"));
 }
 
 // Construct GURLs in the test body, after the test suite registers URL schemes.
@@ -1318,7 +1616,7 @@ class NavigationRequestNonStandardErrorPageURLTest
 TEST_P(NavigationRequestNonStandardErrorPageURLTest, SanitizeFinalURL) {
   base::test::ScopedFeatureList feature_list{{
       features::kSanitizeFailedSubframeNavigationUrls,
-      features::kSanitizeLocationHeadersDuringNavigation,
+      features::kSanitizeRedirectParamsDuringNavigation,
   }};
 
   NavigationSimulator::NavigateAndCommitFromDocument(GURL("https://a.com/"),
@@ -1354,13 +1652,9 @@ TEST_P(NavigationRequestNonStandardErrorPageURLTest, SanitizeFinalURL) {
                   .redirect_params[0]
                   ->redirect_info.new_url.is_empty());
 
-  size_t iter = 0;
-  auto location =
-      request->commit_params()
-          .redirect_params[0]
-          ->response_head->headers->EnumerateHeader(&iter, "Location");
-  ASSERT_TRUE(location);
-  EXPECT_EQ("", location.value());
+  EXPECT_FALSE(request->commit_params()
+                   .redirect_params[0]
+                   ->response_head->headers->HasHeader("Location"));
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -1376,7 +1670,7 @@ TEST_F(
     SanitizeRedirectsForCommitErrorPageInCurrentProcess_FinalURLFeatureDisabled) {
   base::test::ScopedFeatureList feature_list;
   feature_list.InitWithFeatures(
-      /*enabled_features=*/{features::kSanitizeLocationHeadersDuringNavigation},
+      /*enabled_features=*/{features::kSanitizeRedirectParamsDuringNavigation},
       /*disabled_features=*/{features::kSanitizeFailedSubframeNavigationUrls});
 
   // Commit an initial page so the subframe has a parent document.
@@ -1413,21 +1707,11 @@ TEST_F(
   ASSERT_EQ(1u, request->commit_params().redirects.size());
   EXPECT_EQ(GURL("https://b.com/"), request->commit_params().redirects[0]);
 
-  // Even if kSanitizeLocationHeadersDuringNavigation is enabled, it should not
-  // sanitize the Location header because sanitize_final_url is false (due to
-  // the disabled feature flag), which makes it use the final URL's origin
-  // (c.com) as target_commit_origin, which is same-origin with the redirect
-  // target (c.com).
-  if (base::FeatureList::IsEnabled(
-          features::kSanitizeLocationHeadersDuringNavigation)) {
-    size_t iter = 0;
-    std::optional<std::string_view> location =
-        request->commit_params()
-            .redirect_params[0]
-            ->response_head->headers->EnumerateHeader(&iter, "Location");
-    ASSERT_TRUE(location.has_value());
-    EXPECT_EQ("https://c.com/path?param=2", location.value());
-  }
+  // Location is dropped unconditionally by the redirect_params allowlist even
+  // when final-URL sanitization is disabled.
+  EXPECT_FALSE(request->commit_params()
+                   .redirect_params[0]
+                   ->response_head->headers->HasHeader("Location"));
 }
 
 TEST_F(NavigationRequestWithoutSubframeErrorPageIsolationTest,
@@ -1435,7 +1719,7 @@ TEST_F(NavigationRequestWithoutSubframeErrorPageIsolationTest,
   base::test::ScopedFeatureList feature_list;
   feature_list.InitWithFeatures(
       /*enabled_features=*/{features::kSanitizeFailedSubframeNavigationUrls,
-                            features::kSanitizeLocationHeadersDuringNavigation},
+                            features::kSanitizeRedirectParamsDuringNavigation},
       /*disabled_features=*/{});
 
   // Commit an initial page so the subframe has a parent document.
@@ -1472,16 +1756,9 @@ TEST_F(NavigationRequestWithoutSubframeErrorPageIsolationTest,
   ASSERT_EQ(1u, request->commit_params().redirects.size());
   EXPECT_EQ(GURL("https://b.com/"), request->commit_params().redirects[0]);
 
-  if (base::FeatureList::IsEnabled(
-          features::kSanitizeLocationHeadersDuringNavigation)) {
-    size_t iter = 0;
-    std::optional<std::string_view> location =
-        request->commit_params()
-            .redirect_params[0]
-            ->response_head->headers->EnumerateHeader(&iter, "Location");
-    ASSERT_TRUE(location.has_value());
-    EXPECT_EQ("https://c.com/path?param=2", location.value());
-  }
+  EXPECT_FALSE(request->commit_params()
+                   .redirect_params[0]
+                   ->response_head->headers->HasHeader("Location"));
 }
 
 TEST_F(
@@ -1491,7 +1768,7 @@ TEST_F(
   feature_list.InitWithFeaturesAndParameters(
       /*enabled_features=*/
       {{features::kSanitizeFailedSubframeNavigationUrls, {}},
-       {features::kSanitizeLocationHeadersDuringNavigation, {}},
+       {features::kSanitizeRedirectParamsDuringNavigation, {}},
        {features::kRenderDocument, {{"level", "all-frames"}}}},
       /*disabled_features=*/{});
 
@@ -1542,13 +1819,9 @@ TEST_F(
   ASSERT_EQ(1u, request->commit_params().redirects.size());
   EXPECT_EQ(GURL("https://b.com/"), request->commit_params().redirects[0]);
 
-  size_t iter = 0;
-  std::optional<std::string_view> location =
-      request->commit_params()
-          .redirect_params[0]
-          ->response_head->headers->EnumerateHeader(&iter, "Location");
-  ASSERT_TRUE(location.has_value());
-  EXPECT_EQ("https://c.com/path?param=2", location.value());
+  EXPECT_FALSE(request->commit_params()
+                   .redirect_params[0]
+                   ->response_head->headers->HasHeader("Location"));
 }
 
 // Test that when a subframe navigation with multiple redirects (same-origin to
@@ -1561,7 +1834,7 @@ TEST_F(
   base::test::ScopedFeatureList feature_list;
   feature_list.InitWithFeatures(
       /*enabled_features=*/{features::kSanitizeFailedSubframeNavigationUrls,
-                            features::kSanitizeLocationHeadersDuringNavigation},
+                            features::kSanitizeRedirectParamsDuringNavigation},
       /*disabled_features=*/{});
 
   // Commit an initial page so the subframe has a parent document (origin A).
@@ -1605,24 +1878,119 @@ TEST_F(
   EXPECT_EQ(GURL("https://b.com/"),
             request->commit_params().redirect_params[1]->redirect_info.new_url);
 
-  if (base::FeatureList::IsEnabled(
-          features::kSanitizeLocationHeadersDuringNavigation)) {
-    size_t iter = 0;
-    std::optional<std::string_view> location1 =
-        request->commit_params()
-            .redirect_params[0]
-            ->response_head->headers->EnumerateHeader(&iter, "Location");
-    ASSERT_TRUE(location1.has_value());
-    EXPECT_EQ("https://b.com/", location1.value());
+  EXPECT_FALSE(request->commit_params()
+                   .redirect_params[0]
+                   ->response_head->headers->HasHeader("Location"));
+  EXPECT_FALSE(request->commit_params()
+                   .redirect_params[1]
+                   ->response_head->headers->HasHeader("Location"));
+}
 
-    iter = 0;
-    std::optional<std::string_view> location2 =
-        request->commit_params()
-            .redirect_params[1]
-            ->response_head->headers->EnumerateHeader(&iter, "Location");
-    ASSERT_TRUE(location2.has_value());
-    EXPECT_EQ("https://b.com/", location2.value());
-  }
+TEST_F(NavigationRequestWithoutSubframeErrorPageIsolationTest,
+       SanitizeRedirectsForCommitErrorPageReducesCrossOriginReferrer) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures(
+      /*enabled_features=*/{features::kSanitizeFailedSubframeNavigationUrls,
+                            features::kSanitizeRedirectParamsDuringNavigation},
+      /*disabled_features=*/{});
+
+  NavigationSimulator::NavigateAndCommitFromDocument(GURL("https://a.com/"),
+                                                     main_test_rfh());
+  auto* child_frame = static_cast<TestRenderFrameHost*>(
+      RenderFrameHostTester::For(main_rfh())->AppendChild("child"));
+
+  auto navigation = NavigationSimulator::CreateRendererInitiated(
+      GURL("https://b.com/start"), child_frame);
+  navigation->SetReferrer(blink::mojom::Referrer::New(
+      GURL("https://b.com/secret?token=1"),
+      network::mojom::ReferrerPolicy::kStrictOriginWhenCrossOrigin));
+  navigation->Start();
+  navigation->Redirect(GURL("https://b.com/blocked"));
+  navigation->Fail(net::ERR_BLOCKED_BY_CLIENT);
+
+  NavigationRequest* request =
+      NavigationRequest::From(navigation->GetNavigationHandle());
+  ASSERT_EQ(ErrorPageProcess::kCurrentProcess,
+            request->ComputeErrorPageProcess());
+  EXPECT_EQ(GURL("https://b.com/"), request->common_params().referrer->url);
+  ASSERT_EQ(1u, request->commit_params().redirect_params.size());
+  EXPECT_EQ(
+      "https://b.com/",
+      request->commit_params().redirect_params[0]->redirect_info.new_referrer);
+}
+
+TEST_F(
+    NavigationRequestWithoutSubframeErrorPageIsolationTest,
+    SanitizeRedirectsForCommitErrorPageClearsSuppressedClientRedirectReferrer) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures(
+      /*enabled_features=*/{features::kSanitizeFailedSubframeNavigationUrls,
+                            features::kSanitizeRedirectParamsDuringNavigation},
+      /*disabled_features=*/{});
+
+  NavigationSimulator::NavigateAndCommitFromDocument(GURL("https://a.com/"),
+                                                     main_test_rfh());
+  auto* child_frame = static_cast<TestRenderFrameHost*>(
+      RenderFrameHostTester::For(main_rfh())->AppendChild("child"));
+
+  auto navigation = NavigationSimulator::CreateRendererInitiated(
+      GURL("https://b.com/start?secret=1"), child_frame);
+  navigation->SetTransition(
+      ui::PageTransitionFromInt(ui::PAGE_TRANSITION_MANUAL_SUBFRAME |
+                                ui::PAGE_TRANSITION_CLIENT_REDIRECT));
+  navigation->SetReferrer(
+      blink::mojom::Referrer::New(GURL("https://b.com/secret?token=1"),
+                                  network::mojom::ReferrerPolicy::kNever));
+  navigation->Start();
+  navigation->Redirect(GURL("https://b.com/blocked"));
+  navigation->Fail(net::ERR_BLOCKED_BY_CLIENT);
+
+  NavigationRequest* request =
+      NavigationRequest::From(navigation->GetNavigationHandle());
+  ASSERT_EQ(ErrorPageProcess::kCurrentProcess,
+            request->ComputeErrorPageProcess());
+  EXPECT_TRUE(request->common_params().referrer->url.is_empty());
+  ASSERT_EQ(1u, request->commit_params().redirect_params.size());
+  EXPECT_TRUE(request->commit_params()
+                  .redirect_params[0]
+                  ->redirect_info.new_referrer.empty());
+}
+
+TEST_F(
+    NavigationRequestWithoutSubframeErrorPageIsolationTest,
+    SanitizeRedirectsForCommitErrorPageSameOriginBounceSanitizesClientRedirectReferrer) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeatures(
+      /*enabled_features=*/{features::kSanitizeFailedSubframeNavigationUrls,
+                            features::kSanitizeRedirectParamsDuringNavigation},
+      /*disabled_features=*/{});
+
+  NavigationSimulator::NavigateAndCommitFromDocument(GURL("https://a.com/"),
+                                                     main_test_rfh());
+  auto* child_frame = static_cast<TestRenderFrameHost*>(
+      RenderFrameHostTester::For(main_rfh())->AppendChild("child"));
+
+  auto navigation = NavigationSimulator::CreateRendererInitiated(
+      GURL("https://b.com/start?secret=1"), child_frame);
+  navigation->SetTransition(
+      ui::PageTransitionFromInt(ui::PAGE_TRANSITION_MANUAL_SUBFRAME |
+                                ui::PAGE_TRANSITION_CLIENT_REDIRECT));
+  navigation->SetReferrer(blink::mojom::Referrer::New(
+      GURL("https://b.com/secret?token=1"),
+      network::mojom::ReferrerPolicy::kStrictOriginWhenCrossOrigin));
+  navigation->Start();
+  navigation->Redirect(GURL("https://a.com/blocked"));
+  navigation->Fail(net::ERR_BLOCKED_BY_CLIENT);
+
+  NavigationRequest* request =
+      NavigationRequest::From(navigation->GetNavigationHandle());
+  ASSERT_EQ(ErrorPageProcess::kCurrentProcess,
+            request->ComputeErrorPageProcess());
+  EXPECT_EQ(GURL("https://b.com/"), request->common_params().referrer->url);
+  ASSERT_EQ(1u, request->commit_params().redirect_params.size());
+  EXPECT_EQ(
+      "https://b.com/",
+      request->commit_params().redirect_params[0]->redirect_info.new_referrer);
 }
 
 TEST_F(NavigationRequestTest, AbortsDeletedNavigationInProgress) {
@@ -1656,6 +2024,70 @@ TEST_F(NavigationRequestTest, AbortsDeletedNavigationInProgressWithRedirect) {
                   net::Error::ERR_ABORTED);
       });
   DeleteContents();
+}
+
+// A same-document navigation that reused the initiator's NavigationClient for
+// commit must drop it when restarted as cross-document, since the restarted
+// navigation can commit in another RenderFrameHost. See crbug.com/591900977.
+TEST_F(NavigationRequestTest, CrossDocumentRestartResetsCommitClient) {
+  const GURL kUrl("http://a.com/#frag");
+  NavigationSimulator::NavigateAndCommitFromBrowser(contents(),
+                                                    GURL("http://a.com/"));
+  NavigationSimulator::CreateRendererInitiated(kUrl, main_rfh())
+      ->CommitSameDocument();
+
+  // A compromised renderer can store an empty PageState, which makes a history
+  // navigation to this entry a fragment (same-document) navigation.
+  contents()
+      ->GetController()
+      .GetLastCommittedEntry()
+      ->root_node()
+      ->frame_entry->SetPageState(blink::PageState());
+
+  NavigationRequest* request = nullptr;
+  testing::NiceMock<MockWebContentsObserver> observer(contents());
+  ON_CALL(observer, DidStartNavigation(testing::_))
+      .WillByDefault([&request](NavigationHandle* handle) {
+        request = NavigationRequest::From(handle);
+      });
+
+  // Simulate a compromised renderer sending a main-frame BeginNavigation that
+  // claims to be a history navigation in a new child frame, which passes its
+  // NavigationClient to the request.
+  TestRenderFrameHost* rfh = main_test_rfh();
+  auto common_params = blink::CreateCommonNavigationParams();
+  common_params->url = kUrl;
+  common_params->initiator_origin = rfh->GetLastCommittedOrigin();
+  common_params->transition = ui::PAGE_TRANSITION_LINK;
+  common_params->request_destination =
+      network::mojom::RequestDestination::kDocument;
+  common_params->is_history_navigation_in_new_child_frame = true;
+  auto begin_params = blink::mojom::BeginNavigationParams::New();
+  begin_params->initiator_frame_token = rfh->GetFrameToken();
+  begin_params->initiator_state_token = rfh->current_initiator_state_token();
+  begin_params->initiator_document_token = rfh->GetDocumentToken();
+  begin_params->request_context_type =
+      blink::mojom::RequestContextType::HYPERLINK;
+  mojo::PendingAssociatedRemote<mojom::NavigationClient> client;
+  auto client_receiver = client.InitWithNewEndpointAndPassReceiver();
+  rfh->frame_host_receiver_for_testing().impl()->BeginNavigation(
+      std::move(common_params), std::move(begin_params), mojo::NullRemote(),
+      std::move(client), mojo::NullRemote(), mojo::NullReceiver(),
+      mojo::NullReceiver(), mojo::NullReceiver());
+
+  ASSERT_TRUE(request);
+  ASSERT_TRUE(request->IsSameDocument());
+  ASSERT_TRUE(HasCommitNavigationClient(request));
+
+  // The renderer asks for a cross-document restart (e.g. for a frameset).
+  rfh->SimulateOnSameDocumentCommitProcessed(
+      request->commit_params().navigation_token,
+      /*should_replace_current_entry=*/false,
+      blink::mojom::CommitResult::RestartCrossDocument);
+
+  ASSERT_EQ(request, rfh->frame_tree_node()->navigation_request());
+  EXPECT_FALSE(request->IsSameDocument());
+  EXPECT_FALSE(HasCommitNavigationClient(request));
 }
 
 // Test that the required CSP of every frame is computed/inherited correctly and
@@ -2552,5 +2984,194 @@ TEST_F(
   request->set_isolation_info_for_testing(original_isolation_info);
 }
 #endif  // ENABLE_DISK_CACHE_SQL_BACKEND
+
+TEST_F(NavigationRequestTest,
+       StripsRequestCookiesOnRedirectAndBeforeRendererCommit) {
+  const GURL kInitialUrl("https://a.com/start");
+  const GURL kFinalUrl("https://b.com/final");
+  const net::cookie_util::ParsedRequestCookies kRedirectCookies = {
+      {"redirect_cookie", "1"}};
+  const net::cookie_util::ParsedRequestCookies kFinalCookies = {
+      {"final_cookie", "2"}};
+
+  auto navigation =
+      NavigationSimulatorImpl::CreateRendererInitiated(kInitialUrl, main_rfh());
+  bool is_redirect_response = true;
+  navigation->set_response_postprocess_hook(base::BindLambdaForTesting(
+      [&is_redirect_response, &kRedirectCookies,
+       &kFinalCookies](network::mojom::URLResponseHead& response) {
+        response.request_cookies =
+            is_redirect_response ? kRedirectCookies : kFinalCookies;
+      }));
+
+  navigation->Start();
+  navigation->Redirect(kFinalUrl);
+
+  NavigationRequest* request =
+      NavigationRequest::From(navigation->GetNavigationHandle());
+  ASSERT_EQ(request->commit_params().redirect_params.size(), 1u);
+  ASSERT_TRUE(request->commit_params().redirect_params[0]->response_head);
+  EXPECT_TRUE(request->commit_params()
+                  .redirect_params[0]
+                  ->response_head->request_cookies.empty());
+
+  auto override_loader = blink::mojom::TransferrableURLLoader::New();
+  override_loader->head = network::mojom::URLResponseHead::New();
+  override_loader->head->request_cookies = {{"override_cookie", "3"}};
+  request->RegisterSubresourceOverride(std::move(override_loader));
+
+  is_redirect_response = false;
+  navigation->ReadyToCommit();
+
+  // `NavigationRequest::OnResponseStarted()` moves the final response's
+  // `request_cookies` into browser-only `NavigationRequest::request_cookies()`
+  // and clears `URLResponseHead::request_cookies` immediately, and
+  // `CommitNavigation()` enforces `CHECK`s across `response_head`,
+  // `redirect_params`, and `subresource_overrides_`.
+  EXPECT_EQ(request->request_cookies(), kFinalCookies);
+  ASSERT_TRUE(request->response());
+  EXPECT_TRUE(request->response()->request_cookies.empty());
+
+  navigation->Commit();
+}
+
+namespace {
+
+constexpr char kOwnerOrigin[] = "https://owner.example.com";
+constexpr char kGeneratedDocumentUrl[] = "https://example.com/generated";
+
+class GeneratedDocumentOwnerContentBrowserClient
+    : public TestContentBrowserClient {
+ public:
+  explicit GeneratedDocumentOwnerContentBrowserClient(
+      const url::Origin& owner_origin)
+      : owner_origin_(owner_origin) {}
+
+  std::optional<url::Origin> GetOwnerOriginForGeneratedDocument(
+      NavigationHandle& navigation_handle) override {
+    ++call_count_;
+    return owner_origin_;
+  }
+
+  int call_count() const { return call_count_; }
+
+ private:
+  const url::Origin owner_origin_;
+  int call_count_ = 0;
+};
+
+}  // namespace
+
+TEST_F(NavigationRequestTest, GeneratedDocumentOwnerOriginComesFromEmbedder) {
+  {
+    // By default, a document has no generated document owner.
+    auto navigation = NavigationSimulatorImpl::CreateRendererInitiated(
+        GURL(kGeneratedDocumentUrl), main_rfh());
+    navigation->ReadyToCommit();
+    EXPECT_EQ(std::nullopt,
+              NavigationRequest::From(navigation->GetNavigationHandle())
+                  ->commit_params()
+                  .generated_document_owner_origin);
+    navigation->Commit();
+  }
+  {
+    const url::Origin owner_origin = url::Origin::Create(GURL(kOwnerOrigin));
+    GeneratedDocumentOwnerContentBrowserClient client(owner_origin);
+    ScopedContentBrowserClientSetting setting(&client);
+    auto navigation = NavigationSimulatorImpl::CreateRendererInitiated(
+        GURL(kGeneratedDocumentUrl), main_rfh());
+    navigation->ReadyToCommit();
+    EXPECT_EQ(owner_origin,
+              NavigationRequest::From(navigation->GetNavigationHandle())
+                  ->commit_params()
+                  .generated_document_owner_origin);
+    navigation->Commit();
+  }
+}
+
+TEST_F(NavigationRequestTest, GeneratedDocumentOwnerOriginIsResetForErrorPage) {
+  GeneratedDocumentOwnerContentBrowserClient client(
+      url::Origin::Create(GURL(kOwnerOrigin)));
+  ScopedContentBrowserClientSetting setting(&client);
+
+  auto navigation = NavigationSimulatorImpl::CreateRendererInitiated(
+      GURL(kGeneratedDocumentUrl), main_rfh());
+  navigation->Start();
+  auto& registry = navigation->GetNavigationThrottleRegistry();
+  auto throttle = std::make_unique<TestNavigationThrottle>(registry);
+  throttle->SetResponse(TestNavigationThrottle::WILL_PROCESS_RESPONSE,
+                        TestNavigationThrottle::SYNCHRONOUS,
+                        NavigationThrottle::BLOCK_RESPONSE);
+  registry.AddThrottle(std::move(throttle));
+  navigation->ReadyToCommit();
+  ASSERT_EQ(NavigationThrottle::BLOCK_RESPONSE,
+            navigation->GetLastThrottleCheckResult());
+
+  EXPECT_EQ(std::nullopt,
+            NavigationRequest::From(navigation->GetNavigationHandle())
+                ->commit_params()
+                .generated_document_owner_origin);
+  navigation->CommitErrorPage();
+}
+
+TEST_F(NavigationRequestTest,
+       GeneratedDocumentOwnerOriginNotAskedForSameDocumentNavigation) {
+  NavigationSimulator::NavigateAndCommitFromBrowser(
+      contents(), GURL(kGeneratedDocumentUrl));
+  GeneratedDocumentOwnerContentBrowserClient client(
+      url::Origin::Create(GURL(kOwnerOrigin)));
+  ScopedContentBrowserClientSetting setting(&client);
+
+  // A browser-initiated fragment navigation commits without a URL loader.
+  NavigationSimulatorImpl::CreateBrowserInitiated(
+      GURL(std::string(kGeneratedDocumentUrl) + "#section"), contents())
+      ->CommitSameDocument();
+
+  EXPECT_EQ(client.call_count(), 0);
+}
+
+TEST_F(NavigationRequestTest,
+       DocumentTokenPopulatedBeforeReadyToCommitNavigation) {
+  class DocumentTokenObserver : public WebContentsObserver {
+   public:
+    explicit DocumentTokenObserver(WebContents* web_contents)
+        : WebContentsObserver(web_contents) {}
+
+    void ReadyToCommitNavigation(NavigationHandle* navigation_handle) override {
+      observed_token_ =
+          NavigationRequest::From(navigation_handle)->GetDocumentToken();
+    }
+
+    std::optional<blink::DocumentToken> TakeObservedToken() {
+      return std::exchange(observed_token_, std::nullopt);
+    }
+
+   private:
+    std::optional<blink::DocumentToken> observed_token_;
+  };
+
+  DocumentTokenObserver observer(web_contents());
+  const blink::DocumentToken initial_token = main_rfh()->GetDocumentToken();
+
+  // Normal cross-document commit.
+  NavigationSimulator::NavigateAndCommitFromBrowser(
+      web_contents(), GURL("https://a.example/page"));
+  std::optional<blink::DocumentToken> committed_token =
+      observer.TakeObservedToken();
+  ASSERT_TRUE(committed_token.has_value());
+  EXPECT_EQ(*committed_token, main_rfh()->GetDocumentToken());
+  EXPECT_NE(*committed_token, initial_token);
+
+  // Failed navigation (error page commit).
+  auto failed_nav = NavigationSimulator::CreateBrowserInitiated(
+      GURL("https://b.example/fail"), web_contents());
+  failed_nav->Fail(net::ERR_CONNECTION_RESET);
+  failed_nav->CommitErrorPage();
+  std::optional<blink::DocumentToken> error_token =
+      observer.TakeObservedToken();
+  ASSERT_TRUE(error_token.has_value());
+  EXPECT_EQ(*error_token, main_rfh()->GetDocumentToken());
+  EXPECT_NE(*error_token, *committed_token);
+}
 
 }  // namespace content

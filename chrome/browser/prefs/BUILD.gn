@@ -71,8 +71,10 @@ source_set("impl") {
     "//chrome/browser/background/glic",
     "//chrome/browser/component_updater",
     "//chrome/browser/context_hub",
+    "//chrome/browser/contextual_cueing",
     "//chrome/browser/devtools",
     "//chrome/browser/engagement",
+    "//chrome/browser/enterprise",
     "//chrome/browser/external_protocol",
     "//chrome/browser/first_run",
     "//chrome/browser/gcm",
@@ -81,8 +83,8 @@ source_set("impl") {
     "//chrome/browser/glic/suggestions",
     "//chrome/browser/gpu",
     "//chrome/browser/hid",
+    "//chrome/browser/launchpad:prefs",
     "//chrome/browser/lifetime",
-    "//chrome/browser/login_detection",
     "//chrome/browser/media",
     "//chrome/browser/media/prefs",
     "//chrome/browser/media/router:media_router_feature",
@@ -94,6 +96,7 @@ source_set("impl") {
     "//chrome/browser/new_tab_page/prefs",
     "//chrome/browser/permissions",
     "//chrome/browser/platform_experience:prefs",
+    "//chrome/browser/policy",
     "//chrome/browser/preloading:prefs",
     "//chrome/browser/preloading/prefetch/prefetch_service",
     "//chrome/browser/preloading/prefetch/search_prefetch",
@@ -161,6 +164,7 @@ source_set("impl") {
     "//components/language/core/browser",
     "//components/lens:buildflags",
     "//components/lens:enterprise_policy",
+    "//components/login_detection",
     "//components/lookalikes/core",
     "//components/media_device_salt",
     "//components/metrics/demographics",
@@ -226,6 +230,7 @@ source_set("impl") {
 
   if (enable_extensions_core) {
     deps += [
+      "//chrome/browser/agents:prefs",
       "//chrome/browser/ui/webui/extensions",
       "//extensions/common",
     ]
@@ -289,6 +294,7 @@ source_set("impl") {
       "//chrome/browser/ash/performance",
       "//chrome/browser/ash/platform_keys/key_permissions",
       "//chrome/browser/ash/policy/core",
+      "//chrome/browser/ash/policy/dlp",
       "//chrome/browser/ash/policy/enrollment",
       "//chrome/browser/ash/policy/external_data/handlers",
       "//chrome/browser/ash/policy/handlers",
@@ -314,7 +320,6 @@ source_set("impl") {
       "//chrome/browser/chromeos/enterprise/cloud_storage:cloud_storage_pref_utils",
       "//chrome/browser/chromeos/extensions/echo_private:echo_private_api_util",
       "//chrome/browser/chromeos/extensions/login_screen/login",
-      "//chrome/browser/chromeos/policy/dlp",
       "//chrome/browser/extensions/api/document_scan:profile_prefs_registry_util",
       "//chrome/browser/extensions/api/enterprise_platform_keys:enterprise_platform_keys_registry_util",
       "//chrome/browser/nearby_sharing/common",
@@ -331,6 +336,7 @@ source_set("impl") {
       "//chromeos/ash/components/boca/gemini",
       "//chromeos/ash/components/boca/on_task",
       "//chromeos/ash/components/carrier_lock",
+      "//chromeos/ash/components/dbus",
       "//chromeos/ash/components/demo_mode",
       "//chromeos/ash/components/local_search_service",
       "//chromeos/ash/components/metrics_reporting",
@@ -339,8 +345,10 @@ source_set("impl") {
       "//chromeos/ash/components/quickoffice",
       "//chromeos/ash/components/report",
       "//chromeos/ash/components/scheduler_config",
+      "//chromeos/ash/components/system_client_cert",
       "//chromeos/ash/components/timezone",
       "//chromeos/ash/experiences/arc:prefs",
+      "//chromeos/ash/experiences/policy/restriction_schedule",
       "//chromeos/ash/services/assistant/public/cpp",
       "//chromeos/ash/services/auth_factor_config",
       "//chromeos/ash/services/bluetooth_config",
@@ -552,10 +560,6 @@ source_set("util_impl") {
   if (is_chromeos) {
     deps += [ "//ash/constants" ]
   }
-
-  if (is_android) {
-    deps += [ "//chrome/browser/flags:flags_android" ]
-  }
 }
 
 source_set("unit_tests") {
@@ -580,19 +584,23 @@ source_set("unit_tests") {
     "//base",
     "//base/test:test_support",
     "//chrome/browser:browser_process",
+    "//chrome/browser/policy",
     "//chrome/browser/profiles:profile_util",
     "//chrome/browser/profiles:profiles_extra_parts",
     "//chrome/browser/ssl",
+    "//chrome/common:channel_info",
     "//chrome/common:constants",
     "//chrome/common:non_code_constants",
     "//chrome/test:test_support",
     "//chrome/test/base:chrome_render_view_host_test_harness",
+    "//components/enterprise/isolated_mode:test_support",
     "//components/language/core/browser",
     "//components/os_crypt/async/browser",
     "//components/os_crypt/async/browser:test_support",
     "//components/performance_manager",
     "//components/policy:generated",
     "//components/policy:policy_code_generate",
+    "//components/policy/core/browser",
     "//components/policy/core/common",
     "//components/policy/core/common:common_constants",
     "//components/policy/core/common:test_support",
@@ -621,10 +629,21 @@ source_set("unit_tests") {
     "//url",
   ]
 
-  if (is_android) {
-    deps += [ "//chrome/browser/flags:flags_android" ]
-  } else {
+  if (!is_android) {
     sources += [ "persistent_renderer_prefs_unittest.cc" ]
+  }
+
+  if (is_chromeos) {
+    deps += [
+      "//ash/constants",
+      "//chromeos/ash/components/dbus",
+      "//chromeos/ash/components/install_attributes:test_support",
+      "//components/signin/public/base:signin_switches",
+    ]
+  }
+
+  if (is_win) {
+    deps += [ "//chrome/browser/first_run" ]
   }
 
   # TODO(crbug.com/40031409): Fix code that adds exit-time destructors and

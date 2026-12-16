@@ -22,12 +22,13 @@ import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.HistogramWatcher;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.AiModeActivationSource;
+import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.AttachmentsPopupSource;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.DrivePermissionDeniedReason;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.FuseboxAttachmentButtonType;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.FuseboxAttachmentSizeLimitCheck;
+import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.MobileFuseboxChipType;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.MobileFuseboxPickerAttachmentType;
 import org.chromium.chrome.browser.omnibox.fusebox.FuseboxMetrics.MobileFuseboxPickerOutcome;
-import org.chromium.chrome.browser.omnibox.fusebox.PopupButtonData.PopupButtonType;
 import org.chromium.components.feature_engagement.Tracker;
 import org.chromium.components.metrics.OmniboxEventProtosIntDef.PageClassification;
 import org.chromium.components.omnibox.AimModelsProtoIntDef.ModelMode;
@@ -36,9 +37,7 @@ import org.chromium.components.omnibox.InputSourceProtoIntDef.InputSource;
 import org.chromium.components.omnibox.OmniboxFeatures;
 import org.chromium.components.omnibox.ToolModeProtoIntDef.ToolMode;
 import org.chromium.ui.base.MimeTypeUtils;
-import org.chromium.ui.modelutil.PropertyModel;
 
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
@@ -49,11 +48,20 @@ public class FuseboxMetricsUnitTest {
             FuseboxMetrics.getPickerOutcomeHistogram(MobileFuseboxPickerAttachmentType.DRIVE);
     private static final String HISTOGRAM_PICKER_OUTCOME_TABS =
             FuseboxMetrics.getPickerOutcomeHistogram(MobileFuseboxPickerAttachmentType.TABS);
+    private static final String HISTOGRAM_POPUP_ITEM_SELECTED =
+            FuseboxMetrics.ATTACHMENTS_POPUP_ITEM_SELECTED_HISTOGRAM;
+    private static final String HISTOGRAM_POPUP_BUTTON_CLICKED_AFTER_IPH =
+            FuseboxMetrics.ATTACHMENTS_POPUP_BUTTON_CLICKED_IN_SESSION_AFTER_IPH_HISTOGRAM;
+    private static final String HISTOGRAM_POPUP_ITEM_SELECTED_NTP_PLUS_BUTTON =
+            FuseboxMetrics.getAttachmentsPopupItemSelectedHistogram(
+                    AttachmentsPopupSource.NTP_PLUS_BUTTON);
+    private static final String HISTOGRAM_POPUP_ITEM_SELECTED_OMNIBOX_PLUS_BUTTON =
+            FuseboxMetrics.getAttachmentsPopupItemSelectedHistogram(
+                    AttachmentsPopupSource.OMNIBOX_PLUS_BUTTON);
 
     @Rule
     public final MockitoRule mMockitoRule = MockitoJUnit.rule().strictness(Strictness.STRICT_STUBS);
 
-    private final PropertyModel mPropertyModel = new PropertyModel(FuseboxProperties.ALL_KEYS);
     @Mock private Tracker mTracker;
     @Mock private FuseboxAttachmentModelList mModelList;
     private FuseboxMetrics mMetrics;
@@ -140,23 +148,99 @@ public class FuseboxMetricsUnitTest {
     @Test
     public void testNotifyAttachmentButtonUsed() {
         var histogramWatcher =
-                HistogramWatcher.newSingleRecordWatcher(
-                        "Omnibox.MobileFusebox.AttachmentButtonUsed",
-                        FuseboxAttachmentButtonType.CLIPBOARD);
+                HistogramWatcher.newBuilder()
+                        .expectIntRecord(
+                                "Omnibox.MobileFusebox.AttachmentButtonUsed",
+                                FuseboxAttachmentButtonType.CLIPBOARD)
+                        .expectIntRecord(
+                                "Omnibox.MobileFusebox.AttachmentButtonUsed.ShortcutsWidget",
+                                FuseboxAttachmentButtonType.CLIPBOARD)
+                        .build();
 
-        mMetrics.notifyAttachmentButtonUsed(FuseboxAttachmentButtonType.CLIPBOARD);
+        mMetrics.notifyAttachmentButtonUsed(
+                FuseboxAttachmentButtonType.CLIPBOARD, PageClassification.ANDROID_SHORTCUTS_WIDGET);
+
+        histogramWatcher.assertExpected();
+    }
+
+    @Test
+    public void testNotifyAttachmentButtonUsed_SearchWidget() {
+        var histogramWatcher =
+                HistogramWatcher.newBuilder()
+                        .expectIntRecord(
+                                "Omnibox.MobileFusebox.AttachmentButtonUsed",
+                                FuseboxAttachmentButtonType.CLIPBOARD)
+                        .expectIntRecord(
+                                "Omnibox.MobileFusebox.AttachmentButtonUsed.SearchWidget",
+                                FuseboxAttachmentButtonType.CLIPBOARD)
+                        .build();
+
+        mMetrics.notifyAttachmentButtonUsed(
+                FuseboxAttachmentButtonType.CLIPBOARD, PageClassification.ANDROID_SEARCH_WIDGET);
+
+        histogramWatcher.assertExpected();
+    }
+
+    @Test
+    public void testNotifyAttachmentFailed() {
+        var histogramWatcher =
+                HistogramWatcher.newBuilder()
+                        .expectAnyRecord("Omnibox.MobileFusebox.AttachmentFailed")
+                        .expectAnyRecord("Omnibox.MobileFusebox.AttachmentFailed.Gallery")
+                        .expectIntRecord(
+                                FuseboxMetrics.ATTACHMENT_UPLOAD_FAILED_HISTOGRAM,
+                                FuseboxAttachmentButtonType.GALLERY)
+                        .expectIntRecord(
+                                FuseboxMetrics.ATTACHMENT_UPLOAD_FAILED_HISTOGRAM
+                                        + ".ShortcutsWidget",
+                                FuseboxAttachmentButtonType.GALLERY)
+                        .build();
+
+        FuseboxMetrics.notifyAttachmentFailed(
+                /* startTime= */ 0L,
+                FuseboxAttachmentButtonType.GALLERY,
+                PageClassification.ANDROID_SHORTCUTS_WIDGET);
+
+        histogramWatcher.assertExpected();
+    }
+
+    @Test
+    public void testNotifyAttachmentSucceeded() {
+        var histogramWatcher =
+                HistogramWatcher.newBuilder()
+                        .expectAnyRecord("Omnibox.MobileFusebox.AttachmentSucceeded")
+                        .expectAnyRecord("Omnibox.MobileFusebox.AttachmentSucceeded.Gallery")
+                        .expectIntRecord(
+                                FuseboxMetrics.ATTACHMENT_UPLOAD_SUCCEEDED_HISTOGRAM,
+                                FuseboxAttachmentButtonType.GALLERY)
+                        .expectIntRecord(
+                                FuseboxMetrics.ATTACHMENT_UPLOAD_SUCCEEDED_HISTOGRAM
+                                        + ".ShortcutsWidget",
+                                FuseboxAttachmentButtonType.GALLERY)
+                        .build();
+
+        FuseboxMetrics.notifyAttachmentSucceeded(
+                /* startTime= */ 0L,
+                FuseboxAttachmentButtonType.GALLERY,
+                PageClassification.ANDROID_SHORTCUTS_WIDGET);
 
         histogramWatcher.assertExpected();
     }
 
     @Test
     public void testNotifyModelButtonSelected() {
-        HistogramWatcher histogramWatcher =
-                HistogramWatcher.newSingleRecordWatcher(
-                        "Omnibox.MobileFusebox.ModelButtonSelected",
-                        ModelMode.MODEL_MODE_GEMINI_PRO);
+        var histogramWatcher =
+                HistogramWatcher.newBuilder()
+                        .expectIntRecord(
+                                "Omnibox.MobileFusebox.ModelButtonSelected",
+                                ModelMode.MODEL_MODE_GEMINI_PRO)
+                        .expectIntRecord(
+                                "Omnibox.MobileFusebox.ModelButtonSelected.ShortcutsWidget",
+                                ModelMode.MODEL_MODE_GEMINI_PRO)
+                        .build();
 
-        FuseboxMetrics.notifyModelButtonSelected(ModelMode.MODEL_MODE_GEMINI_PRO);
+        FuseboxMetrics.notifyModelButtonSelected(
+                ModelMode.MODEL_MODE_GEMINI_PRO, PageClassification.ANDROID_SHORTCUTS_WIDGET);
 
         histogramWatcher.assertExpected();
     }
@@ -164,10 +248,17 @@ public class FuseboxMetricsUnitTest {
     @Test
     public void testNotifyToolButtonSelected() {
         var histogramWatcher =
-                HistogramWatcher.newSingleRecordWatcher(
-                        "Omnibox.MobileFusebox.ToolButtonSelected", ToolMode.TOOL_MODE_IMAGE_GEN);
+                HistogramWatcher.newBuilder()
+                        .expectIntRecord(
+                                "Omnibox.MobileFusebox.ToolButtonSelected",
+                                ToolMode.TOOL_MODE_IMAGE_GEN)
+                        .expectIntRecord(
+                                "Omnibox.MobileFusebox.ToolButtonSelected.ShortcutsWidget",
+                                ToolMode.TOOL_MODE_IMAGE_GEN)
+                        .build();
 
-        FuseboxMetrics.notifyToolButtonSelected(ToolMode.TOOL_MODE_IMAGE_GEN);
+        FuseboxMetrics.notifyToolButtonSelected(
+                ToolMode.TOOL_MODE_IMAGE_GEN, PageClassification.ANDROID_SHORTCUTS_WIDGET);
 
         histogramWatcher.assertExpected();
     }
@@ -180,6 +271,18 @@ public class FuseboxMetricsUnitTest {
                         InputSource.INPUT_SOURCE_CAMERA);
 
         FuseboxMetrics.notifyAttachmentIconFallback(InputSource.INPUT_SOURCE_CAMERA);
+
+        histogramWatcher.assertExpected();
+    }
+
+    @Test
+    public void testRecordTabPickerTabsAttached() {
+        int attachedCount = 2;
+        var histogramWatcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        FuseboxMetrics.TAB_PICKER_TABS_ATTACHED_HISTOGRAM, attachedCount);
+
+        FuseboxMetrics.recordTabPickerTabsAttached(attachedCount);
 
         histogramWatcher.assertExpected();
     }
@@ -218,147 +321,54 @@ public class FuseboxMetricsUnitTest {
     }
 
     @Test
-    public void testNotifyAttachmentsPopupToggled_ShowPopup_WithModelButtons() {
-        PopupButtonData data1 =
-                new PopupButtonData.Builder()
-                        .setText("Pro")
-                        .setType(PopupButtonType.MODEL)
-                        .setProtoId(ModelMode.MODEL_MODE_GEMINI_PRO)
-                        .build();
-        PopupButtonData data2 =
-                new PopupButtonData.Builder()
-                        .setText("Flash")
-                        .setType(PopupButtonType.MODEL)
-                        .setProtoId(ModelMode.MODEL_MODE_GEMINI_PRO_AUTOROUTE)
-                        .build();
-        mPropertyModel.set(
-                FuseboxProperties.POPUP_MODEL_BUTTON_DATA_LIST, Arrays.asList(data1, data2));
-
+    public void testNotifyModelButtonShown() {
         HistogramWatcher histogramWatcher =
                 HistogramWatcher.newBuilder()
-                        .expectBooleanRecord("Omnibox.MobileFusebox.AttachmentsPopupToggled", true)
                         .expectIntRecord(
-                                "Omnibox.MobileFusebox.ModelButtonShown",
+                                FuseboxMetrics.MODEL_BUTTON_SHOWN_HISTOGRAM,
                                 ModelMode.MODEL_MODE_GEMINI_PRO)
                         .expectIntRecord(
-                                "Omnibox.MobileFusebox.ModelButtonShown",
+                                FuseboxMetrics.MODEL_BUTTON_SHOWN_HISTOGRAM,
                                 ModelMode.MODEL_MODE_GEMINI_PRO_AUTOROUTE)
                         .build();
 
-        mMetrics.notifyAttachmentsPopupToggled(/* toShowPopup= */ true, mPropertyModel, mTracker);
+        FuseboxMetrics.notifyModelButtonShown(ModelMode.MODEL_MODE_GEMINI_PRO);
+        FuseboxMetrics.notifyModelButtonShown(ModelMode.MODEL_MODE_GEMINI_PRO_AUTOROUTE);
 
         histogramWatcher.assertExpected();
     }
 
     @Test
-    public void testNotifyAttachmentsPopupToggled_ShowPopup_AllButtonsVisible() {
-        mPropertyModel.set(FuseboxProperties.POPUP_ATTACH_CAMERA_VISIBLE, true);
-        mPropertyModel.set(FuseboxProperties.POPUP_ATTACH_GALLERY_VISIBLE, true);
-        mPropertyModel.set(FuseboxProperties.POPUP_ATTACH_CURRENT_TAB_VISIBLE, true);
-        mPropertyModel.set(FuseboxProperties.POPUP_ATTACH_TAB_PICKER_VISIBLE, true);
-        mPropertyModel.set(FuseboxProperties.POPUP_ATTACH_FILE_VISIBLE, true);
-        mPropertyModel.set(FuseboxProperties.POPUP_ATTACH_DRIVE_VISIBLE, true);
-
+    public void testNotifyAttachmentsPopupToggled_ShowPopup() {
         var histogramWatcher =
                 HistogramWatcher.newBuilder()
-                        .expectBooleanRecord("Omnibox.MobileFusebox.AttachmentsPopupToggled", true)
-                        .expectIntRecord(
-                                "Omnibox.MobileFusebox.AttachmentButtonShown",
-                                FuseboxAttachmentButtonType.CAMERA)
-                        .expectIntRecord(
-                                "Omnibox.MobileFusebox.AttachmentButtonShown",
-                                FuseboxAttachmentButtonType.GALLERY)
-                        .expectIntRecord(
-                                "Omnibox.MobileFusebox.AttachmentButtonShown",
-                                FuseboxAttachmentButtonType.TAB_PICKER)
-                        .expectIntRecord(
-                                "Omnibox.MobileFusebox.AttachmentButtonShown",
-                                FuseboxAttachmentButtonType.CURRENT_TAB)
-                        .expectIntRecord(
-                                "Omnibox.MobileFusebox.AttachmentButtonShown",
-                                FuseboxAttachmentButtonType.FILES)
-                        .expectIntRecord(
-                                "Omnibox.MobileFusebox.AttachmentButtonShown",
-                                FuseboxAttachmentButtonType.DRIVE_FILES)
+                        .expectBooleanRecord(
+                                FuseboxMetrics.ATTACHMENTS_POPUP_TOGGLED_HISTOGRAM, true)
                         .build();
 
-        mMetrics.notifyAttachmentsPopupToggled(/* toShowPopup= */ true, mPropertyModel, mTracker);
+        mMetrics.notifyAttachmentsPopupToggled(/* toShowPopup= */ true, mTracker);
 
         histogramWatcher.assertExpected();
     }
 
     @Test
-    public void testNotifyAttachmentsPopupToggled_ShowPopup_ToolButtonsVisible() {
-        PopupButtonData dataAi =
-                new PopupButtonData.Builder()
-                        .setText("AI Mode")
-                        .setType(PopupButtonType.TOOL)
-                        .setProtoId(ToolMode.TOOL_MODE_UNSPECIFIED)
-                        .build();
-        PopupButtonData dataImage =
-                new PopupButtonData.Builder()
-                        .setText("Create Image")
-                        .setType(PopupButtonType.TOOL)
-                        .setProtoId(ToolMode.TOOL_MODE_IMAGE_GEN)
-                        .build();
-        PopupButtonData dataDeep =
-                new PopupButtonData.Builder()
-                        .setText("Deep Search")
-                        .setType(PopupButtonType.TOOL)
-                        .setProtoId(ToolMode.TOOL_MODE_DEEP_SEARCH)
-                        .build();
-        mPropertyModel.set(
-                FuseboxProperties.POPUP_TOOL_BUTTON_DATA_LIST,
-                Arrays.asList(dataAi, dataImage, dataDeep));
-
+    public void testNotifyToolButtonShown() {
         var histogramWatcher =
                 HistogramWatcher.newBuilder()
-                        .expectBooleanRecord("Omnibox.MobileFusebox.AttachmentsPopupToggled", true)
                         .expectIntRecord(
-                                "Omnibox.MobileFusebox.ToolButtonShown",
+                                FuseboxMetrics.TOOL_BUTTON_SHOWN_HISTOGRAM,
                                 ToolMode.TOOL_MODE_UNSPECIFIED)
                         .expectIntRecord(
-                                "Omnibox.MobileFusebox.ToolButtonShown",
+                                FuseboxMetrics.TOOL_BUTTON_SHOWN_HISTOGRAM,
                                 ToolMode.TOOL_MODE_IMAGE_GEN)
                         .expectIntRecord(
-                                "Omnibox.MobileFusebox.ToolButtonShown",
+                                FuseboxMetrics.TOOL_BUTTON_SHOWN_HISTOGRAM,
                                 ToolMode.TOOL_MODE_DEEP_SEARCH)
                         .build();
 
-        mMetrics.notifyAttachmentsPopupToggled(/* toShowPopup= */ true, mPropertyModel, mTracker);
-
-        histogramWatcher.assertExpected();
-    }
-
-    @Test
-    public void testNotifyAttachmentsPopupToggled_ShowPopup_PinnedToolButtonsVisible() {
-        PopupButtonData pinnedAi =
-                new PopupButtonData.Builder()
-                        .setText("AI Mode")
-                        .setType(PopupButtonType.TOOL)
-                        .setProtoId(ToolMode.TOOL_MODE_UNSPECIFIED)
-                        .build();
-        PopupButtonData pinnedPtm =
-                new PopupButtonData.Builder()
-                        .setText("PTM")
-                        .setType(PopupButtonType.TOOL)
-                        .setProtoId(ToolMode.TOOL_MODE_GEMINI_PRO)
-                        .build();
-        mPropertyModel.set(
-                FuseboxProperties.POPUP_PINNED_TOOL_BUTTON_DATA_LIST, List.of(pinnedAi, pinnedPtm));
-
-        HistogramWatcher histogramWatcher =
-                HistogramWatcher.newBuilder()
-                        .expectBooleanRecord("Omnibox.MobileFusebox.AttachmentsPopupToggled", true)
-                        .expectIntRecord(
-                                "Omnibox.MobileFusebox.ToolButtonShown",
-                                ToolMode.TOOL_MODE_UNSPECIFIED)
-                        .expectIntRecord(
-                                "Omnibox.MobileFusebox.ToolButtonShown",
-                                ToolMode.TOOL_MODE_GEMINI_PRO)
-                        .build();
-
-        mMetrics.notifyAttachmentsPopupToggled(/* toShowPopup= */ true, mPropertyModel, mTracker);
+        FuseboxMetrics.notifyToolButtonShown(ToolMode.TOOL_MODE_UNSPECIFIED);
+        FuseboxMetrics.notifyToolButtonShown(ToolMode.TOOL_MODE_IMAGE_GEN);
+        FuseboxMetrics.notifyToolButtonShown(ToolMode.TOOL_MODE_DEEP_SEARCH);
 
         histogramWatcher.assertExpected();
     }
@@ -367,10 +377,10 @@ public class FuseboxMetricsUnitTest {
     public void testNotifyAttachmentsPopupToggled_HidePopup() {
         var histogramWatcher =
                 HistogramWatcher.newSingleRecordWatcher(
-                        "Omnibox.MobileFusebox.AttachmentsPopupToggled", false);
+                        FuseboxMetrics.ATTACHMENTS_POPUP_TOGGLED_HISTOGRAM, false);
 
         // When hiding the popup, no other metrics should be recorded.
-        mMetrics.notifyAttachmentsPopupToggled(/* toShowPopup= */ false, mPropertyModel, mTracker);
+        mMetrics.notifyAttachmentsPopupToggled(/* toShowPopup= */ false, mTracker);
 
         histogramWatcher.assertExpected();
     }
@@ -378,18 +388,47 @@ public class FuseboxMetricsUnitTest {
     @Test
     public void testNotifyAttachmentsPopupClosed_ItemSelected() {
         var histogramWatcher =
-                HistogramWatcher.newSingleRecordWatcher(
-                        "Omnibox.MobileFusebox.AttachmentsPopupItemSelected", true);
-        FuseboxMetrics.notifyAttachmentsPopupClosed(/* itemSelected= */ true);
+                HistogramWatcher.newBuilder()
+                        .expectBooleanRecord(HISTOGRAM_POPUP_ITEM_SELECTED, true)
+                        .expectBooleanRecord(
+                                HISTOGRAM_POPUP_ITEM_SELECTED_OMNIBOX_PLUS_BUTTON, true)
+                        .expectNoRecords(HISTOGRAM_POPUP_ITEM_SELECTED_NTP_PLUS_BUTTON)
+                        .build();
+
+        FuseboxMetrics.notifyAttachmentsPopupClosed(
+                /* itemSelected= */ true, AttachmentsPopupSource.OMNIBOX_PLUS_BUTTON);
+
         histogramWatcher.assertExpected();
     }
 
     @Test
     public void testNotifyAttachmentsPopupClosed_NoItemSelected() {
         var histogramWatcher =
-                HistogramWatcher.newSingleRecordWatcher(
-                        "Omnibox.MobileFusebox.AttachmentsPopupItemSelected", false);
-        FuseboxMetrics.notifyAttachmentsPopupClosed(/* itemSelected= */ false);
+                HistogramWatcher.newBuilder()
+                        .expectBooleanRecord(HISTOGRAM_POPUP_ITEM_SELECTED, false)
+                        .expectBooleanRecord(
+                                HISTOGRAM_POPUP_ITEM_SELECTED_OMNIBOX_PLUS_BUTTON, false)
+                        .expectNoRecords(HISTOGRAM_POPUP_ITEM_SELECTED_NTP_PLUS_BUTTON)
+                        .build();
+
+        FuseboxMetrics.notifyAttachmentsPopupClosed(
+                /* itemSelected= */ false, AttachmentsPopupSource.OMNIBOX_PLUS_BUTTON);
+
+        histogramWatcher.assertExpected();
+    }
+
+    @Test
+    public void testNotifyAttachmentsPopupClosed_NtpPlusButton() {
+        var histogramWatcher =
+                HistogramWatcher.newBuilder()
+                        .expectBooleanRecord(HISTOGRAM_POPUP_ITEM_SELECTED, true)
+                        .expectBooleanRecord(HISTOGRAM_POPUP_ITEM_SELECTED_NTP_PLUS_BUTTON, true)
+                        .expectNoRecords(HISTOGRAM_POPUP_ITEM_SELECTED_OMNIBOX_PLUS_BUTTON)
+                        .build();
+
+        FuseboxMetrics.notifyAttachmentsPopupClosed(
+                /* itemSelected= */ true, AttachmentsPopupSource.NTP_PLUS_BUTTON);
+
         histogramWatcher.assertExpected();
     }
 
@@ -408,6 +447,7 @@ public class FuseboxMetricsUnitTest {
                         .expectIntRecord(
                                 "Omnibox.MobileFusebox.AutocompleteRequestTypeAtNavigation.Other",
                                 AutocompleteRequestType.SEARCH)
+                        .expectNoRecords(FuseboxMetrics.TOOL_AT_NAVIGATION_HISTOGRAM)
                         .expectNoRecords(
                                 FuseboxMetrics.TAB_ATTACHMENT_COUNT_AT_SUBMISSION_HISTOGRAM)
                         // No attachment button usage/shown metrics should be recorded.
@@ -417,6 +457,7 @@ public class FuseboxMetricsUnitTest {
                 true,
                 PageClassification.OTHER,
                 AutocompleteRequestType.SEARCH,
+                ToolMode.TOOL_MODE_UNSPECIFIED,
                 ModelMode.MODEL_MODE_GEMINI_REGULAR,
                 /* modelList= */ null);
 
@@ -430,8 +471,16 @@ public class FuseboxMetricsUnitTest {
         var histogramWatcher =
                 HistogramWatcher.newBuilder()
                         .expectBooleanRecord(
-                                "Omnibox.MobileFusebox.AttachmentsPopupButtonClickedInSession",
+                                FuseboxMetrics
+                                        .ATTACHMENTS_POPUP_BUTTON_CLICKED_IN_SESSION_HISTOGRAM,
                                 false)
+                        .expectBooleanRecord(
+                                FuseboxMetrics.ATTACHMENTS_POPUP_BUTTON_CLICKED_IN_SESSION_HISTOGRAM
+                                        + ".ShortcutsWidget",
+                                false)
+                        .expectNoRecords(
+                                FuseboxMetrics.ATTACHMENTS_POPUP_BUTTON_CLICKED_IN_SESSION_HISTOGRAM
+                                        + ".Other")
                         .expectIntRecord(
                                 "Omnibox.MobileFusebox.AutocompleteRequestTypeAtNavigation",
                                 AutocompleteRequestType.AI_MODE)
@@ -440,7 +489,16 @@ public class FuseboxMetricsUnitTest {
                                         + ".ShortcutsWidget",
                                 AutocompleteRequestType.AI_MODE)
                         .expectIntRecord(
+                                FuseboxMetrics.TOOL_AT_NAVIGATION_HISTOGRAM,
+                                ToolMode.TOOL_MODE_CANVAS)
+                        .expectIntRecord(
+                                FuseboxMetrics.TOOL_AT_NAVIGATION_HISTOGRAM + ".ShortcutsWidget",
+                                ToolMode.TOOL_MODE_CANVAS)
+                        .expectIntRecord(
                                 "Omnibox.MobileFusebox.ModelAtNavigation",
+                                ModelMode.MODEL_MODE_GEMINI_REGULAR)
+                        .expectIntRecord(
+                                "Omnibox.MobileFusebox.ModelAtNavigation.ShortcutsWidget",
                                 ModelMode.MODEL_MODE_GEMINI_REGULAR)
                         .build();
 
@@ -448,6 +506,7 @@ public class FuseboxMetricsUnitTest {
                 true,
                 PageClassification.ANDROID_SHORTCUTS_WIDGET,
                 AutocompleteRequestType.AI_MODE,
+                ToolMode.TOOL_MODE_CANVAS,
                 ModelMode.MODEL_MODE_GEMINI_REGULAR,
                 /* modelList= */ null);
 
@@ -458,33 +517,34 @@ public class FuseboxMetricsUnitTest {
     public void testNotifyOmniboxSessionEnded_SessionStarted_Abandon_AttachmentsUsed() {
         mMetrics.notifyOmniboxSessionStarted();
 
-        mPropertyModel.set(FuseboxProperties.POPUP_ATTACH_CAMERA_VISIBLE, true);
-        mPropertyModel.set(FuseboxProperties.POPUP_ATTACH_GALLERY_VISIBLE, true);
-        mPropertyModel.set(FuseboxProperties.POPUP_ATTACH_CURRENT_TAB_VISIBLE, true);
-        mPropertyModel.set(FuseboxProperties.POPUP_ATTACH_TAB_PICKER_VISIBLE, true);
-        mPropertyModel.set(FuseboxProperties.POPUP_ATTACH_FILE_VISIBLE, true);
-
         var histogramWatcher =
                 HistogramWatcher.newBuilder()
-                        .expectBooleanRecord("Omnibox.MobileFusebox.AttachmentsPopupToggled", true)
+                        .expectBooleanRecord(
+                                FuseboxMetrics.ATTACHMENTS_POPUP_TOGGLED_HISTOGRAM, true)
                         .expectIntRecord(
-                                "Omnibox.MobileFusebox.AttachmentButtonShown",
+                                FuseboxMetrics.ATTACHMENT_BUTTON_SHOWN_HISTOGRAM,
                                 FuseboxAttachmentButtonType.CURRENT_TAB)
                         .expectIntRecord(
-                                "Omnibox.MobileFusebox.AttachmentButtonShown",
+                                FuseboxMetrics.ATTACHMENT_BUTTON_SHOWN_HISTOGRAM,
                                 FuseboxAttachmentButtonType.TAB_PICKER)
                         .expectIntRecord(
-                                "Omnibox.MobileFusebox.AttachmentButtonShown",
+                                FuseboxMetrics.ATTACHMENT_BUTTON_SHOWN_HISTOGRAM,
                                 FuseboxAttachmentButtonType.CAMERA)
                         .expectIntRecord(
-                                "Omnibox.MobileFusebox.AttachmentButtonShown",
+                                FuseboxMetrics.ATTACHMENT_BUTTON_SHOWN_HISTOGRAM,
                                 FuseboxAttachmentButtonType.GALLERY)
                         .expectIntRecord(
-                                "Omnibox.MobileFusebox.AttachmentButtonShown",
+                                FuseboxMetrics.ATTACHMENT_BUTTON_SHOWN_HISTOGRAM,
                                 FuseboxAttachmentButtonType.FILES)
                         .expectIntRecord(
-                                "Omnibox.MobileFusebox.AttachmentButtonShown",
+                                FuseboxMetrics.ATTACHMENT_BUTTON_SHOWN_HISTOGRAM,
                                 FuseboxAttachmentButtonType.SUGGESTED_TAB)
+                        .expectIntRecord(
+                                FuseboxMetrics.ATTACHMENT_BUTTON_SHOWN_HISTOGRAM,
+                                FuseboxAttachmentButtonType.CONTEXTUAL_ASK_SHORTCUT)
+                        .expectIntRecord(
+                                FuseboxMetrics.ATTACHMENT_BUTTON_SHOWN_HISTOGRAM,
+                                FuseboxAttachmentButtonType.CONTEXTUAL_SUGGESTION)
                         .expectIntRecord(
                                 "Omnibox.MobileFusebox.AttachmentButtonUsed",
                                 FuseboxAttachmentButtonType.CAMERA)
@@ -497,7 +557,12 @@ public class FuseboxMetricsUnitTest {
 
                         // Session End Metrics:
                         .expectBooleanRecord(
-                                "Omnibox.MobileFusebox.AttachmentsPopupButtonClickedInSession",
+                                FuseboxMetrics
+                                        .ATTACHMENTS_POPUP_BUTTON_CLICKED_IN_SESSION_HISTOGRAM,
+                                true)
+                        .expectBooleanRecord(
+                                FuseboxMetrics.ATTACHMENTS_POPUP_BUTTON_CLICKED_IN_SESSION_HISTOGRAM
+                                        + ".SRP",
                                 true)
                         .expectBooleanRecord(
                                 "Omnibox.MobileFusebox.AttachmentButtonUsedInSession.CurrentTab",
@@ -514,6 +579,12 @@ public class FuseboxMetricsUnitTest {
                                 "Omnibox.MobileFusebox.AttachmentButtonUsedInSession.Files", false)
                         .expectNoRecords(
                                 "Omnibox.MobileFusebox.AttachmentButtonUsedInSession.SuggestedTab")
+                        .expectNoRecords(
+                                "Omnibox.MobileFusebox.AttachmentButtonUsedInSession."
+                                        + "ContextualAskShortcut")
+                        .expectNoRecords(
+                                "Omnibox.MobileFusebox.AttachmentButtonUsedInSession."
+                                        + "ContextualSuggestion")
                         .expectIntRecord(
                                 "Omnibox.MobileFusebox.AutocompleteRequestTypeAtAbandon",
                                 AutocompleteRequestType.AI_MODE)
@@ -521,21 +592,41 @@ public class FuseboxMetricsUnitTest {
                                 "Omnibox.MobileFusebox.AutocompleteRequestTypeAtAbandon.SRP",
                                 AutocompleteRequestType.AI_MODE)
                         .expectIntRecord(
+                                FuseboxMetrics.TOOL_AT_ABANDON_HISTOGRAM,
+                                ToolMode.TOOL_MODE_UNSPECIFIED)
+                        .expectIntRecord(
+                                FuseboxMetrics.TOOL_AT_ABANDON_HISTOGRAM + ".SRP",
+                                ToolMode.TOOL_MODE_UNSPECIFIED)
+                        .expectIntRecord(
                                 "Omnibox.MobileFusebox.ModelAtAbandon",
                                 ModelMode.MODEL_MODE_GEMINI_PRO)
                         .build();
 
-        mMetrics.notifyAttachmentsPopupToggled(/* toShowPopup= */ true, mPropertyModel, mTracker);
+        mMetrics.notifyAttachmentsPopupToggled(/* toShowPopup= */ true, mTracker);
+        mMetrics.notifyAttachmentButtonShown(FuseboxAttachmentButtonType.CURRENT_TAB);
+        mMetrics.notifyAttachmentButtonShown(FuseboxAttachmentButtonType.TAB_PICKER);
+        mMetrics.notifyAttachmentButtonShown(FuseboxAttachmentButtonType.CAMERA);
+        mMetrics.notifyAttachmentButtonShown(FuseboxAttachmentButtonType.GALLERY);
+        mMetrics.notifyAttachmentButtonShown(FuseboxAttachmentButtonType.FILES);
 
-        mMetrics.notifyAttachmentButtonUsed(FuseboxAttachmentButtonType.CAMERA);
-        mMetrics.notifyAttachmentButtonUsed(FuseboxAttachmentButtonType.TAB_PICKER);
+        mMetrics.notifyAttachmentButtonUsed(
+                FuseboxAttachmentButtonType.CAMERA,
+                PageClassification.SEARCH_RESULT_PAGE_NO_SEARCH_TERM_REPLACEMENT);
+        mMetrics.notifyAttachmentButtonUsed(
+                FuseboxAttachmentButtonType.TAB_PICKER,
+                PageClassification.SEARCH_RESULT_PAGE_NO_SEARCH_TERM_REPLACEMENT);
         mMetrics.notifyAttachmentButtonShown(FuseboxAttachmentButtonType.SUGGESTED_TAB);
-        mMetrics.notifyAttachmentButtonUsed(FuseboxAttachmentButtonType.SUGGESTED_TAB);
+        mMetrics.notifyAttachmentButtonUsed(
+                FuseboxAttachmentButtonType.SUGGESTED_TAB,
+                PageClassification.SEARCH_RESULT_PAGE_NO_SEARCH_TERM_REPLACEMENT);
+        mMetrics.notifyAttachmentButtonShown(FuseboxAttachmentButtonType.CONTEXTUAL_ASK_SHORTCUT);
+        mMetrics.notifyAttachmentButtonShown(FuseboxAttachmentButtonType.CONTEXTUAL_SUGGESTION);
 
         mMetrics.notifyOmniboxSessionEnded(
                 false,
                 PageClassification.SEARCH_RESULT_PAGE_NO_SEARCH_TERM_REPLACEMENT,
                 AutocompleteRequestType.AI_MODE,
+                ToolMode.TOOL_MODE_UNSPECIFIED,
                 ModelMode.MODEL_MODE_GEMINI_PRO,
                 /* modelList= */ null);
 
@@ -623,7 +714,7 @@ public class FuseboxMetricsUnitTest {
     public void testNotifyOmniboxSessionEnded_AccordionShown_Expanded() {
         OmniboxFeatures.setUseAccordionForTesting(true);
         mMetrics.notifyOmniboxSessionStarted();
-        mMetrics.notifyAttachmentsPopupToggled(true, mPropertyModel, mTracker);
+        mMetrics.notifyAttachmentsPopupToggled(true, mTracker);
         mMetrics.notifyAccordionToggled(true);
 
         var watcher =
@@ -639,6 +730,7 @@ public class FuseboxMetricsUnitTest {
                 true,
                 PageClassification.OTHER,
                 AutocompleteRequestType.SEARCH,
+                ToolMode.TOOL_MODE_UNSPECIFIED,
                 ModelMode.MODEL_MODE_GEMINI_REGULAR,
                 /* modelList= */ null);
         watcher.assertExpected();
@@ -648,7 +740,7 @@ public class FuseboxMetricsUnitTest {
     public void testNotifyOmniboxSessionEnded_AccordionShown_NotExpanded() {
         OmniboxFeatures.setUseAccordionForTesting(true);
         mMetrics.notifyOmniboxSessionStarted();
-        mMetrics.notifyAttachmentsPopupToggled(true, mPropertyModel, mTracker);
+        mMetrics.notifyAttachmentsPopupToggled(true, mTracker);
 
         var watcher =
                 HistogramWatcher.newBuilder()
@@ -663,6 +755,7 @@ public class FuseboxMetricsUnitTest {
                 true,
                 PageClassification.OTHER,
                 AutocompleteRequestType.SEARCH,
+                ToolMode.TOOL_MODE_UNSPECIFIED,
                 ModelMode.MODEL_MODE_GEMINI_REGULAR,
                 /* modelList= */ null);
         watcher.assertExpected();
@@ -685,6 +778,7 @@ public class FuseboxMetricsUnitTest {
                 true,
                 PageClassification.OTHER,
                 AutocompleteRequestType.SEARCH,
+                ToolMode.TOOL_MODE_UNSPECIFIED,
                 ModelMode.MODEL_MODE_GEMINI_REGULAR,
                 /* modelList= */ null);
         watcher.assertExpected();
@@ -694,7 +788,7 @@ public class FuseboxMetricsUnitTest {
     public void testNotifyOmniboxSessionEnded_AccordionDisabled_NoRecord() {
         OmniboxFeatures.setUseAccordionForTesting(false);
         mMetrics.notifyOmniboxSessionStarted();
-        mMetrics.notifyAttachmentsPopupToggled(true, mPropertyModel, mTracker);
+        mMetrics.notifyAttachmentsPopupToggled(true, mTracker);
 
         var watcher =
                 HistogramWatcher.newBuilder()
@@ -708,6 +802,7 @@ public class FuseboxMetricsUnitTest {
                 true,
                 PageClassification.OTHER,
                 AutocompleteRequestType.SEARCH,
+                ToolMode.TOOL_MODE_UNSPECIFIED,
                 ModelMode.MODEL_MODE_GEMINI_REGULAR,
                 /* modelList= */ null);
         watcher.assertExpected();
@@ -831,6 +926,7 @@ public class FuseboxMetricsUnitTest {
                 true,
                 PageClassification.INSTANT_NTP_WITH_OMNIBOX_AS_STARTING_FOCUS,
                 AutocompleteRequestType.SEARCH,
+                ToolMode.TOOL_MODE_UNSPECIFIED,
                 ModelMode.MODEL_MODE_GEMINI_REGULAR,
                 mModelList);
         watcher.assertExpected();
@@ -847,6 +943,7 @@ public class FuseboxMetricsUnitTest {
                 /* userDidNavigate= */ true,
                 PageClassification.INSTANT_NTP_WITH_OMNIBOX_AS_STARTING_FOCUS,
                 AutocompleteRequestType.AI_MODE,
+                ToolMode.TOOL_MODE_UNSPECIFIED,
                 ModelMode.MODEL_MODE_GEMINI_REGULAR,
                 mModelList);
 
@@ -864,6 +961,7 @@ public class FuseboxMetricsUnitTest {
                 /* userDidNavigate= */ true,
                 PageClassification.INSTANT_NTP_WITH_OMNIBOX_AS_STARTING_FOCUS,
                 AutocompleteRequestType.AI_MODE,
+                ToolMode.TOOL_MODE_UNSPECIFIED,
                 ModelMode.MODEL_MODE_GEMINI_REGULAR,
                 mModelList);
 
@@ -879,8 +977,75 @@ public class FuseboxMetricsUnitTest {
                 /* userDidNavigate= */ false,
                 PageClassification.INSTANT_NTP_WITH_OMNIBOX_AS_STARTING_FOCUS,
                 AutocompleteRequestType.AI_MODE,
+                ToolMode.TOOL_MODE_UNSPECIFIED,
                 ModelMode.MODEL_MODE_GEMINI_REGULAR,
                 mModelList);
+
+        watcher.assertExpected();
+    }
+
+    @Test
+    public void testRecordChipRemovedByUser() {
+        var watcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        FuseboxMetrics.CHIP_REMOVED_BY_USER_HISTOGRAM,
+                        MobileFuseboxChipType.ATTACHMENT);
+        FuseboxMetrics.recordChipRemovedByUser(MobileFuseboxChipType.ATTACHMENT);
+        watcher.assertExpected();
+
+        watcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        FuseboxMetrics.CHIP_REMOVED_BY_USER_HISTOGRAM, MobileFuseboxChipType.TOOL);
+        FuseboxMetrics.recordChipRemovedByUser(MobileFuseboxChipType.TOOL);
+        watcher.assertExpected();
+    }
+
+    @Test
+    public void testNotifyOmniboxSessionEnded_PlusButtonIphShownClicked_RecordsTrue() {
+        mMetrics.notifyOmniboxSessionStarted();
+        mMetrics.notifyPlusButtonIphShown();
+        mMetrics.notifyAttachmentsPopupToggled(/* toShowPopup= */ true, mTracker);
+        var watcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        HISTOGRAM_POPUP_BUTTON_CLICKED_AFTER_IPH, true);
+
+        endOmniboxSession();
+
+        watcher.assertExpected();
+
+        // Subsequent session without IPH shown should not emit again.
+        mMetrics.notifyOmniboxSessionStarted();
+        var secondSessionWatcher =
+                HistogramWatcher.newBuilder()
+                        .expectNoRecords(HISTOGRAM_POPUP_BUTTON_CLICKED_AFTER_IPH)
+                        .build();
+        endOmniboxSession();
+        secondSessionWatcher.assertExpected();
+    }
+
+    @Test
+    public void testNotifyOmniboxSessionEnded_PlusButtonIphShownNotClicked_RecordsFalse() {
+        mMetrics.notifyOmniboxSessionStarted();
+        mMetrics.notifyPlusButtonIphShown();
+        var watcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        HISTOGRAM_POPUP_BUTTON_CLICKED_AFTER_IPH, false);
+
+        endOmniboxSession();
+
+        watcher.assertExpected();
+    }
+
+    @Test
+    public void testNotifyOmniboxSessionEnded_PlusButtonIphNotShown_RecordsNothing() {
+        mMetrics.notifyOmniboxSessionStarted();
+        mMetrics.notifyAttachmentsPopupToggled(/* toShowPopup= */ true, mTracker);
+        var watcher =
+                HistogramWatcher.newBuilder()
+                        .expectNoRecords(HISTOGRAM_POPUP_BUTTON_CLICKED_AFTER_IPH)
+                        .build();
+
+        endOmniboxSession();
 
         watcher.assertExpected();
     }
@@ -896,8 +1061,17 @@ public class FuseboxMetricsUnitTest {
                 FuseboxMetrics.TAB_ATTACHMENT_COUNT_AT_SUBMISSION_HISTOGRAM, expectedCount);
     }
 
+    private void endOmniboxSession() {
+        mMetrics.notifyOmniboxSessionEnded(
+                /* userDidNavigate= */ false,
+                PageClassification.INSTANT_NTP_WITH_OMNIBOX_AS_STARTING_FOCUS,
+                AutocompleteRequestType.SEARCH,
+                ToolMode.TOOL_MODE_UNSPECIFIED,
+                ModelMode.MODEL_MODE_GEMINI_REGULAR,
+                /* modelList= */ null);
+    }
+
     private static FuseboxAttachment createAttachment(@FuseboxAttachmentButtonType int buttonType) {
-        return FuseboxAttachment.forFile(
-                /* thumbnail= */ null, "title", "text/plain", new byte[0], 0L, buttonType);
+        return FuseboxAttachment.forFile("title", "text/plain", 0L, buttonType);
     }
 }

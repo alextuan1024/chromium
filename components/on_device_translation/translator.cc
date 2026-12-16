@@ -15,8 +15,10 @@
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversion_utils.h"
 #include "base/third_party/icu/icu_utf.h"
+#include "base/types/expected.h"
 #include "components/on_device_translation/features.h"
 #include "components/on_device_translation/metrics.h"
+#include "components/on_device_translation/service_controller.h"
 #include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "mojo/public/cpp/bindings/remote_set.h"
 #include "third_party/blink/public/mojom/ai/ai_common.mojom.h"
@@ -47,23 +49,21 @@ bool ContainsTranslatableContent(std::string_view input) {
 
 }  // namespace
 
-Translator::Translator(
-    const base::RepeatingCallback<bool()>& can_translate_callback,
-    const std::string& source_lang,
-    const std::string& target_lang,
-    mojo::PendingRemote<on_device_translation::mojom::OnDeviceTranslator>
-        remote)
-    : can_translate_callback_(can_translate_callback),
+Translator::Translator(Delegate& delegate,
+                       const std::string& source_lang,
+                       const std::string& target_lang,
+                       scoped_refptr<InputBudget> input_budget)
+    : delegate_(delegate),
       source_lang_(source_lang),
       target_lang_(target_lang),
-      translator_remote_(std::move(remote)) {}
+      input_budget_(std::move(input_budget)) {}
 
 Translator::~Translator() = default;
 
 bool Translator::VerifyPrerequisites(
     const std::string& input,
     mojo::Remote<blink::mojom::ModelStreamingResponder>& responder) {
-  if (!can_translate_callback_.Run()) {
+  if (!delegate_->CanTranslate()) {
     responder->OnError(
         blink::mojom::ModelStreamingResponseStatus::kErrorGenericFailure,
         /*quota_error_info=*/nullptr);
@@ -101,6 +101,92 @@ bool Translator::VerifyPrerequisites(
   return true;
 }
 
+void Translator::ReserveInputAndSend(
+    const std::string& input,
+    mojo::Remote<blink::mojom::ModelStreamingResponder> responder,
+    bool streaming) {
+  if (!input_budget_) {
+    SendToService(input, std::move(responder), streaming, std::nullopt);
+    return;
+  }
+  // The call waits here, in the browser, while earlier calls of the origin
+  // use the budget.
+  input_budget_->Reserve(input.size(),
+                         base::BindOnce(&Translator::OnInputReserved,
+                                        weak_ptr_factory_.GetWeakPtr(), input,
+                                        std::move(responder), streaming));
+}
+
+void Translator::OnInputReserved(
+    const std::string& input,
+    mojo::Remote<blink::mojom::ModelStreamingResponder> responder,
+    bool streaming,
+    std::optional<InputBudget::Reservation> reservation) {
+  if (!reservation) {
+    // The origin's queued translation input is full. Use kErrorGenericFailure
+    // because kErrorInputTooLarge requires a per-call QuotaErrorInfo (which
+    // this input did not exceed) and kErrorRequestThrottled triggers
+    // DumpWithoutCrashing in Blink.
+    responder->OnError(
+        blink::mojom::ModelStreamingResponseStatus::kErrorGenericFailure,
+        /*quota_error_info=*/nullptr);
+    return;
+  }
+  if (!responder.is_connected()) {
+    // The page stopped waiting while the call waited for the budget.
+    return;
+  }
+  SendToService(input, std::move(responder), streaming, std::move(reservation));
+}
+
+void Translator::SendToService(
+    const std::string& input,
+    mojo::Remote<blink::mojom::ModelStreamingResponder> responder,
+    bool streaming,
+    std::optional<InputBudget::Reservation> reservation) {
+  scoped_refptr<InFlightCall> call;
+  if (reservation) {
+    call = base::MakeRefCounted<InFlightCall>(std::in_place,
+                                              std::move(*reservation));
+  }
+  if (streaming) {
+    delegate_->SplitSentences(
+        source_lang_, target_lang_, input,
+        mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+            base::BindOnce(&Translator::SplitSentencesCallback,
+                           weak_ptr_factory_.GetWeakPtr(), std::move(responder),
+                           std::move(call)),
+            base::unexpected(OnDeviceTranslationController::TranslateError::
+                                 kServiceCrashed)));
+    return;
+  }
+  // Bind a free function so destroying `Translator` while a call is in flight
+  // still delivers the reply and holds `call`'s budget reservation until the
+  // service replies or drops the call.
+  delegate_->Translate(
+      source_lang_, target_lang_, input,
+      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+          base::BindOnce(
+              [](mojo::Remote<blink::mojom::ModelStreamingResponder> responder,
+                 scoped_refptr<InFlightCall> /*call*/,
+                 base::expected<std::string,
+                                OnDeviceTranslationController::TranslateError>
+                     result) {
+                if (!result.has_value()) {
+                  responder->OnError(
+                      blink::mojom::ModelStreamingResponseStatus::
+                          kErrorGenericFailure,
+                      /*quota_error_info=*/nullptr);
+                  return;
+                }
+                responder->OnStreaming(*result);
+                responder->OnCompletion(/*context_info=*/nullptr);
+              },
+              std::move(responder), std::move(call)),
+          base::unexpected(
+              OnDeviceTranslationController::TranslateError::kServiceCrashed)));
+}
+
 void Translator::Translate(
     const std::string& input,
     mojo::PendingRemote<blink::mojom::ModelStreamingResponder>
@@ -111,62 +197,46 @@ void Translator::Translate(
   if (!VerifyPrerequisites(input, responder)) {
     return;
   }
-
-  if (translator_remote_.is_connected()) {
-    translator_remote_->Translate(
-        input, mojo::WrapCallbackWithDefaultInvokeIfNotRun(
-                   base::BindOnce(
-                       [](mojo::Remote<blink::mojom::ModelStreamingResponder>
-                              responder,
-                          const std::optional<std::string>& output) {
-                         if (!output) {
-                           responder->OnError(
-                               blink::mojom::ModelStreamingResponseStatus::
-                                   kErrorGenericFailure,
-                               /*quota_error_info=*/nullptr);
-                           return;
-                         }
-                         responder->OnStreaming(output.value());
-                         responder->OnCompletion(/*context_info=*/nullptr);
-                       },
-                       std::move(responder)),
-                   std::nullopt));
-  } else {
-    responder->OnError(
-        blink::mojom::ModelStreamingResponseStatus::kErrorGenericFailure,
-        /*quota_error_info=*/nullptr);
-  }
+  ReserveInputAndSend(input, std::move(responder), /*streaming=*/false);
 }
 
 void Translator::SplitSentencesCallback(
     mojo::Remote<blink::mojom::ModelStreamingResponder> responder,
-    const std::vector<std::string>& sentences) {
-  if (sentences.empty()) {
+    scoped_refptr<InFlightCall> call,
+    base::expected<std::vector<std::string>,
+                   OnDeviceTranslationController::TranslateError> result) {
+  if (!result.has_value() || result->empty()) {
     responder->OnError(
         blink::mojom::ModelStreamingResponseStatus::kErrorGenericFailure,
         /*quota_error_info=*/nullptr);
     return;
   }
+  const std::vector<std::string>& sentences = *result;
   mojo::RemoteSetElementId responder_id =
       responder_set_.Add(std::move(responder));
 
   pending_translations_[responder_id] = sentences.size();
   const int total_translations = sentences.size();
+  // Every sentence callback owns a reference to `call`, so the reservation
+  // stays held until the last sentence replies or the service disconnects.
   for (const auto& sentence : sentences) {
-    // Run the reply callback with nullopt if the service disconnects before
-    // answering, so the stream rejects right away.
-    translator_remote_->Translate(
-        sentence, mojo::WrapCallbackWithDefaultInvokeIfNotRun(
-                      base::BindOnce(&Translator::TranslateStreamingCallback,
-                                     weak_ptr_factory_.GetWeakPtr(),
-                                     responder_id, total_translations),
-                      std::nullopt));
+    delegate_->Translate(
+        source_lang_, target_lang_, sentence,
+        mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+            base::BindOnce(&Translator::TranslateStreamingCallback,
+                           weak_ptr_factory_.GetWeakPtr(), call, responder_id,
+                           total_translations),
+            base::unexpected(OnDeviceTranslationController::TranslateError::
+                                 kServiceCrashed)));
   }
 }
+
 void Translator::TranslateStreamingCallback(
+    scoped_refptr<InFlightCall> /*call*/,
     mojo::RemoteSetElementId responder_id,
     int total_translations,
-    const std::optional<std::string>& output) {
+    base::expected<std::string, OnDeviceTranslationController::TranslateError>
+        result) {
   auto it = pending_translations_.find(responder_id);
 
   blink::mojom::ModelStreamingResponder* responder_ptr =
@@ -184,7 +254,7 @@ void Translator::TranslateStreamingCallback(
     return;
   }
 
-  if (!output) {
+  if (!result.has_value()) {
     responder_ptr->OnError(
         blink::mojom::ModelStreamingResponseStatus::kErrorGenericFailure,
         /*quota_error_info=*/nullptr);
@@ -198,9 +268,9 @@ void Translator::TranslateStreamingCallback(
   // Otherwise, prepend a space to the chunk.
   const int pending_translations = it->second;
   if (pending_translations == total_translations) {
-    responder_ptr->OnStreaming(output.value());
+    responder_ptr->OnStreaming(*result);
   } else {
-    responder_ptr->OnStreaming(base::StrCat({" ", output.value()}));
+    responder_ptr->OnStreaming(base::StrCat({" ", *result}));
   }
 
   if (--it->second == 0) {
@@ -220,20 +290,7 @@ void Translator::TranslateStreaming(
   if (!VerifyPrerequisites(input, responder)) {
     return;
   }
-
-  if (!translator_remote_.is_connected()) {
-    responder->OnError(
-        blink::mojom::ModelStreamingResponseStatus::kErrorGenericFailure,
-        /*quota_error_info=*/nullptr);
-    return;
-  }
-
-  translator_remote_->SplitSentences(
-      input,
-      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
-          base::BindOnce(&Translator::SplitSentencesCallback,
-                         weak_ptr_factory_.GetWeakPtr(), std::move(responder)),
-          std::vector<std::string>()));
+  ReserveInputAndSend(input, std::move(responder), /*streaming=*/true);
 }
 
 }  // namespace on_device_translation

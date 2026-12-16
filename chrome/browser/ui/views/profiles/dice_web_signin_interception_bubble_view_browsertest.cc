@@ -11,10 +11,12 @@
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/metrics/user_action_tester.h"
 #include "base/test/test_future.h"
+#include "build/build_config.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/new_tab_page/chrome_colors/selected_colors_info.h"
 #include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
 #include "chrome/browser/profiles/profile_attributes_storage.h"
+#include "chrome/browser/profiles/profile_avatar_icon_util.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/profiles/profile_observer.h"
 #include "chrome/browser/signin/signin_browser_test_base.h"
@@ -51,6 +53,10 @@
 #include "ui/views/bubble/bubble_dialog_delegate_view.h"
 #include "ui/views/test/widget_test.h"
 #include "ui/views/widget/widget.h"
+
+#if BUILDFLAG(IS_MAC)
+#include "chrome/browser/renderer_host/chrome_render_widget_host_view_mac_delegate_options.h"
+#endif  // BUILDFLAG(IS_MAC)
 
 namespace {
 
@@ -240,6 +246,11 @@ IN_PROC_BROWSER_TEST_F(DiceWebSigninInterceptionBubbleBrowserTest,
   views::test::WidgetVisibleWaiter visible_waiter(widget);
   visible_waiter.Wait();
   EXPECT_FALSE(callback_result_.has_value());
+#if BUILDFLAG(IS_MAC)
+  EXPECT_EQ(ChromeRenderWidgetHostViewMacDelegateOptions::Get(
+                bubble->GetBubbleWebContentsForTesting()),
+            ChromeRenderWidgetHostViewMacDelegateOptions::BrowserUIDefaults());
+#endif  // BUILDFLAG(IS_MAC)
 
   views::test::WidgetDestroyedWaiter destroyed_waiter(widget);
   // Pressing the escape key should dismiss the bubble.
@@ -486,7 +497,8 @@ IN_PROC_BROWSER_TEST_F(DiceWebSigninInterceptionBubbleBrowserTest,
   Profile* new_profile = nullptr;
   base::RunLoop run_loop;
   ProfileManager::CreateMultiProfileAsync(
-      u"test_profile", /*icon_index=*/0, /*is_hidden=*/false,
+      u"test_profile", profiles::GetPlaceholderAvatarIndex(),
+      /*is_hidden=*/false,
       base::BindLambdaForTesting([&new_profile, &run_loop](Profile* profile) {
         ASSERT_TRUE(profile);
         new_profile = profile;
@@ -496,7 +508,7 @@ IN_PROC_BROWSER_TEST_F(DiceWebSigninInterceptionBubbleBrowserTest,
   BrowserWindowCreateParams browser_params(new_profile,
                                            /*from_user_gesture=*/true);
   BrowserWindowInterface* new_browser =
-      CreateBrowserWindow(std::move(browser_params));
+      CreateBrowserWindowForTesting(std::move(browser_params));
   new_browser->GetWindow()->Show();
 
   // Create a bubble using the temporary profile, but not attached to its view

@@ -10,7 +10,7 @@
 #include "components/web_distiller/core/web_distiller_service_android.h"
 
 // Must come after all headers that specialize FromJniType() / ToJniType().
-#include "chrome/android/chrome_jni_headers/ReaderModeServiceFactory_jni.h"
+#include "chrome/browser/reader_mode/android/jni_headers/ReaderModeServiceFactory_jni.h"
 
 using base::android::JavaRef;
 using base::android::ScopedJavaLocalRef;
@@ -24,7 +24,7 @@ ScopedJavaLocalRef<jobject> ReaderModeServiceFactoryAndroid::GetForProfile(
       reader_mode::ReaderModeServiceFactory::GetForBrowserContext(profile);
   web_distiller::android::WebDistillerServiceAndroid* service_android =
       new web_distiller::android::WebDistillerServiceAndroid(service);
-  return ScopedJavaLocalRef<jobject>(service_android->java_ref_);
+  return service_android->GetJavaObject();
 }
 
 static ScopedJavaLocalRef<jobject> JNI_ReaderModeServiceFactory_GetForProfile(

@@ -64,12 +64,13 @@ InspectorHighlightContrastInfo FetchContrast(Node* node) {
 
 Node* HoveredNodeForPoint(LocalFrame* frame,
                           const gfx::Point& point_in_root_frame,
-                          bool ignore_pointer_events_none) {
+                          bool ignore_pointer_events) {
   HitTestRequest::HitTestRequestType hit_type =
       HitTestRequest::kMove | HitTestRequest::kReadOnly |
       HitTestRequest::kAllowChildFrameContent;
-  if (ignore_pointer_events_none)
-    hit_type |= HitTestRequest::kIgnorePointerEventsNone;
+  if (ignore_pointer_events) {
+    hit_type |= HitTestRequest::kIgnorePointerEvents;
+  }
   HitTestRequest request(hit_type);
   HitTestLocation location(
       frame->View()->ConvertFromRootFrame(point_in_root_frame));
@@ -83,27 +84,27 @@ Node* HoveredNodeForPoint(LocalFrame* frame,
 
 Node* HoveredNodeForEvent(LocalFrame* frame,
                           const WebGestureEvent& event,
-                          bool ignore_pointer_events_none) {
+                          bool ignore_pointer_events) {
   return HoveredNodeForPoint(frame,
                              gfx::ToRoundedPoint(event.PositionInRootFrame()),
-                             ignore_pointer_events_none);
+                             ignore_pointer_events);
 }
 
 Node* HoveredNodeForEvent(LocalFrame* frame,
                           const WebMouseEvent& event,
-                          bool ignore_pointer_events_none) {
+                          bool ignore_pointer_events) {
   return HoveredNodeForPoint(frame,
                              gfx::ToRoundedPoint(event.PositionInRootFrame()),
-                             ignore_pointer_events_none);
+                             ignore_pointer_events);
 }
 
 Node* HoveredNodeForEvent(LocalFrame* frame,
                           const WebPointerEvent& event,
-                          bool ignore_pointer_events_none) {
+                          bool ignore_pointer_events) {
   WebPointerEvent transformed_point = event.WebPointerEventInRootFrame();
   return HoveredNodeForPoint(
       frame, gfx::ToRoundedPoint(transformed_point.PositionInWidget()),
-      ignore_pointer_events_none);
+      ignore_pointer_events);
 }
 
 bool IsSelfLocked(Node* node) {
@@ -136,6 +137,44 @@ std::pair<Node*, NodeContentVisibilityState> DetermineContentVisibilityState(
     result.second = DetermineSelfContentVisibilityState(node);
   }
   return result;
+}
+
+int WebInputEventModifiersToCDP(int web_modifiers) {
+  int modifiers = 0;
+  if (web_modifiers & (WebInputEvent::kAltKey | WebInputEvent::kAltGrKey)) {
+    modifiers |= 1;
+  }
+  if (web_modifiers & WebInputEvent::kControlKey) {
+    modifiers |= 2;
+  }
+  if (web_modifiers & WebInputEvent::kMetaKey) {
+    modifiers |= 4;
+  }
+  if (web_modifiers & WebInputEvent::kShiftKey) {
+    modifiers |= 8;
+  }
+  return modifiers;
+}
+
+Node* ResolveNodeForMouseEvent(LocalFrame* frame,
+                               const WebMouseEvent& event,
+                               bool ua_shadow) {
+  Node* node = HoveredNodeForEvent(
+      frame, event, event.GetModifiers() & WebInputEvent::kShiftKey);
+
+  // Do not highlight within user agent shadow root unless requested.
+  if (!ua_shadow) {
+    ShadowRoot* shadow_root = InspectorDOMAgent::UserAgentShadowRoot(node);
+    if (shadow_root) {
+      node = &shadow_root->host();
+    }
+  }
+
+  // Shadow roots don't have boxes - use host element instead.
+  if (node && node->IsShadowRoot()) {
+    node = node->ParentOrShadowHostNode();
+  }
+  return node;
 }
 
 }  // namespace
@@ -213,19 +252,7 @@ bool SearchingForNodeTool::HandleMouseMove(const WebMouseEvent& event) {
   LocalFrame* frame = overlay_->GetFrame();
   if (!frame || !frame->View() || !frame->ContentLayoutObject())
     return false;
-  Node* node = HoveredNodeForEvent(
-      frame, event, event.GetModifiers() & WebInputEvent::kShiftKey);
-
-  // Do not highlight within user agent shadow root unless requested.
-  if (!ua_shadow_) {
-    ShadowRoot* shadow_root = InspectorDOMAgent::UserAgentShadowRoot(node);
-    if (shadow_root)
-      node = &shadow_root->host();
-  }
-
-  // Shadow roots don't have boxes - use host element instead.
-  if (node && node->IsShadowRoot())
-    node = node->ParentOrShadowHostNode();
+  Node* node = ResolveNodeForMouseEvent(frame, event, ua_shadow_);
 
   // Keep last behavior if Ctrl + Alt(Gr) key is being pressed.
   bool hold_selected_node =
@@ -272,9 +299,27 @@ bool SearchingForNodeTool::HandleMouseMove(const WebMouseEvent& event) {
 
 bool SearchingForNodeTool::HandleMouseDown(const WebMouseEvent& event,
                                            bool* swallow_next_mouse_up) {
-  if (hovered_node_) {
+  Node* node = hovered_node_;
+  if (!node) {
+    // A prior pick clears `hovered_node_` while inspect mode may stay active
+    // (for example, Alt/Option+Click), so resolve the node directly if the user
+    // clicks again without moving the mouse.
+    LocalFrame* frame = overlay_->GetFrame();
+    if (frame && frame->View() && frame->ContentLayoutObject()) {
+      node = ResolveNodeForMouseEvent(frame, event, ua_shadow_);
+      if (node) {
+        node = DetermineContentVisibilityState(node).first;
+        if (auto* frame_owner = DynamicTo<HTMLFrameOwnerElement>(node);
+            frame_owner && !IsA<LocalFrame>(frame_owner->ContentFrame())) {
+          // Do not consume event so that remote frame can handle it.
+          return false;
+        }
+      }
+    }
+  }
+  if (node) {
     *swallow_next_mouse_up = true;
-    overlay_->Inspect(hovered_node_.Get());
+    overlay_->Inspect(node, WebInputEventModifiersToCDP(event.GetModifiers()));
     hovered_node_.Clear();
     return true;
   }
@@ -284,7 +329,7 @@ bool SearchingForNodeTool::HandleMouseDown(const WebMouseEvent& event,
 bool SearchingForNodeTool::HandleGestureTapEvent(const WebGestureEvent& event) {
   Node* node = HoveredNodeForEvent(overlay_->GetFrame(), event, false);
   if (node) {
-    overlay_->Inspect(node);
+    overlay_->Inspect(node, WebInputEventModifiersToCDP(event.GetModifiers()));
     return true;
   }
   return false;
@@ -296,7 +341,7 @@ bool SearchingForNodeTool::HandlePointerEvent(const WebPointerEvent& event) {
     return false;
   Node* node = HoveredNodeForEvent(overlay_->GetFrame(), event, false);
   if (node) {
-    overlay_->Inspect(node);
+    overlay_->Inspect(node, WebInputEventModifiersToCDP(event.GetModifiers()));
     return true;
   }
   return false;

@@ -21,7 +21,6 @@ import android.view.ViewTreeObserver;
 import androidx.annotation.IntDef;
 import androidx.annotation.VisibleForTesting;
 
-import org.chromium.build.annotations.EnsuresNonNull;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.components.webapk.lib.common.WebApkMetaDataKeys;
@@ -53,10 +52,20 @@ public class SplashActivity extends Activity {
         int IGNORE = 2;
     }
 
-    private View mSplashView;
-    private @Nullable Bitmap mBitmap;
+    private SplashUtils.@Nullable Screenshot mScreenshot;
+
     private @Nullable HostBrowserLauncherParams mParams;
     private @ActivityResult int mResult;
+    private @Nullable View mSplashView;
+    private ViewTreeObserver.@Nullable OnGlobalLayoutListener mSplashLayoutListener;
+
+    /**
+     * Whether the splash spans the full window, including the system and caption bar regions. True
+     * on Android S+, where the OS starting window, this activity's splash view and the screenshot
+     * sent to the host browser all span the full window. Chrome with crrev.com/c/8411285 shows the
+     * screenshot of shell versions 198+ without inset padding.
+     */
+    private boolean mUseFullWindowSplash;
 
     private final LaunchTrigger mLaunchTrigger = new LaunchTrigger(this::encodeSplashInBackground);
 
@@ -64,37 +73,37 @@ public class SplashActivity extends Activity {
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        if (androidSSplashScreenEnabled() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            // When launched with a data Intent, the splash screen is created, but
-            // SplashScreen.OnExitAnimationListener#onSplashScreenExit is not called.
-            // Fall back to manually creating our own splash screen in that case.
-            SplashUtilsForS.listenForSplashScreen(
-                    this,
-                    getWindow(),
-                    (view, bitmap) -> {
-                        mSplashView = view;
-                        mBitmap = bitmap;
-                        mLaunchTrigger.onSplashScreenReady();
-                    });
-        }
-        if (mSplashView == null) {
-            // Fall back to the old behaviour if our reflection based method to launch the Android S
-            // splash screen fails.
-            showPreSSplashScreen();
-        }
-        final long splashAddedToLayoutTimeMs = SystemClock.elapsedRealtime();
+        mUseFullWindowSplash = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S;
 
+        // With the full-window splash, draw edge-to-edge to match the OS starting window and
+        // Chrome's SameTaskWebApkActivity.
+        if (mUseFullWindowSplash) {
+            getWindow().setDecorFitsSystemWindows(false);
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // The OS splash screen can go away without an exit animation because this activity's
+            // own splash view, which looks the same, is underneath it. The listener is harmless
+            // when the OS shows no splash screen or does not hand it over, so register it for every
+            // launch, including data intents (shortcuts, deep links).
+            SplashUtilsForS.skipSplashScreenExitAnimation(this);
+        }
         // On Android O+, if:
         // - Chrome is translucent
         // AND
         // - Both the WebAPK and Chrome have been killed by the Android out-of-memory killer
         // both the SplashActivity and the browser activity are created when the user selects the
-        // WebAPK in Android Recents.
-        if (!new ComponentName(this, SplashActivity.class)
-                .equals(WebApkUtils.fetchTopActivityComponent(this, getTaskId()))) {
+        // WebAPK in Android Recents. Inflate the splash view without taking a screenshot or
+        // re-launching the host browser.
+        boolean isTopActivity =
+                new ComponentName(this, SplashActivity.class)
+                        .equals(WebApkUtils.fetchTopActivityComponent(this, getTaskId()));
+        showSplashScreen(/* screenshotOnLayout= */ isTopActivity);
+        if (!isTopActivity) {
             return;
         }
 
+        final long splashAddedToLayoutTimeMs = SystemClock.elapsedRealtime();
         selectHostBrowser(splashAddedToLayoutTimeMs);
     }
 
@@ -116,7 +125,17 @@ public class SplashActivity extends Activity {
         // "singleTask".
         mResult = ActivityResult.IGNORE;
 
+        // The new intent restarts the launch. Cancel any pending encoding task from the previous
+        // launch so that it does not launch the host browser too, and re-capture this activity's
+        // splash view after layout in case the window was resized.
+        cancelScreenshotSplashTask();
+        mScreenshot = null;
         mLaunchTrigger.reset();
+        View splashView = mSplashView;
+        if (splashView != null) {
+            listenForSplashLayout(splashView);
+            splashView.requestLayout();
+        }
 
         selectHostBrowser(/* splashShownTimeMs= */ -1);
     }
@@ -138,11 +157,11 @@ public class SplashActivity extends Activity {
 
     @Override
     public void onDestroy() {
+        removeSplashLayoutListener();
+        mSplashView = null;
         SplashContentProvider.clearCache();
-        if (mScreenshotSplashTask != null) {
-            mScreenshotSplashTask.cancel(false);
-            mScreenshotSplashTask = null;
-        }
+        cancelScreenshotSplashTask();
+        mScreenshot = null;
         super.onDestroy();
     }
 
@@ -172,11 +191,9 @@ public class SplashActivity extends Activity {
                         });
     }
 
-    @EnsuresNonNull("mSplashView")
-    private void showPreSSplashScreen() {
+    private void showSplashScreen(boolean screenshotOnLayout) {
         Bundle metadata = WebApkUtils.readMetaData(this);
         assert metadata != null;
-        updateStatusBar(metadata);
 
         int orientation =
                 WebApkUtils.computeNaturalScreenLockOrientationFromMetaData(this, metadata);
@@ -184,38 +201,88 @@ public class SplashActivity extends Activity {
             setRequestedOrientation(orientation);
         }
 
+        final View splashView;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            // This case will be hit when we are launched by a data intent.
-            mSplashView = SplashUtilsForS.createSplashView(this);
+            splashView = SplashUtilsForS.createSplashView(this);
         } else {
-            mSplashView = SplashUtils.createSplashView(this);
+            splashView = SplashUtils.createSplashView(this);
         }
-        mSplashView
-                .getViewTreeObserver()
-                .addOnGlobalLayoutListener(
-                        new ViewTreeObserver.OnGlobalLayoutListener() {
-                            @Override
-                            public void onGlobalLayout() {
-                                if (mSplashView.getWidth() == 0 || mSplashView.getHeight() == 0) {
-                                    return;
-                                }
+        mSplashView = splashView;
+        updateStatusBar(metadata);
+        if (screenshotOnLayout) {
+            listenForSplashLayout(splashView);
+        }
+        setContentView(splashView);
+    }
 
-                                mSplashView
-                                        .getViewTreeObserver()
-                                        .removeOnGlobalLayoutListener(this);
-                                mBitmap =
+    private void listenForSplashLayout(final View splashView) {
+        removeSplashLayoutListener();
+        ViewTreeObserver.OnGlobalLayoutListener listener =
+                new ViewTreeObserver.OnGlobalLayoutListener() {
+                    @Override
+                    public void onGlobalLayout() {
+                        if (splashView.getWidth() == 0 || splashView.getHeight() == 0) {
+                            return;
+                        }
+
+                        removeSplashLayoutListener();
+                        mScreenshot =
+                                new SplashUtils.Screenshot(
                                         SplashUtils.screenshotView(
-                                                mSplashView,
-                                                SplashContentProvider.MAX_TRANSFER_SIZE_BYTES);
-                                mLaunchTrigger.onSplashScreenReady();
-                            }
-                        });
-        setContentView(mSplashView);
+                                                splashView,
+                                                mUseFullWindowSplash,
+                                                SplashContentProvider.MAX_TRANSFER_SIZE_BYTES),
+                                        splashView.getWidth(),
+                                        splashView.getHeight());
+                        mLaunchTrigger.onSplashScreenReady();
+                    }
+                };
+        mSplashLayoutListener = listener;
+        splashView.getViewTreeObserver().addOnGlobalLayoutListener(listener);
+    }
+
+    private void removeSplashLayoutListener() {
+        View splashView = mSplashView;
+        ViewTreeObserver.OnGlobalLayoutListener listener = mSplashLayoutListener;
+        if (splashView != null && listener != null) {
+            ViewTreeObserver vto = splashView.getViewTreeObserver();
+            if (vto.isAlive()) {
+                vto.removeOnGlobalLayoutListener(listener);
+            }
+        }
+        mSplashLayoutListener = null;
+    }
+
+    boolean hasScreenshotForTesting() {
+        return mScreenshot != null;
+    }
+
+    /** Cancels the splash encoding task, if any. Cancelled tasks do not launch the host browser. */
+    private void cancelScreenshotSplashTask() {
+        if (mScreenshotSplashTask != null) {
+            mScreenshotSplashTask.cancel(false);
+            mScreenshotSplashTask = null;
+        }
     }
 
     /** Sets the the color of the status bar and status bar icons. */
     @VisibleForTesting
     void updateStatusBar(Bundle metadata) {
+        if (mUseFullWindowSplash) {
+            // The splash is drawn behind the status bar. The OS starting window shows the splash
+            // background color there, with dark icons iff that color's luminance is above 0.5
+            // (ContrastColorUtil#isColorLight()). Read the splash view's background rather than
+            // WebApkUtils#inDarkMode() because WebAPKs minted without -night resources show a light
+            // splash screen even in dark mode.
+            int backgroundColor = SplashUtilsForS.getBackgroundColor(mSplashView, this);
+            WebApkUtils.setStatusBarColor(this, Color.TRANSPARENT);
+            WebApkUtils.setStatusBarIconColor(
+                    getWindow().getDecorView().getRootView(),
+                    Color.luminance(backgroundColor) > 0.5f,
+                    this);
+            return;
+        }
+
         int statusBarColor =
                 (int)
                         WebApkMetaDataUtils.getLongFromMetaData(
@@ -230,10 +297,11 @@ public class SplashActivity extends Activity {
                                 metadata,
                                 WebApkMetaDataKeys.DARK_THEME_COLOR,
                                 defaultDarkStatusBarColor);
-        WebApkUtils.setStatusBarColor(
-                this, WebApkUtils.inDarkMode(this) ? darkStatusBarColor : statusBarColor);
+        int effectiveStatusBarColor =
+                WebApkUtils.inDarkMode(this) ? darkStatusBarColor : statusBarColor;
+        WebApkUtils.setStatusBarColor(this, effectiveStatusBarColor);
         boolean needsDarkStatusBarIcons =
-                !WebApkUtils.shouldUseLightForegroundOnBackground(statusBarColor);
+                !WebApkUtils.shouldUseLightForegroundOnBackground(effectiveStatusBarColor);
         WebApkUtils.setStatusBarIconColor(
                 getWindow().getDecorView().getRootView(), needsDarkStatusBarIcons, this);
     }
@@ -264,27 +332,32 @@ public class SplashActivity extends Activity {
     /**
      * Launches the host browser on top of {@link SplashActivity}.
      *
-     * @param splashEncoded Encoded screenshot of {@link mSplashView}.
+     * @param splashEncoded Encoded splash screenshot.
      * @param encodingFormat The screenshot's encoding format.
+     * @param splashWidth The logical width of the area that the screenshot covers.
+     * @param splashHeight The logical height of the area that the screenshot covers.
      */
-    private void launch(byte @Nullable [] splashEncoded, Bitmap.CompressFormat encodingFormat) {
-        SplashContentProvider.cache(
-                this,
-                splashEncoded,
-                encodingFormat,
-                mSplashView.getWidth(),
-                mSplashView.getHeight());
+    private void launch(
+            byte @Nullable [] splashEncoded,
+            Bitmap.CompressFormat encodingFormat,
+            int splashWidth,
+            int splashHeight) {
+        SplashContentProvider.cache(this, splashEncoded, encodingFormat, splashWidth, splashHeight);
         assert mParams != null;
         H2OLauncher.launch(this, mParams);
         mParams = null;
     }
 
-    /** Screenshots and encodes {@link mSplashView} on a background thread. */
+    /** Encodes the splash screenshot on a background thread and then launches. */
     @SuppressWarnings("NoAndroidAsyncTaskCheck")
     private void encodeSplashInBackground() {
-        Bitmap bitmap = mBitmap;
+        SplashUtils.Screenshot screenshot = mScreenshot;
+        mScreenshot = null;
+        int splashWidth = screenshot != null ? screenshot.width : 0;
+        int splashHeight = screenshot != null ? screenshot.height : 0;
+        Bitmap bitmap = screenshot != null ? screenshot.bitmap : null;
         if (bitmap == null) {
-            launch(null, Bitmap.CompressFormat.PNG);
+            launch(null, Bitmap.CompressFormat.PNG, splashWidth, splashHeight);
             return;
         }
 
@@ -313,15 +386,12 @@ public class SplashActivity extends Activity {
                                 (splashEncoded == null) ? null : splashEncoded.first,
                                 (splashEncoded == null)
                                         ? Bitmap.CompressFormat.PNG
-                                        : splashEncoded.second);
+                                        : splashEncoded.second,
+                                splashWidth,
+                                splashHeight);
                     }
 
                     // Do nothing if task was cancelled.
                 }.executeOnExecutor(android.os.AsyncTask.THREAD_POOL_EXECUTOR);
-    }
-
-    /** Whether we enable integration with Android S splash screens. */
-    static boolean androidSSplashScreenEnabled() {
-        return false;
     }
 }

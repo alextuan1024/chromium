@@ -7,6 +7,7 @@
 
 #include <utility>
 
+#include "base/check.h"
 #include "base/time/time.h"
 #include "components/viz/common/frame_sinks/begin_frame_args.h"
 #include "third_party/blink/renderer/platform/bindings/source_location.h"
@@ -18,6 +19,13 @@
 
 namespace blink {
 
+// A pair of absolute timestamps representing a timed interval (e.g. a single
+// style recalc or layout operation). Storing these rather than pre-computed
+// durations allows coarsening to be applied to the individual absolute
+// timestamps at reporting time.
+using TimingInterval = std::pair<base::TimeTicks, base::TimeTicks>;
+
+class AnimationFrameTimingMonitor;
 class ExecutionContext;
 class SourceLocation;
 class LocalDOMWindow;
@@ -50,20 +58,35 @@ class ScriptTimingInfo : public GarbageCollected<ScriptTimingInfo> {
                    base::TimeTicks start_time,
                    base::TimeTicks execution_start_time,
                    base::TimeTicks end_time,
-                   base::TimeDelta style_duration,
-                   base::TimeDelta layout_duration);
+                   Vector<TimingInterval> style_intervals,
+                   Vector<TimingInterval> layout_intervals,
+                   Vector<TimingInterval> style_during_layout_intervals,
+                   Vector<TimingInterval> pause_intervals);
 
   void Trace(Visitor* visitor) const;
   InvokerType GetInvokerType() const { return invoker_type_; }
   base::TimeTicks StartTime() const { return start_time_; }
   base::TimeTicks ExecutionStartTime() const { return execution_start_time_; }
   base::TimeTicks EndTime() const { return end_time_; }
-  base::TimeDelta PauseDuration() const { return pause_duration_; }
-  void SetPauseDuration(base::TimeDelta duration) {
-    pause_duration_ = duration;
+  // Raw (uncoarsened) pause duration for internal metrics only.
+  base::TimeDelta UnsafePauseDuration() const;
+  const Vector<TimingInterval>& PauseIntervals() const {
+    return pause_intervals_;
   }
-  base::TimeDelta StyleDuration() const { return style_duration_; }
-  base::TimeDelta LayoutDuration() const { return layout_duration_; }
+  // Raw (uncoarsened) durations for internal metrics (UKM/tracing) only.
+  // Web-exposed durations must use the interval vectors with
+  // Performance::CoarsenedIntervalsDuration() instead.
+  base::TimeDelta UnsafeStyleDuration() const;
+  base::TimeDelta UnsafeLayoutDuration() const;
+  const Vector<TimingInterval>& StyleIntervals() const {
+    return style_intervals_;
+  }
+  const Vector<TimingInterval>& LayoutIntervals() const {
+    return layout_intervals_;
+  }
+  const Vector<TimingInterval>& StyleDuringLayoutIntervals() const {
+    return style_during_layout_intervals_;
+  }
   const ScriptSourceLocation& GetSourceLocation() const {
     return source_location_;
   }
@@ -87,9 +110,12 @@ class ScriptTimingInfo : public GarbageCollected<ScriptTimingInfo> {
   base::TimeTicks execution_start_time_;
   base::TimeTicks end_time_;
   base::TimeTicks desired_execution_start_time_;
-  base::TimeDelta style_duration_;
-  base::TimeDelta layout_duration_;
-  base::TimeDelta pause_duration_;
+  Vector<TimingInterval> style_intervals_;
+  Vector<TimingInterval> layout_intervals_;
+  // Style intervals that occurred during layout, tracked separately to
+  // subtract from layout duration (avoiding double-counting).
+  Vector<TimingInterval> style_during_layout_intervals_;
+  Vector<TimingInterval> pause_intervals_;
   ScriptSourceLocation source_location_;
   WeakMember<LocalDOMWindow> window_;
   scoped_refptr<const SecurityOrigin> security_origin_;
@@ -148,8 +174,15 @@ class ConditionalMeasureInfo final : public ConditionalUserTimingInfo {
 class AnimationFrameTimingInfo final
     : public GarbageCollected<AnimationFrameTimingInfo> {
  public:
+  struct OriginScriptCount {
+    scoped_refptr<const SecurityOrigin> security_origin;
+    uint32_t count = 0;
+  };
+  using OriginScriptCounts = Vector<OriginScriptCount, 1>;
+
   explicit AnimationFrameTimingInfo(base::TimeTicks start_time)
       : frame_start_time(start_time) {}
+
   void SetRenderStartTime(base::TimeTicks time) { render_start_time = time; }
 
   void SetStyleAndLayoutStartTime(base::TimeTicks time) {
@@ -157,29 +190,65 @@ class AnimationFrameTimingInfo final
   }
 
   void SetRenderEndTime(base::TimeTicks time) { render_end_time = time; }
-  void SetFirstUIEventTime(base::TimeTicks time) { first_ui_event_time = time; }
+  void SetFirstUIEventTime(base::TimeTicks time,
+                           scoped_refptr<const SecurityOrigin> origin) {
+    first_ui_event_time_ = time;
+    first_ui_event_origin_ = std::move(origin);
+  }
 
+  // Frame/task and render-phase timings (render-phase LoAF entries are only
+  // delivered to the local root).
   base::TimeTicks FrameStartTime() const { return frame_start_time; }
   base::TimeTicks RenderStartTime() const { return render_start_time; }
   base::TimeTicks StyleAndLayoutStartTime() const {
     return style_and_layout_start_time;
   }
   base::TimeTicks RenderEndTime() const { return render_end_time; }
-  base::TimeTicks FirstUIEventTime() const { return first_ui_event_time; }
+  base::TimeDelta StyleDuration() const { return render_style_duration_; }
+  base::TimeDelta LayoutDuration() const { return render_layout_duration_; }
   base::TimeDelta Duration() const {
     return RenderEndTime() - FrameStartTime();
   }
 
-  const HeapVector<Member<ScriptTimingInfo>>& Scripts() const {
-    return scripts_;
+  // Per-entry origin-protected attribution (fails closed when `observer` or
+  // the entry origin is null or inaccessible via CanAccess()).
+  base::TimeTicks FirstUIEventTime(const SecurityOrigin* observer) const {
+    return !first_ui_event_time_.is_null() &&
+                   CanAccessOrigin(observer, first_ui_event_origin_.get())
+               ? first_ui_event_time_
+               : base::TimeTicks();
+  }
+
+  uint32_t ScriptCount(const SecurityOrigin* observer) const {
+    uint32_t total = 0;
+    for (const auto& entry : script_counts_) {
+      if (CanAccessOrigin(observer, entry.security_origin.get())) {
+        total += entry.count;
+      }
+    }
+    return total;
+  }
+
+  HeapVector<Member<ScriptTimingInfo>> Scripts(
+      const SecurityOrigin* observer) const {
+    return FilterByOrigin(scripts_, observer);
+  }
+  HeapVector<Member<ConditionalMarkInfo>> ConditionalMarks(
+      const SecurityOrigin* observer) const {
+    return FilterByOrigin(conditional_marks_, observer);
+  }
+  HeapVector<Member<ConditionalMeasureInfo>> ConditionalMeasures(
+      const SecurityOrigin* observer) const {
+    return FilterByOrigin(conditional_measures_, observer);
+  }
+
+  void CheckNoConditionalUserTiming() const {
+    CHECK(conditional_marks_.empty());
+    CHECK(conditional_measures_.empty());
   }
 
   void SetScripts(HeapVector<Member<ScriptTimingInfo>> scripts) {
     scripts_ = std::move(scripts);
-  }
-
-  const HeapVector<Member<ConditionalMarkInfo>>& ConditionalMarks() const {
-    return conditional_marks_;
   }
 
   void SetConditionalMarks(
@@ -187,34 +256,34 @@ class AnimationFrameTimingInfo final
     conditional_marks_ = std::move(conditional_marks);
   }
 
-  const HeapVector<Member<ConditionalMeasureInfo>>& ConditionalMeasures()
-      const {
-    return conditional_measures_;
-  }
-
   void SetConditionalMeasures(
       HeapVector<Member<ConditionalMeasureInfo>> conditional_measures) {
     conditional_measures_ = std::move(conditional_measures);
   }
 
-  const base::TimeDelta& TotalBlockingDuration() const {
-    return total_blocking_duration_;
+  base::TimeDelta BlockingDurationThreshold() const {
+    return blocking_duration_threshold_;
+  }
+  void SetBlockingDurationThreshold(base::TimeDelta threshold) {
+    blocking_duration_threshold_ = threshold;
   }
 
-  void SetTotalBlockingDuration(base::TimeDelta duration) {
-    total_blocking_duration_ = duration;
+  void SetTaskIntervals(Vector<TimingInterval> intervals) {
+    task_intervals_ = std::move(intervals);
+  }
+  const Vector<TimingInterval>& TaskIntervals() const {
+    return task_intervals_;
   }
 
-  base::TimeDelta StyleDuration() const { return style_duration_; }
-
-  void SetStyleDuration(base::TimeDelta duration) {
-    style_duration_ = duration;
-  }
-
-  base::TimeDelta LayoutDuration() const { return layout_duration_; }
-
-  void SetLayoutDuration(base::TimeDelta duration) {
-    layout_duration_ = duration;
+  // Stores render-phase style and layout durations pre-coarsened using the
+  // local root's CrossOriginIsolatedCapability() (each interval's absolute
+  // timestamps clamped before summing). Render-phase entries are only
+  // delivered to the local root, so this resolution always matches the
+  // observer's capability.
+  void SetRenderStyleAndLayoutDurations(base::TimeDelta style_duration,
+                                        base::TimeDelta layout_duration) {
+    render_style_duration_ = style_duration;
+    render_layout_duration_ = layout_duration;
   }
 
   void SetBeginFrameId(viz::BeginFrameId begin_frame_id) {
@@ -225,14 +294,52 @@ class AnimationFrameTimingInfo final
   void SetDidPause() { did_pause_ = true; }
   bool DidPause() const { return did_pause_; }
 
-  uint32_t ScriptCount() const { return script_count_; }
-  void SetScriptCount(uint32_t count) { script_count_ = count; }
+  void SetScriptCounts(OriginScriptCounts counts) {
+    script_counts_ = std::move(counts);
+  }
 
   uint64_t GetTraceId() const;
 
   void Trace(Visitor*) const;
 
  private:
+  friend class AnimationFrameTimingMonitor;
+
+  // Unfiltered accessors for trusted tracing/UKM in
+  // AnimationFrameTimingMonitor only. Web-exposed consumers must use the
+  // SecurityOrigin-gated getters above.
+  base::TimeTicks UnsafeFirstUIEventTime() const {
+    return first_ui_event_time_;
+  }
+  const HeapVector<Member<ScriptTimingInfo>>& UnsafeScripts() const {
+    return scripts_;
+  }
+  // Raw (uncoarsened) blocking duration for internal metrics (UKM/tracing)
+  // only. Web-exposed blocking duration must be computed from task/render
+  // intervals using CoarsenedBlockingDuration().
+  base::TimeDelta UnsafeTotalBlockingDuration() const;
+
+  template <typename T>
+  static HeapVector<Member<T>> FilterByOrigin(
+      const HeapVector<Member<T>>& items,
+      const SecurityOrigin* observer) {
+    HeapVector<Member<T>> result;
+    if (!observer) {
+      return result;
+    }
+    for (T* item : items) {
+      if (CanAccessOrigin(observer, item->GetSecurityOrigin())) {
+        result.push_back(item);
+      }
+    }
+    return result;
+  }
+
+  static bool CanAccessOrigin(const SecurityOrigin* observer,
+                              const SecurityOrigin* target) {
+    return observer && target && observer->CanAccess(target);
+  }
+
   // Measured at the beginning of the first task that caused a frame update,
   // or at the beginning of rendering.
   base::TimeTicks frame_start_time;
@@ -247,17 +354,20 @@ class AnimationFrameTimingInfo final
   // a main frame update
   base::TimeTicks render_end_time;
 
-  // The event timestamp of the first UI event that coincided with the frame.
-  base::TimeTicks first_ui_event_time;
+  // The event timestamp and origin of the first UI event that coincided with
+  // the frame.
+  base::TimeTicks first_ui_event_time_;
+  scoped_refptr<const SecurityOrigin> first_ui_event_origin_;
 
-  // Collecting durations of all tasks in the LoAF, not including rendering.
-  base::TimeDelta total_blocking_duration_;
+  // Task intervals contributing to blocking duration.
+  Vector<TimingInterval> task_intervals_;
+  // Window LoAFs use 50 ms; worker congested moments use 200 ms.
+  base::TimeDelta blocking_duration_threshold_ = base::Milliseconds(50);
 
-  // Render-phase style recalculation duration.
-  base::TimeDelta style_duration_;
-
-  // Render-phase layout duration.
-  base::TimeDelta layout_duration_;
+  // Coarsened render-phase style and layout durations for the local root's
+  // rendering update.
+  base::TimeDelta render_style_duration_;
+  base::TimeDelta render_layout_duration_;
 
   HeapVector<Member<ScriptTimingInfo>> scripts_;
   HeapVector<Member<ConditionalMarkInfo>> conditional_marks_;
@@ -269,8 +379,8 @@ class AnimationFrameTimingInfo final
   // Whether the LoAF included sync XHR or alerts (pause).
   bool did_pause_ = false;
 
-  // Number of JS entry points observed within this entry's interval.
-  uint32_t script_count_ = 0;
+  // Number of JS entry points observed per origin within this entry's interval.
+  OriginScriptCounts script_counts_;
 
   // Unique ID used to tie together trace events for this animation frame.
   mutable uint64_t trace_id_ = 0;

@@ -239,8 +239,8 @@ class TemplateURLService final : public WebDataServiceConsumer,
 
   // Returns the best `TemplateURL` found with a URL using the specified `host`,
   // or nullptr if there are no such TemplateURLs.
-  TemplateURL* GetTemplateURLForHost(const std::string& host);
-  const TemplateURL* GetTemplateURLForHost(const std::string& host) const;
+  TemplateURL* GetTemplateURLForHost(std::string_view host);
+  const TemplateURL* GetTemplateURLForHost(std::string_view host) const;
 
   // Looks up `id` and returns the best `TemplateURL` for it. Returns
   // `nullptr` if the id was not found.
@@ -305,7 +305,8 @@ class TemplateURLService final : public WebDataServiceConsumer,
                                        const std::string& keyword,
                                        const std::string& template_url_string,
                                        const base::Time& extension_install_time,
-                                       const bool unscoped_mode_allowed);
+                                       const bool unscoped_mode_allowed,
+                                       const bool is_agent_extension = false);
 
   // Adds extension_id to the list of extensions that are allowed to add
   // unscoped keywords.
@@ -524,8 +525,11 @@ class TemplateURLService final : public WebDataServiceConsumer,
   void RepairStarterPackEngines();
 
   // Removes all user-added and auto-generated search engines from the model and
-  // database. Does not remove prepopulated engines, starter pack engines,
-  // policy engines, or extension-controlled engines.
+  // database, including prepopulated engines that are not in the profile's
+  // regional list (e.g. selected from the "More search engines" dialog in
+  // settings). Does not remove the default search engine, regional prepopulated
+  // engines, starter pack engines, policy engines, or extension-controlled
+  // engines.
   void RemoveUserAddedTemplateURLs();
 
   // Observers used to listen for changes to the model.
@@ -743,10 +747,6 @@ class TemplateURLService final : public WebDataServiceConsumer,
     DSP_CHANGE_MAX,
   };
 
-  // Helper functor for FindMatchingKeywords(), for finding the range of
-  // keywords which begin with a prefix.
-  class LessWithPrefix;
-
   // Used to defer notifications until the last Scoper is destroyed by leaving
   // the scope of a code block.
   class Scoper;
@@ -886,6 +886,11 @@ class TemplateURLService final : public WebDataServiceConsumer,
   // not previously set (currently kUnspecified) and has been interacted with
   // by the user.
   void MaybeSetIsActiveSearchEngines(OwnedTemplateURLVector* template_urls);
+
+  // Returns whether `template_url` is a prepopulated engine from the profile's
+  // regional list. Prepopulated engines from other regions (e.g. selected from
+  // the "More search engines" dialog in settings) are not.
+  bool IsRegionalPrepopulatedEngine(const TemplateURL& template_url) const;
 
   // Returns the TemplateURL corresponding to |prepopulated_id|, if any.
   // TODO(crbug.com/570940695): When several engines share `prepopulated_id`,

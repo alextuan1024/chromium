@@ -25,6 +25,7 @@
 #include "base/containers/span.h"
 #include "base/feature_list.h"
 #include "base/i18n/case_conversion.h"
+#include "base/i18n/language_tag.h"
 #include "base/notreached.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
@@ -242,11 +243,9 @@ GetSuggestionMainTextAndMinorTextForCard(const CreditCard& credit_card,
 #endif
   }
 
-  return create_text(
-      credit_card.GetInfo(trigger_field_type, client.GetPersonalDataManager()
-                                                  .payments_data_manager()
-                                                  .app_locale()
-                                                  .tag_string()));
+  return create_text(credit_card.GetInfo(
+      trigger_field_type,
+      client.GetPersonalDataManager().payments_data_manager().app_locale()));
 }
 
 #if !BUILDFLAG(IS_ANDROID)
@@ -269,10 +268,8 @@ void SetSuggestionLabelsForCard(
     FieldType trigger_field_type,
     autofill_metrics::CardMetadataLoggingContext& metadata_logging_context,
     Suggestion& suggestion) {
-  const std::string app_locale(client.GetPersonalDataManager()
-                                   .payments_data_manager()
-                                   .app_locale()
-                                   .tag_string());
+  const base::i18n::LanguageTag& app_locale =
+      client.GetPersonalDataManager().payments_data_manager().app_locale();
 
   if (credit_card.record_type() == CreditCard::RecordType::kVirtualCard &&
       client.ShouldFormatForLargeKeyboardAccessory()) {
@@ -978,8 +975,7 @@ std::vector<Suggestion> GetCreditCardSuggestionsForTouchToFill(
               CREDIT_CARD_EXP_DATE_2_DIGIT_YEAR, manager.client()
                                                      .GetPersonalDataManager()
                                                      .payments_data_manager()
-                                                     .app_locale()
-                                                     .tag_string()))});
+                                                     .app_locale()))});
     }
     suggestions.push_back(suggestion);
   }
@@ -1094,17 +1090,6 @@ bool IsCreditCardFooterSuggestion(
     case SuggestionType::kAddressFieldByFieldFilling:
     case SuggestionType::kAllLoyaltyCardsEntry:
     case SuggestionType::kAllSavedPasswordsEntry:
-    case SuggestionType::kAtMemoryAiDisclosure:
-    case SuggestionType::kAtMemoryFetching:
-    case SuggestionType::kAtMemoryGenericError:
-    case SuggestionType::kAtMemoryInactivityNudge:
-    case SuggestionType::kAtMemoryNoConnection:
-    case SuggestionType::kAtMemoryOpenGemini:
-    case SuggestionType::kAtMemorySearchAffordance:
-    case SuggestionType::kAtMemorySearchResult:
-    case SuggestionType::kAtMemoryShortcutSettingsPromo:
-    case SuggestionType::kAtMemorySourceAttribution:
-    case SuggestionType::kAutocompleteAtMemoryButton:
     case SuggestionType::kAutocompleteEntry:
     case SuggestionType::kAutofillAiOtherOrders:
     case SuggestionType::kAutofillAiOtherShipments:
@@ -1262,11 +1247,9 @@ std::vector<CreditCard> GetOrderedCardsToSuggest(
   std::u16string field_contents =
       base::i18n::ToLower(SanitizeCreditCardFieldValue(trigger_field.value()));
   for (const CreditCard* credit_card : available_cards) {
-    std::u16string suggested_value =
-        credit_card->GetInfo(trigger_field_type, client.GetPersonalDataManager()
-                                                     .payments_data_manager()
-                                                     .app_locale()
-                                                     .tag_string());
+    std::u16string suggested_value = credit_card->GetInfo(
+        trigger_field_type,
+        client.GetPersonalDataManager().payments_data_manager().app_locale());
     if (require_non_empty_value_on_trigger_field && suggested_value.empty()) {
       continue;
     }

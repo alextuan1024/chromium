@@ -10,8 +10,8 @@
 #include "base/functional/callback_forward.h"
 #include "base/memory/ptr_util.h"
 #include "chrome/browser/profiles/profiles_state.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/views/bubble/webui_bubble_dialog_view.h"
-#include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/user_education/custom_webui_help_bubble_controller.h"
 #include "chrome/browser/ui/views/user_education/impl/browser_user_education_context.h"
 #include "chrome/browser/ui/webui/top_chrome/webui_contents_wrapper.h"
@@ -27,6 +27,7 @@
 #include "ui/views/bubble/bubble_anchor.h"
 #include "ui/views/bubble/bubble_border.h"
 #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+#include "ui/views/bubble/bubble_frame_view.h"
 #include "ui/webui/tracked_element/tracked_element_handler.h"
 #include "ui/webui/tracked_element/tracked_element_web_ui.h"
 #include "url/gurl.h"
@@ -135,8 +136,7 @@ CustomWebUIHelpBubble::CreateForController(
       from_context->AsA<BrowserUserEducationContext>();
   CHECK(browser_context);
   auto wrapper = std::make_unique<WebUIContentsWrapperT<T>>(
-      webui_url, browser_context->GetBrowserView().GetProfile(),
-      IDS_HELP_BUBBLE);
+      webui_url, browser_context->GetBrowser()->GetProfile(), IDS_HELP_BUBBLE);
   auto ui = wrapper->GetWebUIController()->GetCustomUiAsWeakPtr();
   auto bubble_ptr = build_bubble_view_callback.Run(
       views::BubbleAnchor(params.anchor_element),

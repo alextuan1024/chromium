@@ -68,13 +68,14 @@
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/permission_controller.h"
 #include "content/public/browser/reload_type.h"
+#include "content/public/browser/storage_partition.h"
 #include "content/public/common/content_features.h"
 #include "content/public/common/url_constants.h"
 #include "media/base/media_switches.h"
-#include "net/base/features.h"
 #include "net/base/schemeful_site.h"
 #include "net/cert/cert_status_flags.h"
 #include "net/cert/x509_certificate.h"
+#include "net/net_buildflags.h"
 #include "net/ssl/ssl_cipher_suite_names.h"
 #include "net/ssl/ssl_connection_status_flags.h"
 #include "services/device/public/cpp/device_features.h"
@@ -866,6 +867,18 @@ void PageInfo::OnSiteChosenObjectDeleted(const ChooserUIInfo& ui_info,
   RecordPageInfoAction(page_info::PAGE_INFO_CHOOSER_OBJECT_DELETED);
 }
 
+void PageInfo::OnPermissionsReset() {
+  if (web_contents_ && !base::FeatureList::IsEnabled(
+                           features::kWebBluetoothNewPermissionsBackend)) {
+    const url::Origin origin = url::Origin::Create(site_url_);
+    web_contents_->GetBrowserContext()->ForEachLoadedStoragePartition(
+        [&origin](content::StoragePartition* partition) {
+          partition->ClearBluetoothAllowedDevicesMapForOrigin(origin);
+        });
+  }
+  RecordPageInfoAction(page_info::PAGE_INFO_PERMISSIONS_CLEARED);
+}
+
 void PageInfo::OnUIClosing(bool* reload_prompt) {
 #if BUILDFLAG(IS_ANDROID)
   NOTREACHED();
@@ -993,7 +1006,7 @@ void PageInfo::OpenContentSettingsExceptions(
 #if BUILDFLAG(IS_ANDROID)
   NOTREACHED();
 #else
-  RecordPageInfoAction(page_info::PAGE_INFO_CONNECTION_HELP_OPENED);
+  RecordPageInfoAction(page_info::PAGE_INFO_SITE_SETTINGS_OPENED);
   delegate_->OpenContentSettingsExceptions(content_settings_type);
 #endif
 }
@@ -1080,6 +1093,18 @@ void PageInfo::ComputeUIInputs(const GURL& url) {
     return;
   }
 
+  if (url.SchemeIs(content::kChromeDevToolsScheme)) {
+    // On Android, internal and DevTools pages are handled by PageInfo rather
+    // than InternalPageInfoBubbleView.
+    site_identity_status_ = SITE_IDENTITY_STATUS_DEVTOOLS_PAGE;
+#if BUILDFLAG(IS_ANDROID)
+    identity_status_description_android_ =
+        l10n_util::GetStringUTF16(IDS_PAGE_INFO_DEVTOOLS_PAGE);
+#endif
+    site_connection_status_ = SITE_CONNECTION_STATUS_INTERNAL_PAGE;
+    return;
+  }
+
   // Identity section.
   certificate_ = visible_security_state.certificate;
   two_qwac_ = visible_security_state.two_qwac;
@@ -1088,8 +1113,7 @@ void PageInfo::ComputeUIInputs(const GURL& url) {
       (!net::IsCertStatusError(visible_security_state.cert_status))) {
     // No major or minor errors.
 #if BUILDFLAG(CHROME_ROOT_STORE_SUPPORTED)
-    if (base::FeatureList::IsEnabled(net::features::kVerifyQWACs) &&
-        visible_security_state.cert_status & net::CERT_STATUS_IS_QWAC) {
+    if (visible_security_state.cert_status & net::CERT_STATUS_IS_QWAC) {
       // 1-QWAC HTTPS page. A page might have both IS_QWAC and IS_EV
       // cert_status, so IS_QWAC must be checked first.
       site_identity_status_ = SITE_IDENTITY_STATUS_1QWAC_CERT;

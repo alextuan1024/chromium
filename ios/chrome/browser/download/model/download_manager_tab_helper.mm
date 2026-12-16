@@ -43,6 +43,7 @@
 #import "ios/chrome/browser/signin/model/identity_manager_factory.h"
 #import "ios/chrome/grit/ios_strings.h"
 #import "ios/web/public/download/download_task.h"
+#import "ios/web/public/navigation/navigation_context.h"
 #import "ui/base/l10n/l10n_util_mac.h"
 
 DownloadManagerTabHelper::DownloadManagerTabHelper(web::WebState* web_state)
@@ -169,6 +170,19 @@ bool DownloadManagerTabHelper::WillDownloadTaskBeSavedToDrive() const {
 
 #pragma mark - web::WebStateObserver
 
+void DownloadManagerTabHelper::DidFinishNavigation(
+    web::WebState* web_state,
+    web::NavigationContext* navigation_context) {
+  CHECK_EQ(web_state_, web_state);
+  if (!navigation_context->HasCommitted() ||
+      navigation_context->IsSameDocument()) {
+    return;
+  }
+  if (task_ && task_->GetState() == web::DownloadTask::State::kNotStarted) {
+    CleanupCurrentDownload();
+  }
+}
+
 void DownloadManagerTabHelper::WasShown(web::WebState* web_state) {
   if (task_ && delegate_ && !delegate_started_) {
     if (BrowserDownloadService::ShouldRestrictAllDownloads(web_state_)) {
@@ -265,44 +279,53 @@ void DownloadManagerTabHelper::ShowRestrictDownloadSnackbar() {
 }
 
 void DownloadManagerTabHelper::UseAvailableUserDocumentsPath(
+    base::WeakPtr<web::DownloadTask> task,
     base::FilePath user_documents_path) {
-  if (!task_) {
+  if (!task || task.get() != task_.get()) {
     return;
   }
 
-  task_final_file_path_ = std::move(user_documents_path);
   base::FilePath task_path = task_->GetResponsePath();
 
   GetDownloadFileService()->CheckFileExists(
       task_path,
       base::BindOnce(&DownloadManagerTabHelper::MoveToUserDocumentsIfFileExists,
-                     weak_ptr_factory_.GetWeakPtr(), task_path));
+                     weak_ptr_factory_.GetWeakPtr(), std::move(task), task_path,
+                     std::move(user_documents_path)));
 }
 
 void DownloadManagerTabHelper::MoveToUserDocumentsIfFileExists(
+    base::WeakPtr<web::DownloadTask> task,
     base::FilePath task_path,
+    base::FilePath user_documents_path,
     bool file_exists) {
-  if (!file_exists || !task_) {
+  if (!file_exists || !task || task.get() != task_.get()) {
     return;
   }
 
   std::string download_id = base::SysNSStringToUTF8(task_->GetIdentifier());
 
   GetDownloadFileService()->MoveDownloadFile(
-      download_id, task_path, GetDownloadTaskFinalFilePath(),
+      download_id, task_path, user_documents_path,
       base::BindOnce(&DownloadManagerTabHelper::MoveComplete,
-                     weak_ptr_factory_.GetWeakPtr()));
+                     weak_ptr_factory_.GetWeakPtr(), std::move(task)));
 }
 
-void DownloadManagerTabHelper::MoveComplete(bool move_completed,
-                                            const std::string& download_id,
-                                            const base::FilePath& source_path,
-                                            const base::FilePath& final_path) {
+void DownloadManagerTabHelper::MoveComplete(
+    base::WeakPtr<web::DownloadTask> task,
+    bool move_completed,
+    const std::string& download_id,
+    const base::FilePath& source_path,
+    const base::FilePath& final_path) {
+  if (!task || task.get() != task_.get()) {
+    return;
+  }
+
   DCHECK(move_completed);
   if (move_completed) {
     task_final_file_path_ = final_path;
+    MaybeSetDownloadPathForAutoDeletion(task_.get(), final_path);
   }
-  MaybeSetDownloadPathForAutoDeletion();
   [delegate_ downloadManagerTabHelperDidChangeState:this];
 }
 
@@ -320,7 +343,9 @@ void DownloadManagerTabHelper::MaybeEnrollFileForAutoDeletion(
   service->SetDownloadTask(task);
 }
 
-void DownloadManagerTabHelper::MaybeSetDownloadPathForAutoDeletion() {
+void DownloadManagerTabHelper::MaybeSetDownloadPathForAutoDeletion(
+    const web::DownloadTask* task,
+    const base::FilePath& path) {
   PrefService* localState = GetApplicationContext()->GetLocalState();
   BOOL isAutoDeletionEnabled =
       localState->GetBoolean(prefs::kDownloadAutoDeletionEnabled);
@@ -330,7 +355,7 @@ void DownloadManagerTabHelper::MaybeSetDownloadPathForAutoDeletion() {
 
   auto_deletion::AutoDeletionService* service =
       GetApplicationContext()->GetAutoDeletionService();
-  service->SetDownloadPath(GetDownloadTaskFinalFilePath());
+  service->SetDownloadPath(task, path);
 }
 
 DownloadFileService* DownloadManagerTabHelper::GetDownloadFileService() {
@@ -376,7 +401,7 @@ void DownloadManagerTabHelper::MaybeMoveDownloadToDownloadsDirectory(
   GetDownloadFileService()->ResolveAvailableFilePath(
       user_download_path, base_file_name,
       base::BindOnce(&DownloadManagerTabHelper::UseAvailableUserDocumentsPath,
-                     weak_ptr_factory_.GetWeakPtr()));
+                     weak_ptr_factory_.GetWeakPtr(), std::move(task)));
 }
 
 void DownloadManagerTabHelper::ProcessCompleteDownloadTask() {

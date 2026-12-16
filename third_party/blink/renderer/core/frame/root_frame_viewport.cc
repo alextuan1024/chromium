@@ -168,6 +168,10 @@ void RootFrameViewport::DidUpdateVisualViewport() {
   LayoutViewport().DidUpdateVisualViewport();
 }
 
+void RootFrameViewport::UpdateScrollbarProportions() {
+  LayoutViewport().UpdateScrollbarProportions();
+}
+
 LayoutBox* RootFrameViewport::GetLayoutBox() const {
   return LayoutViewport().GetLayoutBox();
 }
@@ -684,12 +688,6 @@ void RootFrameViewport::CancelProgrammaticScrollAnimation() {
   ScrollableArea::CancelProgrammaticScrollAnimation();
   LayoutViewport().CancelProgrammaticScrollAnimation();
   GetVisualViewport().CancelProgrammaticScrollAnimation();
-}
-
-void RootFrameViewport::ClearScrollableArea() {
-  ScrollableArea::ClearScrollableArea();
-  LayoutViewport().ClearScrollableArea();
-  GetVisualViewport().ClearScrollableArea();
 }
 
 ScrollbarTheme& RootFrameViewport::GetPageScrollbarTheme() const {

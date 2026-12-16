@@ -45,7 +45,6 @@ DECLARE_ELEMENT_IDENTIFIER_VALUE(kToolbarSidePanelShowContextualTasksElementId);
 DECLARE_ELEMENT_IDENTIFIER_VALUE(kToolbarSidePanelShowCustomizeChromeElementId);
 DECLARE_ELEMENT_IDENTIFIER_VALUE(kToolbarSidePanelShowGlicElementId);
 DECLARE_ELEMENT_IDENTIFIER_VALUE(kToolbarSidePanelShowHistoryClusterElementId);
-DECLARE_ELEMENT_IDENTIFIER_VALUE(kToolbarSidePanelShowHistoryElementId);
 DECLARE_ELEMENT_IDENTIFIER_VALUE(kToolbarSidePanelShowLensElementId);
 DECLARE_ELEMENT_IDENTIFIER_VALUE(kToolbarSidePanelShowMerchantTrustElementId);
 DECLARE_ELEMENT_IDENTIFIER_VALUE(kToolbarSidePanelShowReadAnythingElementId);
@@ -73,7 +72,6 @@ DEFINE_ELEMENT_IDENTIFIER_VALUE(kToolbarSidePanelShowContextualTasksElementId);
 DEFINE_ELEMENT_IDENTIFIER_VALUE(kToolbarSidePanelShowCustomizeChromeElementId);
 DEFINE_ELEMENT_IDENTIFIER_VALUE(kToolbarSidePanelShowGlicElementId);
 DEFINE_ELEMENT_IDENTIFIER_VALUE(kToolbarSidePanelShowHistoryClusterElementId);
-DEFINE_ELEMENT_IDENTIFIER_VALUE(kToolbarSidePanelShowHistoryElementId);
 DEFINE_ELEMENT_IDENTIFIER_VALUE(kToolbarSidePanelShowLensElementId);
 DEFINE_ELEMENT_IDENTIFIER_VALUE(kToolbarSidePanelShowMerchantTrustElementId);
 DEFINE_ELEMENT_IDENTIFIER_VALUE(kToolbarSidePanelShowReadAnythingElementId);
@@ -104,7 +102,6 @@ base::span<const ui::ElementIdentifier> GetPinnedToolbarActionElementIds() {
           webui_toolbar::kToolbarSidePanelShowCustomizeChromeElementId,
           webui_toolbar::kToolbarSidePanelShowGlicElementId,
           webui_toolbar::kToolbarSidePanelShowHistoryClusterElementId,
-          webui_toolbar::kToolbarSidePanelShowHistoryElementId,
           webui_toolbar::kToolbarSidePanelShowLensElementId,
           webui_toolbar::kToolbarSidePanelShowMerchantTrustElementId,
           webui_toolbar::kToolbarSidePanelShowReadAnythingElementId,
@@ -167,8 +164,6 @@ ui::ElementIdentifier ActionIdToElementIdentifier(actions::ActionId action) {
       return kToolbarSidePanelShowMerchantTrustElementId;
     case kActionShowAiOverlayDialog:
       return kToolbarShowAiOverlayDialogElementId;
-    case kActionSidePanelShowHistory:
-      return kToolbarSidePanelShowHistoryElementId;
     case kActionShowChromeLabs:
       return kToolbarShowChromeLabsElementId;
     case kActionSidePanelShowGlic:
@@ -367,11 +362,6 @@ ActionItemToPinnedToolbarAction(actions::ActionItem* item) {
                            : vector_icons::kFeedbackOldIcon));
       return toolbar_ui_api::mojom::PinnedToolbarAction::
           kSendSharedTabGroupFeedback;
-    case kActionSidePanelShowComments:
-      CHECK_EQ(icon, &(features::IsRoundedIconsEnabled()
-                           ? vector_icons::kChatIcon
-                           : vector_icons::kChatOldIcon));
-      return toolbar_ui_api::mojom::PinnedToolbarAction::kSidePanelShowComments;
     case kActionShowAiOverlayDialog:
       // The icon is swapped at runtime: a pause icon while the overlay is
       // showing, and a generated (non-vector) image that animates with the
@@ -397,11 +387,6 @@ ActionItemToPinnedToolbarAction(actions::ActionItem* item) {
       CHECK_EQ(icon, &vector_icons::kCropAutoIcon);
       return toolbar_ui_api::mojom::PinnedToolbarAction::
           kGlicSmartSelectionToolbar;
-    case kActionSidePanelShowHistory:
-      CHECK_EQ(icon, &(features::IsRoundedIconsEnabled()
-                           ? vector_icons::kHistoryIcon
-                           : vector_icons::kHistoryChromeRefreshOldIcon));
-      return toolbar_ui_api::mojom::PinnedToolbarAction::kSidePanelShowHistory;
     case kActionShowChromeLabs:
       CHECK_EQ(icon, &(features::IsRoundedIconsEnabled()
                            ? vector_icons::kScienceIcon
@@ -482,16 +467,12 @@ std::optional<actions::ActionId> PinnedToolbarActionToActionId(
     case toolbar_ui_api::mojom::PinnedToolbarAction::
         kSendSharedTabGroupFeedback:
       return kActionSendSharedTabGroupFeedback;
-    case toolbar_ui_api::mojom::PinnedToolbarAction::kSidePanelShowComments:
-      return kActionSidePanelShowComments;
     case toolbar_ui_api::mojom::PinnedToolbarAction::kShowAiOverlayDialog:
       return kActionShowAiOverlayDialog;
     case toolbar_ui_api::mojom::PinnedToolbarAction::kTtcToolbar:
       return kActionTtcToolbar;
     case toolbar_ui_api::mojom::PinnedToolbarAction::kGlicSmartSelectionToolbar:
       return kActionGlicSmartSelectionToolbar;
-    case toolbar_ui_api::mojom::PinnedToolbarAction::kSidePanelShowHistory:
-      return kActionSidePanelShowHistory;
     case toolbar_ui_api::mojom::PinnedToolbarAction::kShowChromeLabs:
       return kActionShowChromeLabs;
     case toolbar_ui_api::mojom::PinnedToolbarAction::kSidePanelShowGlic:
@@ -523,8 +504,6 @@ actions::ActionId MojomPageActionIdToActionId(
       return kActionShowMemorySaverChip;
     case MojomPageActionId::kActionShowJsOptimizationsIcon:
       return kActionShowJsOptimizationsIcon;
-    case MojomPageActionId::kActionRecordReplay:
-      return kActionRecordReplay;
     case MojomPageActionId::kActionShowIntentPicker:
       return kActionShowIntentPicker;
     case MojomPageActionId::kActionShowZoomBubble:
@@ -603,8 +582,6 @@ MojomPageActionId ActionIdToMojomPageActionId(actions::ActionId action_id) {
       return MojomPageActionId::kActionShowMemorySaverChip;
     case kActionShowJsOptimizationsIcon:
       return MojomPageActionId::kActionShowJsOptimizationsIcon;
-    case kActionRecordReplay:
-      return MojomPageActionId::kActionRecordReplay;
     case kActionShowIntentPicker:
       return MojomPageActionId::kActionShowIntentPicker;
     case kActionShowZoomBubble:

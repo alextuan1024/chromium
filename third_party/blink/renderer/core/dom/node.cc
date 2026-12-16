@@ -30,22 +30,25 @@
 #include <ranges>
 
 #include "base/check.h"
+#include "base/check_deref.h"
 #include "base/no_destructor.h"
-#include "third_party/blink/public/common/dom/dom_node_id.h"
 #include "third_party/blink/public/mojom/input/focus_type.mojom-blink.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_get_root_node_options.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_union_node_string_trustedscript.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_union_string_trustedscript.h"
 #include "third_party/blink/renderer/core/accessibility/ax_object_cache.h"
+#include "third_party/blink/renderer/core/ad_tracker/script_initiation_monitor.h"
 #include "third_party/blink/renderer/core/animation/scroll_timeline.h"
 #include "third_party/blink/renderer/core/css/css_selector.h"
 #include "third_party/blink/renderer/core/css/resolver/style_resolver.h"
 #include "third_party/blink/renderer/core/css/style_change_reason.h"
 #include "third_party/blink/renderer/core/css/style_engine.h"
+#include "third_party/blink/renderer/core/display_lock/display_lock_context.h"
 #include "third_party/blink/renderer/core/display_lock/display_lock_document_state.h"
 #include "third_party/blink/renderer/core/display_lock/display_lock_utilities.h"
 #include "third_party/blink/renderer/core/dom/attr.h"
 #include "third_party/blink/renderer/core/dom/attribute.h"
+#include "third_party/blink/renderer/core/dom/child_frame_disconnector.h"
 #include "third_party/blink/renderer/core/dom/child_list_mutation_scope.h"
 #include "third_party/blink/renderer/core/dom/child_node_list.h"
 #include "third_party/blink/renderer/core/dom/document.h"
@@ -74,6 +77,7 @@
 #include "third_party/blink/renderer/core/dom/shadow_root.h"
 #include "third_party/blink/renderer/core/dom/slot_assignment.h"
 #include "third_party/blink/renderer/core/dom/slot_assignment_engine.h"
+#include "third_party/blink/renderer/core/dom/slot_assignment_recalc_forbidden_scope.h"
 #include "third_party/blink/renderer/core/dom/slot_assignment_recalc_in_progress_scope.h"
 #include "third_party/blink/renderer/core/dom/static_node_list.h"
 #include "third_party/blink/renderer/core/dom/template_content_document_fragment.h"
@@ -109,6 +113,7 @@
 #include "third_party/blink/renderer/core/frame/visual_viewport.h"
 #include "third_party/blink/renderer/core/fullscreen/fullscreen.h"
 #include "third_party/blink/renderer/core/html/custom/custom_element.h"
+#include "third_party/blink/renderer/core/html/forms/form_control_disabled_state.h"
 #include "third_party/blink/renderer/core/html/forms/html_form_control_element.h"
 #include "third_party/blink/renderer/core/html/forms/html_form_element.h"
 #include "third_party/blink/renderer/core/html/forms/html_input_element.h"
@@ -155,6 +160,7 @@
 #include "third_party/blink/renderer/core/xmlns_names.h"
 #include "third_party/blink/renderer/platform/bindings/dom_data_store.h"
 #include "third_party/blink/renderer/platform/bindings/exception_state.h"
+#include "third_party/blink/renderer/platform/bindings/script_forbidden_scope.h"
 #include "third_party/blink/renderer/platform/bindings/v8_dom_wrapper.h"
 #include "third_party/blink/renderer/platform/graphics/dom_node_id.h"
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_set.h"
@@ -177,6 +183,16 @@
 #endif
 
 namespace blink {
+
+namespace {
+
+ScriptInitiationMonitor* GetScriptInitiationMonitorForInsertion(
+    const Node& node) {
+  LocalFrame* frame = node.GetDocument().GetFrame();
+  return frame ? frame->GetScriptInitiationMonitor() : nullptr;
+}
+
+}  // namespace
 
 using ReattachHookScope = LayoutShiftTracker::ReattachHookScope;
 
@@ -737,6 +753,8 @@ Node* Node::getRootNode(const GetRootNodeOptions* options) const {
 Node* Node::insertBefore(Node* new_child,
                          Node* ref_child,
                          ExceptionState& exception_state) {
+  ScriptInitiationMonitor::ScopedNativeApiExecutionMonitor native_api_scope(
+      GetScriptInitiationMonitorForInsertion(*this), kDomInsertionApis);
   auto* this_node = DynamicTo<ContainerNode>(this);
   if (this_node) {
     return this_node->InsertBefore(new_child, ref_child, exception_state);
@@ -752,72 +770,146 @@ Node* Node::insertBefore(Node* new_child, Node* ref_child) {
   return insertBefore(new_child, ref_child, ASSERT_NO_EXCEPTION);
 }
 
-void Node::moveBefore(Node* new_child,
-                      Node* ref_child,
-                      ExceptionState& exception_state) {
-  DCHECK(new_child);
+namespace {
 
-  // Only perform a state-preserving atomic move if the new parent and the child
-  // are ALREADY connected, and its document is the same as `this`'s. If the
-  // child is NOT connected to this document, then script could run during the
-  // node's initial post-insertion steps (i.e.,
-  // `Node::DidNotifySubtreeInsertionsToDocument()`), and no script is permitted
-  // to run during atomic moves.
+bool ValidateMovePreconditions(ContainerNode& parent,
+                               Node& new_child,
+                               Node* ref_child,
+                               ExceptionState& exception_state) {
+  // Only perform a state-preserving atomic move if the new parent and the
+  // child are ALREADY connected, and its document is the same as `parent`'s.
+  // If the child is NOT connected to this document, then script could run
+  // during the node's initial post-insertion steps (i.e.,
+  // `Node::DidNotifySubtreeInsertionsToDocument()`), and no script is
+  // permitted to run during atomic moves.
   const bool perform_state_preserving_atomic_move =
       // "If any of the following conditions are true"
       // " - parent is connected and node is not connected; or"
       // " - parent is not connected and node is connected,"
       // "then..."
-      isConnected() == new_child->isConnected() &&
+      parent.isConnected() == new_child.isConnected() &&
       // "If parent’s shadow-including root is not the same as node’s
       // shadow-including root, then..."
-      ShadowIncludingRoot() == new_child->ShadowIncludingRoot() &&
+      parent.ShadowIncludingRoot() == new_child.ShadowIncludingRoot() &&
       // "If node is not an Element or a CharacterData node, then ..."
-      (new_child->IsElementNode() || new_child->IsCharacterDataNode());
+      (new_child.IsElementNode() || new_child.IsCharacterDataNode());
   // These three conditions below are caught by `EnsurePreInsertionValidity()`
-  // that gets invoked in `insertBefore()`:
+  // below:
   //
   // "If parent is not a Document, DocumentFragment, or Element node, then...
   // "If node is a host-including inclusive ancestor of parent, then...
   // "If child is non-null and its parent is not parent, then..."
 
-  // ...throw a "HierarchyRequestError" DOMException."
+  // ...throw a "HierarchyRequestError" `DOMException`.
   if (!perform_state_preserving_atomic_move) {
     exception_state.ThrowDOMException(
         DOMExceptionCode::kHierarchyRequestError,
         "State-preserving atomic move cannot be performed on nodes "
         "participating in an invalid hierarchy.");
+    return false;
+  }
+
+  // Validate pre-insertion constraints before entering `ScriptForbiddenScope`,
+  // because throwing a `DOMException` constructs a V8 exception object.
+  if (!parent.EnsurePreInsertionValidity(
+          &new_child, /*new_children=*/nullptr, ref_child,
+          /*old_child=*/nullptr, exception_state)) {
+    CHECK(exception_state.HadException());
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+void Node::moveBefore(Node* new_child,
+                      Node* ref_child,
+                      ExceptionState& exception_state) {
+  DCHECK(new_child);
+  CHECK(!GetDocument().StatePreservingAtomicMoveInProgress());
+
+  auto* this_node = DynamicTo<ContainerNode>(this);
+  if (!this_node) {
+    exception_state.ThrowDOMException(
+        DOMExceptionCode::kHierarchyRequestError,
+        "This node type does not support this method.");
     return;
   }
 
-  // No script can run synchronously during the move. That means it is
-  // impossible for nested `moveBefore()` calls to occur. Assert that no atomic
-  // move is already in progress.
-  DCHECK(!GetDocument().StatePreservingAtomicMoveInProgress());
-  GetDocument().SetStatePreservingAtomicMoveType(
-      GetTreeScope() == new_child->GetTreeScope()
-          ? Document::AtomicMoveType::kSameTree
-          : Document::AtomicMoveType::kBetweenTrees);
+  if (!ValidateMovePreconditions(*this_node, *new_child, ref_child,
+                                 exception_state)) {
+    CHECK(exception_state.HadException());
+    return;
+  }
 
-  ContainerNode* old_parent = new_child->parentNode();
+  // If `this` is inside a `SubframeLoadingDisabler` subtree (for example,
+  // `ChildFrameDisconnector` is actively detaching an ancestor and has already
+  // collected its frame owners), moving a live frame into `this` would leave a
+  // disconnected subtree with a live `ContentFrame()`. Disconnect any
+  // subframes in `new_child` before entering `ScriptForbiddenScope` / atomic
+  // move, then re-validate in case synchronous handlers mutated the DOM.
+  while (new_child->ConnectedSubframeCount() > 0 &&
+         SubframeLoadingDisabler::IsSubtreeDisabled(*this)) {
+    const unsigned prev_subframe_count = new_child->ConnectedSubframeCount();
+    Document* prev_document = &GetDocument();
+    const uint64_t prev_dom_version = prev_document->DomTreeVersion();
+    ChildFrameDisconnector(
+        *new_child, ChildFrameDisconnector::DisconnectReason::kDisconnectSelf)
+        .Disconnect();
+    if (!ValidateMovePreconditions(*this_node, *new_child, ref_child,
+                                   exception_state)) {
+      CHECK(exception_state.HadException());
+      return;
+    }
+    // Guard against an overcounted `ConnectedSubframeCount()` causing an
+    // infinite loop if `Disconnect()` made no progress and script did not
+    // mutate the DOM.
+    CHECK(new_child->ConnectedSubframeCount() < prev_subframe_count ||
+          &GetDocument() != prev_document ||
+          GetDocument().DomTreeVersion() != prev_dom_version);
+  }
+  CHECK(isConnected() || new_child->ConnectedSubframeCount() == 0);
+
+  // Re-fetch `GetDocument()` after `ChildFrameDisconnector::Disconnect()`,
+  // since synchronous event handlers could have adopted both nodes into another
+  // document.
+  Document& document = GetDocument();
+  CHECK(!document.StatePreservingAtomicMoveInProgress());
+
+  if (ref_child == new_child) {
+    ref_child = new_child->nextSibling();
+  }
+
+  ContainerNode& old_parent = CHECK_DEREF(new_child->parentNode());
   auto* moved_element = DynamicTo<Element>(new_child);
-  Element* focused = GetDocument().FocusedElement();
+  Element* focused = document.FocusedElement();
   Element* old_focus_within_parent = nullptr;
   if (focused && moved_element &&
       moved_element->IsShadowIncludingInclusiveAncestorOf(*focused)) {
     old_focus_within_parent = UserActionElementTraversal::Next(*moved_element);
   }
 
-  insertBefore(new_child, ref_child, exception_state);
-  GetDocument().SetStatePreservingAtomicMoveType(
-      Document::AtomicMoveType::kNone);
+  // No script can run synchronously during the move, so nested `moveBefore()`
+  // calls (which are only invoked by script) cannot occur. Internal Blink C++
+  // hooks (such as UA shadow DOM updates in `RemovedFrom()` / `InsertedInto()`
+  // / `ChildrenChanged()`) can still perform nested non-atomic DOM mutations,
+  // which are isolated from this move via `SuspendAtomicMoveSubtreeScope`.
+  ScriptForbiddenScope forbid_script;
+  document.SetStatePreservingAtomicMove(
+      *new_child, GetTreeScope() == new_child->GetTreeScope()
+                      ? Document::AtomicMoveType::kSameTree
+                      : Document::AtomicMoveType::kBetweenTrees);
 
-  if (exception_state.HadException()) {
-    return;
+  this_node->MoveNode(*new_child, ref_child);
+  if (moved_element && RuntimeEnabledFeatures::RangeGroupEnabled()) {
+    // Keep disabled-state updates inside the atomic move so controls do not
+    // synchronously dispatch focus or change events.
+    FormControlDisabledState::ReconcileStatePreservingMove(*moved_element,
+                                                           old_parent);
   }
+  document.ClearStatePreservingAtomicMove();
 
-  DCHECK(old_parent);
-  new_child->MovedFrom(*old_parent);
+  new_child->MovedFrom(old_parent);
   if (old_focus_within_parent && old_focus_within_parent->HasFocusWithin()) {
     moved_element->UpdateFocusWithinAfterMove(old_focus_within_parent);
   }
@@ -858,6 +950,8 @@ Node* Node::removeChild(Node* old_child) {
 }
 
 Node* Node::appendChild(Node* new_child, ExceptionState& exception_state) {
+  ScriptInitiationMonitor::ScopedNativeApiExecutionMonitor native_api_scope(
+      GetScriptInitiationMonitorForInsertion(*this), kDomInsertionApis);
   auto* this_node = DynamicTo<ContainerNode>(this);
   if (this_node) {
     return this_node->AppendChild(new_child, exception_state);
@@ -1022,6 +1116,8 @@ void Node::prepend(
 void Node::append(
     const HeapVector<Member<V8UnionNodeOrStringOrTrustedScript>>& nodes,
     ExceptionState& exception_state) {
+  ScriptInitiationMonitor::ScopedNativeApiExecutionMonitor native_api_scope(
+      GetScriptInitiationMonitorForInsertion(*this), kDomInsertionApis);
   auto* this_node = DynamicTo<ContainerNode>(this);
   if (!this_node) {
     exception_state.ThrowDOMException(
@@ -1100,6 +1196,7 @@ ContainerNode* ParentForHTMLInsertion(Node* self,
                                     "Invalid parent for HTML insertion");
   return nullptr;
 }
+
 }  // namespace
 
 void Node::replaceWithHTML(const String& html,
@@ -1220,6 +1317,18 @@ WritableStream* Node::streamBeforeHTMLUnsafe(
   if (!resolved_options) {
     return nullptr;
   }
+  // Script must never have access to a PseudoElement. Most DOM mutation
+  // methods only reach the tree through
+  // ContainerNode::EnsurePreInsertionValidity() and related checks, which
+  // CHECK against PseudoElements, so they don't need CHECKs of their own. HTML
+  // streaming bypasses those checks, because the streaming parser inserts
+  // nodes directly. HTMLStream::Create() CHECKs its target and reference node,
+  // but the stream{Before,After,ReplaceWith}HTML() methods pass it parentNode()
+  // and, for After and ReplaceWith, nextSibling() rather than `this`, so it
+  // can't always see a PseudoElement here. A PseudoElement's parentNode() is
+  // its originating element, but it isn't in that element's child list, so
+  // streaming relative to one would corrupt the tree.
+  CHECK(!IsPseudoElement());
   ContainerNode* parent = parentNode();
   if (parent && !parent->CheckValidParentForPartialInsertion(exception_state)) {
     return nullptr;
@@ -1232,6 +1341,8 @@ WritableStream* Node::streamBeforeHTMLUnsafe(
 WritableStream* Node::streamBeforeHTML(ScriptState* script_state,
                                        SetHTMLOptions* options,
                                        ExceptionState& exception_state) {
+  // See the comment in streamBeforeHTMLUnsafe().
+  CHECK(!IsPseudoElement());
   ContainerNode* parent = parentNode();
   if (parent && !parent->CheckValidParentForPartialInsertion(exception_state)) {
     return nullptr;
@@ -1252,6 +1363,8 @@ WritableStream* Node::streamAfterHTMLUnsafe(
   if (!resolved_options) {
     return nullptr;
   }
+  // See the comment in streamBeforeHTMLUnsafe().
+  CHECK(!IsPseudoElement());
   ContainerNode* parent = parentNode();
   if (parent && !parent->CheckValidParentForPartialInsertion(exception_state)) {
     return nullptr;
@@ -1264,6 +1377,8 @@ WritableStream* Node::streamAfterHTMLUnsafe(
 WritableStream* Node::streamAfterHTML(ScriptState* script_state,
                                       SetHTMLOptions* options,
                                       ExceptionState& exception_state) {
+  // See the comment in streamBeforeHTMLUnsafe().
+  CHECK(!IsPseudoElement());
   ContainerNode* parent = parentNode();
   if (parent && !parent->CheckValidParentForPartialInsertion(exception_state)) {
     return nullptr;
@@ -1285,6 +1400,8 @@ WritableStream* Node::streamReplaceWithHTMLUnsafe(
   if (!resolved_options) {
     return nullptr;
   }
+  // See the comment in streamBeforeHTMLUnsafe().
+  CHECK(!IsPseudoElement());
   ContainerNode* parent = parentNode();
   if (parent && !parent->CheckValidParentForPartialInsertion(exception_state)) {
     return nullptr;
@@ -1298,6 +1415,8 @@ WritableStream* Node::streamReplaceWithHTMLUnsafe(
 WritableStream* Node::streamReplaceWithHTML(ScriptState* script_state,
                                             SetHTMLOptions* options,
                                             ExceptionState& exception_state) {
+  // See the comment in streamBeforeHTMLUnsafe().
+  CHECK(!IsPseudoElement());
   ContainerNode* parent = parentNode();
   if (parent && !parent->CheckValidParentForPartialInsertion(exception_state)) {
     return nullptr;
@@ -1609,7 +1728,15 @@ void Node::MarkAncestorsWithChildNeedsStyleRecalc() {
   }
   // If the parent node is already dirty, we can keep the same recalc root. The
   // early return here is a performance optimization.
-  if (parent_dirty) {
+  // However, if `this` already has ChildNeedsStyleRecalc() (e.g., when
+  // reconnecting dirty bits kept below a display lock or moved via
+  // moveBefore()), clean descendants of `this` may already have
+  // ChildNeedsStyleRecalc() set. In that case, we must still update the recalc
+  // root so a single root at or above `style_parent` becomes a common root;
+  // otherwise, a later invalidation stopping at such a clean descendant would
+  // replace the single root and leave `style_parent` dirty without a pending
+  // recalc.
+  if (parent_dirty && !ChildNeedsStyleRecalc()) {
     return;
   }
   // If we are outside the flat tree we should not update the recalc root
@@ -1640,13 +1767,11 @@ Element* Node::FlatTreeParentForChildDirty() const {
     return ParentOrShadowHostElement();
   }
   if (IsChildOfShadowHost()) {
-    if (auto* data = GetFlatTreeNodeData()) {
-      return data->AssignedSlot();
-    }
-    return nullptr;
+    return AssignedSlotWithoutRecalc();
   }
   Element* parent = ParentOrShadowHostElement();
-  if (HTMLSlotElement* slot = DynamicTo<HTMLSlotElement>(parent)) {
+  if (HTMLSlotElement* slot =
+          ToHTMLSlotElementIfSupportsAssignmentOrNull(parent)) {
     if (slot->HasAssignedNodesNoRecalc()) {
       return nullptr;
     }
@@ -1747,7 +1872,14 @@ void Node::SetNeedsStyleRecalc(StyleChangeType change_type,
   }
 
   if (auto* svg_element = DynamicTo<SVGElement>(this)) {
-    svg_element->SetNeedsStyleRecalcForInstances(change_type, reason);
+    // Display-lock containment validation only updates this element's own lock
+    // state and `SkipsContents()` flag, which `<use>` shadow instances compute
+    // independently (and may live outside an active interleaving root).
+    if (!GetDocument()
+             .GetDisplayLockDocumentState()
+             .InContainmentValidation()) {
+      svg_element->SetNeedsStyleRecalcForInstances(change_type, reason);
+    }
   }
 }
 
@@ -1834,9 +1966,12 @@ void Node::ClearFlatTreeNodeData() {
 
 void Node::ClearFlatTreeNodeDataIfHostChanged(const ContainerNode& parent) {
   if (FlatTreeNodeData* data = GetFlatTreeNodeData()) {
-    if (data->AssignedSlot() &&
-        data->AssignedSlot()->OwnerShadowHost() != &parent) {
-      data->Clear();
+    if (HTMLSlotElement* slot = data->AssignedSlot()) {
+      ShadowRoot* shadow_root = parent.GetShadowRoot();
+      if (!shadow_root || !slot->SupportsAssignment() ||
+          slot->ContainingShadowRoot() != shadow_root) {
+        data->Clear();
+      }
     }
   }
 }
@@ -1992,7 +2127,7 @@ void Node::ReattachLayoutTree(AttachContext& context) {
   context.performing_reattach = true;
   ReattachHookScope reattach_scope(*this);
 
-  DetachLayoutTree(context.performing_reattach);
+  DetachLayoutTree(DetachReason::kReattach);
   AttachLayoutTree(context);
   DCHECK(!NeedsReattachLayoutTree());
 }
@@ -2020,21 +2155,31 @@ void Node::AttachLayoutTree(AttachContext& context) {
   if (context.performing_reattach) {
     ReattachHookScope::NotifyAttach(*this);
   }
+
+  if (RuntimeEnabledFeatures::DisplayLockLayoutObjectEligibilityEnabled()) {
+    if (auto* element = DynamicTo<Element>(this)) {
+      if (DisplayLockContext* display_lock_context =
+              element->GetDisplayLockContext()) {
+        display_lock_context->DidAttachLayoutTree();
+      }
+    }
+  }
 }
 
-void Node::DetachLayoutTree(bool performing_reattach) {
-  DetachLayoutTree(performing_reattach,
-                   /*dom_children_already_detached=*/false);
+void Node::DetachLayoutTree(DetachReason reason) {
+  DetachLayoutTree(reason, /*dom_children_already_detached=*/false);
 }
 
-void Node::DetachLayoutTree(bool performing_reattach,
+void Node::DetachLayoutTree(DetachReason reason,
                             bool dom_children_already_detached) {
   DCHECK(GetDocument().Lifecycle().StateAllowsDetach() ||
          GetDocument().GetStyleEngine().InInterleavedStyleRecalc() ||
          GetDocument().GetStyleEngine().InScrollMarkersAttachment());
-  DCHECK(!performing_reattach ||
+  DCHECK(reason != DetachReason::kReattach ||
          GetDocument().GetStyleEngine().InRebuildLayoutTree() ||
          GetDocument().GetStyleEngine().InScrollMarkersAttachment());
+  DCHECK(reason != DetachReason::kAtomicMove ||
+         RuntimeEnabledFeatures::MoveBeforeEagerDetachLayoutTreeEnabled());
   DocumentLifecycle::DetachScope will_detach(GetDocument().Lifecycle());
 
   if (auto* cache = GetDocument().ExistingAXObjectCache()) {
@@ -2042,15 +2187,16 @@ void Node::DetachLayoutTree(bool performing_reattach,
                          dom_children_already_detached);
   }
 
-  if (performing_reattach) {
+  if (reason == DetachReason::kReattach) {
     ReattachHookScope::NotifyDetach(*this);
   }
 
   if (GetLayoutObject()) {
-    GetLayoutObject()->DestroyAndCleanupAnonymousWrappers(performing_reattach);
+    GetLayoutObject()->DestroyAndCleanupAnonymousWrappers(
+        /*performing_reattach=*/reason == DetachReason::kReattach);
   }
   SetLayoutObject(nullptr);
-  if (!performing_reattach) {
+  if (reason == DetachReason::kRemove) {
     // We are clearing the ComputedStyle for elements, which means we should not
     // need to recalc style. Also, this way we can detect if we need to remove
     // this Node as a StyleRecalcRoot if this detach is because the node is
@@ -2741,7 +2887,7 @@ Node::InsertionNotificationRequest Node::InsertedInto(
   DCHECK(!NeedsStyleInvalidation());
   DCHECK(insertion_point.isConnected() || insertion_point.IsInShadowTree() ||
          IsContainerNode());
-  if (insertion_point.isConnected()) {
+  if (insertion_point.isConnected() && !isConnected()) {
     SetFlag(kIsConnectedFlag);
 #if DCHECK_IS_ON()
     insertion_point.GetDocument().IncrementNodeCount();
@@ -2754,6 +2900,16 @@ Node::InsertionNotificationRequest Node::InsertedInto(
   return kInsertionDone;
 }
 
+void Node::RestoreConnectedFlagForAtomicMove() {
+  DCHECK(GetDocument().StatePreservingAtomicMoveInProgress());
+  if (!isConnected()) {
+    SetFlag(kIsConnectedFlag);
+#if DCHECK_IS_ON()
+    GetDocument().IncrementNodeCount();
+#endif
+  }
+}
+
 void Node::MovedFrom(ContainerNode& old_parent) {}
 
 void Node::RemovedFrom(ContainerNode& insertion_point) {
@@ -2761,7 +2917,7 @@ void Node::RemovedFrom(ContainerNode& insertion_point) {
   if (insertion_point.isConnected()) {
     // Don't clear the layout/style flags on `moveBefore`, so that the layout is
     // recomputed and reattached on the next style recalc.
-    if (!GetDocument().StatePreservingAtomicMoveInProgress()) {
+    if (!IsInAtomicMoveSubtree()) {
       ClearNeedsStyleRecalc();
       ClearChildNeedsStyleRecalc();
       ClearNeedsStyleInvalidation();
@@ -2872,7 +3028,8 @@ String Node::ToString() const {
     DumpAttributeDesc(*this, html_names::kStyleAttr, builder);
   }
 #if DCHECK_IS_ON()
-  if (!GetDocument().IsSlotAssignmentRecalcForbidden() && IsEditable(*this)) {
+  if (!SlotAssignmentRecalcForbiddenScope::IsForbidden() &&
+      !SlotAssignmentRecalcInProgressScope::IsActive() && IsEditable(*this)) {
     builder.Append(" (editable)");
   }
 #else
@@ -3373,6 +3530,10 @@ void Node::MoveMutationObserversToNewDocument(Document& new_document) {
           MutationObserverRegistry()) {
     for (const auto& registration : *registry) {
       new_document.AddMutationObserverTypes(registration->MutationTypes());
+      if (registration->DeliveryOptions() &
+          MutationObserver::kActiveTemplateAttributeFilter) {
+        new_document.SetMayHaveActiveTemplateMutationObservers();
+      }
     }
   }
 
@@ -3380,6 +3541,10 @@ void Node::MoveMutationObserversToNewDocument(Document& new_document) {
           transient_registry = TransientMutationObserverRegistry()) {
     for (const auto& registration : *transient_registry) {
       new_document.AddMutationObserverTypes(registration->MutationTypes());
+      if (registration->DeliveryOptions() &
+          MutationObserver::kActiveTemplateAttributeFilter) {
+        new_document.SetMayHaveActiveTemplateMutationObservers();
+      }
     }
   }
 }
@@ -3433,27 +3598,78 @@ void Node::GetRegisteredMutationObserversOfType(
   }
 }
 
+template <typename Registry>
+static inline void CollectMatchingActiveTemplateFilter(
+    const MutationObserver& observer,
+    HashSet<AtomicString>& filter,
+    Registry* registry,
+    Node& target) {
+  if (!registry) {
+    return;
+  }
+  for (const auto& registration : *registry) {
+    if (&registration->Observer() != &observer) {
+      continue;
+    }
+    if (!(registration->DeliveryOptions() &
+          MutationObserver::kActiveTemplateAttributeFilter)) {
+      continue;
+    }
+    if (registration->RegistrationNode() != &target &&
+        !registration->IsSubtree()) {
+      continue;
+    }
+    for (const AtomicString& attr :
+         registration->ActiveTemplateAttributeFilter()) {
+      filter.insert(attr);
+    }
+  }
+}
+
+void Node::CollectActiveTemplateAttributeFilter(
+    const MutationObserver& observer,
+    HashSet<AtomicString>& filter) {
+  CollectMatchingActiveTemplateFilter(observer, filter,
+                                      MutationObserverRegistry(), *this);
+  CollectMatchingActiveTemplateFilter(
+      observer, filter, TransientMutationObserverRegistry(), *this);
+  ScriptForbiddenScope forbid_script_during_raw_iteration;
+  for (Node* node = parentNode(); node; node = node->parentNode()) {
+    CollectMatchingActiveTemplateFilter(
+        observer, filter, node->MutationObserverRegistry(), *this);
+    CollectMatchingActiveTemplateFilter(
+        observer, filter, node->TransientMutationObserverRegistry(), *this);
+  }
+}
+
 void Node::RegisterMutationObserver(
     MutationObserver& observer,
     MutationObserverOptions options,
-    const HashSet<AtomicString>& attribute_filter) {
+    const HashSet<AtomicString>& attribute_filter,
+    const HashSet<AtomicString>& active_template_attribute_filter) {
   MutationObserverRegistration* registration = nullptr;
   auto& mutation_observer_data =
       EnsureRareData().EnsureMutationObserverData().RefreshNodeAndUnwrap(*this);
   for (const auto& item : mutation_observer_data.Registry()) {
     if (&item->Observer() == &observer) {
       registration = item.Get();
-      registration->ResetObservation(options, attribute_filter);
+      registration->ResetObservation(options, attribute_filter,
+                                     active_template_attribute_filter);
     }
   }
 
   if (!registration) {
     registration = MakeGarbageCollected<MutationObserverRegistration>(
-        observer, this, options, attribute_filter);
+        observer, this, options, attribute_filter,
+        active_template_attribute_filter);
     mutation_observer_data.AddRegistration(registration);
   }
 
   GetDocument().AddMutationObserverTypes(registration->MutationTypes());
+  if (registration->DeliveryOptions() &
+      MutationObserver::kActiveTemplateAttributeFilter) {
+    GetDocument().SetMayHaveActiveTemplateMutationObservers();
+  }
 }
 
 void Node::UnregisterMutationObserver(
@@ -3553,8 +3769,8 @@ DispatchEventResult Node::DispatchDOMActivateEvent(int detail,
   // DOMActivate inherits bubbles from the underlying event to prevent
   // activation behavior of parent elements from running when it doesn't bubble.
   const bool bubbles = underlying_event.bubbles();
-  event.initUIEvent(event_type_names::kDOMActivate, bubbles, true,
-                    GetDocument().domWindow(), detail);
+  event.initUIEvent(/*script_state=*/nullptr, event_type_names::kDOMActivate,
+                    bubbles, true, GetDocument().domWindow(), detail);
   event.SetUnderlyingEvent(&underlying_event);
   event.SetComposed(underlying_event.composed());
   if (!isConnected()) {
@@ -3772,22 +3988,27 @@ HTMLSlotElement* Node::AssignedSlot() const {
 // Returned assignedSlot is not guaranteed up to date (see "Stale accessors" in
 // slot_assignment.h). It is accurate during pass 2 of slot assignment recalc.
 HTMLSlotElement* Node::AssignedSlotWithoutRecalc() const {
-  if (!GetSlotAssignmentRoot()) {
+  ShadowRoot* root = GetSlotAssignmentRoot();
+  if (!root) {
     return nullptr;
   }
 
   if (FlatTreeNodeData* data = GetFlatTreeNodeData()) {
-    return data->AssignedSlot();
+    HTMLSlotElement* slot = data->AssignedSlot();
+    if (slot && slot->SupportsAssignment() &&
+        slot->ContainingShadowRoot() == root) {
+      return slot;
+    }
   }
 
   return nullptr;
 }
 
 HTMLSlotElement* Node::assignedSlotForBinding() {
-  // assignedSlot doesn't need to recalc slot assignment
+  // assignedSlot doesn't need to recalc slot assignment.
   if (ShadowRoot* root = ShadowRootOfParent()) {
     if (root->GetMode() == ShadowRootMode::kOpen) {
-      return AssignedSlot();
+      return root->AssignedSlotFor(*this);
     }
   }
   return nullptr;
@@ -3963,8 +4184,55 @@ void Node::ParentSlotChanged() {
   }
   DCHECK(IsSlotable());
   DCHECK(IsShadowHost(parentNode()) || IsA<HTMLSlotElement>(parentNode()));
+  if (InActiveDocument() &&
+      (GetLayoutObject() ||
+       (IsElementNode() && To<Element>(this)->GetComputedStyle())) &&
+      RuntimeEnabledFeatures::MoveBeforeEagerDetachLayoutTreeEnabled()) {
+    // Slot reassignment moves this node to a new flat-tree parent while
+    // preserving ComputedStyle and element state (the same layout pattern as
+    // moveBefore()), so eagerly detach its old layout tree with kAtomicMove.
+    StyleEngine& engine = GetDocument().GetStyleEngine();
+    StyleEngine::DetachLayoutTreeScope detach_scope(engine);
+    DetachLayoutTree(DetachReason::kAtomicMove);
+    CHECK(!GetLayoutObject());
+  }
   FlatTreeParentChanged();
 }
+
+namespace {
+
+bool NeedsSubtreeRecalcForFlatTreeParentChange(const ComputedStyle& child_style,
+                                               const Element& new_parent) {
+  const ComputedStyle& parent_style = new_parent.ComputedStyleRef();
+  switch (child_style.Display()) {
+    case EDisplay::kContents:
+      // display:contents generates no box, so parent blockification,
+      // inlinification, z-index, and drawable-canvas flags pass through to
+      // descendants.
+      return child_style.IsInBlockifyingDisplay() !=
+                 parent_style.BlockifiesChildren() ||
+             child_style.IsInInlinifyingDisplay() !=
+                 parent_style.InlinifiesChildren() ||
+             child_style.IsInZIndexAllowingDisplay() !=
+                 parent_style.AllowsZIndexOnChildren() ||
+             child_style.IsContentDrawableCanvasChild() !=
+                 (parent_style.Display() == EDisplay::kContents &&
+                  parent_style.IsContentDrawableCanvasChild());
+    case EDisplay::kInline:
+    case EDisplay::kInlineListItem:
+      // Inline flow boxes recursively inlinify in-flow descendants, unlike
+      // atomic inlines (e.g. inline-block); see
+      // ComputedStyle::InlinifiesChildren().
+      return child_style.IsInInlinifyingDisplay() !=
+             parent_style.InlinifiesChildren();
+    default:
+      // Other display types create their own box, so parent display flags do
+      // not affect descendants.
+      return false;
+  }
+}
+
+}  // namespace
 
 void Node::FlatTreeParentChanged() {
   DCHECK(isConnected());
@@ -3976,7 +4244,8 @@ void Node::FlatTreeParentChanged() {
   const bool had_style_or_layout = IsDirtyForStyleRecalc() ||
                                    ChildNeedsStyleRecalc() || style ||
                                    GetLayoutObject();
-  if (ShouldSkipMarkingStyleDirty()) {
+  const bool skip_marking_style_dirty = ShouldSkipMarkingStyleDirty();
+  if (skip_marking_style_dirty) {
     // If we should not mark the node dirty in the new flat tree position,
     // detach to make sure all computes styles, layout objects, and dirty
     // flags are cleared.
@@ -3986,12 +4255,10 @@ void Node::FlatTreeParentChanged() {
       DetachLayoutTree();
       engine.FlatTreePositionChanged(*this);
     }
-  }
-
-  // The node changed the flat tree position by being slotted to a new slot or
-  // slotted for the first time. We need to recalc style since the inheritance
-  // parent may have changed.
-  if (!ShouldSkipMarkingStyleDirty()) {
+  } else {
+    // The node changed the flat tree position by being slotted to a new slot or
+    // slotted for the first time. We need to recalc style since the inheritance
+    // parent may have changed.
     if (NeedsStyleRecalc()) {
       // The ancestor chain may have changed. We need to make sure that the
       // child-dirty flags are updated, but the SetNeedsStyleRecalc() call below
@@ -4004,37 +4271,37 @@ void Node::FlatTreeParentChanged() {
     // subtree may have styles changed via e.g. selector matching changes or
     // @container query changes. Also, DynamicRestyleFlags potentially need
     // updating, which happens during style recalc.
-    StyleChangeType change_type =
-        GetDocument().StatePreservingAtomicMoveInProgress()
-            ? kSubtreeStyleChange
-            : kLocalStyleChange;
+    StyleChangeType change_type = kLocalStyleChange;
+    if (IsInAtomicMoveSubtree() ||
+        (style && NeedsSubtreeRecalcForFlatTreeParentChange(
+                      *style, *GetStyleRecalcParent()))) {
+      change_type = kSubtreeStyleChange;
+    }
     SetNeedsStyleRecalc(change_type, StyleChangeReasonForTracing::Create(
                                          style_change_reason::kFlatTreeChange));
     // We also need to force a layout tree re-attach since the layout tree
     // parent box may have changed.
     SetForceReattachLayoutTree();
-    if (had_style_or_layout) {
-      GetDocument().GetStyleEngine().AddFlatTreeMovedNode(*this);
-      GetDocument().ScheduleLayoutTreeUpdateIfNeeded();
-    }
   }
-  if (auto* element = DynamicTo<Element>(this)) {
-    bool is_in_canvas_subtree = false;
-    if (element->IsDocumentElement()) {
-      auto* owner = GetDocument().LocalOwner();
-      is_in_canvas_subtree = owner && owner->IsCanvasOrInCanvasSubtree();
-    } else {
-      auto* parent = GetStyleRecalcParent();
-      is_in_canvas_subtree = parent && parent->IsCanvasOrInCanvasSubtree();
-    }
-    element->SetIsInCanvasSubtree(is_in_canvas_subtree);
+
+  // Queue this node for
+  // StyleEngine::DetachDisplayLockedFlatTreeMovedNodesIfNeeded so moved layout
+  // trees under locked ancestors are detached once slot assignments are clean.
+  // Also queue when display locks track state preserved across moveBefore() or
+  // slot reassignment (top-layer elements, a focused element, or active view
+  // transitions), even if the destination skips style recalc or the node had no
+  // style.
+  if ((!skip_marking_style_dirty && had_style_or_layout) ||
+      (IsElementNode() &&
+       GetDocument().GetDisplayLockDocumentState().NeedsNodeMoveUpdate())) {
+    GetDocument().GetStyleEngine().AddFlatTreeMovedNode(*this);
+    GetDocument().ScheduleLayoutTreeUpdateIfNeeded();
   }
 }
 
 void Node::RemovedFromFlatTree() {
   if (Element* element = DynamicTo<Element>(this)) {
     element->DetachOverscroll();
-    element->SetIsInCanvasSubtree(false);
   }
 
   StyleEngine& engine = GetDocument().GetStyleEngine();
@@ -4047,6 +4314,15 @@ void Node::RemovedFromFlatTree() {
     DetachLayoutTree();
   }
   GetDocument().GetStyleEngine().FlatTreePositionChanged(*this);
+  // Removing a node from the flat tree (e.g. unslotting a top-layer, focused,
+  // or transitioning element) preserves those states without firing their
+  // normal removal notifications. Queue a node-move check so ancestor display
+  // locks update once slot assignments are clean.
+  if (IsElementNode() &&
+      GetDocument().GetDisplayLockDocumentState().NeedsNodeMoveUpdate()) {
+    engine.AddFlatTreeMovedNode(*this);
+    GetDocument().ScheduleLayoutTreeUpdateIfNeeded();
+  }
 }
 
 void Node::RegisterScrollTimeline(ScrollTimeline* timeline) {
@@ -4091,8 +4367,7 @@ void Node::AddConsoleMessage(mojom::blink::ConsoleMessageSource source,
                              const String& message) {
   auto* console_message =
       MakeGarbageCollected<ConsoleMessage>(source, level, message);
-  console_message->SetNodes(GetDocument().GetFrame(),
-                            {DOMNodeIdType(GetDomNodeId())});
+  console_message->SetNodes(GetDocument().GetFrame(), {GetTypedDomNodeId()});
   GetDocument().AddConsoleMessage(console_message);
 }
 

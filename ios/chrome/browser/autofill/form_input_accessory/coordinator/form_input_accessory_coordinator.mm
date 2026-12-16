@@ -82,7 +82,7 @@
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
 #import "ios/chrome/browser/shared/model/url/chrome_url_constants.h"
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_list.h"
-#import "ios/chrome/browser/shared/public/commands/browser_coordinator_commands.h"
+#import "ios/chrome/browser/shared/public/commands/autofill_commands.h"
 #import "ios/chrome/browser/shared/public/commands/command_dispatcher.h"
 #import "ios/chrome/browser/shared/public/commands/form_input_accessory_commands.h"
 #import "ios/chrome/browser/shared/public/commands/open_new_tab_command.h"
@@ -101,6 +101,7 @@
 #import "ios/web/public/web_state.h"
 #import "ui/base/l10n/l10n_util_mac.h"
 #import "url/gurl.h"
+#import "url/origin.h"
 
 namespace {
 // Delay between the time the view is shown, and the time the suggestion label
@@ -373,12 +374,6 @@ void UndoInSessionSuppressedEntity(
 - (void)startManualFillFromButton:(UIButton*)button
                       forDataType:(manual_fill::ManualFillDataType)dataType
          invokedOnObfuscatedField:(BOOL)invokedOnObfuscatedField {
-  // `ManualFillDataType::kAtMemory` is unused while AtMemory is being removed
-  // and is not supported by `ExpandedManualFillCoordinator`.
-  if (dataType == manual_fill::ManualFillDataType::kAtMemory) {
-    return;
-  }
-
   manual_fill::ManualFillDataType focusedFieldDataType = [ManualFillUtil
       manualFillDataTypeFromFillingProduct:
           [_formInputAccessoryMediator currentProviderMainFillingProduct]];
@@ -530,6 +525,7 @@ void UndoInSessionSuppressedEntity(
                 didPressManualFillButton:(UIButton*)manualFillButton
                              forDataType:
                                  (manual_fill::ManualFillDataType)dataType {
+  [self.injectionHandler recordFocusedFrame];
   BOOL invokedOnObfuscatedField =
       [_formInputAccessoryMediator lastFocusedFieldWasObfuscated];
 
@@ -624,6 +620,7 @@ void UndoInSessionSuppressedEntity(
 
   web::WebState* activeWebState = [self activeWebState];
   if (!activeWebState) {
+    base::UmaHistogramBoolean("Autofill.Ai.AttributionSheet.Shown", false);
     return;
   }
   base::optional_ref<const autofill::EntityInstance> entity =
@@ -631,11 +628,22 @@ void UndoInSessionSuppressedEntity(
           ProfileIOS::FromBrowserState(activeWebState->GetBrowserState()),
           suggestion.payload);
   if (!entity.has_value() || !EntityHasValidSources(*entity)) {
+    base::UmaHistogramBoolean("Autofill.Ai.AttributionSheet.Shown", false);
     return;
   }
 
   NSArray<AutofillAiSourceGroup*>* groups = ExtractSourcesFromEntity(*entity);
   if (groups.count == 0) {
+    base::UmaHistogramBoolean("Autofill.Ai.AttributionSheet.Shown", false);
+    return;
+  }
+
+  UIViewController* presenter = self.baseViewController;
+  while (presenter.presentedViewController) {
+    presenter = presenter.presentedViewController;
+  }
+  if (!presenter) {
+    base::UmaHistogramBoolean("Autofill.Ai.AttributionSheet.Shown", false);
     return;
   }
 
@@ -657,13 +665,10 @@ void UndoInSessionSuppressedEntity(
     sheetPresentationController.prefersEdgeAttachedInCompactHeight = YES;
   }
 
-  UIViewController* presenter = self.baseViewController;
-  while (presenter.presentedViewController) {
-    presenter = presenter.presentedViewController;
-  }
   [presenter presentViewController:_sourcesNavigationController
                           animated:YES
                         completion:nil];
+  base::UmaHistogramBoolean("Autofill.Ai.AttributionSheet.Shown", true);
 }
 
 - (void)suppressPersonalContextSuggestion:(FormSuggestion*)suggestion {
@@ -722,6 +727,8 @@ void UndoInSessionSuppressedEntity(
   id<SceneCommands> sceneHandler =
       HandlerForProtocol(self.browser->GetCommandDispatcher(), SceneCommands);
   [sceneHandler openURLInNewTab:command];
+  base::UmaHistogramEnumeration("Autofill.Ai.AttributionSheet.SourceClicked",
+                                sourceItem.type);
 }
 
 - (void)sourcesViewControllerDidDismiss:
@@ -790,6 +797,13 @@ void UndoInSessionSuppressedEntity(
   [self dispatchCommandToEditPassword:credential];
 }
 
+- (void)showGroupedPasswordConfirmationForOrigin:(NSString*)passwordOrigin
+                                      completion:(ProceduralBlock)completion {
+  [self reset];
+  [self showConfirmationDialogForGroupedPasswordOrigin:passwordOrigin
+                                            completion:completion];
+}
+
 #pragma mark - ManualFillAllPasswordCoordinatorDelegate
 
 - (void)manualFillAllPasswordCoordinatorWantsToBeDismissed:
@@ -817,8 +831,8 @@ void UndoInSessionSuppressedEntity(
     (CardCoordinator*)cardCoordinator {
   [self reset];
   CommandDispatcher* dispatcher = self.browser->GetCommandDispatcher();
-  id<BrowserCoordinatorCommands> handler =
-      HandlerForProtocol(dispatcher, BrowserCoordinatorCommands);
+  id<AutofillCommands> handler =
+      HandlerForProtocol(dispatcher, AutofillCommands);
   [handler showAddCreditCard];
 }
 
@@ -1138,6 +1152,74 @@ void UndoInSessionSuppressedEntity(
                                 style:UIAlertActionStyleDefault];
 
   [_alertCoordinator start];
+}
+
+// Shows confirmation dialog before filling a grouped password saved for
+// `passwordOrigin` into the active frame, running `completion` if confirmed.
+- (void)showConfirmationDialogForGroupedPasswordOrigin:(NSString*)passwordOrigin
+                                            completion:
+                                                (ProceduralBlock)completion {
+  // Don't prompt if focus moved to another frame or the origin is opaque.
+  ManualFillInjectionHandler* injectionHandler = self.injectionHandler;
+  if (![injectionHandler isFocusInRecordedFrame]) {
+    return;
+  }
+  url::Origin activeOrigin = [injectionHandler activeWebFrameOrigin];
+  if (activeOrigin.opaque()) {
+    return;
+  }
+  std::u16string passwordOrigin16 = base::SysNSStringToUTF16(passwordOrigin);
+  std::u16string currentOrigin16 =
+      base::UTF8ToUTF16(password_manager::GetShownOrigin(activeOrigin));
+
+  NSString* title = l10n_util::GetNSStringF(
+      IDS_IOS_MANUAL_FALLBACK_GROUPED_PASSWORD_DIALOG_TITLE, passwordOrigin16);
+  NSString* message = l10n_util::GetNSStringF(
+      IDS_IOS_MANUAL_FALLBACK_GROUPED_PASSWORD_DIALOG_MESSAGE, passwordOrigin16,
+      currentOrigin16);
+
+  [self dismissAlertCoordinator];
+  _alertCoordinator = [[AlertCoordinator alloc]
+      initWithBaseViewController:self.baseViewController
+                         browser:self.browser
+                           title:title
+                         message:message];
+
+  __weak __typeof__(self) weakSelf = self;
+  [_alertCoordinator addItemWithTitle:l10n_util::GetNSString(IDS_CANCEL)
+                               action:^{
+                                 [weakSelf dismissAlertCoordinator];
+                               }
+                                style:UIAlertActionStyleCancel];
+
+  NSString* confirmTitle = l10n_util::GetNSString(
+      IDS_IOS_MANUAL_FALLBACK_GROUPED_PASSWORD_DIALOG_CONFIRM_BUTTON);
+  [_alertCoordinator
+      addItemWithTitle:confirmTitle
+                action:^{
+                  [weakSelf confirmGroupedPasswordFillForOrigin:activeOrigin
+                                                     completion:completion];
+                }
+                 style:UIAlertActionStyleDefault
+             preferred:YES
+               enabled:YES];
+
+  [_alertCoordinator start];
+}
+
+// Dismisses the alert and runs `completion` if focus stayed on
+// `expectedOrigin` in the recorded frame.
+- (void)confirmGroupedPasswordFillForOrigin:(const url::Origin&)expectedOrigin
+                                 completion:(ProceduralBlock)completion {
+  [self dismissAlertCoordinator];
+  ManualFillInjectionHandler* injectionHandler = self.injectionHandler;
+  if (![injectionHandler isFocusInRecordedFrame] ||
+      [injectionHandler activeWebFrameOrigin] != expectedOrigin) {
+    return;
+  }
+  if (completion) {
+    completion();
+  }
 }
 
 // Opens other passwords.

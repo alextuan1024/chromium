@@ -6,6 +6,7 @@
 
 #include "chrome/browser/glic/browser_ui/tab_underline_view.h"
 #include "chrome/browser/ui/layout_constants.h"
+#include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/ui_features.h"
 #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
 #include "chrome/browser/ui/views/tabs/common/tab_strip_collection_controller.h"
@@ -224,8 +225,10 @@ views::ProposedLayout TabViewHorizontalLayout::CalculateProposedLayout(
     if (showing_alert_indicator) {
       title_right = alert_indicator_bounds.x() - after_title_padding;
     } else if (showing_close_button) {
-      // Allow the title to overlay the close button's empty border padding.
-      title_right = close_x;
+      // `close_x` is already offset by `after_title_padding` from the close
+      // button's visible left edge; subtract it again for a total gap of
+      // `2 * kTabAfterTitlePadding` between the title and close button.
+      title_right = close_x - after_title_padding;
     }
     const int title_width = std::max(title_right - title_left, 0);
     // The Label will automatically center the font's cap height within the
@@ -316,11 +319,15 @@ TabViewHorizontalLayout::CalculateChildVisibilities(int width,
         !collection_node->GetController()->IsLockedForOnTask();
   }
 #endif  // BUILDFLAG(IS_CHROMEOS)
+  if (!TabView().active_ && TabView().data().agent_activity_state ==
+                                tabs::AgentActivityState::kWorking) {
+    should_show_close_button = false;
+  }
 
   if (TabView().active_) {
     const bool active_tab_declutter_eligible =
         declutter_eligible &&
-        features::kTabStripDeclutterActiveTabCloseHideEnabled.Get();
+        features::IsTabStripDeclutterActiveTabCloseHideEnabled();
     if (!active_tab_declutter_eligible) {
       // Close button is shown on active tabs regardless of the size.
       showing_close_button = should_show_close_button;
@@ -362,7 +369,7 @@ TabViewHorizontalLayout::CalculateChildVisibilities(int width,
     showing_close_button =
         should_show_close_button && large_enough_for_close_button &&
         !(declutter_eligible &&
-          features::kTabStripDeclutterInactiveTabCloseHideEnabled.Get() &&
+          features::IsTabStripDeclutterInactiveTabCloseHideEnabled() &&
           available_width <=
               features::kTabStripDeclutterMaxTabWidthForCloseHide.Get());
     if (showing_close_button) {

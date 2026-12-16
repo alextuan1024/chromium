@@ -250,6 +250,9 @@ class CC_PAINT_EXPORT PaintOp {
   bool HasReadBackDisallowedContentIgnoringFlags() const { return false; }
   bool HasReadBackDisallowedContentFromFlags() const { return false; }
 
+  bool HasDeferredPropertyKeys() const { return false; }
+  bool HasDeferredPropertyKeysFromFlags() const { return false; }
+
   void UnionColorVolumeInto(gfx::ContentColorVolume& color_volume) const {}
   void UnionColorVolumeFromFlagsInto(
       gfx::ContentColorVolume& color_volume) const {}
@@ -290,6 +293,9 @@ class CC_PAINT_EXPORT PaintOpWithFlags : public PaintOp {
   int CountSlowPathsFromFlags() const { return flags.getPathEffect() ? 1 : 0; }
   bool HasDiscardableImagesFromFlags() const;
   bool HasReadBackDisallowedContentFromFlags() const;
+  bool HasDeferredPropertyKeysFromFlags() const {
+    return flags.getPaintColor().has_deferred_color();
+  }
   void UnionColorVolumeFromFlagsInto(
       gfx::ContentColorVolume& color_volume) const;
 
@@ -331,6 +337,8 @@ class CC_PAINT_EXPORT PaintOpWithFlags : public PaintOp {
     using super::HasDiscardableImagesFromFlags;                \
     using super::HasReadBackDisallowedContentIgnoringFlags;    \
     using super::HasReadBackDisallowedContentFromFlags;        \
+    using super::HasDeferredPropertyKeys;                      \
+    using super::HasDeferredPropertyKeysFromFlags;             \
     using super::UnionColorVolumeInto;                         \
     using super::UnionColorVolumeFromFlagsInto;                \
     using super::AdditionalBytesUsed;                          \
@@ -375,9 +383,9 @@ class CC_PAINT_EXPORT ClipPathOp final : public PaintOpBaseInternal {
              bool antialias,
              UsePaintCache use_paint_cache = UsePaintCache::kEnabled)
       : PaintOpBaseInternal(kType),
-        path(path),
-        op(op),
         antialias(antialias),
+        op(op),
+        path(path),
         use_cache(use_paint_cache) {}
   static void Raster(const ClipPathOp* op,
                      SkCanvas* canvas,
@@ -388,9 +396,10 @@ class CC_PAINT_EXPORT ClipPathOp final : public PaintOpBaseInternal {
   bool HasNonAAPaint() const { return !antialias; }
   HAS_SERIALIZATION_FUNCTIONS();
 
-  SkPath path;
-  SkClipOp op;
+  // The small fields go first to pack with PaintOp::type.
   bool antialias;
+  SkClipOp op;
+  SkPath path;
   UsePaintCache use_cache = UsePaintCache::kDisabled;
 
  private:
@@ -401,7 +410,7 @@ class CC_PAINT_EXPORT ClipRectOp final : public PaintOpBaseInternal {
  public:
   static constexpr PaintOpType kType = PaintOpType::kClipRect;
   ClipRectOp(const SkRect& rect, SkClipOp op, bool antialias)
-      : PaintOpBaseInternal(kType), rect(rect), op(op), antialias(antialias) {}
+      : PaintOpBaseInternal(kType), antialias(antialias), rect(rect), op(op) {}
   static void Raster(const ClipRectOp* op,
                      SkCanvas* canvas,
                      const PlaybackParams& params);
@@ -409,9 +418,10 @@ class CC_PAINT_EXPORT ClipRectOp final : public PaintOpBaseInternal {
   bool EqualsForTesting(const ClipRectOp& other) const;
   HAS_SERIALIZATION_FUNCTIONS();
 
+  // `antialias` goes first to pack with PaintOp::type.
+  bool antialias;
   SkRect rect;
   SkClipOp op;
-  bool antialias;
 
  private:
   ClipRectOp() : PaintOpBaseInternal(kType) {}
@@ -841,6 +851,7 @@ class CC_PAINT_EXPORT DrawRecordOp final : public PaintOpBaseInternal {
   size_t AdditionalOpCount() const;
   bool HasDiscardableImages() const;
   bool HasReadBackDisallowedContentIgnoringFlags() const;
+  bool HasDeferredPropertyKeys() const;
   void UnionColorVolumeInto(gfx::ContentColorVolume& color_volume) const;
   int CountSlowPaths() const;
   bool HasNonAAPaint() const;
@@ -848,8 +859,6 @@ class CC_PAINT_EXPORT DrawRecordOp final : public PaintOpBaseInternal {
   bool HasSaveLayerAlphaOps() const;
   bool HasEffectsPreventingLCDTextForSaveLayerAlpha() const;
   HAS_SERIALIZATION_FUNCTIONS();
-
-  PaintRecord record;
 
   // If `local_ctm` is `true`, the transform operations in `record` are local to
   // that recording: any transform changes done by `record` are undone before
@@ -859,7 +868,10 @@ class CC_PAINT_EXPORT DrawRecordOp final : public PaintOpBaseInternal {
   // `local_ctm` is `false`, matrix changes done by `record` act as if part of
   // the parent record: transform changes are preserved after this
   // `DrawRecordOp` is rasterized and `SetMatrixOp` ignores parent transforms.
+  // This goes first to pack with PaintOp::type.
   bool local_ctm = true;
+
+  PaintRecord record;
 };
 
 class CC_PAINT_EXPORT DrawRectOp final : public PaintOpWithFlagsBaseInternal {
@@ -925,6 +937,7 @@ class CC_PAINT_EXPORT DrawScrollingContentsOp final
   size_t AdditionalOpCount() const;
   bool HasDiscardableImages() const;
   bool HasReadBackDisallowedContentIgnoringFlags() const;
+  bool HasDeferredPropertyKeys() const;
   void UnionColorVolumeInto(gfx::ContentColorVolume& color_volume) const;
   int CountSlowPaths() const;
   bool HasNonAAPaint() const;

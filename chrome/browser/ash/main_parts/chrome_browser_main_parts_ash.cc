@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "ash/accelerators/modifier_key_combo_recorder.h"
 #include "ash/accelerators/rapid_key_sequence_recorder.h"
 #include "ash/accelerators/shortcut_input_handler.h"
 #include "ash/constants/ash_features.h"
@@ -27,13 +28,15 @@
 #include "ash/system/usb_peripheral/usb_peripheral_notification_controller.h"
 #include "ash/webui/camera_app_ui/document_scanner_installer.h"
 #include "ash/wm/coral/coral_controller.h"
+#include "base/byte_size.h"
 #include "base/check.h"
 #include "base/check_deref.h"
 #include "base/command_line.h"
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
-#include "base/i18n/legacy_language_tag_helpers.h"
+#include "base/i18n/language_tag.h"
 #include "base/lazy_instance.h"
 #include "base/linux_util.h"
 #include "base/logging.h"
@@ -41,6 +44,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/path_service.h"
+#include "base/process/process.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_split.h"
 #include "base/system/sys_info.h"
@@ -50,6 +54,7 @@
 #include "base/task/thread_pool/thread_pool_instance.h"
 #include "base/timer/elapsed_timer.h"
 #include "build/branding_buildflags.h"
+#include "build/chromeos_buildflags.h"
 #include "build/config/chromebox_for_meetings/buildflags.h"  // PLATFORM_CFM
 #include "build/config/cuttlefish/buildflags.h"  // PLATFORM_CUTTLEFISH
 #include "build/config/squid/buildflags.h"       // PLATFORM_SQUID
@@ -90,7 +95,6 @@
 #include "chrome/browser/ash/dbus/arc_tracing_service_provider.h"
 #include "chrome/browser/ash/dbus/ash_dbus_helper.h"
 #include "chrome/browser/ash/dbus/chrome_features_service_provider.h"
-#include "chrome/browser/ash/dbus/component_updater_service_provider.h"
 #include "chrome/browser/ash/dbus/cryptohome_key_delegate_service_provider.h"
 #include "chrome/browser/ash/dbus/dlp_files_policy_service_provider.h"
 #include "chrome/browser/ash/dbus/drive_file_stream_service_provider.h"
@@ -140,6 +144,7 @@
 #include "chrome/browser/ash/mahi/web_contents/mahi_web_contents_manager_impl.h"
 #include "chrome/browser/ash/net/apn_migrator.h"
 #include "chrome/browser/ash/net/bluetooth_pref_state_observer.h"
+#include "chrome/browser/ash/net/client_cert_store_kcer.h"
 #include "chrome/browser/ash/net/network_health/network_health_manager.h"
 #include "chrome/browser/ash/net/network_pref_state_observer.h"
 #include "chrome/browser/ash/net/network_throttling_observer.h"
@@ -182,7 +187,6 @@
 #include "chrome/browser/ash/video_conference/video_conference_manager_client.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/browser_process_platform_part_ash.h"
-#include "chrome/browser/component_updater/cros_component_installer_chromeos.h"
 #include "chrome/browser/defaults.h"
 #include "chrome/browser/device_identity/device_oauth2_token_service_factory.h"
 #include "chrome/browser/device_reauth/chromeos/authenticator_chromeos.h"
@@ -195,12 +199,9 @@
 #include "chrome/browser/memory/oom_kills_monitor.h"
 #include "chrome/browser/metrics/chrome_feature_list_creator.h"
 #include "chrome/browser/metrics/structured/chrome_structured_metrics_delegate.h"
-#include "chrome/browser/net/chrome_network_delegate.h"
 #include "chrome/browser/net/system_network_context_manager.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_manager.h"
-#include "chrome/browser/startup_data.h"
-#include "chrome/browser/task_manager/task_manager_interface.h"
 #include "chrome/browser/tracing/chrome_tracing_delegate.h"
 #include "chrome/browser/ui/ash/assistant/assistant_browser_delegate_impl.h"
 #include "chrome/browser/ui/ash/keyboard/chrome_keyboard_controller_client.h"
@@ -255,12 +256,15 @@
 #include "chromeos/ash/components/settings/cros_settings_names.h"
 #include "chromeos/ash/components/settings/user_login_permission_tracker.h"
 #include "chromeos/ash/components/system/statistics_provider.h"
+#include "chromeos/ash/components/system_client_cert/system_client_cert_network_observer.h"
 #include "chromeos/ash/components/tpm/tpm_token_loader.h"
 #include "chromeos/ash/components/wifi_p2p/wifi_p2p_controller.h"
 #include "chromeos/ash/experiences/arc/arc_features.h"
 #include "chromeos/ash/experiences/arc/arc_platform_support_impl.h"
 #include "chromeos/ash/experiences/arc/arc_util.h"
 #include "chromeos/ash/experiences/policy/handlers/quirks/quirks_policy_controller.h"
+#include "chromeos/ash/experiences/policy/restriction_schedule/post_logout_notification_controller.h"
+#include "chromeos/ash/experiences/policy/restriction_schedule/upcoming_logout_notification_controller.h"
 #include "chromeos/ash/services/cros_healthd/private/cpp/data_collector.h"
 #include "chromeos/ash/services/cros_healthd/public/cpp/service_connection.h"
 #include "chromeos/components/sensors/ash/sensor_hal_dispatcher.h"
@@ -284,6 +288,7 @@
 #include "components/services/app_service/public/cpp/app_service_registry.h"
 #include "components/session_manager/core/session_manager.h"
 #include "components/sync/base/command_line_switches.h"
+#include "components/task_manager/task_manager_interface.h"
 #include "components/user_manager/known_user.h"
 #include "components/user_manager/user.h"
 #include "components/user_manager/user_manager.h"
@@ -293,11 +298,13 @@
 #include "content/public/browser/browser_task_traits.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/device_service.h"
+#include "content/public/browser/global_routing_id.h"
 #include "content/public/browser/media_capture_devices.h"
 #include "content/public/browser/media_session_service.h"
 #include "content/public/browser/network_service_instance.h"
 #include "content/public/common/content_switches.h"
 #include "content/public/common/main_function_params.h"
+#include "content/public/common/result_codes.h"
 #include "dbus/object_path.h"
 #include "device/bluetooth/bluetooth_adapter_factory.h"
 #include "extensions/common/switches.h"
@@ -319,6 +326,7 @@
 #include "ui/base/ui_base_features.h"
 #include "ui/events/ash/pref_names.h"
 #include "ui/events/event_utils.h"
+#include "ui/message_center/message_center.h"
 
 #if BUILDFLAG(PLATFORM_CFM)
 #include "chrome/browser/ash/chromebox_for_meetings/cfm_chrome_services.h"
@@ -331,6 +339,10 @@
 #if BUILDFLAG(USE_CUPS)
 #include "chrome/browser/ash/printing/local_printer_impl.h"
 #endif
+
+#if BUILDFLAG(IS_CHROMEOS_DEVICE)
+#include "components/crash/core/app/crashpad.h"
+#endif  // BUILDFLAG(IS_CHROMEOS_DEVICE)
 
 namespace ash {
 
@@ -384,6 +396,12 @@ void ShillSetPropertyErrorCallback(std::string_view property_name,
                  << ", error:" << error_name << ", message: " << error_message;
 }
 
+void RecordLogoutDone() {
+  BootTimesRecorder* const boot_times_recorder = BootTimesRecorder::Get();
+  boot_times_recorder->AddLogoutTimeMarker("LogoutDone", false);
+  boot_times_recorder->WriteLogoutTimes();
+}
+
 }  // namespace
 
 namespace internal {
@@ -426,15 +444,6 @@ class DBusServices {
         dbus::ObjectPath(chromeos::kVirtualFileRequestServicePath),
         CrosDBusService::CreateServiceProviderList(
             std::make_unique<VirtualFileRequestServiceProvider>()));
-
-    component_updater_service_ = CrosDBusService::Create(
-        system_bus, chromeos::kComponentUpdaterServiceName,
-        dbus::ObjectPath(chromeos::kComponentUpdaterServicePath),
-        CrosDBusService::CreateServiceProviderList(
-            std::make_unique<ComponentUpdaterServiceProvider>(
-                g_browser_process->platform_part()
-                    ->component_manager_ash()
-                    .get())));
 
     chrome_features_service_ = CrosDBusService::Create(
         system_bus, chromeos::kChromeFeaturesServiceName,
@@ -618,7 +627,6 @@ class DBusServices {
     kiosk_info_service_.reset();
     printers_service_.reset();
     virtual_file_request_service_.reset();
-    component_updater_service_.reset();
     chrome_features_service_.reset();
     vm_applications_service_.reset();
     vm_management_service_.reset();
@@ -652,7 +660,6 @@ class DBusServices {
   std::unique_ptr<CrosDBusService> printers_service_;
   std::unique_ptr<CrosDBusService> screen_lock_service_;
   std::unique_ptr<CrosDBusService> virtual_file_request_service_;
-  std::unique_ptr<CrosDBusService> component_updater_service_;
   std::unique_ptr<CrosDBusService> chrome_features_service_;
   std::unique_ptr<CrosDBusService> vm_applications_service_;
   std::unique_ptr<CrosDBusService> vm_management_service_;
@@ -685,15 +692,14 @@ ChromeBrowserMainPartsAsh::ChromeBrowserMainPartsAsh(bool is_integration_test,
                                                      StartupData* startup_data)
     : ChromeBrowserMainPartsLinux(is_integration_test, startup_data),
       feature_list_accessor_(
-          startup_data->chrome_feature_list_creator()
+          ChromeFeatureListCreator::GetInstance()
               ->GetAndClearFeatureListAccessor(
                   base::PassKey<ChromeBrowserMainPartsAsh>())) {}
 
 ChromeBrowserMainPartsAsh::~ChromeBrowserMainPartsAsh() {
-  // To be precise, logout (browser shutdown) is not yet done, but the
-  // remaining work is negligible, hence we say LogoutDone here.
-  BootTimesRecorder::Get()->AddLogoutTimeMarker("LogoutDone", false);
-  BootTimesRecorder::Get()->WriteLogoutTimes();
+  // Fallback for teardown paths that do not terminate at
+  // `ShutdownPhase::kDone` (such as tests, sanitizers, or kill-switch runs).
+  RecordLogoutDone();
 }
 
 // content::BrowserMainParts and ChromeBrowserMainExtraParts overrides ---------
@@ -799,8 +805,6 @@ void ChromeBrowserMainPartsAsh::PostCreateMainMessageLoop() {
   // device_event_log must be initialized after the message loop.
   device_event_log::Initialize(0 /* default max entries */);
 
-  // This has to be initialized before DBusServices
-  // (ComponentUpdaterServiceProvider).
   g_browser_process->platform_part()->InitializeComponentManager();
 
   dbus_services_ = std::make_unique<internal::DBusServices>(
@@ -814,6 +818,11 @@ void ChromeBrowserMainPartsAsh::PostCreateMainMessageLoop() {
 
 int ChromeBrowserMainPartsAsh::PreCreateThreads() {
   int result_code = ChromeBrowserMainPartsLinux::PreCreateThreads();
+  if (result_code == content::RESULT_CODE_NORMAL_EXIT &&
+      ash::features::IsLoginScreenProxyClientCertAuthEnabled()) {
+    g_browser_process->system_network_context_manager()
+        ->EnableDefaultURLLoaderNetworkObserver();
+  }
 
   arc_platform_support_ = std::make_unique<arc::ArcPlatformSupportImpl>();
   arc_platform_support_->CheckDlcRequirement();
@@ -902,6 +911,7 @@ int ChromeBrowserMainPartsAsh::PreMainMessageLoopRun() {
       g_browser_process->local_state(),
       g_browser_process->GetFeatures()->application_locale_storage(),
       g_browser_process->metrics_service(),
+      g_browser_process->shared_url_loader_factory(),
       g_browser_process->platform_part()->scheduler_configuration_manager());
 
   // This should be created after ArcServiceLauncher creation.
@@ -999,6 +1009,35 @@ void ChromeBrowserMainPartsAsh::PreProfileInit() {
   bluetooth_log_controller_ = std::make_unique<ash::BluetoothLogController>(
       user_manager::UserManager::Get());
 
+  if (ash::features::IsLoginScreenProxyClientCertAuthEnabled()) {
+    system_client_cert_observer_ = std::make_unique<
+        SystemClientCertNetworkObserver>(
+        session_manager::SessionManager::Get(),
+        user_manager::UserManager::Get(), g_browser_process->local_state(),
+        g_browser_process->platform_part()
+            ->browser_policy_connector_ash()
+            ->GetDevicePolicyCertificateProvider(),
+        base::BindRepeating([]() {
+          if (SystemNetworkContextManager::HasInstance()) {
+            SystemNetworkContextManager::GetInstance()->FlushClientCertCache();
+          }
+        }),
+        base::BindRepeating([](int32_t /*network_traffic_annotation_id_hash*/,
+                               base::ByteSize recv_bytes,
+                               base::ByteSize sent_bytes) {
+          // Keep in sync with
+          // `ChromeContentBrowserClient::OnNetworkServiceDataUseUpdate()`.
+          task_manager::TaskManagerInterface::
+              UpdateAccumulatedStatsNetworkForRoute(
+                  content::GlobalRenderFrameHostId(), recv_bytes, sent_bytes);
+        }),
+        base::BindRepeating(&ClientCertStoreKcer::CreateForDevice));
+    g_browser_process->system_network_context_manager()
+        ->SetDefaultURLLoaderNetworkObserverBinder(base::BindRepeating(
+            &SystemClientCertNetworkObserver::BindReceiver,
+            base::Unretained(system_client_cert_observer_.get())));
+  }
+
   // Registers `SmbServiceFactory` with `SessionManagerObserver` to instantiate
   // `SmbService` when the user session task is completed if
   // `kSmbServiceIsCreatedOnUserSessionStartUpTaskCompleted` is enabled.
@@ -1013,7 +1052,20 @@ void ChromeBrowserMainPartsAsh::PreProfileInit() {
   // Enable per-user metrics support as soon as user_manager is created.
   g_browser_process->metrics_service()->InitPerUserMetrics();
 
-  user_adding_screen_ = std::make_unique<UserAddingScreen>();
+  g_browser_process->platform_part()
+      ->InitializeDeviceRestrictionScheduleController();
+
+  user_adding_screen_ = std::make_unique<UserAddingScreen>(
+      g_browser_process->local_state(), g_browser_process->metrics_service(),
+      g_browser_process->GetFeatures()->application_locale_storage(),
+      g_browser_process->shared_url_loader_factory(),
+      g_browser_process->platform_part()->browser_policy_connector_ash(),
+      g_browser_process->platform_part()->component_manager_ash(),
+      g_browser_process->platform_part()
+          ->device_restriction_schedule_controller(),
+      g_browser_process->platform_part()
+          ->multi_user_sign_in_policy_controller(),
+      g_browser_process->platform_part()->GetSystemClock());
 
   screen_locker_controller_ = std::make_unique<ScreenLockerController>(
       g_browser_process->local_state(),
@@ -1156,6 +1208,34 @@ void ChromeBrowserMainPartsAsh::PreProfileInit() {
   // `Shell`.
   ChromeBrowserMainPartsLinux::PreProfileInit();
 
+  // Must be created after `ChromeBrowserMainPartsLinux::PreProfileInit()`
+  // (which initializes `Shell` and `MessageCenter`) and before
+  // `if (immediate_login)` (so it is not skipped by the early return for a
+  // removed device-local account and is constructed before
+  // `SessionManager::CreateSession()` on crash-restart to observe
+  // `OnSessionCreated()`).
+  restriction_schedule_upcoming_logout_notification_controller_ =
+      std::make_unique<
+          policy::restriction_schedule::UpcomingLogoutNotificationController>(
+          session_manager::SessionManager::Get(),
+          message_center::MessageCenter::Get(),
+          g_browser_process->platform_part()
+              ->device_restriction_schedule_controller());
+
+  // Must be created after `ChromeBrowserMainPartsLinux::PreProfileInit()`
+  // (which initializes `Shell` and `MessageCenter`), before
+  // `if (immediate_login)` (same reason as above), and before
+  // `DeviceDisabledStateTracker` registers its observer in
+  // `ChromeBrowserMainExtraPartsAsh::PostProfileInit()` (so that
+  // `kDeviceRestrictionScheduleShowPostLogoutNotification` is set before
+  // `RestartToLoginScreen()` commits local state before exiting).
+  restriction_schedule_post_logout_notification_controller_ = std::make_unique<
+      policy::restriction_schedule::PostLogoutNotificationController>(
+      g_browser_process->local_state(), session_manager::SessionManager::Get(),
+      message_center::MessageCenter::Get(),
+      g_browser_process->platform_part()
+          ->device_restriction_schedule_controller());
+
   arc_service_launcher_->Initialize();
 
   // Needs to be initialized after `Shell`.
@@ -1173,8 +1253,10 @@ void ChromeBrowserMainPartsAsh::PreProfileInit() {
   // be initialized after it.
   if (features::IsCoralFeatureEnabled()) {
     Shell::Get()->coral_controller()->Initialize(
-        base::i18n::GetLanguageSubtagUsingLanguageTag(
-            g_browser_process->GetApplicationLocale()));
+        g_browser_process->GetFeatures()
+            ->application_locale_storage()
+            ->GetTag()
+            .WithLanguageSubtagOnly());
   }
 
   metrics::structured::ChromeStructuredMetricsDelegate::Get()->Initialize();
@@ -1293,8 +1375,11 @@ void GuestLanguageSetCallbackData::Callback(
   // This is to keep consistency with UserSessionManager::SetFirstLoginPrefs().
   // See crbug.com/40435445.
   std::vector<std::string> input_methods;
+  const std::string loaded_locale =
+      result.loaded_locale ? std::string(result.loaded_locale->tag_string())
+                           : std::string();
   manager->GetInputMethodUtil()->GetFirstLoginInputMethodIds(
-      result.loaded_locale, ime_state->GetCurrentInputMethod(), &input_methods);
+      loaded_locale, ime_state->GetCurrentInputMethod(), &input_methods);
   ime_state->ReplaceEnabledInputMethods(input_methods);
 
   // Active layout must be hardware "login layout".
@@ -1308,7 +1393,7 @@ void GuestLanguageSetCallbackData::Callback(
   // Second, enable locale based input methods.
   const std::string locale_default_input_method =
       manager->GetInputMethodUtil()->GetLanguageDefaultInputMethodId(
-          result.loaded_locale);
+          loaded_locale);
   if (!locale_default_input_method.empty()) {
     PrefService* user_prefs = self->profile->GetPrefs();
     user_prefs->SetString(ash::prefs::kLanguagePreviousInputMethod,
@@ -1392,11 +1477,6 @@ void ChromeBrowserMainPartsAsh::PostProfileInit(Profile* profile,
 
     misconfigured_user_cleaner_->ScheduleCleanup();
 
-    // `DeviceRestrictionScheduleController` has to outlive
-    // `DeviceDisablingManager` and `ChromeSessionManager`.
-    g_browser_process->platform_part()
-        ->InitializeDeviceRestrictionScheduleController();
-
     parent_access_service_ =
         std::make_unique<parent_access::ParentAccessService>(
             g_browser_process->local_state());
@@ -1415,6 +1495,7 @@ void ChromeBrowserMainPartsAsh::PostProfileInit(Profile* profile,
         g_browser_process->platform_part()
             ->multi_user_sign_in_policy_controller(),
         g_browser_process->platform_part()->GetSystemClock(),
+        g_browser_process->platform_part()->GetTimezoneResolverManager(),
         *base::CommandLine::ForCurrentProcess(), profile,
         is_integration_test());
 
@@ -1661,6 +1742,14 @@ void ChromeBrowserMainPartsAsh::PostMainMessageLoopRun() {
   browser_shutdown::SetShutdownPhase(
       browser_shutdown::ShutdownPhase::kAshPreShell);
 
+  // Cache while `MetricsService` is still active (before
+  // `ChromeBrowserMainParts::PostMainMessageLoopRun()` calls
+  // `MetricsService::Stop()`) so `kExitAtShutdownDone` activates in UMA before
+  // `PostDestroyThreads()` runs.
+  exit_at_shutdown_done_ = browser_shutdown::ShouldTerminateAtShutdownDone(
+      is_integration_test(), result_code(),
+      *base::CommandLine::ForCurrentProcess());
+
   video_conference_manager_client_.reset();
 
   apn_migrator_.reset();
@@ -1767,9 +1856,20 @@ void ChromeBrowserMainPartsAsh::PostMainMessageLoopRun() {
   // has no URLRequest pending (see http://crbug.com/41039243).
   g_browser_process->platform_part()->ShutdownUserManager();
 
-  // Let the DeviceDisablingManager unregister itself as an observer of the
+  // Let the DeviceDisabledStateTracker unregister itself as an observer of the
   // CrosSettings singleton before it is destroyed.
-  g_browser_process->platform_part()->ShutdownDeviceDisablingManager();
+  g_browser_process->platform_part()->ShutdownDeviceDisabledStateTracker();
+
+  // `PostLogoutNotificationController` and
+  // `UpcomingLogoutNotificationController` must be destroyed before
+  // `ShutdownDeviceRestrictionScheduleController()`, before
+  // `ChromeBrowserMainPartsLinux::PostMainMessageLoopRun()` destroys `Shell`
+  // (`MessageCenter`), and before `ShutdownSessionManager()`.
+  // `ShutdownDeviceRestrictionScheduleController()` must run after
+  // `ShutdownDeviceDisabledStateTracker()` and both notification controllers,
+  // which observe it.
+  restriction_schedule_post_logout_notification_controller_.reset();
+  restriction_schedule_upcoming_logout_notification_controller_.reset();
   g_browser_process->platform_part()
       ->ShutdownDeviceRestrictionScheduleController();
 
@@ -1840,6 +1940,18 @@ void ChromeBrowserMainPartsAsh::PostMainMessageLoopRun() {
   // ChromeBrowserMainPartsLinux::PostMainMessageLoopRun(). The singleton
   // holds a raw_ptr to PrefService that would otherwise dangle.
   memory::OOMKillsMonitor::GetInstance().Shutdown();
+
+  // Unregister and destroy `system_client_cert_observer_` before
+  // `ChromeBrowserMainPartsLinux::PostMainMessageLoopRun()` runs
+  // `BrowserProcessImpl::StartTearDown()`, which destroys
+  // `SystemNetworkContextManager` and `BrowserPolicyConnectorAsh`.
+  if (system_client_cert_observer_) {
+    if (SystemNetworkContextManager::HasInstance()) {
+      SystemNetworkContextManager::GetInstance()
+          ->SetDefaultURLLoaderNetworkObserverBinder(base::NullCallback());
+    }
+    system_client_cert_observer_.reset();
+  }
 
   // NOTE: Closes ash and destroys `Shell`.
   browser_shutdown::SetShutdownPhase(
@@ -1947,8 +2059,6 @@ void ChromeBrowserMainPartsAsh::PostDestroyThreads() {
   // Destroy DBus services immediately after threads are stopped.
   dbus_services_.reset();
 
-  // This has to be destroyed after DBusServices
-  // (ComponentUpdaterServiceProvider).
   g_browser_process->platform_part()->ShutdownComponentManager();
 
   // BrowserController depends on GlobalFeatures and must be destroyed before
@@ -1976,6 +2086,17 @@ void ChromeBrowserMainPartsAsh::PostDestroyThreads() {
   attestation::AttestationFeatures::Shutdown();
 
   browser_shutdown::SetShutdownPhase(browser_shutdown::ShutdownPhase::kDone);
+
+  if (exit_at_shutdown_done_) {
+    browser_shutdown::RecordShutdownMetrics();
+    RecordLogoutDone();
+#if BUILDFLAG(IS_CHROMEOS_DEVICE)
+    // Normal teardown deletes the crashpad ready file from `AtExitManager`.
+    crash_reporter::DeleteCrashpadIsReadyFile();
+#endif  // BUILDFLAG(IS_CHROMEOS_DEVICE)
+    base::Process::TerminateCurrentProcessImmediately(
+        content::RESULT_CODE_NORMAL_EXIT);
+  }
 }
 
 }  //  namespace ash

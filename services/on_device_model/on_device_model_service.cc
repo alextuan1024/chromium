@@ -10,10 +10,10 @@
 #include "base/task/bind_post_task.h"
 #include "base/task/task_traits.h"
 #include "base/task/thread_pool.h"
-#include "base/timer/elapsed_timer.h"
 #include "base/trace_event/trace_event.h"
 #include "base/types/expected_macros.h"
 #include "base/uuid.h"
+#include "build/build_config.h"
 #include "components/optimization_guide/core/optimization_guide_features.h"
 #include "services/on_device_model/backend.h"
 #include "services/on_device_model/decision/decision_model.h"
@@ -41,6 +41,23 @@ scoped_refptr<Backend> DefaultImpl() {
 #else
   return base::MakeRefCounted<ml::BackendImpl>(fake_ml::GetFakeChromeML());
 #endif  // BUILDFLAG(ENABLE_ML_INTERNAL)
+}
+
+OnDeviceModelLoadModelResult ToLoadModelResultHistogramValue(
+    mojom::LoadModelResult result) {
+  switch (result) {
+    case mojom::LoadModelResult::kSuccess:
+      return OnDeviceModelLoadModelResult::kSuccess;
+    case mojom::LoadModelResult::kGpuBlocked:
+      return OnDeviceModelLoadModelResult::kGpuBlocked;
+    case mojom::LoadModelResult::kFailedToLoadLibrary:
+      return OnDeviceModelLoadModelResult::kFailedToLoadLibrary;
+#if BUILDFLAG(IS_CHROMEOS)
+    case mojom::LoadModelResult::kCrosNeedReboot:
+      return OnDeviceModelLoadModelResult::kCrosNeedReboot;
+#endif  // BUILDFLAG(IS_CHROMEOS)
+  }
+  NOTREACHED();
 }
 
 }  // namespace
@@ -95,6 +112,11 @@ void OnDeviceModelService::LoadModel(
                                    base::TimeTicks::Now() - start);
                              },
                              start));
+  base::UmaHistogramEnumeration(
+      "OnDeviceModel.LoadModelResult",
+      ToLoadModelResultHistogramValue(model_impl.has_value()
+                                          ? mojom::LoadModelResult::kSuccess
+                                          : model_impl.error()));
   if (!model_impl.has_value()) {
     std::move(callback).Run(model_impl.error());
     return;
@@ -137,11 +159,7 @@ void OnDeviceModelService::GetDeviceAndPerformanceInfo(
           [](scoped_refptr<Backend> backend)
               -> std::pair<mojom::DevicePerformanceInfoPtr,
                            mojom::DeviceInfoPtr> {
-            base::ElapsedTimer timer;
-            auto info_pair = backend->GetDeviceAndPerformanceInfo();
-            base::UmaHistogramTimes("OnDeviceModel.BenchmarkDuration",
-                                    timer.Elapsed());
-            return info_pair;
+            return backend->GetDeviceAndPerformanceInfo();
           },
           std::move(backend_ref)),  // Pass the strong reference
       base::BindOnce(

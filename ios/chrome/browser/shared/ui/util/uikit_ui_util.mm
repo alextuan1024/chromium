@@ -5,6 +5,7 @@
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
 
 #import <Accelerate/Accelerate.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <CoreImage/CoreImage.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
@@ -13,6 +14,7 @@
 #import <stdint.h>
 
 #import <cmath>
+#import <string_view>
 
 #import "base/apple/foundation_util.h"
 #import "base/check.h"
@@ -34,6 +36,118 @@
 #import "ui/base/l10n/l10n_util_mac.h"
 #import "ui/base/resource/resource_bundle.h"
 #import "ui/gfx/scoped_cg_context_save_gstate_mac.h"
+
+namespace {
+
+// Tolerance in points for fractional scale rounding when checking whether a
+// keyboard frame spans the screen width and touches the bottom edge.
+constexpr CGFloat kKeyboardFrameTolerance = 1.0;
+
+// Minimum screen-space height in points for a software keyboard to be
+// considered docked on iPad and Regular x Regular layouts (e.g. unfolded
+// foldables). When the software keyboard is collapsed (e.g., with a hardware
+// keyboard connected), UIKit still reports a full-width, bottom-anchored frame
+// for the shortcut / input accessory bar (~79-150pt), whereas a docked
+// keyboard on these layouts is >250pt tall.
+constexpr CGFloat kMinDockedLargeKeyboardHeight = 200.0;
+
+// Returns the first responder in the hierarchy of `view`, if any. Unlike
+// `GetFirstResponderSubview()`, this also returns a view controller that is
+// first responder, as a view controller's root view has it as next responder.
+UIResponder* GetFirstResponderViewOrViewController(UIView* view) {
+  if (view.isFirstResponder) {
+    return view;
+  }
+
+  UIResponder* next_responder = view.nextResponder;
+  if ([next_responder isKindOfClass:[UIViewController class]] &&
+      next_responder.isFirstResponder) {
+    return next_responder;
+  }
+
+  for (UIView* subview in view.subviews) {
+    UIResponder* first_responder =
+        GetFirstResponderViewOrViewController(subview);
+    if (first_responder) {
+      return first_responder;
+    }
+  }
+
+  return nil;
+}
+
+// Maximum scale factor for greyscale images. Limiting output to 1x reduces the
+// size of rendered backing stores (e.g., 64-bit half-float IOSurfaces created
+// by UIKit for CIImage-backed UIImages).
+constexpr CGFloat kMaxGreyImageScale = 1.0;
+
+// Downscales `input_image` from `input_scale` (> `kMaxGreyImageScale`) to
+// `kMaxGreyImageScale`. Normalizes non-zero origins, clamps before scaling to
+// prevent transparent edge bleeding, and crops to an integral rect so `CICrop`
+// does not introduce semi-transparent fractional-pixel borders.
+CIImage* DownscaleCIImageToMaxGreyScale(CIImage* input_image,
+                                        CGRect input_extent,
+                                        CGFloat input_scale) {
+  CHECK_GT(input_scale, kMaxGreyImageScale);
+  const CGFloat inv_scale = kMaxGreyImageScale / input_scale;
+  CGAffineTransform transform =
+      CGAffineTransformMakeScale(inv_scale, inv_scale);
+  if (!CGPointEqualToPoint(input_extent.origin, CGPointZero)) {
+    transform = CGAffineTransformConcat(
+        CGAffineTransformMakeTranslation(-input_extent.origin.x,
+                                         -input_extent.origin.y),
+        transform);
+  }
+  const CGRect scaled_extent = CGRectMake(
+      0, 0,
+      std::ceil((input_extent.size.width * kMaxGreyImageScale) / input_scale),
+      std::ceil((input_extent.size.height * kMaxGreyImageScale) / input_scale));
+  return [[[input_image imageByClampingToExtent]
+      imageByApplyingTransform:transform] imageByCroppingToRect:scaled_extent];
+}
+
+// Creates a greyscale `UIImage` backed by a `CIColorControls` `CIImage` filter
+// graph, downscaling retina inputs to `kMaxGreyImageScale`. Returns nil if the
+// filter graph cannot be constructed.
+UIImage* GreyImageWithCIFilter(UIImage* image) {
+  CIImage* input_image = image.CIImage;
+  if (!input_image) {
+    CGImageRef cg_image = image.CGImage;
+    if (cg_image) {
+      input_image = [CIImage imageWithCGImage:cg_image];
+    }
+  }
+  // Empty `UIImage` instances have neither a `CIImage` nor a `CGImage`.
+  if (!input_image) {
+    return nil;
+  }
+
+  const CGRect input_extent = input_image.extent;
+  const CGFloat input_scale = image.scale;
+  CGFloat output_scale = input_scale;
+  if (input_scale > kMaxGreyImageScale && !CGRectIsInfinite(input_extent) &&
+      !CGRectIsEmpty(input_extent)) {
+    input_image =
+        DownscaleCIImageToMaxGreyScale(input_image, input_extent, input_scale);
+    output_scale = kMaxGreyImageScale;
+  }
+
+  CIFilter* filter = [CIFilter filterWithName:@"CIColorControls"];
+  [filter setValue:input_image forKey:kCIInputImageKey];
+  [filter setValue:@0.0 forKey:kCIInputSaturationKey];
+  CIImage* output_image = filter.outputImage;
+  // Fall back to software rendering if `CIColorControls` fails to produce an
+  // output image.
+  if (!output_image) {
+    return nil;
+  }
+
+  return [UIImage imageWithCIImage:output_image
+                             scale:output_scale
+                       orientation:image.imageOrientation];
+}
+
+}  // namespace
 
 void SetA11yLabelAndUiAutomationName(
     NSObject<UIAccessibilityIdentification>* element,
@@ -103,34 +217,22 @@ UIImage* GreyImage(UIImage* image) {
   DCHECK(image);
 
   if (IsGreyImageCIFilterEnabled()) {
-    static constexpr char kGreyImageCIFilterSuccessHistogram[] =
+    static constexpr std::string_view kGreyImageCIFilterSuccessHistogram =
         "IOS.Snapshots.GreyImageCIFilterSuccess";
-    CIImage* input_image = image.CIImage;
-    if (!input_image && image.CGImage) {
-      input_image = [CIImage imageWithCGImage:image.CGImage];
-    }
-    if (input_image) {
-      CIFilter* filter = [CIFilter filterWithName:@"CIColorControls"];
-      [filter setValue:input_image forKey:kCIInputImageKey];
-      [filter setValue:@0.0 forKey:kCIInputSaturationKey];
-      CIImage* output_image = filter.outputImage;
-      if (output_image) {
-        base::UmaHistogramBoolean(kGreyImageCIFilterSuccessHistogram, true);
-        return [UIImage imageWithCIImage:output_image
-                                   scale:image.scale
-                             orientation:image.imageOrientation];
-      }
+    UIImage* grey_image = GreyImageWithCIFilter(image);
+    base::UmaHistogramBoolean(kGreyImageCIFilterSuccessHistogram,
+                              grey_image != nil);
+    if (grey_image) {
+      return grey_image;
     }
     // Falls back to the software implementation if the hardware filter approach
     // fails for any reason.
-    base::UmaHistogramBoolean(kGreyImageCIFilterSuccessHistogram, false);
   }
 
   UIGraphicsImageRendererFormat* format =
       [UIGraphicsImageRendererFormat preferredFormat];
-  // Grey images, when rendered on the CPU, are non-retina to improve memory
-  // usage.
-  format.scale = 1;
+  // Grey images are non-retina to improve memory usage.
+  format.scale = kMaxGreyImageScale;
   format.opaque = YES;
   CGRect greyImageRect = CGRectMake(0, 0, image.size.width, image.size.height);
   UIGraphicsImageRenderer* renderer =
@@ -196,14 +298,22 @@ CGFloat VisibleKeyboardHeightFromNotification(NSNotification* notification,
   }
 
   // Ignore floating or undocked keyboards (e.g., on iPad), which do not occupy
-  // the bottom edge of the screen. Allow a 1pt tolerance for fractional scale
-  // rounding.
-  constexpr CGFloat kKeyboardFrameTolerance = 1.0;
+  // the bottom edge of the screen.
   CGRect screen_bounds = screen.coordinateSpace.bounds;
   if (CGRectGetWidth(keyboard_frame) <
           CGRectGetWidth(screen_bounds) - kKeyboardFrameTolerance ||
       CGRectGetMaxY(keyboard_frame) <
           CGRectGetMaxY(screen_bounds) - kKeyboardFrameTolerance) {
+    return 0;
+  }
+
+  // Ignore input-accessory-only bars on iPad and Regular x Regular layouts when
+  // the software keyboard is collapsed.
+  const bool is_large_layout =
+      window.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPad ||
+      IsRegularXRegularSizeClass(window.traitCollection);
+  if (is_large_layout &&
+      CGRectGetHeight(keyboard_frame) < kMinDockedLargeKeyboardHeight) {
     return 0;
   }
 
@@ -354,7 +464,7 @@ UIView* GetFirstResponderSubview(UIView* view) {
   return nil;
 }
 
-UIResponder* GetFirstResponder() {
+UIView* GetFirstResponderView() {
   DCHECK(NSThread.isMainThread);
   return GetFirstResponderSubview(GetAnyKeyWindow());
 }
@@ -366,7 +476,8 @@ UIResponder* GetFirstResponderInWindowScene(UIWindowScene* windowScene) {
   }
 
   // First checking the key window for this window scene.
-  UIResponder* responder = GetFirstResponderSubview(windowScene.keyWindow);
+  UIResponder* responder =
+      GetFirstResponderViewOrViewController(windowScene.keyWindow);
   if (responder) {
     return responder;
   }
@@ -375,7 +486,7 @@ UIResponder* GetFirstResponderInWindowScene(UIWindowScene* windowScene) {
     if (window.keyWindow) {
       continue;
     }
-    responder = GetFirstResponderSubview(window);
+    responder = GetFirstResponderViewOrViewController(window);
     if (responder) {
       return responder;
     }
@@ -444,7 +555,7 @@ NSAttributedString* TextForTabCount(int count, CGFloat font_size) {
   }
 
   UIFontWeight weight;
-  if (IsFiveButtonAppBarLayoutEnabled()) {
+  if (IsChromeNextIaEnabled()) {
     weight = UIAccessibilityIsBoldTextEnabled() ? UIFontWeightBlack
                                                 : UIFontWeightHeavy;
   } else {

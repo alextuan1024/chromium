@@ -11,9 +11,7 @@
 #include "components/autofill/core/browser/autofill_field.h"
 #include "components/autofill/core/browser/filling/filling_product.h"
 #include "components/autofill/core/browser/filling/form_autofill_history.h"
-#include "components/autofill/core/browser/foundations/autofill_client.h"
 #include "components/autofill/core/browser/suggestions/suggestion.h"
-#include "components/autofill/core/common/autofill_util.h"
 #include "components/strings/grit/components_strings.h"
 #include "ui/base/l10n/l10n_util.h"
 
@@ -45,29 +43,17 @@ void DisableSuggestionAndDescendants(Suggestion& suggestion) {
 
 }  // namespace
 
-AutocompleteUnrecognizedBehavior GetAcUnrecognizedBehavior(
-    const AutofillClient& autofill_client) {
-  return autofill_client.IsTabInActorMode()
-             ? AutocompleteUnrecognizedBehavior::kSuggestionsAllowed
-             : AutocompleteUnrecognizedBehavior::kSuggestionsSuppressed;
-}
-
 bool SuppressSuggestionsForAutocompleteUnrecognizedField(
-    const AutofillField& field,
-    AutocompleteUnrecognizedBehavior behavior) {
+    const AutofillField& field) {
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
   return false;
 #else
-  return field.ShouldSuppressSuggestionsAndFillingByDefault(behavior);
+  return field.ShouldSuppressSuggestionsAndFillingByDefault();
 #endif  // BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
 }
 
 FillingProduct GetFillingProductFromSuggestionTypes(
-    base::span<const SuggestionType> types,
-    AutofillSuggestionTriggerSource trigger_source) {
-  if (IsAtMemoryTriggerSource(trigger_source)) {
-    return FillingProduct::kAtMemory;
-  }
+    base::span<const SuggestionType> types) {
   for (SuggestionType type : types) {
     if (FillingProduct product = GetFillingProductFromSuggestionType(type);
         product != FillingProduct::kNone) {
@@ -113,7 +99,6 @@ Suggestion CreateUndoSuggestion() {
 
 bool IsManagementFooterOption(const Suggestion& suggestion) {
   switch (suggestion.type) {
-    case SuggestionType::kAtMemoryOpenGemini:
     case SuggestionType::kComposeGoToSettings:
     case SuggestionType::kManageAddress:
     case SuggestionType::kManageAutofillAi:
@@ -135,16 +120,6 @@ bool IsManagementFooterOption(const Suggestion& suggestion) {
     case SuggestionType::kAddressFieldByFieldFilling:
     case SuggestionType::kAllLoyaltyCardsEntry:
     case SuggestionType::kAllSavedPasswordsEntry:
-    case SuggestionType::kAtMemoryAiDisclosure:
-    case SuggestionType::kAtMemoryFetching:
-    case SuggestionType::kAtMemoryGenericError:
-    case SuggestionType::kAtMemoryInactivityNudge:
-    case SuggestionType::kAtMemoryNoConnection:
-    case SuggestionType::kAtMemorySearchAffordance:
-    case SuggestionType::kAtMemorySearchResult:
-    case SuggestionType::kAtMemoryShortcutSettingsPromo:
-    case SuggestionType::kAtMemorySourceAttribution:
-    case SuggestionType::kAutocompleteAtMemoryButton:
     case SuggestionType::kAutocompleteEntry:
     case SuggestionType::kAutofillAiOtherOrders:
     case SuggestionType::kAutofillAiOtherShipments:

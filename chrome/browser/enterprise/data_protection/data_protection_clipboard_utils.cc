@@ -51,6 +51,7 @@
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "ui/base/clipboard/clipboard.h"
 #include "ui/base/clipboard/clipboard_buffer.h"
+#include "ui/base/clipboard/clipboard_format_type.h"
 #include "ui/base/clipboard/clipboard_metadata.h"
 #include "ui/base/clipboard/clipboard_monitor.h"
 #include "ui/base/clipboard/clipboard_observer.h"
@@ -230,7 +231,8 @@ void HandleStringData(
                 base::FeatureList::IsEnabled(
                     enterprise_connectors::kDlpScanPastedImages)) {
               image_blocked = (!clipboard_paste_data.png.empty() ||
-                               !clipboard_paste_data.bitmap.empty()) &&
+                               !clipboard_paste_data.bitmap.empty() ||
+                               !clipboard_paste_data.svg.empty()) &&
                               !result.image_result;
             }
 
@@ -287,17 +289,13 @@ void OnIsClipboardOwnerByContentAnalysis(
 
   Profile* profile = Profile::FromBrowserContext(destination.browser_context());
 
-  // Block pastes if the clipboard data was replaced and
-  // the copy was either permanently blocked or is still actively undergoing an
-  // asynchronous cloud scan.
-  if (metadata.seqno == data_controls::GetLastReplacedClipboardData().seqno) {
-    auto level =
-        data_controls::GetLastReplacedClipboardData().restriction_level;
-    if (level == data_controls::CopyRestrictionLevel::kBlocked ||
-        level == data_controls::CopyRestrictionLevel::kOngoingScan) {
-      std::move(callback).Run(std::nullopt);
-      return;
-    }
+  // Block pastes if the clipboard data was replaced and the copy is still
+  // actively undergoing an asynchronous cloud scan.
+  if (metadata.seqno == data_controls::GetLastReplacedClipboardData().seqno &&
+      data_controls::GetLastReplacedClipboardData().restriction_level ==
+          data_controls::CopyRestrictionLevel::kOngoingScan) {
+    std::move(callback).Run(std::nullopt);
+    return;
   }
 
   if (!profile) {
@@ -361,7 +359,8 @@ void OnCopyDeepScanComplete(
     enterprise_connectors::ContentAnalysisDelegate::Result& result) {
   bool text_blocked = !result.text_results.empty() && !result.text_results[0];
   bool image_blocked = (!clipboard_paste_data.png.empty() ||
-                        !clipboard_paste_data.bitmap.empty()) &&
+                        !clipboard_paste_data.bitmap.empty() ||
+                        !clipboard_paste_data.svg.empty()) &&
                        !result.image_result;
 
   if (text_blocked || image_blocked) {
@@ -477,9 +476,11 @@ void CopyIfAllowedByContentAnalysis(
     delegate_data.initiating_frame_id = rfh->GetGlobalId();
   }
 
-  // Write a placeholder to the OS clipboard while the scan is ongoing.
-  // The original data is saved to be pasted if the user pastes in the same tab.
-  {
+  // Only a scan that holds the copy back needs a placeholder on the OS
+  // clipboard and the copied data tracked as being scanned. An audit-only
+  // scan lets the copy through before this function returns.
+  if (delegate_data.settings.block_until_verdict ==
+      enterprise_connectors::BlockUntilVerdict::kBlock) {
     data_controls::LastReplacedClipboardDataObserver::GetInstance()
         ->AddDataToNextSeqno(data,
                              data_controls::CopyRestrictionLevel::kOngoingScan);
@@ -722,7 +723,17 @@ bool ReplaceClipboardDataIfRequired(
   // profile being closed.
   const data_controls::LastReplacedClipboardData& replaced_data =
       data_controls::GetLastReplacedClipboardData();
-  if (!source.browser_context || metadata.seqno != replaced_data.seqno) {
+  if (metadata.seqno != replaced_data.seqno) {
+    return true;
+  }
+  // A blocked copy's placeholder should always be pasted as-is without
+  // restoring the original data or running paste content analysis, even if
+  // the source tab has since been closed.
+  if (replaced_data.restriction_level ==
+      data_controls::CopyRestrictionLevel::kBlocked) {
+    return false;
+  }
+  if (!source.browser_context) {
     return true;
   }
   if (!CanRestoreReplacedClipboardData(replaced_data,
@@ -1108,7 +1119,8 @@ void PasteFromGeminiIfAllowedByContentAnalysis(
         enterprise_connectors::ContentAnalysisDelegate::IsEnabled(
             profile, GetUrlFromRenderFrameHost(destination), &dialog_data,
             enterprise_connectors::AnalysisConnector::BULK_DATA_ENTRY)) {
-      dialog_data.text.push_back(std::move(data));
+      dialog_data.text.emplace_back(ui::ClipboardFormatType::PlainTextType(),
+                                    std::move(data));
       dialog_data.reason =
           enterprise_connectors::ContentAnalysisRequest::CLIPBOARD_PASTE;
       dialog_data.initiating_frame_id = destination->GetGlobalId();

@@ -40,7 +40,7 @@ struct TestCase {
 
   TestCase& TabletMode();
 
-  TestCase& SetLocale(const std::string& locale);
+  TestCase& SetLocale(const base::i18n::LanguageTag& locale);
 
   TestCase& SetCountry(const std::string& country);
 
@@ -55,8 +55,6 @@ struct TestCase {
   TestCase& EnableArc();
 
   TestCase& Offline();
-
-  TestCase& EnableConflictDialog();
 
   TestCase& DisableNativeSmb();
 
@@ -82,8 +80,6 @@ struct TestCase {
 
   TestCase& EnableFileTransferConnector();
 
-  TestCase& EnableFileTransferConnectorNewUX();
-
   TestCase& FileTransferConnectorReportOnlyMode();
 
   TestCase& BypassRequiresJustification();
@@ -97,8 +93,6 @@ struct TestCase {
   TestCase& FeatureIds(const std::vector<std::string>& ids);
 
   TestCase& EnableBulkPinning();
-
-  TestCase& EnableDriveShortcuts();
 
   TestCase& SetDeviceMode(DeviceMode device_mode);
 

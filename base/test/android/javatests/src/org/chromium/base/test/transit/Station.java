@@ -13,6 +13,8 @@ import android.graphics.Rect;
 import android.os.Build;
 import android.view.View;
 
+import com.google.errorprone.annotations.CheckReturnValue;
+
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 
@@ -38,7 +40,7 @@ public abstract class Station<HostActivityT extends Activity> extends Conditiona
     private static int sLastStationId;
 
     private final int mId;
-    private final List<Facility<?>> mDefaultFacilities = new ArrayList<>();
+    private final List<ConditionalState> mDefaultChildren = new ArrayList<>();
     private final String mName;
     private final @Nullable Class<HostActivityT> mActivityClass;
 
@@ -62,20 +64,44 @@ public abstract class Station<HostActivityT extends Activity> extends Conditiona
     }
 
     /**
-     * Declare a Facility that is entered together with this Station in every Trip to it.
+     * Declare a child ({@link Facility} or {@link State}) that is entered together with this
+     * Station in every Trip to it, with this Station as its parent if it has none.
      *
      * <p>Call before the Station is transitioned to, e.g. in its constructor. Passing the same
-     * Facility to {@link TripBuilder#arriveAt(Station, Facility[])} as well is fine; it is entered
-     * once.
+     * child explicitly in the Trip (e.g. via {@link TripBuilder#arriveAt(Station, Facility[])} or
+     * {@link Outcome#and(State)}) is fine; it is entered once. Skip it on a specific Trip with
+     * {@link Outcome#withoutDefaultChild(ConditionalState)}.
      */
-    protected <FacilityT extends Facility<?>> FacilityT declareDefaultFacility(FacilityT facility) {
+    protected <ChildT extends ConditionalState> ChildT declareDefaultChild(ChildT child) {
         assertInPhase(Phase.NEW);
-        mDefaultFacilities.add(facility);
-        return facility;
+        assert child instanceof Facility<?> || child instanceof State
+                : String.format(
+                        "Default child of %s must be a Facility or State, not %s", this, child);
+        child.assertInPhase(Phase.NEW);
+        mDefaultChildren.add(child);
+        return child;
     }
 
-    List<Facility<?>> getDefaultFacilities() {
-        return mDefaultFacilities;
+    List<ConditionalState> getDefaultChildren() {
+        return mDefaultChildren;
+    }
+
+    /**
+     * Returns the ACTIVE Facility of this Station that is an instance of |facilityClass|, or null
+     * if there is none. Asserts there is at most one.
+     */
+    public <FacilityT extends Facility<?>> @Nullable FacilityT getActiveFacility(
+            Class<FacilityT> facilityClass) {
+        FacilityT found = null;
+        for (ConditionalState child : getActiveChildren()) {
+            if (!facilityClass.isInstance(child)) continue;
+            assert found == null
+                    : String.format(
+                            "%s has more than one active %s: %s and %s",
+                            getName(), facilityClass.getSimpleName(), found, child);
+            found = facilityClass.cast(child);
+        }
+        return found;
     }
 
     @Override
@@ -142,6 +168,34 @@ public abstract class Station<HostActivityT extends Activity> extends Conditiona
         }
     }
 
+    void requireToBeRecreatedInSameTask(Station<?> originStation) {
+        assertInPhase(Phase.NEW);
+        originStation.assertInPhase(Phase.ACTIVE);
+        assert mActivityElement != null
+                : String.format(
+                        "%s must declare an ActivityElement to recreate an Activity", getName());
+        ActivityElement<? extends Activity> originActivityElement =
+                originStation.getActivityElement();
+        assert originActivityElement != null
+                : String.format(
+                        "%s must have an ActivityElement to recreate its Activity",
+                        originStation.getName());
+        Activity originActivity = originActivityElement.value();
+        Class<?> declaredClass = mActivityElement.getActivityClass();
+        Class<?> originClass = originActivity.getClass();
+        assert declaredClass.isInstance(originActivity)
+                : String.format(
+                        "%s's Activity %s is not an instance of %s's Activity class %s",
+                        originStation.getName(),
+                        originActivity,
+                        getName(),
+                        declaredClass.getCanonicalName());
+        if (!declaredClass.equals(originClass)) {
+            mActivityElement.allowSubclasses();
+        }
+        mActivityElement.requireToBeRecreatedInSameTask(originActivity);
+    }
+
     /**
      * Resolve this Station's Activity to |activity| instead of searching for one by class.
      *
@@ -178,20 +232,45 @@ public abstract class Station<HostActivityT extends Activity> extends Conditiona
         runTo(() -> getActivity().finish()).reachLastStop();
     }
 
+    /**
+     * Start a Trip that recreates the Activity associated with this Station via {@link
+     * Activity#recreate()}.
+     *
+     * <p>The destination must be reached with {@link Outcome#inRecreatedActivity()}, e.g. {@code
+     * station.recreateActivityTo().reach(Outcome.enter(destination).inRecreatedActivity())}.
+     * Otherwise the destination matches the origin Activity, which is still RESUMED until the
+     * relaunch posted by {@link Activity#recreate()} runs.
+     *
+     * @see Outcome#inRecreatedActivity()
+     */
+    @CheckReturnValue
+    public TripBuilder recreateActivityTo() {
+        assert mActivityElement != null;
+        return runOnUiThreadTo(() -> getActivity().recreate());
+    }
+
     /** Brings the task of the associated Activity to front and waits until it has focus. */
     public void bringWindowToFront() {
+        bringWindowToFront(/* possiblyAlreadyFulfilled= */ false);
+    }
+
+    /**
+     * Brings the task of the associated Activity to front and waits until it has focus.
+     *
+     * @param possiblyAlreadyFulfilled Whether the window may already have focus before bringing it
+     *     to front.
+     */
+    public void bringWindowToFront(boolean possiblyAlreadyFulfilled) {
         assert mActivityElement != null;
-        mActivityElement
-                .bringWindowToFrontTo()
-                .waitFor(
-                        SimpleConditions.instrumentationThreadCondition(
-                                String.format("%s has window focus", getName()),
-                                mActivityElement,
-                                activity ->
-                                        whether(
-                                                activity.getWindow()
-                                                        .getDecorView()
-                                                        .hasWindowFocus())));
+        TripBuilder trip = mActivityElement.bringWindowToFrontTo();
+        if (possiblyAlreadyFulfilled) {
+            trip = trip.withPossiblyAlreadyFulfilled();
+        }
+        trip.waitFor(
+                SimpleConditions.instrumentationThreadCondition(
+                        String.format("%s has window focus", getName()),
+                        mActivityElement,
+                        activity -> whether(activity.getWindow().getDecorView().hasWindowFocus())));
     }
 
     /**

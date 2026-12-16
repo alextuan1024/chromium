@@ -3,12 +3,18 @@
 // found in the LICENSE file.
 #include "chrome/browser/ui/views/send_tab_to_self/send_tab_to_self_bubble_controller.h"
 
+#include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
 #include "base/feature_list.h"
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
+#include "base/memory/weak_ptr.h"
 #include "base/notreached.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/types/expected.h"
 #include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/send_tab_to_self/send_tab_to_self_page_handler.h"
@@ -17,12 +23,15 @@
 #include "chrome/browser/sync/sync_service_factory.h"
 #include "chrome/browser/ui/actions/chrome_action_id.h"
 #include "chrome/browser/ui/browser_actions.h"
+#include "chrome/browser/ui/browser_element_identifiers.h"
 #include "chrome/browser/ui/browser_window.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
-#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+#include "chrome/browser/ui/interaction/browser_elements.h"
 #include "chrome/browser/ui/send_tab_to_self/send_tab_to_self_util.h"
+#include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/toolbar_button_provider.h"
 #include "chrome/browser/ui/views/location_bar/location_bar_bubble_delegate_view.h"
+#include "chrome/browser/ui/views/profiles/avatar_toolbar_button.h"
 #include "chrome/browser/ui/views/send_tab_to_self/send_tab_to_self_device_picker_bubble_view.h"
 #include "chrome/browser/ui/views/send_tab_to_self/send_tab_to_self_no_target_device_bubble_view.h"
 #include "chrome/browser/ui/views/toolbar/avatar_toolbar_button_interface.h"
@@ -36,15 +45,33 @@
 #include "components/sync/service/sync_service.h"
 #include "components/sync_device_info/device_info.h"
 #include "components/sync_device_info/remote_device_info.h"
+#include "components/tabs/public/tab_interface.h"
+#include "content/public/browser/visibility.h"
 #include "content/public/browser/web_contents.h"
+#include "ui/base/base_window.h"
+#include "ui/base/interaction/element_identifier.h"
+#include "ui/base/interaction/element_tracker.h"
 #include "ui/base/mojom/window_open_disposition.mojom-shared.h"
 #include "ui/base/window_open_disposition_utils.h"
 #include "ui/events/event.h"
+#include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/size.h"
+#include "ui/gfx/native_ui_types.h"
+#include "ui/gfx/native_ui_util.h"
+#include "ui/views/bubble/bubble_anchor.h"
+#include "ui/views/bubble/bubble_border.h"
 #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+#include "ui/views/view.h"
+#include "ui/views/view_utils.h"
 #include "ui/views/widget/widget.h"
 
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
-#include "chrome/browser/ui/views/send_tab_to_self/send_tab_to_self_promo_bubble_view.h"
+#include "chrome/browser/ui/signin/promos/bubble_signin_promo_delegate.h"
+#include "chrome/browser/ui/signin/promos/bubble_signin_promo_dialog_view.h"
+#include "chrome/grit/branded_strings.h"
+#include "chrome/grit/browser_resources.h"
+#include "chrome/grit/generated_resources.h"
+#include "components/signin/public/base/signin_metrics.h"
 #endif
 
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
@@ -56,12 +83,82 @@ namespace send_tab_to_self {
 namespace {
 
 bool ShouldAnchorBubbleToAvatarPill(EntryPointDisplayReason reason) {
-  if (reason != EntryPointDisplayReason::kOfferSignIn &&
-      reason != EntryPointDisplayReason::kOfferReauth) {
-    return false;
+  switch (reason) {
+    case EntryPointDisplayReason::kOfferFeature:
+      return false;
+    case EntryPointDisplayReason::kOfferSignIn:
+    case EntryPointDisplayReason::kOfferReauth:
+    case EntryPointDisplayReason::kInformNoTargetDevice:
+      return base::FeatureList::IsEnabled(
+          kSendTabToSelfAnchorPromosToProfilePill);
   }
-  return base::FeatureList::IsEnabled(kSendTabToSelfAnchorPromosToProfilePill);
+  NOTREACHED();
 }
+
+struct ResolvedBubbleAnchor {
+  views::BubbleAnchor anchor;
+  bool float_in_browser_window = false;
+};
+
+PinnedToolbarActions* GetPinnedToolbarActions(BrowserWindowInterface* browser) {
+  if (!browser ||
+      browser->GetType() != BrowserWindowInterface::Type::TYPE_NORMAL) {
+    return nullptr;
+  }
+  ToolbarButtonProvider* const provider = ToolbarButtonProvider::From(browser);
+  return provider ? provider->GetPinnedToolbarActions() : nullptr;
+}
+
+// Resolves a fallback anchor when the primary anchor lookup failed or the
+// avatar button is unavailable (e.g. in a popup window).
+ResolvedBubbleAnchor ResolveFallbackAnchor(EntryPointDisplayReason reason,
+                                           BrowserWindowInterface* browser) {
+  if (!browser) {
+    return {};
+  }
+  if (ShouldAnchorBubbleToAvatarPill(reason)) {
+    // Float the bubble in the center of the browser window when no avatar
+    // anchor is available, matching other sign-in promos.
+    if (BrowserView* browser_view =
+            BrowserView::GetBrowserViewForBrowser(browser)) {
+      return {views::BubbleAnchor(browser_view),
+              /*float_in_browser_window=*/true};
+    }
+  } else if (ToolbarButtonProvider* toolbar_button_provider =
+                 ToolbarButtonProvider::From(browser)) {
+    return {toolbar_button_provider->GetBubbleAnchor(kActionSendTabToSelf),
+            /*float_in_browser_window=*/false};
+  }
+  if (BrowserElements* elements = BrowserElements::From(browser)) {
+    for (const ui::ElementIdentifier id :
+         {kToolbarAvatarButtonElementId, kLocationBarElementId}) {
+      if (ui::TrackedElement* element = elements->GetElement(id)) {
+        return {views::BubbleAnchor(element),
+                /*float_in_browser_window=*/false};
+      }
+    }
+  }
+  return {};
+}
+
+#if BUILDFLAG(ENABLE_DICE_SUPPORT)
+std::unique_ptr<LocationBarBubbleDelegateView> CreateSignInPromoBubbleView(
+    views::BubbleAnchor anchor,
+    content::WebContents& web_contents,
+    base::WeakPtr<SendTabToSelfBubbleController> controller,
+    ShareEntryPoint entry_point) {
+  auto delegate = std::make_unique<DefaultBubbleSignInPromoDelegate>(
+      web_contents, signin_metrics::AccessPoint::kSendTabToSelfPromo,
+      base::BindOnce(&SendTabToSelfBubbleController::ShowBubble,
+                     std::move(controller), entry_point));
+  return std::make_unique<BubbleSignInPromoDialogView>(
+      std::move(anchor), &web_contents,
+      signin_metrics::AccessPoint::kSendTabToSelfPromo, std::move(delegate),
+      IDS_SEND_TAB_TO_SELF_SIGN_IN_PROMO_TITLE,
+      IDS_SEND_TAB_TO_SELF_VERIFY_ITS_YOU_PROMO_TITLE,
+      IDR_INSTANT_HANDOFF_ILLUSTRATION);
+}
+#endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
 
 }  // namespace
 
@@ -71,6 +168,10 @@ SendTabToSelfBubbleController::~SendTabToSelfBubbleController() {
 
 void SendTabToSelfBubbleController::HideBubble() {
   target_device_list_waiter_.reset();
+  if (avatar_anchor_weak_ptr_factory_.HasWeakPtrs()) {
+    avatar_anchor_weak_ptr_factory_.InvalidateWeakPtrs();
+    entry_point_ = std::nullopt;
+  }
   if (send_tab_to_self_bubble_view_ &&
       send_tab_to_self_bubble_view_->GetWidget()) {
     send_tab_to_self_bubble_view_->GetWidget()->Close();
@@ -78,8 +179,9 @@ void SendTabToSelfBubbleController::HideBubble() {
 }
 
 void SendTabToSelfBubbleController::ShowBubble(ShareEntryPoint entry_point) {
-  // Avoid re-creation if a bubble is already being shown for this controller.
-  if (IsBubbleShown()) {
+  // Avoid re-creation if a bubble is already being shown or waiting on the
+  // avatar button anchor for this controller.
+  if (IsBubbleShown() || avatar_anchor_weak_ptr_factory_.HasWeakPtrs()) {
     return;
   }
 
@@ -101,9 +203,7 @@ void SendTabToSelfBubbleController::ShowBubble(ShareEntryPoint entry_point) {
 
 void SendTabToSelfBubbleController::ShowBubbleImpl(
     EntryPointDisplayReason reason) {
-  BrowserWindowInterface* browser =
-      GlobalBrowserCollection::GetInstance()->FindBrowserWithTab(
-          &GetWebContents());
+  BrowserWindowInterface* browser = FindBrowser();
 
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
   if (ShouldShowNoTargetDeviceQrBubble(reason, browser)) {
@@ -126,10 +226,31 @@ void SendTabToSelfBubbleController::ShowBubbleImpl(
   if (browser) {
     browser_weak_ptr = browser->GetWeakPtr();
     if (ShouldAnchorBubbleToAvatarPill(reason)) {
-      anchor = AvatarToolbarButtonInterface::GetBubbleAnchor(*browser);
+      if (AvatarToolbarButtonInterface::CanShowForProfile(GetProfile())) {
+        if (ToolbarButtonProvider* toolbar_button_provider =
+                ToolbarButtonProvider::From(browser)) {
+          if (AvatarToolbarButtonInterface* avatar_button =
+                  toolbar_button_provider->GetAvatarToolbarButtonInterface()) {
+            avatar_button->RunWhenVisible(base::BindOnce(
+                &SendTabToSelfBubbleController::ShowBubbleWithAvatarAnchor,
+                avatar_anchor_weak_ptr_factory_.GetWeakPtr(), reason,
+                browser_weak_ptr));
+            return;
+          }
+        } else if (BrowserElements* browser_elements =
+                       BrowserElements::From(browser)) {
+          anchor = views::BubbleAnchor(
+              browser_elements->GetElement(kToolbarAvatarButtonElementId));
+        }
+      }
+      if (anchor.IsNull()) {
+        ShowBubbleWithAnchor(
+            reason, browser_weak_ptr,
+            base::unexpected(GetAnchorFailureReason::kAnchorNotFound));
+        return;
+      }
     } else if (PinnedToolbarActions* pinned_toolbar_actions =
-                   BrowserWindow::FromBrowser(browser)
-                       ->GetPinnedToolbarActions()) {
+                   GetPinnedToolbarActions(browser)) {
       // Show the toolbar action button.
       pinned_toolbar_actions->ShowActionEphemerallyInToolbar(
           kActionSendTabToSelf, true);
@@ -140,30 +261,91 @@ void SendTabToSelfBubbleController::ShowBubbleImpl(
                          browser_weak_ptr));
       return;
     } else {
-      anchor = ToolbarButtonProvider::From(browser)->GetBubbleAnchor(
-          kActionSendTabToSelf);
+      anchor = ResolveFallbackAnchor(reason, browser).anchor;
     }
   }
 
   ShowBubbleWithAnchor(reason, browser_weak_ptr, std::move(anchor));
 }
 
+void SendTabToSelfBubbleController::ShowBubbleWithAvatarAnchor(
+    EntryPointDisplayReason requested_reason,
+    base::WeakPtr<BrowserWindowInterface> browser,
+    views::BubbleAnchor anchor,
+    base::ScopedClosureRunner keep_visible) {
+  // While `RunWhenVisible()` was pending asynchronously, the browser may have
+  // closed, another bubble may have opened, or the tab may have moved to
+  // another window. Only clear `entry_point_` when no other bubble is active.
+  // Hiding the tab while the request is pending already cancels it via
+  // `OnVisibilityChanged()`. The current visibility is not checked here since
+  // the promo may be requested for a background tab (e.g. from the tab context
+  // menu).
+  if (!browser || IsBubbleShown() || FindBrowser() != browser.get()) {
+    if (!IsBubbleShown()) {
+      entry_point_ = std::nullopt;
+    }
+    return;
+  }
+
+  // Re-check the display reason in case auth or device state changed while
+  // waiting for the avatar button to pop out; constructing the requested promo
+  // view after state changes can hit `NOTREACHED()` or `CHECK()`, or bypass
+  // `ShouldShowNoTargetDeviceQrBubble()`.
+  if (GetEntryPointDisplayReason() != requested_reason) {
+    entry_point_ = std::nullopt;
+    return;
+  }
+
+  // Fall back to floating in `BrowserView` if `RunWhenVisible()` returned a
+  // null anchor or a non-`AvatarToolbarButton` container view (e.g. a hidden
+  // avatar button in an app window).
+  if (anchor.IsNull() ||
+      (anchor.GetIfView() &&
+       !views::IsViewClass<AvatarToolbarButton>(anchor.GetIfView()))) {
+    keep_visible.RunAndReset();
+    ShowBubbleWithAnchor(
+        requested_reason, browser,
+        base::unexpected(GetAnchorFailureReason::kAnchorNotFound));
+    return;
+  }
+
+  keep_avatar_anchor_visible_ = std::move(keep_visible);
+  ShowBubbleWithAnchor(requested_reason, browser, std::move(anchor));
+}
+
 void SendTabToSelfBubbleController::ShowBubbleWithAnchor(
     EntryPointDisplayReason reason,
     base::WeakPtr<BrowserWindowInterface> browser,
     BubbleAnchorResult anchor) {
+  bool float_in_browser_window = false;
   if (!anchor.has_value()) {
-    if (!browser) {
+    ResolvedBubbleAnchor fallback =
+        ResolveFallbackAnchor(reason, browser.get());
+    if (fallback.anchor.IsNull()) {
+      anchor = views::BubbleAnchor();
+      float_in_browser_window = ShouldAnchorBubbleToAvatarPill(reason);
+    } else {
+      anchor = std::move(fallback.anchor);
+      float_in_browser_window = fallback.float_in_browser_window;
+    }
+  }
+
+  // If no anchor with a widget was resolved, require a valid browser native
+  // window to parent the bubble on before recording metrics.
+  const views::View* anchor_view = anchor->GetIfView();
+  const bool anchor_lacks_widget =
+      anchor->IsNull() || (anchor_view && !anchor_view->GetWidget());
+  gfx::NativeWindow fallback_parent_window = gfx::NativeWindow();
+  if (anchor_lacks_widget) {
+    if (browser && browser->GetWindow()) {
+      fallback_parent_window = browser->GetWindow()->GetNativeWindow();
+    }
+    if (!fallback_parent_window) {
+      if (!IsBubbleShown()) {
+        entry_point_ = std::nullopt;
+      }
       return;
     }
-    // PinnedToolbarActions failed to find an anchor. Try ToolbarButtonProvider
-    // as it has fallback anchor logic.
-    auto new_anchor = ToolbarButtonProvider::From(browser.get())
-                          ->GetBubbleAnchor(kActionSendTabToSelf);
-    if (new_anchor.IsNull()) {
-      return;
-    }
-    anchor = new_anchor;
   }
 
   size_t device_count = 0;
@@ -185,8 +367,10 @@ void SendTabToSelfBubbleController::ShowBubbleWithAnchor(
     case send_tab_to_self::EntryPointDisplayReason::kOfferSignIn:
     case send_tab_to_self::EntryPointDisplayReason::kOfferReauth:
 #if BUILDFLAG(ENABLE_DICE_SUPPORT)
-      bubble_view = std::make_unique<SendTabToSelfSignInPromoBubbleView>(
-          std::move(anchor.value()), &GetWebContents());
+      bubble_view = CreateSignInPromoBubbleView(
+          std::move(anchor.value()), GetWebContents(),
+          weak_ptr_factory_.GetWeakPtr(),
+          entry_point_.value_or(ShareEntryPoint::kShareSheet));
       break;
 #else
       NOTREACHED()
@@ -196,6 +380,30 @@ void SendTabToSelfBubbleController::ShowBubbleWithAnchor(
       bubble_view = std::make_unique<SendTabToSelfNoTargetDeviceBubbleView>(
           std::move(anchor.value()), &GetWebContents());
       break;
+  }
+  if (float_in_browser_window) {
+    bubble_view->SetArrow(views::BubbleBorder::FLOAT);
+  }
+  if (!bubble_view->anchor_widget()) {
+    gfx::NativeWindow native_window = fallback_parent_window;
+    if (!native_window && browser && browser->GetWindow()) {
+      native_window = browser->GetWindow()->GetNativeWindow();
+    }
+    if (!native_window) {
+      if (!IsBubbleShown()) {
+        entry_point_ = std::nullopt;
+      }
+      return;
+    }
+    bubble_view->set_parent_window(gfx::GetViewForWindow(native_window));
+    if (bubble_view->GetAnchorRect().IsEmpty() && browser &&
+        browser->GetWindow()) {
+      const gfx::Rect window_bounds = browser->GetWindow()->GetBounds();
+      bubble_view->SetAnchorRect(
+          float_in_browser_window
+              ? window_bounds
+              : gfx::Rect(window_bounds.top_right(), gfx::Size()));
+    }
   }
   send_tab_to_self_bubble_view_ = bubble_view.get();
   views::Widget* widget =
@@ -209,13 +417,14 @@ void SendTabToSelfBubbleController::ShowBubbleWithAnchor(
       LocationBarBubbleDelegateView::USER_GESTURE);
 
   if (browser) {
-    send_tab_to_self_action_item_ = actions::ActionManager::Get().FindAction(
-        kActionSendTabToSelf,
-        BrowserActions::From(browser.get())->root_action_item());
-    // The toolbar might not have this action button (e.g. non-normal browser
-    // windows).
-    if (send_tab_to_self_action_item_) {
-      send_tab_to_self_action_item_->SetIsShowingBubble(true);
+    if (auto* browser_actions = BrowserActions::From(browser.get())) {
+      send_tab_to_self_action_item_ = actions::ActionManager::Get().FindAction(
+          kActionSendTabToSelf, browser_actions->root_action_item());
+      // The toolbar might not have this action button (e.g. non-normal browser
+      // windows).
+      if (send_tab_to_self_action_item_) {
+        send_tab_to_self_action_item_->SetIsShowingBubble(true);
+      }
     }
   }
 }
@@ -243,6 +452,12 @@ Profile* SendTabToSelfBubbleController::GetProfile() {
   return Profile::FromBrowserContext(GetWebContents().GetBrowserContext());
 }
 
+BrowserWindowInterface* SendTabToSelfBubbleController::FindBrowser() {
+  tabs::TabInterface* tab =
+      tabs::TabInterface::MaybeGetFromContents(&GetWebContents());
+  return tab ? tab->GetBrowserWindowInterface() : nullptr;
+}
+
 std::optional<send_tab_to_self::EntryPointDisplayReason>
 SendTabToSelfBubbleController::GetEntryPointDisplayReason() {
   return send_tab_to_self::GetEntryPointDisplayReason(&GetWebContents());
@@ -264,6 +479,7 @@ void SendTabToSelfBubbleController::OnDeviceSelected(
       base::BindOnce(&OnSendTabToDeviceComplete, GetWebContents().GetWeakPtr(),
                      device_name, form_factor),
       entry_point_.value_or(ShareEntryPoint::kShareSheet));
+  NotifySendTabToSelfSent(&GetWebContents());
 }
 
 void SendTabToSelfBubbleController::OnManageDevicesClicked(
@@ -275,7 +491,21 @@ void SendTabToSelfBubbleController::OnManageDevicesClicked(
 }
 
 void SendTabToSelfBubbleController::PrimaryPageChanged(content::Page& page) {
+  // Keep avatar-pill-anchored promo bubbles (sign-in, reauth, and
+  // no-target-device) open across same-tab navigations, consistent with other
+  // profile-pill promos.
+  if (is_bubble_anchored_to_avatar_pill_) {
+    return;
+  }
   HideBubble();
+}
+
+void SendTabToSelfBubbleController::OnVisibilityChanged(
+    content::Visibility visibility) {
+  if (visibility == content::Visibility::HIDDEN &&
+      avatar_anchor_weak_ptr_factory_.HasWeakPtrs()) {
+    HideBubble();
+  }
 }
 
 void SendTabToSelfBubbleController::OnWidgetDestroying(views::Widget* widget) {
@@ -288,18 +518,15 @@ void SendTabToSelfBubbleController::OnWidgetDestroying(views::Widget* widget) {
   }
   if (is_bubble_anchored_to_avatar_pill_) {
     is_bubble_anchored_to_avatar_pill_ = false;
+    keep_avatar_anchor_visible_.RunAndReset();
     return;
   }
-  BrowserWindowInterface* browser =
-      GlobalBrowserCollection::GetInstance()->FindBrowserWithTab(
-          &GetWebContents());
+  BrowserWindowInterface* browser = FindBrowser();
   if (browser) {
     // Runs while the widget is being destroyed, which happens as the window
     // goes away.
-    BrowserWindow* const browser_window = BrowserWindow::FromBrowser(browser);
     if (PinnedToolbarActions* pinned_toolbar_actions =
-            browser_window ? browser_window->GetPinnedToolbarActions()
-                           : nullptr) {
+            GetPinnedToolbarActions(browser)) {
       // Hide the toolbar action button.
       pinned_toolbar_actions->ShowActionEphemerallyInToolbar(
           kActionSendTabToSelf, false);

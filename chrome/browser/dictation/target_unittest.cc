@@ -5,13 +5,17 @@
 #include "chrome/browser/dictation/target.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "base/functional/callback_helpers.h"
-#include "base/test/scoped_feature_list.h"
+#include "base/test/bind.h"
 #include "base/test/test_future.h"
-#include "chrome/browser/dictation/features.h"
+#include "chrome/browser/dictation/callback_target.h"
+#include "chrome/browser/dictation/dictation_context_fetcher.h"
+#include "chrome/browser/dictation/dom_target.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
+#include "components/tabs/public/mock_tab_interface.h"
 #include "content/public/browser/editable_level.h"
 #include "content/public/browser/focused_node_details.h"
 #include "content/public/browser/global_dom_node_id.h"
@@ -24,9 +28,11 @@ namespace dictation {
 
 namespace {
 
-class TestTarget : public Target {
+class TestTarget : public DomTarget {
  public:
-  using Target::Target;
+  explicit TestTarget(const TargetDetails& target_details,
+                      bool show_partials = false)
+      : DomTarget(target_details, show_partials) {}
 
   const std::u16string& last_sent_composition() const {
     return last_sent_composition_;
@@ -176,7 +182,7 @@ TEST_F(DictationTargetTest, FocusChangeDuringComposition) {
             gfx::Range::InvalidRange());
   EXPECT_EQ(target.last_sent_commit(), u"");
 
-  target.OnFocusChanged(MakeFocusChange(2));
+  target.OnFocusChangedInPage(MakeFocusChange(2));
 
   // Focus was lost, so we don't update the composition.
   target.SetComposition(u"AB", true);
@@ -201,7 +207,7 @@ TEST_F(DictationTargetTest, FocusChangeDuringCompositionWithRewrite) {
             gfx::Range::InvalidRange());
   EXPECT_EQ(target.last_sent_commit(), u"");
 
-  target.OnFocusChanged(MakeFocusChange(2));
+  target.OnFocusChangedInPage(MakeFocusChange(2));
 
   // Focus was lost, so we don't update the composition.
   target.SetComposition(u"AB", true);
@@ -223,7 +229,7 @@ TEST_F(DictationTargetTest, FocusChangeBeforeComposition) {
 
   // If we haven't started composing yet, focus changes don't disrupt our
   // ability to compose later.
-  target.OnFocusChanged(MakeFocusChange(2));
+  target.OnFocusChangedInPage(MakeFocusChange(2));
 
   target.SetComposition(u"A", true);
   EXPECT_EQ(target.last_sent_composition(), u"A");
@@ -292,7 +298,7 @@ TEST_F(DictationTargetTest, RichlyEditableNewlinePasteFallbackWithFocusLoss) {
   EXPECT_EQ(target.last_sent_commit(), u"");
   EXPECT_EQ(target.last_sent_paste(), u"");
 
-  target.OnFocusChanged(MakeFocusChange(2));
+  target.OnFocusChangedInPage(MakeFocusChange(2));
 
   // As the composition was cleared before the focus change committed anything,
   // the entire text should be pasted.
@@ -311,7 +317,7 @@ TEST_F(DictationTargetTest, RichlyEditableFocusLossBeforeNewline) {
   EXPECT_EQ(target.last_sent_commit(), u"");
   EXPECT_EQ(target.last_sent_paste(), u"");
 
-  target.OnFocusChanged(MakeFocusChange(2));
+  target.OnFocusChangedInPage(MakeFocusChange(2));
 
   // As the composition was committed by the focus change, only the remaining
   // text should be pasted.
@@ -337,12 +343,9 @@ TEST_F(DictationTargetTest, NonRichlyEditableNewlineNoPasteFallback) {
 }
 
 TEST_F(DictationTargetTest, AsyncCompositionQueuesMostRecentPartial) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitAndEnableFeatureWithParameters(
-      kDictation, {{"show_partials", "true"}});
-
   content::GlobalDOMNodeId target_id = MockTargetInMainFrame(1);
-  TestTarget target(TargetDetails(target_id, /*richly_editable=*/false));
+  TestTarget target(TargetDetails(target_id, /*richly_editable=*/false),
+                    /*show_partials=*/true);
   target.ManuallyCompleteCompositionCallbacks();
 
   target.SetComposition(u"A", false);
@@ -359,6 +362,24 @@ TEST_F(DictationTargetTest, AsyncCompositionQueuesMostRecentPartial) {
 
   // "ABC" completes.
   target.RunPendingCallback();
+}
+
+TEST_F(DictationTargetTest, PartialCompositionIgnoredWhenShowPartialsFalse) {
+  content::GlobalDOMNodeId target_id = MockTargetInMainFrame(1);
+  TestTarget target(TargetDetails(target_id, /*richly_editable=*/false),
+                    /*show_partials=*/false);
+
+  target.SetComposition(u"partial", /*is_final=*/false);
+  EXPECT_EQ(target.last_sent_composition(), u"");
+}
+
+TEST_F(DictationTargetTest, PartialCompositionSentWhenShowPartialsTrue) {
+  content::GlobalDOMNodeId target_id = MockTargetInMainFrame(1);
+  TestTarget target(TargetDetails(target_id, /*richly_editable=*/false),
+                    /*show_partials=*/true);
+
+  target.SetComposition(u"partial", /*is_final=*/false);
+  EXPECT_EQ(target.last_sent_composition(), u"partial");
 }
 
 TEST_F(DictationTargetTest, AsyncCompositionQueuesCommit) {
@@ -398,7 +419,7 @@ TEST_F(DictationTargetTest, FocusChangeDuringInFlightComposition) {
   EXPECT_EQ(target.last_sent_commit(), u"");
 
   // Focus changes while "hello" is in progress.
-  target.OnFocusChanged(MakeFocusChange(2));
+  target.OnFocusChangedInPage(MakeFocusChange(2));
 
   // "hello" completes. Target proceeds to commit the text, replacing the
   // range of "hello".
@@ -410,12 +431,9 @@ TEST_F(DictationTargetTest, FocusChangeDuringInFlightComposition) {
 }
 
 TEST_F(DictationTargetTest, ModifiedCompositionRangeUsedAsReplacementRange) {
-  base::test::ScopedFeatureList scoped_feature_list;
-  scoped_feature_list.InitAndEnableFeatureWithParameters(
-      kDictation, {{"show_partials", "true"}});
-
   content::GlobalDOMNodeId target_id = MockTargetInMainFrame(1);
-  TestTarget target(TargetDetails(target_id, /*richly_editable=*/false));
+  TestTarget target(TargetDetails(target_id, /*richly_editable=*/false),
+                    /*show_partials=*/true);
 
   // Simulate the page stripping '?' from "1?", resulting in range [0, 1].
   target.set_next_composition_range(gfx::Range(0, 1));
@@ -513,6 +531,131 @@ TEST_F(DictationTargetTest,
   target.SetComposition(u"THIS IS A TEST.", true);
   target.CommitComposition(u"THIS IS A TEST.", base::NullCallback());
   EXPECT_EQ(target.last_sent_commit(), u"THIS IS A TEST");
+}
+
+std::unique_ptr<CallbackTarget> MakeCallbackTarget(
+    CallbackTarget::CommitCallback on_commit = base::DoNothing(),
+    CallbackTarget::CompositionCallback on_composition = base::NullCallback(),
+    tabs::TabInterface* host_tab = nullptr,
+    std::optional<DictationUrlCategory> url_category = std::nullopt) {
+  return std::make_unique<CallbackTarget>(
+      host_tab, url_category, std::move(on_commit), std::move(on_composition));
+}
+
+TEST_F(DictationTargetTest,
+       CallbackTargetIgnoresCompositionWithoutCallbackAndCommitsRaw) {
+  std::optional<std::u16string> committed;
+  std::unique_ptr<CallbackTarget> target =
+      MakeCallbackTarget(base::BindLambdaForTesting(
+          [&](std::u16string text) { committed = std::move(text); }));
+
+  EXPECT_EQ(target->AsDomTarget(), nullptr);
+  EXPECT_EQ(std::as_const(*target).AsDomTarget(), nullptr);
+  EXPECT_EQ(target->CreateContextFetcher(), nullptr);
+  EXPECT_EQ(target->GetGlobalDOMNodeId(), std::nullopt);
+  EXPECT_EQ(target->GetHostTab(), nullptr);
+  EXPECT_EQ(target->GetUrlCategory(), std::nullopt);
+
+  // Without a composition callback, intermediate updates do not invoke
+  // `on_commit` or trigger formatting.
+  target->SetComposition(u"partial", /*is_final=*/false);
+  target->SetComposition(u"final draft.", /*is_final=*/true);
+  EXPECT_FALSE(committed.has_value());
+
+  base::test::TestFuture<void> complete_future;
+  target->CommitComposition(u"Explain this.", complete_future.GetCallback());
+  EXPECT_EQ(committed, u"Explain this.");
+  EXPECT_TRUE(complete_future.Wait());
+}
+
+TEST_F(DictationTargetTest,
+       CallbackTargetForwardsPartialAndFinalCompositionWhenCallbackProvided) {
+  std::vector<std::pair<std::u16string, bool>> compositions;
+  std::optional<std::u16string> committed;
+  std::unique_ptr<CallbackTarget> target =
+      MakeCallbackTarget(base::BindLambdaForTesting([&](std::u16string text) {
+                           committed = std::move(text);
+                         }),
+                         base::BindLambdaForTesting(
+                             [&](const std::u16string& text, bool is_final) {
+                               compositions.emplace_back(text, is_final);
+                             }),
+                         /*host_tab=*/nullptr, DictationUrlCategory::kGlic);
+
+  target->SetComposition(u"hel", /*is_final=*/false);
+  target->SetComposition(u"hello world", /*is_final=*/true);
+  EXPECT_THAT(compositions,
+              testing::ElementsAre(std::make_pair(u"hel", false),
+                                   std::make_pair(u"hello world", true)));
+  EXPECT_FALSE(committed.has_value());
+
+  base::test::TestFuture<void> complete_future;
+  target->CommitComposition(u"hello world.", complete_future.GetCallback());
+  EXPECT_EQ(committed, u"hello world.");
+  EXPECT_TRUE(complete_future.Wait());
+}
+
+TEST_F(DictationTargetTest,
+       CallbackTargetReturnsHostTabAndUrlCategoryAndSkipsPageContext) {
+  tabs::MockTabInterface tab;
+  base::WeakPtrFactory<tabs::TabInterface> weak_factory(&tab);
+  ON_CALL(tab, GetWeakPtr())
+      .WillByDefault(testing::Return(weak_factory.GetWeakPtr()));
+
+  std::unique_ptr<CallbackTarget> target =
+      MakeCallbackTarget(base::DoNothing(), base::NullCallback(), &tab,
+                         DictationUrlCategory::kGlic);
+  EXPECT_EQ(target->GetHostTab(), &tab);
+  EXPECT_EQ(target->GetUrlCategory(), DictationUrlCategory::kGlic);
+  EXPECT_EQ(target->CreateContextFetcher(), nullptr);
+  EXPECT_EQ(target->GetGlobalDOMNodeId(), std::nullopt);
+
+  weak_factory.InvalidateWeakPtrs();
+  EXPECT_EQ(target->GetHostTab(), nullptr);
+}
+
+TEST_F(DictationTargetTest, DomTargetReturnsSelfMetadataAndContextFetcher) {
+  content::GlobalDOMNodeId target_id = MockTargetInMainFrame(1);
+  DomTarget target(TargetDetails(target_id), /*show_partials=*/false);
+  Target& base_target = target;
+  EXPECT_EQ(base_target.AsDomTarget(), &target);
+  EXPECT_EQ(std::as_const(base_target).AsDomTarget(), &target);
+  EXPECT_NE(base_target.CreateContextFetcher(), nullptr);
+  ASSERT_TRUE(base_target.GetGlobalDOMNodeId().has_value());
+  EXPECT_EQ(base_target.GetGlobalDOMNodeId()->target_element_dom_id,
+            target_id.target_element_dom_id);
+}
+
+TEST_F(DictationTargetTest, CallbackTargetSafeWhenCallbackDestroysTarget) {
+  std::unique_ptr<CallbackTarget> target;
+  std::optional<std::u16string> committed;
+  target =
+      MakeCallbackTarget(base::BindLambdaForTesting([&](std::u16string text) {
+        committed = std::move(text);
+        target.reset();
+      }));
+
+  base::test::TestFuture<void> complete_future;
+  target->CommitComposition(u"hello", complete_future.GetCallback());
+  EXPECT_EQ(target, nullptr);
+  EXPECT_EQ(committed, u"hello");
+  EXPECT_TRUE(complete_future.Wait());
+}
+
+TEST_F(DictationTargetTest,
+       CallbackTargetSafeWhenCompositionCallbackDestroysTarget) {
+  std::unique_ptr<CallbackTarget> target;
+  std::optional<std::pair<std::u16string, bool>> received;
+  target = MakeCallbackTarget(
+      base::DoNothing(), base::BindLambdaForTesting(
+                             [&](const std::u16string& text, bool is_final) {
+                               received.emplace(text, is_final);
+                               target.reset();
+                             }));
+
+  target->SetComposition(u"partial", /*is_final=*/true);
+  EXPECT_EQ(target, nullptr);
+  EXPECT_EQ(received, std::make_pair(std::u16string(u"partial"), true));
 }
 
 }  // namespace

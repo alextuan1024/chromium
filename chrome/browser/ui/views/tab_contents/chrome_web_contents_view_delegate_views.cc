@@ -22,6 +22,7 @@
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/user_browser_context.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_guard.h"
 #include "content/public/common/drop_data.h"
 #include "third_party/blink/public/common/context_menu_data/edit_flags.h"
 #include "ui/base/base_window.h"
@@ -85,6 +86,7 @@ std::unique_ptr<RenderViewContextMenuBase>
 ChromeWebContentsViewDelegateViews::BuildMenu(
     content::RenderFrameHost& render_frame_host,
     const content::ContextMenuParams& params) {
+  content::WebContentsGuard guard(*web_contents_);
   std::unique_ptr<RenderViewContextMenuBase> menu =
       RenderViewContextMenuViews::Create(render_frame_host, params,
                                          is_paste_enabled_,

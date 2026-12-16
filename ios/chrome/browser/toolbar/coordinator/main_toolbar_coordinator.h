@@ -5,7 +5,6 @@
 #ifndef IOS_CHROME_BROWSER_TOOLBAR_COORDINATOR_MAIN_TOOLBAR_COORDINATOR_H_
 #define IOS_CHROME_BROWSER_TOOLBAR_COORDINATOR_MAIN_TOOLBAR_COORDINATOR_H_
 
-#import "base/ios/block_types.h"
 #import "ios/chrome/browser/composebox/public/composebox_animation_base.h"
 #import "ios/chrome/browser/omnibox/model/omnibox_focus/omnibox_state_provider.h"
 #import "ios/chrome/browser/popup_menu/public/popup_menu_ui_updating.h"
@@ -16,7 +15,6 @@
 #import "ios/chrome/browser/toolbar/ui/toolbar_height_delegate.h"
 
 @protocol OmniboxPopupPresenterDelegate;
-@protocol OmniboxFocusDelegate;
 
 /// Coordinator above primary and secondary toolbars. It does not have a
 /// view controller. This object is also an interface between multiple toolbars
@@ -33,8 +31,6 @@
 // Redefined as readwrite to be able to set it after the BVC is created.
 @property(weak, nonatomic, readwrite) UIViewController* baseViewController;
 
-/// Delegate for focusing omnibox in `locationBarCoordinator`.
-@property(nonatomic, weak) id<OmniboxFocusDelegate> omniboxFocusDelegate;
 /// Delegate for presenting the popup in `locationBarCoordinator`.
 @property(nonatomic, weak) id<OmniboxPopupPresenterDelegate>
     popupPresenterDelegate;
@@ -43,6 +39,11 @@
 /// Temporary storing the keyboard height here. Used when updating the bottom
 /// omnibox size while editing.
 @property(nonatomic, assign) CGFloat keyboardHeight;
+/// The vertical sidebar showing the toolbars' control buttons in the system
+/// vertical bar column (iPhone Duo folded), for the caller to host. Created
+/// when the coordinator starts on iPhone Duo, where it's part of the app for
+/// its whole lifetime, and nil elsewhere.
+@property(nonatomic, readonly) UIViewController* verticalSidebarViewController;
 
 /// Initializes this coordinator with its `browser` and a nil base view
 /// controller.
@@ -57,26 +58,21 @@
 /// Returns `secondaryToolbarViewController`.
 - (UIViewController*)secondaryToolbarViewController;
 
-/// Returns the share button for the toolbars.
-- (UIView*)shareButton;
+/// Shows the toolbars' control buttons in `verticalSidebarViewController`
+/// instead of the toolbars, or in the toolbars again.
+- (void)setVerticalSidebarActive:(BOOL)active;
+
+/// Sets the edge of the screen that `verticalSidebarViewController`'s column
+/// is on, `UIRectEdgeLeft` or `UIRectEdgeRight`.
+- (void)setVerticalSidebarOuterEdge:(UIRectEdge)outerEdge;
 
 /// Updates the toolbar's appearance.
 /// TODO(crbug.com/40842406): Remove this once toolbar coordinator owns focus
 /// orchestrator.
 - (void)updateToolbar;
 
-/// Updates the omnibox position when the associated browser becomes active.
-- (void)updateToolbarPositionForActiveBrowser;
-
-/// YES when a prerendered webstate is being inserted into a webStateList.
-- (BOOL)isLoadingPrerenderer;
-
 #pragma mark Omnibox and LocationBar
 
-/// Coordinates the location bar focusing/defocusing. For example, initiates
-/// transition to the expanded location bar state of the view controller.
-- (void)transitionToLocationBarFocusedState:(BOOL)focused
-                                 completion:(ProceduralBlock)completion;
 /// Whether the omnibox is currently the first responder.
 - (BOOL)isOmniboxFirstResponder;
 /// Whether the omnibox popup is currently presented.

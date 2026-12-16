@@ -6,9 +6,12 @@
 
 #include <algorithm>
 #include <memory>
+#include <utility>
 
+#include "base/callback_list.h"
 #include "base/containers/span.h"
 #include "base/containers/to_vector.h"
+#include "base/functional/callback.h"
 #include "components/password_manager/core/browser/password_form.h"
 #include "components/password_manager/core/browser/password_manager_util.h"
 #include "components/password_manager/core/browser/password_store/password_form_converters.h"
@@ -17,7 +20,9 @@ namespace password_manager {
 
 FakeFormFetcher::FakeFormFetcher() = default;
 
-FakeFormFetcher::~FakeFormFetcher() = default;
+FakeFormFetcher::~FakeFormFetcher() {
+  destruction_callbacks_.Notify();
+}
 
 void FakeFormFetcher::AddConsumer(Consumer* consumer) {
   consumers_.AddObserver(consumer);
@@ -156,6 +161,10 @@ bool FakeFormFetcher::HasConsumers() {
   return !consumers_.empty();
 }
 
+bool FakeFormFetcher::HasConsumer(const Consumer* consumer) const {
+  return consumers_.HasObserver(consumer);
+}
+
 void FakeFormFetcher::NotifyFetchCompleted() {
   state_ = State::NOT_WAITING;
   for (Consumer& consumer : consumers_) {
@@ -171,6 +180,11 @@ FakeFormFetcher::GetProfileStoreBackendError() const {
 std::optional<PasswordStoreBackendError>
 FakeFormFetcher::GetAccountStoreBackendError() const {
   return account_store_backend_error_;
+}
+
+base::CallbackListSubscription FakeFormFetcher::RegisterDestructionCallback(
+    base::OnceClosure callback) {
+  return destruction_callbacks_.Add(std::move(callback));
 }
 
 void FakeFormFetcher::SetProfileStoreBackendError(

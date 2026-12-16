@@ -12,7 +12,6 @@
 #import "base/metrics/user_metrics_action.h"
 #import "components/feature_engagement/public/event_constants.h"
 #import "components/feature_engagement/public/tracker.h"
-#import "components/image_fetcher/core/image_fetcher_service.h"
 #import "components/send_tab_to_self/features.h"
 #import "ios/chrome/browser/assistant/coordinator/assistant_container_commands.h"
 #import "ios/chrome/browser/assistant/ui/assistant_container_detent.h"
@@ -20,10 +19,8 @@
 #import "ios/chrome/browser/browser_content/ui_bundled/browser_content_mediator.h"
 #import "ios/chrome/browser/bubble/model/tab_based_iph_browser_agent.h"
 #import "ios/chrome/browser/bubble/ui_bundled/bubble_view_controller_presenter.h"
+#import "ios/chrome/browser/default_browser/promo/non_modal/model/non_modal_default_browser_promo_scheduler_scene_agent.h"
 #import "ios/chrome/browser/feature_engagement/model/tracker_factory.h"
-#import "ios/chrome/browser/home_customization/model/home_background_customization_service_factory.h"
-#import "ios/chrome/browser/home_customization/model/user_uploaded_image_manager_factory.h"
-#import "ios/chrome/browser/image_fetcher/model/image_fetcher_service_factory.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/lens_overlay/public/lens_overlay_availability.h"
 #import "ios/chrome/browser/ntp/model/new_tab_page_util.h"
@@ -32,7 +29,6 @@
 #import "ios/chrome/browser/popup_menu/coordinator/popup_menu_help_coordinator.h"
 #import "ios/chrome/browser/popup_menu/overflow_menu/coordinator/overflow_menu_mediator.h"
 #import "ios/chrome/browser/popup_menu/overflow_menu/coordinator/overflow_menu_orderer.h"
-#import "ios/chrome/browser/popup_menu/overflow_menu/public/features.h"
 #import "ios/chrome/browser/popup_menu/overflow_menu/ui/overflow_menu_metrics.h"
 #import "ios/chrome/browser/popup_menu/overflow_menu/ui/ui_swift.h"
 #import "ios/chrome/browser/popup_menu/public/popup_menu_constants.h"
@@ -42,7 +38,6 @@
 #import "ios/chrome/browser/reading_list/model/reading_list_browser_agent.h"
 #import "ios/chrome/browser/reading_list/model/reading_list_model_factory.h"
 #import "ios/chrome/browser/search_engines/model/template_url_service_factory.h"
-#import "ios/chrome/browser/shared/coordinator/default_browser_promo/non_modal_default_browser_promo_scheduler_scene_agent.h"
 #import "ios/chrome/browser/shared/coordinator/layout_guide/layout_guide_util.h"
 #import "ios/chrome/browser/shared/coordinator/scene/scene_state.h"
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
@@ -56,6 +51,7 @@
 #import "ios/chrome/browser/shared/public/commands/browser_coordinator_commands.h"
 #import "ios/chrome/browser/shared/public/commands/cobalt_commands.h"
 #import "ios/chrome/browser/shared/public/commands/command_dispatcher.h"
+#import "ios/chrome/browser/shared/public/commands/download_list_commands.h"
 #import "ios/chrome/browser/shared/public/commands/find_in_page_commands.h"
 #import "ios/chrome/browser/shared/public/commands/fullscreen_commands.h"
 #import "ios/chrome/browser/shared/public/commands/gemini_commands.h"
@@ -63,7 +59,6 @@
 #import "ios/chrome/browser/shared/public/commands/lens_commands.h"
 #import "ios/chrome/browser/shared/public/commands/lens_overlay_commands.h"
 #import "ios/chrome/browser/shared/public/commands/level_up_commands.h"
-#import "ios/chrome/browser/shared/public/commands/new_tab_page_commands.h"
 #import "ios/chrome/browser/shared/public/commands/omnibox_commands.h"
 #import "ios/chrome/browser/shared/public/commands/overflow_menu_customization_commands.h"
 #import "ios/chrome/browser/shared/public/commands/page_info_commands.h"
@@ -190,6 +185,7 @@ NSString* const kPreferredContentSizeKey = @"preferredContentSize";
   [self.overflowMenuMediator disconnect];
   self.overflowMenuMediator = nil;
   self.contentBlockerMediator.consumer = nil;
+  [self.contentBlockerMediator disconnect];
   self.contentBlockerMediator = nil;
 }
 
@@ -290,6 +286,8 @@ NSString* const kPreferredContentSizeKey = @"preferredContentSize";
   mediator.settingsHandler = HandlerForProtocol(dispatcher, SettingsCommands);
   mediator.bookmarksHandler = HandlerForProtocol(dispatcher, BookmarksCommands);
   mediator.cobaltHandler = HandlerForProtocol(dispatcher, CobaltCommands);
+  mediator.downloadListHandler =
+      HandlerForProtocol(dispatcher, DownloadListCommands);
   if (IsLensOverlayAllowedByPolicy(profile->GetPrefs())) {
     mediator.lensOverlayHandler =
         HandlerForProtocol(dispatcher, LensOverlayCommands);
@@ -306,10 +304,8 @@ NSString* const kPreferredContentSizeKey = @"preferredContentSize";
       HandlerForProtocol(dispatcher, BrowserCoordinatorCommands);
   mediator.findInPageHandler =
       HandlerForProtocol(dispatcher, FindInPageCommands);
-  if (IsFullscreenRefactoringEnabled()) {
-    mediator.fullscreenHandler =
-        HandlerForProtocol(dispatcher, FullscreenCommands);
-  }
+  mediator.fullscreenHandler =
+      HandlerForProtocol(dispatcher, FullscreenCommands);
   mediator.readerModeHandler =
       HandlerForProtocol(dispatcher, ReaderModeCommands);
   mediator.helpHandler = HandlerForProtocol(dispatcher, HelpCommands);
@@ -344,18 +340,6 @@ NSString* const kPreferredContentSizeKey = @"preferredContentSize";
   mediator.browserPolicyConnector =
       GetApplicationContext()->GetBrowserPolicyConnector();
   mediator.syncService = SyncServiceFactory::GetForProfile(profile);
-  if (IsOverflowMenuHomeCustomizationEntrypointEnabled() && !incognito) {
-    mediator.NTPCommandHandler =
-        HandlerForProtocol(dispatcher, NewTabPageCommands);
-    mediator.backgroundCustomizationService =
-        HomeBackgroundCustomizationServiceFactory::GetForProfile(profile);
-    mediator.userUploadedImageManager =
-        UserUploadedImageManagerFactory::GetForProfile(profile);
-    image_fetcher::ImageFetcherService* imageFetcherService =
-        ImageFetcherServiceFactory::GetForProfile(profile);
-    mediator.imageFetcher = imageFetcherService->GetImageFetcher(
-        image_fetcher::ImageFetcherConfig::kDiskCacheOnly);
-  }
   mediator.templateURLService =
       ios::TemplateURLServiceFactory::GetForProfile(profile);
   mediator.browserManagementService =
@@ -375,6 +359,11 @@ NSString* const kPreferredContentSizeKey = @"preferredContentSize";
       SubscriptionEligibilityServiceFactory::GetForProfile(profile);
   mediator.tabBasedIPHBrowserAgent =
       TabBasedIPHBrowserAgent::FromBrowser(browser);
+  // Snapshot the blue dot state before presenting the menu and notifying the
+  // FET below: on the last eligible impression, notifying
+  // `kBlueDotPromoOverflowMenuOpened` clears the tools menu blue dot while the
+  // overflow menu is still open, and tapping Settings must still carry the dot
+  // to the Default Browser row.
   mediator.hasSettingsBlueDot =
       [self.popupMenuHelpCoordinator hasBlueDotForOverflowMenu];
   self.contentBlockerMediator.consumer = mediator;
@@ -544,6 +533,7 @@ NSString* const kPreferredContentSizeKey = @"preferredContentSize";
     [self.overflowMenuMediator disconnect];
     self.overflowMenuMediator = nil;
     self.contentBlockerMediator.consumer = nil;
+    [self.contentBlockerMediator disconnect];
     self.contentBlockerMediator = nil;
   } else if (completion) {
     completion();
@@ -843,13 +833,13 @@ NSString* const kPreferredContentSizeKey = @"preferredContentSize";
 
   sheetPresentationController.prefersGrabberVisible = YES;
 
-  BOOL isNTPRefactorEnabled =
-      IsOverflowMenuNTPRefactorEnabled() &&
+  BOOL isChromeNextIaNTP =
+      IsChromeNextIaEnabled() &&
       IsVisibleURLNewTabPage(
           self.browser->GetWebStateList()->GetActiveWebState());
 
   NSArray<UISheetPresentationControllerDetent*>* regularDetents;
-  if (isNTPRefactorEnabled) {
+  if (isChromeNextIaNTP) {
     __weak UIViewController* weakMenu = menu;
     __weak __typeof(self) weakSelf = self;
     UISheetPresentationControllerDetent* customLargeDetent =

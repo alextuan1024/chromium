@@ -4,6 +4,7 @@
 
 #include "components/autofill/core/browser/data_manager/payments/payments_data_manager_test_api.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -15,8 +16,7 @@ void PaymentsDataManagerTestApi::AddServerCreditCard(
     const CreditCard& credit_card) {
   CHECK_EQ(CreditCard::RecordType::kMaskedServerCard,
            credit_card.record_type());
-  CHECK(!credit_card.IsEmpty(
-      std::string(payments_data_manager_->app_locale_.tag_string())));
+  CHECK(!credit_card.IsEmpty(payments_data_manager_->app_locale_));
   CHECK(!credit_card.server_id().empty());
   CHECK(payments_data_manager_->GetServerDatabase())
       << "Adding server card without server storage.";
@@ -24,10 +24,8 @@ void PaymentsDataManagerTestApi::AddServerCreditCard(
   // Don't add a duplicate.
   // TODO(crbug.com/332562243): Tests shouldn't be adding duplicate cards this
   // way, so convert this logic to a CHECK using exact equality or just remove.
-  if (std::ranges::any_of(payments_data_manager_->server_credit_cards_,
-                          [&](const auto& element) {
-                            return element->guid() == credit_card.guid();
-                          }) ||
+  if (std::ranges::contains(payments_data_manager_->server_credit_cards_,
+                            credit_card.guid(), &CreditCard::guid) ||
       std::ranges::any_of(payments_data_manager_->server_credit_cards_,
                           [&](const auto& element) {
                             return element->Compare(credit_card) == 0;

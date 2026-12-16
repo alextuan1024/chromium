@@ -6,18 +6,24 @@
 
 #include <memory>
 
+#include "base/functional/callback.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/ptr_util.h"
 #include "base/memory/raw_ptr.h"
+#include "base/notreached.h"
 #include "base/test/bind.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/time/time.h"
 #include "build/buildflag.h"
 #include "components/input/timeout_monitor.h"
 #include "components/ukm/test_ukm_recorder.h"
 #include "content/browser/bad_message.h"
+#include "content/browser/loader/keep_alive_url_loader_service.h"
 #include "content/browser/renderer_host/ipc_utils.h"
 #include "content/browser/renderer_host/navigation_controller_impl.h"
+#include "content/browser/renderer_host/navigation_request.h"
 #include "content/browser/renderer_host/render_frame_host_manager.h"
 #include "content/browser/renderer_host/render_widget_host_impl.h"
 #include "content/browser/site_instance_impl.h"
@@ -28,8 +34,12 @@
 #include "content/public/browser/shared_cors_origin_access_list.h"
 #include "content/public/browser/storage_partition.h"
 #include "content/public/browser/web_contents_delegate.h"
+#include "content/public/browser/web_ui_controller.h"
+#include "content/public/browser/webui_config.h"
+#include "content/public/browser/webui_config_map.h"
 #include "content/public/common/content_features.h"
 #include "content/public/test/back_forward_cache_util.h"
+#include "content/public/test/browser_test_utils.h"
 #include "content/public/test/fake_local_frame.h"
 #include "content/public/test/test_browser_context.h"
 #include "content/public/test/test_navigation_throttle.h"
@@ -50,25 +60,43 @@
 #include "net/cookies/cookie_access_result.h"
 #include "net/cookies/cookie_change_dispatcher.h"
 #include "net/cookies/cookie_constants.h"
+#include "net/cookies/cookie_setting_override.h"
 #include "net/cookies/site_for_cookies.h"
+#include "net/storage_access_api/status.h"
 #include "services/network/public/cpp/connection_allowlist.h"
 #include "services/network/public/cpp/cors/origin_access_list.h"
+#include "services/network/public/cpp/shared_url_loader_factory.h"
+#include "services/network/public/mojom/client_security_state.mojom.h"
 #include "services/network/public/mojom/cors.mojom.h"
 #include "services/network/public/mojom/cors_origin_pattern.mojom.h"
+#include "services/network/public/mojom/source_location.mojom.h"
+#include "services/network/public/mojom/trust_tokens.mojom.h"
+#include "services/network/public/mojom/url_response_head.mojom.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/features_generated.h"
+#include "third_party/blink/public/common/loader/url_loader_factory_bundle.h"
 #include "third_party/blink/public/common/runtime_feature_state/runtime_feature_state_context.h"
 #include "third_party/blink/public/common/runtime_feature_state/runtime_feature_state_read_context.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "third_party/blink/public/mojom/favicon/favicon_url.mojom.h"
+#include "third_party/blink/public/mojom/frame/frame.mojom.h"
+#include "third_party/blink/public/mojom/frame/remote_frame.mojom.h"
+#include "third_party/blink/public/mojom/frame/triggering_event_info.mojom-shared.h"
+#include "third_party/blink/public/mojom/loader/referrer.mojom.h"
 #include "third_party/blink/public/mojom/notifications/notification_service.mojom.h"
 #include "third_party/blink/public/mojom/webauthn/authenticator.mojom.h"
 #include "third_party/blink/public/mojom/window_features/window_features.mojom.h"
 #include "third_party/blink/public/mojom/worker/dedicated_worker_host_factory.mojom.h"
 #include "ui/base/mojom/window_open_disposition.mojom-shared.h"
+#include "ui/base/scoped_time.h"
+#include "ui/display/screen.h"
+#include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/vector2d.h"
 #include "url/gurl.h"
 #include "url/origin.h"
+#include "url/url_constants.h"
 #include "url/url_util.h"
 
 namespace content {
@@ -117,6 +145,9 @@ class MimeHandlerOverrideContentBrowserClient
     : public FirstPartyOverrideContentBrowserClient {
  public:
   void SetEffectiveTopFrame(RenderFrameHost* rfh) { effective_top_ = rfh; }
+  void SetSecureContextRootUrl(std::optional<GURL> url) {
+    secure_context_root_url_ = std::move(url);
+  }
 
   RenderFrameHost* GetEffectiveTopFrameForPartitioning(
       RenderFrameHost* render_frame_host) override {
@@ -128,11 +159,15 @@ class MimeHandlerOverrideContentBrowserClient
   bool IsSecureContextRoot(RenderFrameHost* parent_frame,
                            FrameTreeNodeId frame_tree_node_id,
                            const GURL& url) override {
+    if (secure_context_root_url_) {
+      return url == *secure_context_root_url_;
+    }
     return url.SchemeIs("chrome-extension");
   }
 
  private:
   raw_ptr<RenderFrameHost> effective_top_ = nullptr;
+  std::optional<GURL> secure_context_root_url_;
 };
 
 // A test class that forces kOriginKeyedProcessesByDefault off for tests that
@@ -1453,6 +1488,12 @@ class MockWebContentsDelegate : public WebContentsDelegate {
   MOCK_METHOD(void,
               OnTextCopiedToClipboard,
               (RenderFrameHost*, std::u16string));
+  MOCK_METHOD(WebContents*,
+              OpenURLFromTab,
+              (WebContents*,
+               const OpenURLParams&,
+               base::OnceCallback<void(NavigationHandle&)>),
+              (override));
 #if BUILDFLAG(IS_ANDROID)
   MOCK_METHOD(void, UpdateUserGestureCarryoverInfo, (WebContents*), (override));
 #endif
@@ -1619,6 +1660,99 @@ TEST_F(RenderFrameHostImplTest, CreateNewWindowInvalidDisposition) {
   EXPECT_EQ(1, process()->bad_msg_count());
 }
 
+namespace {
+
+// Exhaustive switch so adding a disposition requires updating the tests.
+bool IsExpectedCreateNewWindowDisposition(
+    ui::mojom::WindowOpenDisposition disposition) {
+  switch (disposition) {
+    case ui::mojom::WindowOpenDisposition::kNewForegroundTab:
+    case ui::mojom::WindowOpenDisposition::kNewBackgroundTab:
+    case ui::mojom::WindowOpenDisposition::kNewPopup:
+    case ui::mojom::WindowOpenDisposition::kNewWindow:
+    case ui::mojom::WindowOpenDisposition::kNewPictureInPicture:
+    case ui::mojom::WindowOpenDisposition::kNewSplitView:
+      return true;
+    case ui::mojom::WindowOpenDisposition::kUnknown:
+    case ui::mojom::WindowOpenDisposition::kCurrentTab:
+    case ui::mojom::WindowOpenDisposition::kSingletonTab:
+    case ui::mojom::WindowOpenDisposition::kSaveToDisk:
+    case ui::mojom::WindowOpenDisposition::kOffTheRecord:
+    case ui::mojom::WindowOpenDisposition::kIgnoreAction:
+    case ui::mojom::WindowOpenDisposition::kSwitchToTab:
+      return false;
+  }
+  NOTREACHED();
+}
+
+bool IsExpectedOpenURLDisposition(
+    ui::mojom::WindowOpenDisposition disposition) {
+  if (disposition == ui::mojom::WindowOpenDisposition::kCurrentTab ||
+      disposition == ui::mojom::WindowOpenDisposition::kSaveToDisk) {
+    return true;
+  }
+  return IsExpectedCreateNewWindowDisposition(disposition);
+}
+
+}  // namespace
+
+TEST_F(RenderFrameHostImplTest, CreateNewWindowDispositionAllowlist) {
+  for (int i = static_cast<int>(ui::mojom::WindowOpenDisposition::kMinValue);
+       i <= static_cast<int>(ui::mojom::WindowOpenDisposition::kMaxValue);
+       ++i) {
+    const auto disposition = static_cast<ui::mojom::WindowOpenDisposition>(i);
+    SCOPED_TRACE(disposition);
+    mojom::CreateNewWindowParamsPtr params =
+        mojom::CreateNewWindowParams::New();
+    params->disposition = disposition;
+    params->features = blink::mojom::WindowFeatures::New();
+
+    base::HistogramTester histograms;
+    const int initial_bad_msg_count = process()->bad_msg_count();
+    const bool expected = IsExpectedCreateNewWindowDisposition(disposition);
+    EXPECT_EQ(expected,
+              VerifyCreateNewWindowParams(
+                  *static_cast<RenderFrameHostImpl*>(main_rfh()), *params));
+    EXPECT_EQ(initial_bad_msg_count + (expected ? 0 : 1),
+              process()->bad_msg_count());
+    histograms.ExpectBucketCount(
+        "Stability.BadMessageTerminated.Content",
+        bad_message::RFH_CREATE_NEW_WINDOW_INVALID_DISPOSITION,
+        expected ? 0 : 1);
+  }
+}
+
+TEST_F(RenderFrameHostImplTest, OpenURLDispositionAllowlist) {
+  NavigateAndCommit(GURL("https://example.com/"));
+  auto* rfh = static_cast<RenderFrameHostImpl*>(main_rfh());
+
+  for (int i = static_cast<int>(ui::mojom::WindowOpenDisposition::kMinValue);
+       i <= static_cast<int>(ui::mojom::WindowOpenDisposition::kMaxValue);
+       ++i) {
+    const auto disposition = static_cast<ui::mojom::WindowOpenDisposition>(i);
+    SCOPED_TRACE(disposition);
+    auto params = blink::mojom::OpenURLParams::New();
+    params->url = GURL("https://example.com/next");
+    params->initiator_origin = rfh->GetLastCommittedOrigin();
+    params->initiator_frame_token = rfh->GetFrameToken();
+    params->disposition = disposition;
+
+    GURL validated_url;
+    scoped_refptr<network::SharedURLLoaderFactory> blob_url_loader_factory;
+    base::HistogramTester histograms;
+    const int initial_bad_msg_count = process()->bad_msg_count();
+    const bool expected = IsExpectedOpenURLDisposition(disposition);
+    EXPECT_EQ(expected,
+              VerifyOpenURLParams(rfh, rfh->GetProcess(), params,
+                                  &validated_url, &blob_url_loader_factory));
+    EXPECT_EQ(initial_bad_msg_count + (expected ? 0 : 1),
+              process()->bad_msg_count());
+    histograms.ExpectBucketCount("Stability.BadMessageTerminated.Content",
+                                 bad_message::RFH_OPEN_URL_INVALID_DISPOSITION,
+                                 expected ? 0 : 1);
+  }
+}
+
 class RenderFrameHostImplWindowOpenSplitTabTest
     : public RenderFrameHostImplTest,
       public testing::WithParamInterface<bool> {
@@ -1696,6 +1830,54 @@ TEST_P(RenderFrameHostImplWindowOpenSplitTabTest, SizeTooLarge) {
   features->is_split = true;
   features->split_size = 100;
   EXPECT_FALSE(VerifyFeatures(std::move(features)));
+}
+
+class RenderFrameHostImplWindowOpenAlwaysOnTopTest
+    : public RenderFrameHostImplTest,
+      public testing::WithParamInterface<bool> {
+ public:
+  RenderFrameHostImplWindowOpenAlwaysOnTopTest() {
+    feature_list_.InitWithFeatureState(blink::features::kWindowOpenAlwaysOnTop,
+                                       IsAlwaysOnTopEnabled());
+  }
+
+  bool IsAlwaysOnTopEnabled() const { return GetParam(); }
+
+  bool VerifyFeatures(blink::mojom::WindowFeaturesPtr features) {
+    mojom::CreateNewWindowParamsPtr params =
+        mojom::CreateNewWindowParams::New();
+    params->disposition = ui::mojom::WindowOpenDisposition::kNewPopup;
+    params->features = std::move(features);
+
+    base::HistogramTester histograms;
+    const int initial_bad_msg_count = process()->bad_msg_count();
+    const bool result = VerifyCreateNewWindowParams(
+        *static_cast<RenderFrameHostImpl*>(main_rfh()), *params);
+    EXPECT_EQ(initial_bad_msg_count + (result ? 0 : 1),
+              process()->bad_msg_count());
+    histograms.ExpectBucketCount(
+        "Stability.BadMessageTerminated.Content",
+        bad_message::RFH_CREATE_NEW_WINDOW_INVALID_ALWAYS_ON_TOP,
+        result ? 0 : 1);
+    return result;
+  }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+};
+
+INSTANTIATE_TEST_SUITE_P(All,
+                         RenderFrameHostImplWindowOpenAlwaysOnTopTest,
+                         testing::Bool());
+
+TEST_P(RenderFrameHostImplWindowOpenAlwaysOnTopTest, DefaultFeatures) {
+  EXPECT_TRUE(VerifyFeatures(blink::mojom::WindowFeatures::New()));
+}
+
+TEST_P(RenderFrameHostImplWindowOpenAlwaysOnTopTest, AlwaysOnTop) {
+  auto features = blink::mojom::WindowFeatures::New();
+  features->always_on_top = true;
+  EXPECT_EQ(IsAlwaysOnTopEnabled(), VerifyFeatures(std::move(features)));
 }
 
 // Ensure that attempting to create a DedicatedWorkerHostFactory from a PDF
@@ -1833,6 +2015,7 @@ class RenderFrameHostImplMimeHandlerTest : public RenderFrameHostImplTest {
     feature_list_.InitAndEnableFeature(
         net::features::kThirdPartyStoragePartitioning);
     url::AddStandardScheme("chrome-extension", url::SCHEME_WITH_HOST);
+    url::AddSecureScheme("chrome-extension");
     previous_client_ = SetBrowserClientForTesting(&modified_client_);
   }
 
@@ -2084,6 +2267,48 @@ TEST_F(RenderFrameHostImplMimeHandlerTest,
           .is_secure_context_root);
 }
 
+// `FrameTreeNode::AreAncestorsSecure()` must consult the commit-time replicated
+// `is_secure_context_root` bit rather than re-querying
+// `ContentBrowserClient::IsSecureContextRoot()` with the current URL, so that
+// same-document navigations cannot cause browser/renderer divergence.
+TEST_F(RenderFrameHostImplMimeHandlerTest,
+       AreAncestorsSecureUsesCommitTimeSecureContextRoot) {
+  constexpr char kHttpEmbedderUrl[] = "http://embedder.com/doc.pdf";
+  modified_client_.SetSecureContextRootUrl(GURL(kExtensionUrl));
+  Subtree tree = BuildEmbedderExtensionGrandchild(
+      GURL(kHttpEmbedderUrl), GURL(kExtensionUrl), GURL(kGrandchildUrl));
+  ASSERT_TRUE(tree.extension_frame->frame_tree_node()
+                  ->current_replication_state()
+                  .is_secure_context_root);
+  EXPECT_TRUE(tree.grandchild_frame->frame_tree_node()->AreAncestorsSecure());
+
+  // Same-document navigation changes `GetLastCommittedURL()` so a live
+  // `IsSecureContextRoot()` query returns false, while the commit-time
+  // replicated bit stays true.
+  NavigationSimulator::CreateRendererInitiated(
+      GURL(std::string(kExtensionUrl) + "#frag"), tree.extension_frame)
+      ->CommitSameDocument();
+  ASSERT_TRUE(tree.extension_frame->frame_tree_node()
+                  ->current_replication_state()
+                  .is_secure_context_root);
+  EXPECT_TRUE(tree.grandchild_frame->frame_tree_node()->AreAncestorsSecure());
+}
+
+// A secure-context root with an untrustworthy origin must still make
+// `AreAncestorsSecure()` return false for its descendants.
+TEST_F(RenderFrameHostImplMimeHandlerTest,
+       UntrustworthySecureContextRootAncestorsNotSecure) {
+  constexpr char kHttpRootUrl[] = "http://root.example/page.html";
+  modified_client_.SetSecureContextRootUrl(GURL(kHttpRootUrl));
+  TestRenderFrameHost* root = CommitEmbedder(GURL(kHttpRootUrl));
+  TestRenderFrameHost* child =
+      AppendAndMaybeCommit(root, "child", GURL(kGrandchildUrl));
+  ASSERT_TRUE(root->frame_tree_node()
+                  ->current_replication_state()
+                  .is_secure_context_root);
+  EXPECT_FALSE(child->frame_tree_node()->AreAncestorsSecure());
+}
+
 // Turns on the DBSC JS API, so that each commit computes
 // `can_use_device_bound_session_js_api`.
 class RenderFrameHostImplDeviceBoundSessionJsApiTest
@@ -2189,6 +2414,45 @@ TEST_F(RenderFrameHostImplTest, NotificationServiceBlockedForPdf) {
   pdf_rfh->CreateNotificationService(service.BindNewPipeAndPassReceiver());
 
   EXPECT_EQ("PDF renderers may not bind blink.mojom.NotificationService",
+            bad_message_observer.WaitForBadMessage());
+}
+
+TEST_F(RenderFrameHostImplTest, TrustTokenQueryAnswererBlockedForPdf) {
+  const GURL kUrl("https://foo.com/document.pdf");
+  mojo::FakeMessageDispatchContext fake_dispatch_context;
+  mojo::test::BadMessageObserver bad_message_observer;
+
+  // Verify that a standard non-PDF frame with a potentially trustworthy HTTPS
+  // origin can bind TrustTokenQueryAnswerer without reporting a bad message.
+  NavigationSimulator::NavigateAndCommitFromBrowser(contents(), kUrl);
+  ASSERT_FALSE(main_test_rfh()->GetSiteInstance()->IsPdf());
+  mojo::Remote<network::mojom::TrustTokenQueryAnswerer> allowed_answerer;
+  main_test_rfh()->BindTrustTokenQueryAnswerer(
+      allowed_answerer.BindNewPipeAndPassReceiver());
+  EXPECT_FALSE(bad_message_observer.got_bad_message());
+
+  // Verify that a frame in a PDF SiteInstance is blocked from binding
+  // TrustTokenQueryAnswerer. Construct the PDF SiteInstance directly rather
+  // than navigating with LoadURLParams::is_pdf + CreateFromPendingInFrame,
+  // because on Android NavigationRequest::NeedsUrlLoader() returns false for
+  // PDF navigations, moving the request immediately to the speculative RFH.
+  UrlInfo url_info(UrlInfoInit(kUrl).WithEmbedderIsolationInfo(
+      EmbedderIsolationInfo::CreateForPdf()));
+  scoped_refptr<SiteInstanceImpl> pdf_instance =
+      SiteInstanceImpl::CreateForUrlInfo(GetBrowserContext(), url_info,
+                                         /*is_guest=*/false,
+                                         /*is_fenced=*/false,
+                                         /*is_fixed_storage_partition=*/false);
+  std::unique_ptr<TestWebContents> pdf_web_contents =
+      TestWebContents::Create(GetBrowserContext(), pdf_instance);
+  TestRenderFrameHost* pdf_rfh = pdf_web_contents->GetPrimaryMainFrame();
+  ASSERT_TRUE(pdf_rfh->GetSiteInstance()->IsPdf());
+
+  mojo::Remote<network::mojom::TrustTokenQueryAnswerer> blocked_answerer;
+  pdf_rfh->BindTrustTokenQueryAnswerer(
+      blocked_answerer.BindNewPipeAndPassReceiver());
+
+  EXPECT_EQ("PDF renderers may not bind network.mojom.TrustTokenQueryAnswerer.",
             bad_message_observer.WaitForBadMessage());
 }
 
@@ -2354,4 +2618,656 @@ TEST_F(RenderFrameHostImplTest, MediaMetricsUseUserBrowserContext) {
   }
 }
 
+namespace {
+
+class BypassRedirectChecksContentBrowserClient : public ContentBrowserClient {
+ public:
+  void WillCreateURLLoaderFactory(
+      BrowserContext* browser_context,
+      RenderFrameHost* frame,
+      int render_process_id,
+      URLLoaderFactoryType type,
+      const url::Origin& request_initiator,
+      const net::IsolationInfo& isolation_info,
+      std::optional<int64_t> navigation_id,
+      ukm::SourceIdObj ukm_source_id,
+      network::URLLoaderFactoryBuilder& factory_builder,
+      mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>*
+          header_client,
+      bool* bypass_redirect_checks,
+      bool* disable_secure_dns,
+      network::mojom::URLLoaderFactoryOverridePtr* factory_override,
+      scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
+      bool is_for_network_service) override {
+    if (type == URLLoaderFactoryType::kDocumentSubResource &&
+        bypass_redirect_checks) {
+      *bypass_redirect_checks = true;
+    }
+  }
+};
+
+class ScopedBoundsTrackingDelegate : public WebContentsDelegate {
+ public:
+  explicit ScopedBoundsTrackingDelegate(WebContents* web_contents,
+                                        bool is_always_on_top_popup = false)
+      : web_contents_(web_contents),
+        is_always_on_top_popup_(is_always_on_top_popup) {
+    web_contents_->SetDelegate(this);
+  }
+  ~ScopedBoundsTrackingDelegate() override {
+    web_contents_->SetDelegate(nullptr);
+  }
+
+  void SetContentsBounds(WebContents* source,
+                         const gfx::Rect& bounds) override {
+    recorded_bounds_.push_back(bounds);
+  }
+  bool GetIsAlwaysOnTopPopup() override { return is_always_on_top_popup_; }
+  const std::vector<gfx::Rect>& recorded_bounds() const {
+    return recorded_bounds_;
+  }
+  void Clear() { recorded_bounds_.clear(); }
+
+ private:
+  raw_ptr<WebContents> web_contents_;
+  const bool is_always_on_top_popup_;
+  std::vector<gfx::Rect> recorded_bounds_;
+};
+
+}  // namespace
+
+TEST_F(RenderFrameHostImplTest,
+       CommitNavigationReusesSubresourceBundlePreservesBypassRedirectChecks) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitWithFeaturesAndParameters(
+      {{features::kReduceMojoURLLoaderFactoryCloning,
+        {{"UseLazyURLLoaderFactoryForSubresourceProxying", "true"}}},
+       {blink::features::kKeepAliveInBrowserMigration, {}}},
+      {});
+
+  BypassRedirectChecksContentBrowserClient browser_client;
+  ScopedContentBrowserClientSetting browser_client_setting(&browser_client);
+
+  auto navigation = NavigationSimulator::CreateBrowserInitiated(
+      GURL("https://example.com/"), contents());
+  navigation->ReadyToCommit();
+
+  auto* navigation_request =
+      static_cast<NavigationRequest*>(navigation->GetNavigationHandle());
+  base::WeakPtr<KeepAliveURLLoaderService::FactoryContext> factory_context =
+      navigation_request->keep_alive_url_loader_factory_context();
+  ASSERT_TRUE(factory_context);
+  ASSERT_TRUE(factory_context->factory);
+  EXPECT_TRUE(factory_context->factory->BypassRedirectChecks());
+
+  navigation->Commit();
+}
+
+TEST_F(RenderFrameHostImplTest,
+       CommitNavigationWebUIStripsLocalResourceLoaderConfigFromProxyingBundle) {
+  base::test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitWithFeaturesAndParameters(
+      {{features::kReduceMojoURLLoaderFactoryCloning,
+        {{"UseLazyURLLoaderFactoryForSubresourceProxying", "true"}}},
+       {features::kWebUIInProcessResourceLoading, {}},
+       {blink::features::kKeepAliveInBrowserMigration, {}}},
+      // Explicitly disable the WebUI optimization flag to prove bundle-reuse
+      // stripping does not depend on it.
+      {features::kWebUIOptimizeLocalResourceLoaderConfig});
+
+  const GURL kWebUIUrl("chrome://test-webui/");
+  WebUIConfigMap::GetInstance().AddWebUIConfig(
+      std::make_unique<DefaultWebUIConfig<WebUIController>>("chrome",
+                                                            "test-webui"));
+  base::ScopedClosureRunner cleanup_config(base::BindLambdaForTesting(
+      [&]() { WebUIConfigMap::GetInstance().RemoveConfig(kWebUIUrl); }));
+
+  auto navigation =
+      NavigationSimulator::CreateBrowserInitiated(kWebUIUrl, contents());
+  navigation->ReadyToCommit();
+
+  auto* navigation_request =
+      static_cast<NavigationRequest*>(navigation->GetNavigationHandle());
+  // Positive control: confirm this WebUI commit actually populated
+  // `local_resource_loader_config_` on the committing RenderFrameHostImpl.
+  ASSERT_TRUE(navigation_request->GetRenderFrameHost()
+                  ->local_resource_loader_config_for_testing());
+
+  base::WeakPtr<KeepAliveURLLoaderService::FactoryContext> factory_context =
+      navigation_request->keep_alive_url_loader_factory_context();
+  ASSERT_TRUE(factory_context);
+  ASSERT_TRUE(factory_context->factory);
+
+  std::unique_ptr<network::PendingSharedURLLoaderFactory> pending_clone =
+      factory_context->factory->Clone();
+  ASSERT_TRUE(pending_clone);
+  auto* pending_bundle =
+      static_cast<blink::PendingURLLoaderFactoryBundle*>(pending_clone.get());
+  EXPECT_FALSE(pending_bundle->local_resource_loader_config());
+
+  navigation->Commit();
+}
+
+// Verifies that Document Picture-in-Picture window resize IPCs require and
+// consume transient user activation in the browser process, and that move IPCs
+// (and legacy SetWindowRect calls when kMoveResizeWindowToIPCs is enabled) are
+// ignored for Document-PiP windows.
+TEST_F(RenderFrameHostImplTest,
+       DocumentPictureInPictureWindowResizeRequiresUserActivation) {
+  contents()->SetPictureInPictureOptions(
+      blink::mojom::PictureInPictureWindowOptions());
+  ScopedBoundsTrackingDelegate delegate(contents());
+
+  TestRenderFrameHost* rfh = contents()->GetPrimaryMainFrame();
+  ASSERT_TRUE(rfh->IsRenderFrameLive());
+  ASSERT_FALSE(rfh->HasTransientUserActivation());
+  ASSERT_NE(nullptr, rfh->GetView());
+
+  auto* main_frame_host = static_cast<blink::mojom::LocalMainFrameHost*>(rfh);
+
+  // Without transient user activation, SetWindowRect, ResizeWindowTo, and
+  // MoveWindowTo must all be dropped (while still running their ack callbacks).
+  bool set_window_rect_acked = false;
+  main_frame_host->SetWindowRect(
+      gfx::Rect(50, 60, 200, 150),
+      base::BindLambdaForTesting([&] { set_window_rect_acked = true; }));
+  EXPECT_TRUE(set_window_rect_acked);
+
+  bool resize_window_to_acked = false;
+  main_frame_host->ResizeWindowTo(
+      gfx::Size(200, 150),
+      base::BindLambdaForTesting([&] { resize_window_to_acked = true; }));
+  EXPECT_TRUE(resize_window_to_acked);
+
+  bool move_window_to_acked = false;
+  main_frame_host->MoveWindowTo(
+      gfx::Point(10, 10),
+      base::BindLambdaForTesting([&] { move_window_to_acked = true; }));
+  EXPECT_TRUE(move_window_to_acked);
+  EXPECT_THAT(delegate.recorded_bounds(), testing::IsEmpty());
+
+  // With kMoveResizeWindowToIPCs enabled (default), SetWindowRect is dropped
+  // for Document-PiP windows even with transient user activation (and does not
+  // consume activation).
+  rfh->SimulateUserActivation();
+  ASSERT_TRUE(rfh->HasTransientUserActivation());
+  main_frame_host->SetWindowRect(gfx::Rect(50, 60, 200, 150),
+                                 base::DoNothing());
+  EXPECT_THAT(delegate.recorded_bounds(), testing::IsEmpty());
+  EXPECT_TRUE(rfh->HasTransientUserActivation());
+
+  // ResizeWindowTo succeeds once with activation and consumes it so a
+  // subsequent call without new activation is dropped. Size is kept within
+  // mobile work-area bounds (e.g. 256dp wide).
+  main_frame_host->ResizeWindowTo(gfx::Size(200, 150), base::DoNothing());
+  EXPECT_FALSE(rfh->HasTransientUserActivation());
+  ASSERT_EQ(1u, delegate.recorded_bounds().size());
+  EXPECT_EQ(gfx::Size(200, 150), delegate.recorded_bounds()[0].size());
+
+  main_frame_host->ResizeWindowTo(gfx::Size(220, 180), base::DoNothing());
+  EXPECT_EQ(1u, delegate.recorded_bounds().size());
+  delegate.Clear();
+
+  // MoveWindowTo is always disallowed for Document-PiP windows, even with
+  // transient user activation (and does not consume activation).
+  rfh->SimulateUserActivation();
+  ASSERT_TRUE(rfh->HasTransientUserActivation());
+  main_frame_host->MoveWindowTo(gfx::Point(20, 20), base::DoNothing());
+  EXPECT_THAT(delegate.recorded_bounds(), testing::IsEmpty());
+  EXPECT_TRUE(rfh->HasTransientUserActivation());
+}
+
+// Verifies the legacy SetWindowRect fallback for Document-PiP windows when the
+// kMoveResizeWindowToIPCs kill switch is disabled.
+TEST_F(RenderFrameHostImplTest,
+       DocumentPictureInPictureWindowResizeLegacySetWindowRect) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(blink::features::kMoveResizeWindowToIPCs);
+
+  contents()->SetPictureInPictureOptions(
+      blink::mojom::PictureInPictureWindowOptions());
+  ScopedBoundsTrackingDelegate delegate(contents());
+
+  TestRenderFrameHost* rfh = contents()->GetPrimaryMainFrame();
+  ASSERT_TRUE(rfh->IsRenderFrameLive());
+  ASSERT_FALSE(rfh->HasTransientUserActivation());
+  ASSERT_NE(nullptr, rfh->GetView());
+
+  auto* main_frame_host = static_cast<blink::mojom::LocalMainFrameHost*>(rfh);
+
+  // Dropped without activation.
+  main_frame_host->SetWindowRect(gfx::Rect(50, 60, 200, 150),
+                                 base::DoNothing());
+  EXPECT_THAT(delegate.recorded_bounds(), testing::IsEmpty());
+
+  // Empty-size SetWindowRect is dropped even with activation.
+  rfh->SimulateUserActivation();
+  ASSERT_TRUE(rfh->HasTransientUserActivation());
+  main_frame_host->SetWindowRect(gfx::Rect(50, 60, 0, 0), base::DoNothing());
+  EXPECT_THAT(delegate.recorded_bounds(), testing::IsEmpty());
+  EXPECT_TRUE(rfh->HasTransientUserActivation());
+
+  gfx::Rect expected_bounds(rfh->GetView()->GetBoundsInScreen().origin(),
+                            gfx::Size(200, 150));
+  expected_bounds.AdjustToFit(display::Screen::Get()
+                                  ->GetDisplayNearestView(rfh->GetNativeView())
+                                  .work_area());
+
+  // Non-empty SetWindowRect succeeds once, ignores the requested origin, and
+  // consumes activation.
+  const gfx::Point requested_origin =
+      expected_bounds.origin() + gfx::Vector2d(50, 60);
+  main_frame_host->SetWindowRect(
+      gfx::Rect(requested_origin, gfx::Size(200, 150)), base::DoNothing());
+  EXPECT_FALSE(rfh->HasTransientUserActivation());
+  ASSERT_EQ(1u, delegate.recorded_bounds().size());
+  EXPECT_EQ(expected_bounds, delegate.recorded_bounds()[0]);
+
+  main_frame_host->SetWindowRect(gfx::Rect(50, 60, 220, 180),
+                                 base::DoNothing());
+  EXPECT_EQ(1u, delegate.recorded_bounds().size());
+}
+
+// Verifies that non-Document-PiP windows can still be resized and moved via
+// LocalMainFrameHost IPCs without transient user activation.
+TEST_F(RenderFrameHostImplTest,
+       NonDocumentPictureInPictureWindowResizeWithoutUserActivation) {
+  ASSERT_FALSE(static_cast<WebContents*>(contents())
+                   ->GetPictureInPictureOptions()
+                   .has_value());
+  ScopedBoundsTrackingDelegate delegate(contents());
+
+  TestRenderFrameHost* rfh = contents()->GetPrimaryMainFrame();
+  ASSERT_TRUE(rfh->IsRenderFrameLive());
+  ASSERT_FALSE(rfh->HasTransientUserActivation());
+
+  auto* main_frame_host = static_cast<blink::mojom::LocalMainFrameHost*>(rfh);
+  main_frame_host->ResizeWindowTo(gfx::Size(400, 300), base::DoNothing());
+  main_frame_host->MoveWindowTo(gfx::Point(20, 20), base::DoNothing());
+
+  EXPECT_EQ(2u, delegate.recorded_bounds().size());
+}
+
+// Regression test for crbug.com/546631275: verifies that always-on-top popup
+// window resize IPCs require and consume transient user activation in the
+// browser process, and that move IPCs (and legacy SetWindowRect calls when
+// kMoveResizeWindowToIPCs is enabled) are ignored.
+TEST_F(RenderFrameHostImplTest,
+       AlwaysOnTopPopupWindowResizeRequiresUserActivation) {
+  ScopedBoundsTrackingDelegate delegate(contents(),
+                                        /*is_always_on_top_popup=*/true);
+
+  TestRenderFrameHost* rfh = contents()->GetPrimaryMainFrame();
+  ASSERT_TRUE(rfh->IsRenderFrameLive());
+  ASSERT_FALSE(rfh->HasTransientUserActivation());
+  ASSERT_NE(nullptr, rfh->GetView());
+
+  auto* main_frame_host = static_cast<blink::mojom::LocalMainFrameHost*>(rfh);
+
+  // Without transient user activation, SetWindowRect, ResizeWindowTo, and
+  // MoveWindowTo must all be dropped (while still running their ack callbacks).
+  bool set_window_rect_acked = false;
+  main_frame_host->SetWindowRect(
+      gfx::Rect(50, 60, 200, 150),
+      base::BindLambdaForTesting([&] { set_window_rect_acked = true; }));
+  EXPECT_TRUE(set_window_rect_acked);
+
+  bool resize_window_to_acked = false;
+  main_frame_host->ResizeWindowTo(
+      gfx::Size(200, 150),
+      base::BindLambdaForTesting([&] { resize_window_to_acked = true; }));
+  EXPECT_TRUE(resize_window_to_acked);
+
+  bool move_window_to_acked = false;
+  main_frame_host->MoveWindowTo(
+      gfx::Point(10, 10),
+      base::BindLambdaForTesting([&] { move_window_to_acked = true; }));
+  EXPECT_TRUE(move_window_to_acked);
+  EXPECT_THAT(delegate.recorded_bounds(), testing::IsEmpty());
+
+  // With kMoveResizeWindowToIPCs enabled (default), SetWindowRect is dropped
+  // for always-on-top popups even with transient user activation (and does not
+  // consume activation).
+  rfh->SimulateUserActivation();
+  ASSERT_TRUE(rfh->HasTransientUserActivation());
+  main_frame_host->SetWindowRect(gfx::Rect(50, 60, 200, 150),
+                                 base::DoNothing());
+  EXPECT_THAT(delegate.recorded_bounds(), testing::IsEmpty());
+  EXPECT_TRUE(rfh->HasTransientUserActivation());
+
+  // ResizeWindowTo succeeds once with activation and consumes it so a
+  // subsequent call without new activation is dropped. Size is kept within
+  // mobile work-area bounds (e.g. 256dp wide).
+  main_frame_host->ResizeWindowTo(gfx::Size(200, 150), base::DoNothing());
+  EXPECT_FALSE(rfh->HasTransientUserActivation());
+  ASSERT_EQ(1u, delegate.recorded_bounds().size());
+  EXPECT_EQ(gfx::Size(200, 150), delegate.recorded_bounds()[0].size());
+
+  main_frame_host->ResizeWindowTo(gfx::Size(220, 180), base::DoNothing());
+  EXPECT_EQ(1u, delegate.recorded_bounds().size());
+  delegate.Clear();
+
+  // MoveWindowTo is always disallowed for always-on-top popups, even with
+  // transient user activation (and does not consume activation).
+  rfh->SimulateUserActivation();
+  ASSERT_TRUE(rfh->HasTransientUserActivation());
+  main_frame_host->MoveWindowTo(gfx::Point(20, 20), base::DoNothing());
+  EXPECT_THAT(delegate.recorded_bounds(), testing::IsEmpty());
+  EXPECT_TRUE(rfh->HasTransientUserActivation());
+}
+
+// Regression test for crbug.com/546631275: verifies the legacy SetWindowRect
+// fallback for always-on-top popups when the kMoveResizeWindowToIPCs kill
+// switch is disabled.
+TEST_F(RenderFrameHostImplTest,
+       AlwaysOnTopPopupWindowResizeLegacySetWindowRect) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(blink::features::kMoveResizeWindowToIPCs);
+
+  ScopedBoundsTrackingDelegate delegate(contents(),
+                                        /*is_always_on_top_popup=*/true);
+
+  TestRenderFrameHost* rfh = contents()->GetPrimaryMainFrame();
+  ASSERT_TRUE(rfh->IsRenderFrameLive());
+  ASSERT_FALSE(rfh->HasTransientUserActivation());
+  ASSERT_NE(nullptr, rfh->GetView());
+
+  auto* main_frame_host = static_cast<blink::mojom::LocalMainFrameHost*>(rfh);
+
+  // Dropped without activation.
+  main_frame_host->SetWindowRect(gfx::Rect(50, 60, 200, 150),
+                                 base::DoNothing());
+  EXPECT_THAT(delegate.recorded_bounds(), testing::IsEmpty());
+
+  // Empty-size SetWindowRect is dropped even with activation.
+  rfh->SimulateUserActivation();
+  ASSERT_TRUE(rfh->HasTransientUserActivation());
+  main_frame_host->SetWindowRect(gfx::Rect(50, 60, 0, 0), base::DoNothing());
+  EXPECT_THAT(delegate.recorded_bounds(), testing::IsEmpty());
+  EXPECT_TRUE(rfh->HasTransientUserActivation());
+
+  gfx::Rect expected_bounds(rfh->GetView()->GetBoundsInScreen().origin(),
+                            gfx::Size(200, 150));
+  expected_bounds.AdjustToFit(display::Screen::Get()
+                                  ->GetDisplayNearestView(rfh->GetNativeView())
+                                  .work_area());
+
+  // Non-empty SetWindowRect succeeds once, ignores the requested origin, and
+  // consumes activation.
+  const gfx::Point requested_origin =
+      expected_bounds.origin() + gfx::Vector2d(50, 60);
+  main_frame_host->SetWindowRect(
+      gfx::Rect(requested_origin, gfx::Size(200, 150)), base::DoNothing());
+  EXPECT_FALSE(rfh->HasTransientUserActivation());
+  ASSERT_EQ(1u, delegate.recorded_bounds().size());
+  EXPECT_EQ(expected_bounds, delegate.recorded_bounds()[0]);
+
+  main_frame_host->SetWindowRect(gfx::Rect(50, 60, 220, 180),
+                                 base::DoNothing());
+  EXPECT_EQ(1u, delegate.recorded_bounds().size());
+}
+
+namespace {
+
+// Makes `simulator` commit its response as an MHTML archive.
+void UseMhtmlResponse(NavigationSimulatorImpl* simulator) {
+  simulator->SetContentsMimeType("multipart/related");
+  simulator->set_response_postprocess_hook(
+      base::BindRepeating([](network::mojom::URLResponseHead& response) {
+        response.mime_type = "multipart/related";
+      }));
+}
+
+}  // namespace
+
+// Documents in MHTML frame trees should only get a data: factory in their
+// scheme-specific URLLoaderFactories, even though an MHTML archive loaded from
+// a file: URL commits an origin with a file: precursor.
+TEST_F(RenderFrameHostImplTest, MhtmlDocumentOnlyGetsDataSchemeFactory) {
+  // A regular file: document gets a file: factory.
+  NavigationSimulator::NavigateAndCommitFromBrowser(
+      contents(), GURL("file:///tmp/page.html"));
+  EXPECT_THAT(main_test_rfh()->last_commit_scheme_specific_factories(),
+              testing::Contains(url::kFileScheme));
+
+  auto simulator = NavigationSimulatorImpl::CreateBrowserInitiated(
+      GURL("file:///tmp/page.mhtml"), contents());
+  UseMhtmlResponse(simulator.get());
+  simulator->Commit();
+
+  ASSERT_TRUE(main_test_rfh()->is_mhtml_document());
+  EXPECT_EQ(url::kFileScheme, main_test_rfh()
+                                  ->GetLastCommittedOrigin()
+                                  .GetTupleOrPrecursorTupleIfOpaque()
+                                  .scheme());
+  EXPECT_THAT(main_test_rfh()->last_commit_scheme_specific_factories(),
+              testing::ElementsAre(url::kDataScheme));
+}
+
+// If an MHTML document ends up with an opaque origin whose precursor has a
+// WebUI scheme, a srcdoc child that inherits this origin shouldn't get a WebUI
+// factory.
+TEST_F(RenderFrameHostImplTest,
+       MhtmlSrcdocChildWithWebUIPrecursorGetsNoWebUIFactory) {
+  auto simulator = NavigationSimulatorImpl::CreateBrowserInitiated(
+      GURL("file:///tmp/page.mhtml"), contents());
+  UseMhtmlResponse(simulator.get());
+  simulator->Commit();
+  ASSERT_TRUE(main_test_rfh()->is_mhtml_document());
+
+  // Load a srcdoc child in the MHTML document.
+  auto* child = static_cast<TestRenderFrameHost*>(
+      RenderFrameHostTester::For(main_test_rfh())->AppendChild("child"));
+  auto srcdoc_simulator = NavigationSimulatorImpl::CreateRendererInitiated(
+      GURL(url::kAboutSrcdocURL), child);
+  srcdoc_simulator->SetInitiatorFrame(main_test_rfh());
+  srcdoc_simulator->Commit();
+  ASSERT_FALSE(srcdoc_simulator->HasFailed());
+  auto* srcdoc_frame = static_cast<TestRenderFrameHost*>(
+      srcdoc_simulator->GetFinalRenderFrameHost());
+  ASSERT_TRUE(srcdoc_frame->IsMhtmlSubframe());
+
+  // Give the MHTML document an opaque origin with a chrome:// precursor.
+  const url::Origin webui_precursor_origin =
+      url::Origin::Create(GURL("chrome://blob-internals/"))
+          .DeriveNewOpaqueOrigin();
+  main_test_rfh()->SetLastCommittedOriginForTesting(webui_precursor_origin);
+
+  // Navigate the srcdoc child to about:srcdoc again, with the child as the
+  // initiator. The new document inherits the MHTML document's origin.
+  auto reload_simulator = NavigationSimulatorImpl::CreateRendererInitiated(
+      GURL(url::kAboutSrcdocURL), srcdoc_frame);
+  reload_simulator->SetInitiatorFrame(srcdoc_frame);
+  reload_simulator->Commit();
+  ASSERT_FALSE(reload_simulator->HasFailed());
+  srcdoc_frame = static_cast<TestRenderFrameHost*>(
+      reload_simulator->GetFinalRenderFrameHost());
+
+  EXPECT_EQ(webui_precursor_origin.GetTupleOrPrecursorTupleIfOpaque(),
+            srcdoc_frame->GetLastCommittedOrigin()
+                .GetTupleOrPrecursorTupleIfOpaque());
+  EXPECT_THAT(srcdoc_frame->last_commit_scheme_specific_factories(),
+              testing::ElementsAre(url::kDataScheme));
+}
+
+// Regression test: if a self-initiated same-document history navigation is
+// restarted cross-document and then fails to commit an error page, the error
+// document must not inherit `kStorageAccessGrantEligible` from the stale
+// `commit_params().load_with_storage_access`.
+TEST_F(RenderFrameHostImplTest,
+       ErrorPageAfterCrossDocumentRestartDoesNotInheritStorageAccess) {
+  NavigationSimulator::NavigateAndCommitFromBrowser(contents(),
+                                                    GURL("https://a.test/#1"));
+  main_test_rfh()->SetStorageAccessApiStatus(
+      net::StorageAccessApiStatus::kAccessViaAPI);
+  ASSERT_TRUE(main_test_rfh()->GetCookieSettingOverrides().Has(
+      net::CookieSettingOverride::kStorageAccessGrantEligible));
+
+  NavigationSimulator::CreateRendererInitiated(GURL("https://a.test/#2"),
+                                               main_rfh())
+      ->CommitSameDocument();
+  ASSERT_TRUE(main_test_rfh()->GetCookieSettingOverrides().Has(
+      net::CookieSettingOverride::kStorageAccessGrantEligible));
+
+  // Start a self-initiated same-document history navigation back to #1.
+  DidStartNavigationObserver observer(contents());
+  static_cast<NavigationControllerImpl&>(contents()->GetController())
+      .GoToOffsetFromRenderer(
+          -1, main_test_rfh(),
+          /*soft_navigation_heuristics_task_id=*/std::nullopt,
+          /*actual_navigation_start=*/base::TimeTicks::Now());
+  ASSERT_NE(observer.navigation_handle(), nullptr);
+  NavigationRequest* request =
+      NavigationRequest::From(observer.navigation_handle());
+  ASSERT_TRUE(request->IsSameDocument());
+
+  // Restart the navigation cross-document, as happens if the renderer reports a
+  // document sequence number mismatch.
+  const base::UnguessableToken token =
+      request->commit_params().navigation_token;
+  main_test_rfh()->SimulateOnSameDocumentCommitProcessed(
+      token, /*should_replace_current_entry=*/false,
+      blink::mojom::CommitResult::RestartCrossDocument);
+
+  // Fail the restarted cross-document navigation and commit an error page.
+  auto restarted_simulator =
+      NavigationSimulator::CreateFromPending(contents()->GetController());
+  ASSERT_NE(restarted_simulator, nullptr);
+  restarted_simulator->Fail(net::ERR_FAILED);
+  restarted_simulator->CommitErrorPage();
+
+  auto* error_rfh = static_cast<RenderFrameHostImpl*>(
+      restarted_simulator->GetFinalRenderFrameHost());
+  ASSERT_TRUE(error_rfh->IsErrorDocument());
+  EXPECT_FALSE(error_rfh->GetCookieSettingOverrides().Has(
+      net::CookieSettingOverride::kStorageAccessGrantEligible));
+}
+
+namespace {
+
+// Returns `policy_override_` from
+// `ShouldOverrideLocalNetworkAccessRequestPolicy()` for every origin.
+class LocalNetworkAccessOverrideContentBrowserClient
+    : public ContentBrowserClient {
+ public:
+  void set_policy_override(
+      LocalNetworkAccessRequestPolicyOverride policy_override) {
+    policy_override_ = policy_override;
+  }
+
+  // ContentBrowserClient:
+  LocalNetworkAccessRequestPolicyOverride
+  ShouldOverrideLocalNetworkAccessRequestPolicy(
+      BrowserContext* browser_context,
+      const url::Origin& origin) override {
+    return policy_override_;
+  }
+
+ private:
+  LocalNetworkAccessRequestPolicyOverride policy_override_ =
+      LocalNetworkAccessRequestPolicyOverride::kDefault;
+};
+
+}  // namespace
+
+// Navigational preloading has no surface for a permission prompt or a warning,
+// so Local Network Access requests from it are blocked outright.
+TEST_F(RenderFrameHostImplTest,
+       BuildClientSecurityStateForNavigationalPreloadingBlocks) {
+  NavigationSimulator::NavigateAndCommitFromBrowser(
+      contents(), GURL("https://example.test/"));
+
+  network::mojom::ClientSecurityStatePtr client_security_state =
+      main_test_rfh()->BuildClientSecurityStateForNavigationalPreloading();
+  ASSERT_TRUE(client_security_state);
+  EXPECT_EQ(client_security_state->local_network_access_request_policy,
+            network::mojom::LocalNetworkAccessRequestPolicy::kBlock);
+}
+
+// Embedder overrides for the initiator origin, e.g. enterprise opt-outs, still
+// apply to navigational preloading.
+TEST_F(RenderFrameHostImplTest,
+       BuildClientSecurityStateForNavigationalPreloadingAppliesOverrides) {
+  using PolicyOverride =
+      ContentBrowserClient::LocalNetworkAccessRequestPolicyOverride;
+  using Policy = network::mojom::LocalNetworkAccessRequestPolicy;
+
+  LocalNetworkAccessOverrideContentBrowserClient browser_client;
+  ScopedContentBrowserClientSetting browser_client_setting(&browser_client);
+  NavigationSimulator::NavigateAndCommitFromBrowser(
+      contents(), GURL("https://example.test/"));
+
+  const struct {
+    PolicyOverride policy_override;
+    Policy expected_policy;
+  } kTestCases[] = {
+      {PolicyOverride::kDefault, Policy::kBlock},
+      {PolicyOverride::kForceAllow, Policy::kAllow},
+      {PolicyOverride::kBlockInsteadOfWarn, Policy::kBlock},
+      {PolicyOverride::kWarnInsteadOfBlock, Policy::kWarn},
+  };
+  for (const auto& test_case : kTestCases) {
+    browser_client.set_policy_override(test_case.policy_override);
+    EXPECT_EQ(main_test_rfh()
+                  ->BuildClientSecurityStateForNavigationalPreloading()
+                  ->local_network_access_request_policy,
+              test_case.expected_policy)
+        << "policy_override: " << static_cast<int>(test_case.policy_override);
+  }
+}
+
+TEST_F(RenderFrameHostImplTest, OpenURLValidatesInputStart) {
+  using enum blink::mojom::TriggeringEventInfo;
+  NavigateAndCommit(GURL("https://initial.example.test/"));
+
+  MockWebContentsDelegate delegate;
+  contents()->SetDelegate(&delegate);
+
+  TestRenderFrameHost* rfh = main_test_rfh();
+  const base::TimeTicks now = base::TimeTicks::Now();
+  const base::TimeTicks valid_time = now - base::Milliseconds(25);
+  const struct {
+    const char* name;
+    base::TimeTicks input_start;
+    bool user_gesture;
+    blink::mojom::TriggeringEventInfo event_info;
+    bool expect_valid;
+  } kCases[] = {
+      {"valid", valid_time, true, kFromTrustedEvent, true},
+      {"untrusted_event", valid_time, true, kFromUntrustedEvent, false},
+      {"no_user_gesture", valid_time, false, kFromTrustedEvent, false},
+      {"future", now + base::Seconds(10), true, kFromTrustedEvent, false},
+      {"null", base::TimeTicks(), true, kFromTrustedEvent, false},
+      {"negative", base::TimeTicks::Min(), true, kFromTrustedEvent, false},
+  };
+
+  for (const auto& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    auto params = blink::mojom::OpenURLParams::New();
+    params->url = GURL("https://target.example.test/");
+    params->initiator_origin = rfh->GetLastCommittedOrigin();
+    params->initiator_frame_token = rfh->GetFrameToken();
+    params->initiator_document_token = rfh->GetDocumentToken();
+    params->initiator_state_token = rfh->current_initiator_state_token();
+    params->referrer = blink::mojom::Referrer::New();
+    params->source_location = network::mojom::SourceLocation::New();
+    params->disposition = ui::mojom::WindowOpenDisposition::kNewWindow;
+    params->user_gesture = tc.user_gesture;
+    params->triggering_event_info = tc.event_info;
+    params->input_start = tc.input_start;
+
+    base::TimeTicks captured;
+    EXPECT_CALL(delegate, OpenURLFromTab(contents(), testing::_, testing::_))
+        .WillOnce([&](WebContents*, const OpenURLParams&,
+                      base::OnceCallback<void(NavigationHandle&)>) {
+          captured = ui::ScopedTime::GetCurrent(ui::kInputEventTime);
+          return nullptr;
+        });
+    static_cast<mojom::FrameHost*>(rfh)->OpenURL(std::move(params));
+    testing::Mock::VerifyAndClearExpectations(&delegate);
+    EXPECT_EQ(tc.expect_valid ? tc.input_start : base::TimeTicks(), captured);
+  }
+
+  contents()->SetDelegate(nullptr);
+}
 }  // namespace content

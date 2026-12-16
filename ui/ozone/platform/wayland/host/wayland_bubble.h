@@ -25,7 +25,7 @@ class WaylandBubble final : public WaylandWindow {
   WaylandBubble& operator=(const WaylandBubble&) = delete;
   ~WaylandBubble() override;
 
-  bool activatable() { return activatable_; }
+  bool activatable() const { return activatable_; }
   bool is_security_surface() const { return is_security_surface_; }
   wl_subsurface* subsurface() { return subsurface_.get(); }
 
@@ -56,6 +56,10 @@ class WaylandBubble final : public WaylandWindow {
 
   // Creates (if necessary) and shows a subsurface window in the parent.
   void AddToParentAsSubsurface();
+
+  // If this is a visible security surface, closes the popups of the root
+  // parent window that cover it, since they can't be stacked below it.
+  void CloseObscuringPopups();
 
   // Sends the position of `latched_state()` relative to the parent if it
   // differs from the last position sent. If `sync_with_frame` is true, the

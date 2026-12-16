@@ -494,7 +494,7 @@ export class Video extends ModeBase {
       reportError(
           ErrorType.NO_AVAILABLE_LEVEL, ErrorLevel.WARNING,
           new Error(
-              `No valid level found for ` +
+              'No valid level found for ' +
               `profile: ${h264.getProfileName(profile)} bitrate: ${bitrate}`));
       return null;
     }
@@ -637,8 +637,10 @@ export class Video extends ModeBase {
       this.recordTime.start();
       let videoSaver: VideoSaver|null = null;
 
-      const isVideoTooShort = () => this.recordTime.inMilliseconds() <
-          MINIMUM_VIDEO_DURATION_IN_MILLISECONDS;
+      const isVideoTooShort = () => {
+        return this.recordTime.inMilliseconds() <
+            MINIMUM_VIDEO_DURATION_IN_MILLISECONDS;
+      };
 
       try {
         try {

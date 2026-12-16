@@ -19,7 +19,6 @@
 #include "chrome/browser/devtools/protocol/devtools_protocol_test_support.h"
 #include "chrome/browser/extensions/chrome_test_extension_loader.h"
 #include "chrome/browser/extensions/scoped_test_mv2_enabler.h"
-#include "chrome/browser/login_detection/login_detection_util.h"
 #include "chrome/browser/preloading/scoped_prewarm_feature_list.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/renderer_context_menu/render_view_context_menu_browsertest_util.h"
@@ -41,6 +40,8 @@
 #include "chrome/test/base/in_process_browser_test.h"
 #include "chrome/test/base/profile_destruction_waiter.h"
 #include "chrome/test/base/ui_test_utils.h"
+#include "components/login_detection/login_detection_util.h"
+#include "components/omnibox/browser/location_bar_model.h"
 #include "components/prefs/pref_service.h"
 #include "components/site_isolation/features.h"
 #include "components/site_isolation/pref_names.h"
@@ -352,14 +353,17 @@ class CtrlClickShouldEndUpInSameProcessTest : public CtrlClickProcessTest {
     // SiteInstance and BrowsingInstance from the old contents.
     EXPECT_EQ(contents1->GetPrimaryMainFrame()->GetProcess(),
               contents2->GetPrimaryMainFrame()->GetProcess());
-    EXPECT_EQ(contents1->GetPrimaryMainFrame()
-                  ->GetSiteInstance()
-                  ->GetSecurityPrincipal()
-                  .GetDeprecatedSiteURL(),
-              contents2->GetPrimaryMainFrame()
-                  ->GetSiteInstance()
-                  ->GetSecurityPrincipal()
-                  .GetDeprecatedSiteURL());
+    const content::SecurityPrincipal& principal1 =
+        contents1->GetPrimaryMainFrame()
+            ->GetSiteInstance()
+            ->GetSecurityPrincipal();
+    const content::SecurityPrincipal& principal2 =
+        contents2->GetPrimaryMainFrame()
+            ->GetSiteInstance()
+            ->GetSecurityPrincipal();
+    EXPECT_TRUE(principal1.SchemeIs(url::kHttpScheme));
+    EXPECT_TRUE(principal2.SchemeIs(url::kHttpScheme));
+    EXPECT_EQ(principal1.GetHost(), principal2.GetHost());
     EXPECT_FALSE(contents1->GetSiteInstance()->IsRelatedSiteInstance(
         contents2->GetSiteInstance()));
   }
@@ -699,11 +703,10 @@ IN_PROC_BROWSER_TEST_F(ChromeNavigationBrowserTest,
     ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url));
     EXPECT_FALSE(observer.last_navigation_succeeded());
     EXPECT_EQ(url, observer.last_navigation_url());
-    EXPECT_EQ(GURL(content::kUnreachableWebDataURL),
-              web_contents->GetPrimaryMainFrame()
-                  ->GetSiteInstance()
-                  ->GetSecurityPrincipal()
-                  .GetDeprecatedSiteURL());
+    EXPECT_TRUE(web_contents->GetPrimaryMainFrame()
+                    ->GetSiteInstance()
+                    ->GetSecurityPrincipal()
+                    .IsErrorPage());
   }
 
   // Install an extension, which will redirect all navigations to a.com URLs to
@@ -745,11 +748,10 @@ IN_PROC_BROWSER_TEST_F(ChromeNavigationBrowserTest,
     observer.Wait();
     EXPECT_TRUE(observer.last_navigation_succeeded());
     EXPECT_EQ(GURL(url::kAboutBlankURL), observer.last_navigation_url());
-    EXPECT_NE(GURL(content::kUnreachableWebDataURL),
-              web_contents->GetPrimaryMainFrame()
-                  ->GetSiteInstance()
-                  ->GetSecurityPrincipal()
-                  .GetDeprecatedSiteURL());
+    EXPECT_FALSE(web_contents->GetPrimaryMainFrame()
+                     ->GetSiteInstance()
+                     ->GetSecurityPrincipal()
+                     .IsErrorPage());
   }
 
   // In the above setup, the reload was carried out with the error page being
@@ -766,10 +768,12 @@ IN_PROC_BROWSER_TEST_F(ChromeNavigationBrowserTest,
   // and process selection should still honor the initiator, rather than end up
   // in an unlocked process and an unassigned SiteInstance.  See
   // https://crbug.com/40261555.
-  EXPECT_EQ("http://a.com/", web_contents->GetPrimaryMainFrame()
-                                 ->GetSiteInstance()
-                                 ->GetSecurityPrincipal()
-                                 .GetDeprecatedSiteURL());
+  const content::SecurityPrincipal& security_principal =
+      web_contents->GetPrimaryMainFrame()
+          ->GetSiteInstance()
+          ->GetSecurityPrincipal();
+  EXPECT_TRUE(security_principal.SchemeIs(url::kHttpScheme));
+  EXPECT_EQ("a.com", security_principal.GetHost());
   EXPECT_TRUE(web_contents->GetPrimaryMainFrame()
                   ->GetProcess()
                   ->IsProcessLockedToSiteForTesting());
@@ -2236,11 +2240,17 @@ void ChromeNavigationBrowserTest::
   // Cancel the pending navigation and ensure that the sad tab returns.
   chrome::Stop(browser());
   EXPECT_TRUE(sad_tab_helper->sad_tab());
-  // Ensure that the omnibox URL is the crashed one.
+  // Ensure that the omnibox URL is the crashed one.  Note that the omnibox
+  // shows an elided form of the URL (e.g., without "http://"), so compare via
+  // the LocationBarModel, which knows both the URL and how it is displayed.
+  EXPECT_EQ(url_start, contents->GetVisibleURL());
+  LocationBarModel* location_bar_model = BrowserWindow::FromBrowser(browser())
+                                             ->GetLocationBar()
+                                             ->GetLocationBarModel();
+  EXPECT_EQ(url_start, location_bar_model->GetURL());
   OmniboxView* omnibox_view =
       BrowserWindow::FromBrowser(browser())->GetLocationBar()->GetOmniboxView();
-  std::string omnibox_text = base::UTF16ToASCII(omnibox_view->GetText());
-  EXPECT_EQ(omnibox_text, url_start.spec());
+  EXPECT_EQ(location_bar_model->GetURLForDisplay(), omnibox_view->GetText());
 
   // Make sure the sad tab goes away when we commit successfully.
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), url_succeed));

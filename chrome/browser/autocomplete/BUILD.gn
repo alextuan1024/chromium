@@ -71,10 +71,8 @@ source_set("impl") {
   deps = [
     ":aim_eligibility_service",
     ":autocomplete",
-    "//chrome/app:command_ids",
     "//chrome/browser:browser_process",
     "//chrome/browser:browser_process_platform_part",
-    "//chrome/browser:global_features",
     "//chrome/browser/bitmap_fetcher",
     "//chrome/browser/bookmarks",
     "//chrome/browser/contextual_search",
@@ -105,8 +103,8 @@ source_set("impl") {
     "//chrome/common",
     "//chrome/common:chrome_features",
     "//chrome/common:constants",
-    "//components/application_locale_storage",
     "//components/bookmarks/browser",
+    "//components/contextual_search:public",
     "//components/custom_handlers",
     "//components/history/core/common",
     "//components/history_clusters/core",
@@ -114,7 +112,6 @@ source_set("impl") {
     "//components/lens",
     "//components/translate/core/browser",
     "//components/unified_consent",
-    "//components/variations/service",
     "//content/public/browser",
   ]
 
@@ -126,11 +123,11 @@ source_set("impl") {
       "//chrome/browser/lens:jni_headers",
       "//chrome/browser/ui/android/omnibox:jni_headers",
       "//chrome/browser/ui/android/tab_model",
+      "//ui/base",
     ]
   } else {
     sources += [ "tab_matcher_desktop.cc" ]
     deps += [
-      "//chrome/browser/sharing_hub",
       "//chrome/browser/ui:browser_command_controller",
       "//chrome/browser/ui:browser_commands",
       "//chrome/browser/ui/browser_window",
@@ -155,6 +152,7 @@ source_set("impl") {
       "//chrome/browser/extensions",
       "//chrome/browser/extensions/api/omnibox",
       "//chrome/browser/omnibox",
+      "//chrome/common/extensions",
       "//extensions/browser",
     ]
   }
@@ -245,10 +243,12 @@ if (!is_android) {
       "//components/lens",
       "//components/omnibox/browser",
       "//components/omnibox/browser:location_bar",
+      "//components/omnibox/common",
       "//components/prefs",
       "//components/search",
       "//components/search_engines",
       "//components/signin/public/identity_manager:test_support",
+      "//components/variations",
       "//components/variations/service",
       "//content/public/browser",
       "//content/test:test_support",
@@ -258,6 +258,7 @@ if (!is_android) {
       "//third_party/metrics_proto",
       "//third_party/omnibox_proto",
       "//ui/base:types",
+      "//ui/base/mojom",
       "//ui/base/unowned_user_data",
       "//url",
     ]
@@ -268,6 +269,7 @@ source_set("unit_tests") {
   testonly = true
   sources = [
     "aim_eligibility_refresh_navigation_throttle_unittest.cc",
+    "chrome_aim_eligibility_service_unittest.cc",
     "chrome_autocomplete_scheme_classifier_unittest.cc",
     "provider_state_service_factory_unittest.cc",
     "remote_suggestions_service_factory_unittest.cc",
@@ -278,6 +280,7 @@ source_set("unit_tests") {
     ":aim_eligibility_service",
     ":autocomplete",
     "//base",
+    "//base/test:test_support",
     "//chrome/browser/content_settings:content_settings_factory",
     "//chrome/browser/external_protocol",
     "//chrome/browser/history",
@@ -288,21 +291,30 @@ source_set("unit_tests") {
     "//chrome/common:non_code_constants",
     "//chrome/test:test_support",
     "//chrome/test/base:chrome_render_view_host_test_harness",
+    "//chrome/test/base:chrome_test_scoped_utils",
     "//chrome/test/base:testing_browser_process",
+    "//components/contextual_tasks/public:feature_list",
     "//components/google/core/common",
     "//components/history/core/browser",
     "//components/lens:features",
     "//components/lens/proto/server:proto",
+    "//components/metrics",
+    "//components/metrics:test_support",
     "//components/omnibox/browser",
     "//components/omnibox/browser:location_bar",
     "//components/omnibox/browser:test_support",
     "//components/omnibox/common",
     "//components/prefs",
+    "//components/prefs:test_support",
     "//components/search_engines",
     "//components/search_engines:search_engine_type",
     "//components/search_engines:search_engines_switches",
+    "//components/search_engines:test_support",
+    "//components/signin/public/identity_manager",
+    "//components/signin/public/identity_manager:test_support",
     "//components/variations",
     "//components/variations:test_support",
+    "//components/variations/service",
     "//content/test:test_support",
     "//extensions/buildflags",
     "//net",
@@ -316,6 +328,10 @@ source_set("unit_tests") {
     "//ui/base",
     "//url",
   ]
+
+  if (enable_extensions_core || is_android) {
+    sources += [ "chrome_autocomplete_provider_client_unittest.cc" ]
+  }
 
   if (enable_extensions_core) {
     sources += [ "keyword_extensions_delegate_impl_unittest.cc" ]
@@ -331,6 +347,7 @@ source_set("unit_tests") {
     deps += [
       "//chrome/browser/android:tabs_public",
       "//chrome/browser/ui/android/tab_model:test_support",
+      "//components/contextual_search:prefs",
       "//components/location/android:test_support",
     ]
   }

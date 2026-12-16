@@ -19,6 +19,8 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.when;
 
+import static org.chromium.content_public.browser.selection.ActionModeCallbackHelper.MENU_ITEM_PROCESS_TEXT;
+import static org.chromium.content_public.browser.test.util.SelectionTestUtils.createResolveInfoWithActivityInfo;
 import static org.chromium.ui.listmenu.ListItemType.MENU_ITEM;
 import static org.chromium.ui.listmenu.ListMenuItemProperties.TITLE;
 
@@ -27,8 +29,6 @@ import android.app.RemoteAction;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.ActivityInfo;
-import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.TypedArray;
@@ -77,18 +77,18 @@ import org.chromium.content.browser.PopupController;
 import org.chromium.content.browser.RenderCoordinatesImpl;
 import org.chromium.content.browser.RenderWidgetHostViewImpl;
 import org.chromium.content.browser.webcontents.WebContentsImpl;
-import org.chromium.content_public.browser.ActionModeCallback;
-import org.chromium.content_public.browser.PendingSelectionMenu;
 import org.chromium.content_public.browser.RenderFrameHost;
-import org.chromium.content_public.browser.SelectAroundCaretResult;
-import org.chromium.content_public.browser.SelectionClient;
-import org.chromium.content_public.browser.SelectionEventProcessor;
-import org.chromium.content_public.browser.SelectionMenuItem;
-import org.chromium.content_public.browser.SelectionMenuItem.ItemGroupOffset;
-import org.chromium.content_public.browser.SelectionPopupController;
-import org.chromium.content_public.browser.selection.SelectionActionMenuDelegate;
+import org.chromium.content_public.browser.selection.ActionModeCallback;
+import org.chromium.content_public.browser.selection.PendingSelectionMenu;
+import org.chromium.content_public.browser.selection.SelectAroundCaretResult;
+import org.chromium.content_public.browser.selection.SelectionClient;
 import org.chromium.content_public.browser.selection.SelectionDropdownMenuDelegate;
 import org.chromium.content_public.browser.selection.SelectionDropdownMenuDelegate.ItemClickListener;
+import org.chromium.content_public.browser.selection.SelectionEventProcessor;
+import org.chromium.content_public.browser.selection.SelectionMenuItem;
+import org.chromium.content_public.browser.selection.SelectionMenuItem.ItemGroupOffset;
+import org.chromium.content_public.browser.selection.SelectionPopupController;
+import org.chromium.content_public.browser.test.util.TestSelectionActionMenuDelegate;
 import org.chromium.content_public.browser.test.util.TestSelectionDropdownMenuDelegate;
 import org.chromium.content_public.common.ContentFeatures;
 import org.chromium.ui.base.ViewAndroidDelegate;
@@ -157,7 +157,7 @@ public class SelectionPopupControllerTest {
     @Mock private MenuModelBridge mMenuModelBridge;
     @Mock private ActionModeCallback mActionModeCallback;
     @Mock private MagnifierAnimator mMagnifierAnimator;
-    @Mock private SelectionActionMenuDelegate mSelectionActionMenuDelegate;
+    @Spy private TestSelectionActionMenuDelegate mSelectionActionMenuDelegate;
     @Mock private WindowAndroid mNewWindowAndroid;
     @Mock private SmartSelectionEventProcessor mLogger;
     @Captor private ArgumentCaptor<ItemClickListener> mClickListenerCaptor;
@@ -742,28 +742,31 @@ public class SelectionPopupControllerTest {
     public void testProcessTextMenuItemWithActivityInfo() {
         // TODO(ctzsm): Consider a better way to distinguish app context and |mContext|.
         ContextUtils.initApplicationContextForTests(mContext);
-        SelectionPopupControllerImpl spyController = Mockito.spy(mController);
 
         // test activityInfo exported=false
         List<ResolveInfo> list1 = new ArrayList<>();
-        ResolveInfo resolveInfo1 = createResolveInfoWithActivityInfo("ProcessTextActivity1", false);
+        ResolveInfo resolveInfo1 =
+                createResolveInfoWithActivityInfo(
+                        "ProcessTextActivity1", false, /* drawable= */ null);
         list1.add(resolveInfo1);
         when(mPackageManager.queryIntentActivities(any(Intent.class), anyInt())).thenReturn(list1);
 
         Menu menu1 = new RoboMenu();
         assertEquals(0, menu1.size());
-        spyController.initializeTextProcessingMenuForTesting(mActionMode, menu1);
+        populateMenuWithTextProcessingItems(menu1);
         assertEquals(0, menu1.size());
 
         // test activityInfo exported=true
         List<ResolveInfo> list2 = new ArrayList<>();
-        ResolveInfo resolveInfo2 = createResolveInfoWithActivityInfo("ProcessTextActivity2", true);
+        ResolveInfo resolveInfo2 =
+                createResolveInfoWithActivityInfo(
+                        "ProcessTextActivity2", true, /* drawable= */ null);
         list2.add(resolveInfo2);
         when(mPackageManager.queryIntentActivities(any(Intent.class), anyInt())).thenReturn(list2);
 
         Menu menu2 = new RoboMenu();
         assertEquals(0, menu2.size());
-        spyController.initializeTextProcessingMenuForTesting(mActionMode, menu2);
+        populateMenuWithTextProcessingItems(menu2);
         assertEquals(1, menu2.size());
 
         // test null activityInfo
@@ -775,7 +778,7 @@ public class SelectionPopupControllerTest {
 
         Menu menu3 = new RoboMenu();
         assertEquals(0, menu3.size());
-        spyController.initializeTextProcessingMenuForTesting(mActionMode, menu3);
+        populateMenuWithTextProcessingItems(menu3);
         assertEquals(0, menu3.size());
     }
 
@@ -798,6 +801,38 @@ public class SelectionPopupControllerTest {
         Mockito.verify(dropdownMenuDelegate, times(1))
                 .show(any(), any(), any(), any(), any(), anyInt(), anyInt());
         Mockito.verify(spyController, never()).showActionModeOrClearOnFailure();
+    }
+
+    @Test
+    @Feature({"TextInput"})
+    public void testDropdownMenuNotShownWhenEmpty() {
+        setDropdownMenuFeatureEnabled(true);
+        SelectionPopupControllerImpl spyController = Mockito.spy(mController);
+        SelectionDropdownMenuDelegate dropdownMenuDelegate =
+                Mockito.spy(new TestSelectionDropdownMenuDelegate());
+        spyController.setDropdownMenuDelegate(dropdownMenuDelegate);
+        spyController.showSelectionMenu(
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                /* isEditable= */ false,
+                /* isPasswordType= */ false,
+                /* selectionText= */ "",
+                /* selectionStartOffset= */ 0,
+                /* canSelectAll= */ false,
+                /* canRichlyEdit= */ false,
+                /* shouldSuggest= */ false,
+                MenuSourceType.MOUSE,
+                mRenderFrameHost,
+                mMenuModelBridge);
+        Mockito.verify(spyController, times(1)).createAndShowDropdownMenu();
+        Mockito.verify(dropdownMenuDelegate, times(1)).dismiss();
+        Mockito.verify(dropdownMenuDelegate, never())
+                .show(any(), any(), any(), any(), any(), anyInt(), anyInt());
     }
 
     @Test
@@ -849,7 +884,14 @@ public class SelectionPopupControllerTest {
         // removing them again when building the dropdown menu.
         int numItemsPerGroup = 8;
         HashSet<Integer> ids = new HashSet<>();
-        PendingSelectionMenu pendingMenu = new PendingSelectionMenu(mContext);
+        PendingSelectionMenu pendingMenu =
+                new PendingSelectionMenu(
+                        mContext,
+                        MenuType.DROPDOWN,
+                        false,
+                        false,
+                        "",
+                        mSelectionActionMenuDelegate);
         for (@ItemGroupOffset
         int group :
                 new int[] {
@@ -1106,8 +1148,6 @@ public class SelectionPopupControllerTest {
         Assert.assertNull(mController.getSelectionMenuCachedResultForTesting());
         mController.setSelectionActionMenuDelegate(mSelectionActionMenuDelegate);
         when(mSelectionActionMenuDelegate.canReuseCachedSelectionMenu(anyInt())).thenReturn(false);
-        when(mSelectionActionMenuDelegate.getDefaultMenuItemOrder(anyInt()))
-                .thenReturn(SelectionActionMenuDelegate.getDefaultMenuItemOrder());
 
         // Called twice to check the selection menu has been cached properly.
         showSelectionMenu(
@@ -1132,8 +1172,6 @@ public class SelectionPopupControllerTest {
         Assert.assertNull(mController.getSelectionMenuCachedResultForTesting());
         mController.setSelectionActionMenuDelegate(mSelectionActionMenuDelegate);
         when(mSelectionActionMenuDelegate.canReuseCachedSelectionMenu(anyInt())).thenReturn(true);
-        when(mSelectionActionMenuDelegate.getDefaultMenuItemOrder(anyInt()))
-                .thenReturn(SelectionActionMenuDelegate.getDefaultMenuItemOrder());
 
         // Called twice to check the selection menu has been cached properly.
         showSelectionMenu(
@@ -1393,27 +1431,6 @@ public class SelectionPopupControllerTest {
 
     private void setDropdownMenuFeatureEnabled(boolean enabled) {
         SelectionPopupControllerImpl.setEnableTabletUiModeForTesting(enabled);
-    }
-
-    private ResolveInfo createResolveInfoWithActivityInfo(String activityName, boolean exported) {
-        String packageName = "org.chromium.content.browser.selection.SelectionPopupControllerTest";
-
-        ActivityInfo activityInfo = new ActivityInfo();
-        activityInfo.packageName = packageName;
-        activityInfo.name = activityName;
-        activityInfo.exported = exported;
-        activityInfo.applicationInfo = new ApplicationInfo();
-        activityInfo.applicationInfo.flags = ApplicationInfo.FLAG_SYSTEM;
-
-        ResolveInfo resolveInfo =
-                new ResolveInfo() {
-                    @Override
-                    public CharSequence loadLabel(PackageManager pm) {
-                        return "TEST_LABEL";
-                    }
-                };
-        resolveInfo.activityInfo = activityInfo;
-        return resolveInfo;
     }
 
     @Test
@@ -1859,5 +1876,22 @@ public class SelectionPopupControllerTest {
         mController.onDestroyActionMode();
         mController.onDestroyActionMode();
         Mockito.verify(delegate, times(1)).clearTextSelection(eq(mActionMode));
+    }
+
+    private void populateMenuWithTextProcessingItems(Menu menu) {
+        if (!mController.isSelectActionModeAllowed(MENU_ITEM_PROCESS_TEXT)) {
+            return;
+        }
+
+        PendingSelectionMenu pendingMenu =
+                new PendingSelectionMenu(
+                        mContext,
+                        MenuType.FLOATING,
+                        false,
+                        false,
+                        "test",
+                        mController.getSelectionActionMenuDelegate());
+        SelectActionMenuHelper.addTextProcessingItems(pendingMenu, mContext, true);
+        pendingMenu.getMenuAsActionMode(menu);
     }
 }

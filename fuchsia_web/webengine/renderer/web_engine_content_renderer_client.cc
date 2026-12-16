@@ -16,6 +16,7 @@
 #include "components/memory_pressure/multi_source_memory_pressure_monitor.h"
 #include "components/on_load_script_injector/renderer/on_load_script_injector.h"
 #include "content/public/common/content_switches.h"
+#include "content/public/renderer/key_system_support_client.h"
 #include "content/public/renderer/render_frame.h"
 #include "fuchsia_web/webengine/features.h"
 #include "fuchsia_web/webengine/renderer/web_engine_media_renderer_factory.h"
@@ -23,6 +24,7 @@
 #include "fuchsia_web/webengine/switches.h"
 #include "media/base/content_decryption_module.h"
 #include "media/base/eme_constants.h"
+#include "media/base/encryption_scheme.h"
 #include "media/base/media_switches.h"
 #include "media/base/video_codecs.h"
 #include "services/network/public/cpp/features.h"
@@ -200,7 +202,7 @@ WebEngineContentRendererClient::CreateURLLoaderThrottleProvider(
   return std::make_unique<WebEngineURLLoaderThrottleProvider>(this);
 }
 
-std::unique_ptr<media::KeySystemSupportRegistration>
+std::unique_ptr<content::KeySystemSupportClient>
 WebEngineContentRendererClient::GetSupportedKeySystems(
     content::RenderFrame* render_frame,
     media::GetSupportedKeySystemsCB cb) {
@@ -235,7 +237,7 @@ WebEngineContentRendererClient::GetSupportedKeySystems(
 #if BUILDFLAG(ENABLE_WIDEVINE)
   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
           switches::kEnableWidevine)) {
-    const base::flat_set<media::EncryptionScheme> kSupportedEncryptionSchemes{
+    constexpr media::EncryptionSchemeSet kSupportedEncryptionSchemes = {
         media::EncryptionScheme::kCenc, media::EncryptionScheme::kCbcs};
 
     const base::flat_set<media::CdmSessionType> kSupportedSessionTypes = {

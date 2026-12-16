@@ -55,12 +55,6 @@ struct UrlEmphasis {
   bool scheme_dangerous = false;
 };
 
-// See components/omnibox/browser/autocomplete_match.h.
-struct ACMatchClassification {
-  uint32 offset;
-  int32 style;
-};
-
 // See components/omnibox/browser/actions/omnibox_action.h
 struct Action {
   // Controls contents in action chip. Can be HTML or text.
@@ -207,11 +201,6 @@ struct FileAttachment {
   // from a trusted Google domain by DrivePickerSanitizer in the trusted
   // browser process before being populated here.
   url.mojom.Url? icon_url;
-  // The URL of the file thumbnail, if available. This is currently only
-  // populated for Google Drive files. The URL is validated to originate
-  // from a trusted Google domain by DrivePickerSanitizer in the trusted
-  // browser process before being populated here.
-  url.mojom.Url? thumbnail_url;
 };
 
 // The source/origin of a tab attachment. Used to track how a tab was
@@ -256,16 +245,24 @@ union SearchContextAttachment {
   TabAttachment tab_attachment;
 };
 
-// Represents the context of a search query.
+// Represents the context of a search query. Only sent from the browser to
+// WebUI.
 struct SearchContext {
   // The input text of the search query.
   string input;
   // A list of attachments to the search context.
   array<SearchContextAttachment> attachments;
-  // The mode of the search query.
-  composebox_query.mojom.ToolMode tool_mode;
-  // The AIM model of the search query.
-  composebox_query.mojom.ModelMode model_mode;
+  // The tool key of the search query (0 is unspecified). Valid values are
+  // non-negative server-defined keys whose well-known values are in
+  // `composebox_query.mojom.ToolMode`. Unknown non-negative keys are treated as
+  // opaque keys (and fall back to default UI if absent from `InputState`);
+  // negative values are invalid (`CHECK`ed by the browser if sent back via
+  // `PageHandler`).
+  int32 tool_mode;
+  // The AIM model key of the search query (0 is unspecified). Same non-negative
+  // key and invalid-value semantics as `tool_mode`, with well-known values in
+  // `composebox_query.mojom.ModelMode`.
+  int32 model_mode;
 };
 
 // Stages of the Omnibox Everywhere First Run Experience (FRE).
@@ -282,6 +279,20 @@ enum FreStage {
 struct FreState {
   FreStage stage;
   array<string> current_hotkey_tokens;
+  bool is_google_dse;
+};
+
+// Branding for the default search engine (DSE), computed in the browser so
+// the page never decides which engine is in use.
+struct SearchEngineInfo {
+  // Localized placeholder, e.g. "Search Bing or type a URL".
+  string placeholder_text;
+  // WebUI resource path (e.g. the Google G) or a chrome://favicon2 URL. A
+  // string rather than url.mojom.Url because resource paths are relative
+  // (e.g. "//resources/...").
+  string icon_path;
+  // Dark-mode variant of `icon_path` (e.g. the monochrome Google G).
+  string dark_mode_icon_path;
 };
 
 // Information about a contextual input.
@@ -296,27 +307,26 @@ struct SelectedFileInfo {
   bool is_deletable;
   // Time that the file was selected at.
   mojo_base.mojom.JSTime selection_time;
-  // The URL of the file thumbnail, if available. This is currently only
-  // populated for Google Drive files. The URL is validated to originate
-  // from a trusted Google domain by DrivePickerSanitizer in the trusted
-  // browser process before being populated here.
-  url.mojom.Url? thumbnail_url;
 };
 
 // Indicates whether a suggestion group is in the primary or the secondary
 // column of suggestions. See //third_party/omnibox_proto/groups.proto.
+// LINT.IfChange(SideType)
 enum SideType {
   kDefaultPrimary = 0,
   kSecondary = 1,
 };
+// LINT.ThenChange(//third_party/omnibox_proto/groups.proto:SideType)
 
 // Indicates whether a suggestion group should be rendered vertically or
 // horizontally. See //third_party/omnibox_proto/groups.proto.
+// LINT.IfChange(RenderType)
 enum RenderType {
   kDefaultVertical = 0,
   kHorizontal = 1,
   kGrid = 2,
 };
+// LINT.ThenChange(//third_party/omnibox_proto/groups.proto:RenderType)
 
 struct SuggestionGroup {
   mojo_base.mojom.String16 header;  // Header for suggestion group.
@@ -343,6 +353,10 @@ struct AutocompleteResult {
   // Whether to show the AIM suggestion activity link below the matches. True
   // when any match is a non-canned AIM suggestion.
   bool show_aim_activity_link;
+  // Whether the omnibox popup may show without matches, e.g. for the "+"
+  // button. False once the result is cleared. Only read by the full WebUI
+  // omnibox popup.
+  bool show_popup_without_matches;
 };
 
 enum SelectionLineState {
@@ -433,7 +447,6 @@ struct DriveFile {
   mojo_base.mojom.UnguessableToken token;
   string mime_type;
   string file_name;
-  string? thumbnail_url;
   url.mojom.Url? icon_url;
 };
 
@@ -623,22 +636,35 @@ interface PageHandler {
   OpenLensSearch();
 
   // Called when a tool is enabled (either manually or via AIM webpage
-  // auto tool add).
-  SetActiveToolMode(composebox_query.mojom.ToolMode tool,
+  // auto tool add). `tool` is a non-negative server-defined key whose
+  // well-known values are in `composebox_query.mojom.ToolMode` (0 is
+  // unspecified). Unknown non-negative keys are stored as opaque keys;
+  // negative values are invalid and `CHECK`ed by the browser.
+  SetActiveToolMode(int32 tool,
                     bool is_set_by_aim);
 
-  // Called when a user enables a model.
-  SetActiveModelMode(composebox_query.mojom.ModelMode model,
+  // Called when a user enables a model. `model` is a non-negative
+  // server-defined key whose well-known values are in
+  // `composebox_query.mojom.ModelMode` (0 is unspecified). Unknown
+  // non-negative keys are stored as opaque keys; negative values are invalid
+  // and `CHECK`ed by the browser.
+  SetActiveModelMode(int32 model,
                      bool is_set_by_aim);
 
   // Activates a metrics funnel for the session.
   ActivateMetricsFunnel(string funnel_name);
 
   // Called when a user interacts with a tool selection button explicitly.
-  RecordToolSelectionAction(composebox_query.mojom.ToolMode tool);
+  // `tool` is a non-negative server-defined key whose well-known values are in
+  // `composebox_query.mojom.ToolMode`. Unknown non-negative keys are recorded
+  // as-is; negative values are invalid and `CHECK`ed by the browser.
+  RecordToolSelectionAction(int32 tool);
 
   // Called when a user interacts with a model selection button explicitly.
-  RecordModelSelectionAction(composebox_query.mojom.ModelMode model);
+  // `model` is a non-negative server-defined key whose well-known values are in
+  // `composebox_query.mojom.ModelMode`. Unknown non-negative keys are recorded
+  // as-is; negative values are invalid and `CHECK`ed by the browser.
+  RecordModelSelectionAction(int32 model);
 
   // Gets the Google Drive disclaimer and consent status.
   GetDriveDisclaimerStatus() => (DriveDisclaimerStatus status);
@@ -811,6 +837,10 @@ interface Page {
   // showing or being hidden.
   OnPermissionPromptChanged(bool is_showing, gfx.mojom.Size prompt_size);
 
+  // Notifies the page of the normalized speech recognition audio level in
+  // [0.0, 1.0], where 0.0 represents silence or the ambient noise floor.
+  OnSpeechAudioLevelChanged(float level);
+
   // Sets the tab IDs that should be shown as selected before tabs are selected.
   SetRestoredTabIds(array<int32> ids);
 
@@ -822,4 +852,9 @@ interface Page {
 
   // Notifies the page of updated profile information (avatar URL, name, email).
   UpdateProfileInfo(url.mojom.Url avatar_url, string name, string email);
+
+  // Notifies the page of the default search engine's branding. `info` is null
+  // when there is no default search engine (e.g. disabled by policy). Used by
+  // Omnibox Everywhere.
+  SetSearchEngineInfo(SearchEngineInfo? info);
 };

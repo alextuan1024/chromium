@@ -7,6 +7,7 @@
 
 #include <memory>
 #include <optional>
+#include <utility>
 
 #include "base/memory/raw_ptr.h"
 #include "base/task/single_thread_task_runner.h"
@@ -22,6 +23,7 @@
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
 #include "third_party/blink/public/mojom/blob/blob_url_store.mojom-blink-forward.h"
 #include "third_party/blink/public/mojom/browser_interface_broker.mojom-blink-forward.h"
+#include "third_party/blink/public/mojom/devtools/console_message.mojom-blink-forward.h"
 #include "third_party/blink/public/mojom/frame/reporting_observer.mojom-blink-forward.h"
 #include "third_party/blink/public/mojom/loader/code_cache.mojom-blink-forward.h"
 #include "third_party/blink/public/mojom/script/script_type.mojom-blink-forward.h"
@@ -30,6 +32,7 @@
 #include "third_party/blink/public/platform/web_content_settings_client.h"
 #include "third_party/blink/public/platform/web_worker_fetch_context.h"
 #include "third_party/blink/renderer/core/core_export.h"
+#include "third_party/blink/renderer/core/dom/dom_high_res_time_stamp.h"
 #include "third_party/blink/renderer/core/frame/csp/content_security_policy.h"
 #include "third_party/blink/renderer/core/workers/worker_clients.h"
 #include "third_party/blink/renderer/core/workers/worker_settings.h"
@@ -224,6 +227,12 @@ struct CORE_EXPORT GlobalScopeCreationParams final {
   BeginFrameProviderParams begin_frame_provider_params;
 
   std::unique_ptr<network::PermissionsPolicy> worker_permissions_policy;
+  network::ParsedPermissionsPolicy worker_permissions_policy_header;
+
+  // Console messages produced while parsing the worker's Permissions-Policy
+  // header on the parent thread, to be logged to the worker's GlobalScope.
+  Vector<std::pair<mojom::blink::ConsoleMessageLevel, String>>
+      permissions_policy_console_messages;
 
   // Set when the worker/worklet has the same AgentClusterID as the execution
   // context that created it (e.g. for a dedicated worker).
@@ -250,6 +259,10 @@ struct CORE_EXPORT GlobalScopeCreationParams final {
   // Parent document's time origin for WorkletGlobalScope (HTML spec "set up a
   // worklet environment settings object").
   const base::TimeTicks time_origin;
+
+  // Parent window's coarsened performance.timeOrigin timestamp so
+  // WorkletPerformance.timeOrigin matches window.performance.timeOrigin.
+  DOMHighResTimeStamp time_origin_timestamp = 0.0;
 
   // Direct Sockets might be enabled outside of Isolated Context in selected
   // scenarios.

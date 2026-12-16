@@ -4,6 +4,8 @@
 
 #include "chrome/browser/actor/tools/tools_test_util.h"
 
+#include "base/check.h"
+#include "base/containers/to_vector.h"
 #include "base/run_loop.h"
 #include "base/strings/strcat.h"
 #include "base/strings/utf_string_conversions.h"
@@ -22,6 +24,7 @@
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/tab_list/tab_list_interface.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/common/actor_webui.mojom.h"
 #include "chrome/common/chrome_features.h"
 #include "chrome/test/base/chrome_test_utils.h"
 #include "chrome/test/base/platform_browser_test.h"
@@ -37,17 +40,26 @@
 #include "net/dns/mock_host_resolver.h"
 #include "ui/display/display_switches.h"
 #include "ui/gfx/geometry/rect_f.h"
+#include "url/origin.h"
 
 #if !BUILDFLAG(IS_ANDROID)
 #include "chrome/browser/actor/ui/actor_task_unload_handler.h"
 #else
+#include "base/android/application_status_listener.h"
+#include "base/android/jni_android.h"
+// Must come after all headers that specialize `FromJniType()` / `ToJniType()`.
+#include "chrome/browser/actor/android/jni_headers/ActorUtils_jni.h"
 #include "chrome/browser/actor/android/ui/actor_ui_tab_controller_android.h"
+#include "chrome/browser/android/tab_android.h"
+#include "chrome/test/base/android/android_ui_test_utils.h"
 #include "content/public/common/content_switches.h"
 #endif
 
 namespace actor {
 
-MockToolDelegate::MockToolDelegate() = default;
+MockToolDelegate::MockToolDelegate() {
+  ON_CALL(*this, CanInterruptForFocus()).WillByDefault(testing::Return(true));
+}
 MockToolDelegate::~MockToolDelegate() = default;
 
 actor_login::Credential MakeTestCredential(
@@ -120,7 +132,16 @@ void MockActorLoginService::AttemptLogin(
 
   last_credential_used_ = credential;
   last_permission_was_permanent_ = should_store_permission;
-  last_frame_filling_started_cb_ = std::move(frame_filling_started_cb);
+  if (frames_reported_as_filled_) {
+    std::move(frame_filling_started_cb)
+        .Run(/*login_form_origin=*/credential.request_origin,
+             base::ToVector(*frames_reported_as_filled_,
+                            [](content::FrameTreeNodeId frame_id) {
+                              return frame_id.value();
+                            }));
+  } else {
+    last_frame_filling_started_cb_ = std::move(frame_filling_started_cb);
+  }
 
   if (credential.type == actor_login::CredentialType::kFederated &&
       on_federated_login_delay_) {
@@ -172,6 +193,11 @@ void MockActorLoginService::SetCredential(
 void MockActorLoginService::SetLoginStatus(
     actor_login::LoginStatusResultOrError login_status) {
   login_status_ = login_status;
+}
+
+void MockActorLoginService::SetFramesReportedAsFilled(
+    std::vector<content::FrameTreeNodeId> frame_ids) {
+  frames_reported_as_filled_ = std::move(frame_ids);
 }
 
 void MockActorLoginService::SetFederatedLoginDelay(
@@ -249,6 +275,8 @@ void ActorToolsTest::SetUpOnMainThread() {
   ui::ActorUiTabControllerAndroid::SetSuppressNavigationDialogsForTesting(true);
 #endif
 
+  // Mock NavigationConfirmationRequest handler with a fail-open, which
+  // simulates users which do not have a GLIC API request handler.
   task_id_ =
       ActorKeyedService::Get(GetProfile())
           ->CreateTask(TestTaskSourceInfo(), NoEnterprisePolicyChecker());
@@ -333,16 +361,16 @@ TabListInterface* ActorToolsTest::tab_list() {
 }
 
 void ActorToolsTest::OpenForegroundTab(const GURL& url) {
-  // Open in the background and activate explicitly rather than opening in the
-  // foreground. On Android, a foreground open runs the new tab animation,
-  // which re-selects the new tab again when the animation finishes. That
-  // deferred selection can land after a tool under test has switched tabs
-  // and undo the switch.
   tabs::TabInterface* tab =
-      tab_list()->OpenTab(url, /*index=*/-1, /*foreground=*/false);
+      tab_list()->OpenTab(url, /*index=*/-1, /*foreground=*/true);
   ASSERT_TRUE(tab);
+#if BUILDFLAG(IS_ANDROID)
+  // On phones the new tab animation selects the new tab again when it ends.
+  // Wait for it, so that it can't undo a tab switch by a tool under test.
+  android_ui_test_utils::WaitForBrowsingLayout(
+      tab->GetBrowserWindowInterface());
+#endif
   ASSERT_TRUE(content::WaitForLoadStop(tab->GetContents()));
-  tab_list()->ActivateTab(tab->GetHandle());
 
   // On Android, TabInterface::IsActivated() can lag the tab list's active
   // index briefly. Tools treat an already activated target as a successful
@@ -422,5 +450,41 @@ gfx::RectF GetBoundingClientRect(content::RenderFrameHost& rfh,
 
   return gfx::RectF(x, y, width, height);
 }
+
+void ActorToolsTest::StubNavigationConfirmationRequest(
+    bool permission_granted) {
+  actor_task().SetDelegateForTesting(mock_task_delegate_.GetWeakPtr());
+  ON_CALL(mock_task_delegate_, RequestToConfirmNavigation)
+      .WillByDefault([permission_granted](
+                         TaskId, const url::Origin&,
+                         ActorTaskDelegate::NavigationConfirmationCallback
+                             callback) {
+        std::move(callback).Run(
+            webui::mojom::NavigationConfirmationResponse::New(
+                webui::mojom::ConfirmationRequestResult::NewPermissionGranted(
+                    permission_granted)));
+      });
+}
+
+#if BUILDFLAG(IS_ANDROID)
+ScopedAndroidBackgroundStateForTesting::
+    ScopedAndroidBackgroundStateForTesting() {
+  Java_ActorUtils_setActivitiesStoppedForTesting(
+      base::android::AttachCurrentThread(), true);
+  CHECK(!base::android::ApplicationStatusListener::HasVisibleActivities());
+}
+
+ScopedAndroidBackgroundStateForTesting::
+    ~ScopedAndroidBackgroundStateForTesting() {
+  Java_ActorUtils_setActivitiesStoppedForTesting(
+      base::android::AttachCurrentThread(), false);
+  CHECK(base::android::ApplicationStatusListener::HasVisibleActivities());
+}
+
+bool IsAndroidOffscreenTab(const tabs::TabInterface* tab) {
+  const TabAndroid* tab_android = TabAndroid::FromTabInterface(tab);
+  return tab_android && tab_android->IsOffscreenRendering();
+}
+#endif
 
 }  // namespace actor

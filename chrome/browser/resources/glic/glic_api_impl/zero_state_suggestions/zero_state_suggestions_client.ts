@@ -17,8 +17,8 @@ import type {                             //
              ZeroStateSuggestionsV2,      //
 } from '../../glic_api/glic_api.js';
 import {ObservableValue as ObservableValueImpl} from '../../observable.js';
-import {zeroStateSuggestionsToClient} from '../conversions.js';
-import {maybeWrapWithLogging} from '../mojo_logging.js';
+import {zeroStateSuggestionsOptionsFromClient, zeroStateSuggestionsV2ToClient} from '../conversions.js';
+import {wrapMojoRemote} from '../mojo_remote.js';
 
 export class GlicBrowserHostZeroStateSuggestions implements
     ZeroStateSuggestionsClientInterface, Partial<GlicBrowserHost> {
@@ -35,22 +35,11 @@ export class GlicBrowserHostZeroStateSuggestions implements
       return;
     }
 
-    this.handler = maybeWrapWithLogging(
+    this.handler = wrapMojoRemote(
         new ZeroStateSuggestionsHandlerRemote(),
-        {prefix: 'ZeroStateSuggestionsHandler'});
+        {prefix: 'ZeroStateSuggestionsHandler', hangOnDisconnect: true});
     handler.createZeroStateSuggestionsHandler(
         this.handler.$.bindNewPipeAndPassReceiver());
-  }
-
-  destroySuggestions(): void {
-    if (this.handler) {
-      this.handler.$.close();
-      this.handler = undefined;
-    }
-    if (this.clientReceiver) {
-      this.clientReceiver.$.close();
-      this.clientReceiver = undefined;
-    }
   }
 
   getZeroStateSuggestions?(options?: ZeroStateSuggestionsOptions):
@@ -86,16 +75,13 @@ export class GlicBrowserHostZeroStateSuggestions implements
       clientRemote = this.clientReceiver.$.bindNewPipeAndPassRemote();
     }
 
-    const mojoOptions: ZeroStateSuggestionsOptionsMojo = {
-      isFirstRun: options.isFirstRun ?? false,
-      supportedTools: options.supportedTools ?? [],
-    };
+    const mojoOptions = zeroStateSuggestionsOptionsFromClient(options);
 
     const response = await this.handler.getZeroStateSuggestionsAndSubscribe(
         clientRemote, mojoOptions);
     if (response.zeroStateSuggestions) {
       this.currentZeroStateObserver?.assignAndSignal(
-          zeroStateSuggestionsToClient(response.zeroStateSuggestions));
+          zeroStateSuggestionsV2ToClient(response.zeroStateSuggestions));
     }
   }
 
@@ -103,6 +89,6 @@ export class GlicBrowserHostZeroStateSuggestions implements
       suggestions: ZeroStateSuggestionsV2Mojo,
       _options: ZeroStateSuggestionsOptionsMojo): void {
     this.currentZeroStateObserver?.assignAndSignal(
-        zeroStateSuggestionsToClient(suggestions));
+        zeroStateSuggestionsV2ToClient(suggestions));
   }
 }

@@ -62,6 +62,7 @@
 #include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
 #include "third_party/blink/public/common/client_hints/enabled_client_hints.h"
 #include "third_party/blink/public/common/navigation/preloading_headers.h"
+#include "third_party/blink/public/mojom/frame/frame_replication_state.mojom.h"
 #include "third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom.h"
 #include "url/origin.h"
 
@@ -505,6 +506,9 @@ PrerenderHost::PrerenderHost(
   SetTriggeringOutcome(PreloadingTriggeringOutcome::kTriggeredButPending);
 
   if (reuse_host) {
+    for (auto& observer : reuse_host->observers_) {
+      observer.OnHostReused(*this);
+    }
     reuse_host->RecordFailedFinalStatusImpl(PrerenderCancellationReason(
         PrerenderFinalStatus::kPrerenderHostReused));
     if (reuse_host->frame_tree_delegate_->on_wait_loading_finished_) {
@@ -530,18 +534,20 @@ PrerenderHost::PrerenderHost(
                                              attributes.prerendering_url)
             : SiteInstanceImpl::Create(web_contents.GetBrowserContext());
 
-    if (ShouldAllowProcessReuse() &&
-        attributes.initiator_frame_token.has_value()) {
+    if (ShouldAllowProcessReuse()) {
+      // Renderer-initiated prerenders are only allowed from active primary main
+      // frames (enforced in `PrerendererImpl::MaybePrerender()`), and
+      // `ShouldAllowProcessReuse()` returns false for browser-initiated
+      // prerenders.
       RenderFrameHostImpl* initiator_rfh = RenderFrameHostImpl::FromFrameToken(
           attributes.initiator_process_id,
           attributes.initiator_frame_token.value());
-      if (initiator_rfh) {
-        site_instance->ReuseExistingProcessIfPossible(
-            initiator_rfh->GetProcess());
-        process_reuse_closure_runner_ =
-            web_contents_->GetPrerenderHostRegistry()
-                ->IncrementProcessReuseCount();
-      }
+      CHECK(initiator_rfh);
+      CHECK(initiator_rfh->IsInPrimaryMainFrame());
+      site_instance->ReuseExistingProcessIfPossible(
+          initiator_rfh->GetProcess());
+      process_reuse_closure_runner_ = web_contents_->GetPrerenderHostRegistry()
+                                          ->IncrementProcessReuseCount();
     }
 
     GetFrameTree()->Init(site_instance.get(),
@@ -705,7 +711,7 @@ void PrerenderHost::DidStartNavigation(NavigationHandle* navigation_handle) {
     return;
   }
 
-  is_ready_for_activation_ = false;
+  main_frame_document_state_ = MainFrameDocumentState::kNone;
 
   // When `kPrerender2ReuseHost` transfers a live FrameTree from a reusable
   // host (e.g., DSE prewarm) into a new speculation-rule PrerenderHost that is
@@ -856,9 +862,9 @@ void PrerenderHost::DidFinishNavigation(NavigationHandle* navigation_handle) {
              (!is_expected_main_frame_navigation ||
               GetFrameTree()->root()->HasPendingCrossDocumentNavigation())) {
     // Defense-in-depth: cancel prerendering instead of marking the host ready
-    // for activation (which would either leave `is_ready_for_activation_` true
+    // for activation (which would either leave `is_ready_for_activation()` true
     // while another cross-document navigation is still pending commit, or hit
-    // `CHECK(!is_ready_for_activation_)` if an untracked/duplicate
+    // `CHECK(!is_ready_for_activation())` if an untracked/duplicate
     // `DidFinishNavigation` callback arrives).
     status = PrerenderFinalStatus::kUnexpectedMainFrameNavigation;
   }
@@ -872,8 +878,16 @@ void PrerenderHost::DidFinishNavigation(NavigationHandle* navigation_handle) {
   // has not been canceled yet.
   CHECK(!IsFailed());
   if (is_prerender_main_frame) {
-    CHECK(!is_ready_for_activation_);
-    is_ready_for_activation_ = true;
+    CHECK(!is_ready_for_activation());
+    if (!IsInitialNavigation(*navigation_request)) {
+      main_frame_document_state_ =
+          MainFrameDocumentState::kSubsequentCrossDocument;
+    } else if (navigation_request->WasServerRedirect()) {
+      main_frame_document_state_ =
+          MainFrameDocumentState::kInitialServerRedirected;
+    } else {
+      main_frame_document_state_ = MainFrameDocumentState::kInitialUnredirected;
+    }
 
     // Prerender is ready to activate. Set the status to kReady.
     SetTriggeringOutcome(PreloadingTriggeringOutcome::kReady);
@@ -889,8 +903,19 @@ std::unique_ptr<StoredPage> PrerenderHost::Activate(
   TRACE_EVENT("navigation", "PrerenderHost::Activate", "navigation_request",
               &navigation_request);
 
-  CHECK(is_ready_for_activation_);
-  is_ready_for_activation_ = false;
+  CHECK(is_ready_for_activation());
+  const bool was_on_initial_document = [&] {
+    switch (main_frame_document_state_) {
+      case MainFrameDocumentState::kInitialUnredirected:
+      case MainFrameDocumentState::kInitialServerRedirected:
+        return true;
+      case MainFrameDocumentState::kSubsequentCrossDocument:
+        return false;
+      case MainFrameDocumentState::kNone:
+        NOTREACHED();
+    }
+  }();
+  main_frame_document_state_ = MainFrameDocumentState::kNone;
 
   if (!activation_beacon_url_.is_empty()) {
     auto* manager =
@@ -915,31 +940,47 @@ std::unique_ptr<StoredPage> PrerenderHost::Activate(
   std::vector<FrameTreeNode*> subframe_nodes(std::next(node_range.begin()),
                                              node_range.end());
 
-  // Delete the RenderFrameHosts in the subframes' pending deletion lists (i.e.,
+  // Delete the RenderFrameHosts in all nodes' pending deletion lists (i.e.,
   // the ones swapped out on navigation and still waiting for unload
-  // completion), as if their unload timeout expired. They are owned by the
-  // RenderFrameHostManagers of `subframe_nodes`, so they would be moved to
-  // `target_frame_tree` along with the subframes. However,
-  // FrameTreeNode::SetFrameTree() below doesn't update their FrameTree (nor
-  // the ones of their descendants), which would dangle once the prerendering
-  // FrameTree is destroyed, while they can still receive messages from the
-  // renderer (see https://crbug.com/583734992). The RenderFrameHosts in the
-  // root's pending deletion list are not moved, and are deleted when the
-  // prerendering FrameTree is shut down.
+  // completion), as if their unload timeout expired:
+  // - Subframes' pending deletion RenderFrameHosts would be moved to
+  //   `target_frame_tree` along with `subframe_nodes`, but
+  //   FrameTreeNode::SetFrameTree() below doesn't update their FrameTree (nor
+  //   the ones of their descendants), which would dangle once the prerendering
+  //   FrameTree is destroyed while they can still receive messages from the
+  //   renderer (see https://crbug.com/583734992).
+  // - The root's pending deletion RenderFrameHosts would otherwise be deleted
+  //   later during `frame_tree_delegate_.reset()`, after TakePrerenderedPage()
+  //   and after their RenderViewHost may already have been moved to
+  //   `target_frame_tree`. Clearing them before TakePrerenderedPage() keeps the
+  //   RenderFrameHost and its RenderViewHost on the same FrameTree during
+  //   RenderFrameDeleted(), and lets a SiteInstanceGroup with a
+  //   NavigationStateKeepAlive preserve its proxy and RenderViewHost through
+  //   StoredPage instead of being dropped by
+  //   StoredPage::ActiveFrameCountIsZero().
   //
   // This needs to happen before TakePrerenderedPage() below, as deleting a
   // RenderFrameHost notifies observers.
   //
   // TODO(crbug.com/40177949): Consider moving these RenderFrameHosts to
   // `target_frame_tree` instead, so that their unload handlers can complete.
+  if (base::FeatureList::IsEnabled(
+          features::kPrerenderUpdateProxyOnlyRenderViewHostsOnActivation)) {
+    GetFrameTree()->root()->render_manager()->ClearRFHsPendingShutdown();
+  }
   for (FrameTreeNode* subframe_node : subframe_nodes) {
     subframe_node->render_manager()->ClearRFHsPendingShutdown();
   }
 
-  // Before the root's current_frame_host is cleared, collect the replication
-  // state so that it can be used for post-activation validation.
+  // Taking the page clears the root's current_frame_host. Do not add any code
+  // between here and frame_tree_.reset() below that calls into observer
+  // functions, to minimize the duration of current_frame_host being null.
+  std::unique_ptr<StoredPage> page =
+      GetFrameTree()->root()->render_manager()->TakePrerenderedPage();
+  CHECK(page);
+
   blink::mojom::FrameReplicationState prior_replication_state =
-      GetFrameTree()->root()->current_replication_state();
+      page->main_frame_replication_state();
 
   // Update FrameReplicationState::has_received_user_gesture_before_nav of the
   // prerendered page.
@@ -956,12 +997,6 @@ std::unique_ptr<StoredPage> PrerenderHost::Activate(
       navigation_request.frame_tree_node()
           ->has_received_user_gesture_before_nav();
 
-  // frame_tree_->root(). Do not add any code between here and
-  // frame_tree_.reset() that calls into observer functions to minimize the
-  // duration of current_frame_host being null.
-  std::unique_ptr<StoredPage> page =
-      GetFrameTree()->root()->render_manager()->TakePrerenderedPage();
-  CHECK(page);
   if (allow_cross_origin_subframe_navigation_) {
     page->render_frame_host()
         ->GetPage()
@@ -973,6 +1008,17 @@ std::unique_ptr<StoredPage> PrerenderHost::Activate(
       GetNavigationController()
           .GetEntryWithUniqueID(page->render_frame_host()->nav_entry_id())
           ->CloneWithoutSharing(&context);
+  // An embedder-initiated prerender may be activated by a navigation whose
+  // transition differs from the initial prerender navigation (e.g., an
+  // embedder prerender started with LINK and activated by GENERATED |
+  // FROM_ADDRESS_BAR). Propagate the activating navigation's transition only
+  // while the prerender is still on its initial document so subsequent
+  // cross-document navigations (such as `location.replace()` or
+  // `<a href>.click()`) preserve their own transitions.
+  if (trigger_type() == PreloadingTriggerType::kEmbedder &&
+      was_on_initial_document) {
+    nav_entry->SetTransitionType(navigation_request.GetPageTransition());
+  }
 
   navigation_request.SetPrerenderActivationNavigationState(
       std::move(nav_entry), prior_replication_state);
@@ -1002,28 +1048,55 @@ std::unique_ptr<StoredPage> PrerenderHost::Activate(
   }
 
   // Iterate over the root RenderFrameHost's subframes and update the
-  // associated frame tree. Note that subframe proxies don't need their
-  // FrameTrees independently updated, since their FrameTreeNodes don't
-  // change, and FrameTree references in those FrameTreeNodes will be updated
-  // through RenderFrameHosts. The RenderFrameHosts in the subframes' pending
-  // deletion lists don't need to be updated either, as they were deleted
-  // above.
+  // associated frame tree. Subframe proxies keep their FrameTreeNodes, whose
+  // FrameTree is updated by `FrameTreeNode::SetFrameTree()` below. The
+  // RenderFrameHosts in the subframes' pending deletion lists don't need to be
+  // updated either, as they were deleted above.
   for (FrameTreeNode* subframe_node : subframe_nodes) {
     subframe_node->SetFrameTree(target_frame_tree);
   }
 
+  // Update FrameTree for any remaining RenderViewHosts in `page` that still
+  // belong to the prerendering FrameTree. Most RenderViewHosts are already
+  // updated through their RenderFrameHosts above, but a proxy-only
+  // SiteInstanceGroup (for example, kept alive by a NavigationStateKeepAlive
+  // after its last active RenderFrameHost was deleted) has no RenderFrameHost
+  // in the moved subtree and would otherwise keep a dangling pointer to the
+  // prerendering FrameTree after it is destroyed (see
+  // https://crbug.com/596801153).
+  //
+  // Note that `page->render_view_hosts()` can also contain RenderViewHosts from
+  // inner FrameTrees (e.g., fenced frames), whose FrameTree must not be
+  // changed.
+  if (base::FeatureList::IsEnabled(
+          features::kPrerenderUpdateProxyOnlyRenderViewHostsOnActivation)) {
+    for (const auto& rvh : page->render_view_hosts()) {
+      if (rvh->frame_tree() == GetFrameTree()) {
+        rvh->SetFrameTree(target_frame_tree);
+      }
+    }
+  }
+
   frame_tree_delegate_.reset();
 
+  // The visibility state of the prerendering page has not been updated by
+  // WebContentsImpl::UpdateVisibilityAndNotifyPageAndView(). So update the
+  // visibility state using the PageVisibilityState of `web_contents`.
+  const blink::mojom::PageVisibilityState visibility =
+      web_contents_->GetPageVisibilityState();
   page->render_frame_host()->ForEachRenderFrameHostImplIncludingSpeculative(
-      [this](RenderFrameHostImpl* rfh) {
-        // The visibility state of the prerendering page has not been
-        // updated by
-        // WebContentsImpl::UpdateVisibilityAndNotifyPageAndView(). So
-        // updates the visibility state using the PageVisibilityState of
-        // `web_contents`.
-        rfh->render_view_host()->SetFrameTreeVisibility(
-            web_contents_->GetPageVisibilityState());
+      [visibility](RenderFrameHostImpl* rfh) {
+        rfh->render_view_host()->SetFrameTreeVisibility(visibility);
       });
+  // Also update proxy-only RenderViewHosts that have no RenderFrameHost in the
+  // moved subtree. SetFrameTreeVisibility() is a no-op for RenderViewHosts
+  // already updated above.
+  if (base::FeatureList::IsEnabled(
+          features::kPrerenderUpdateProxyOnlyRenderViewHostsOnActivation)) {
+    for (const auto& rvh : page->render_view_hosts()) {
+      rvh->SetFrameTreeVisibility(visibility);
+    }
+  }
 
   for (auto& observer : observers_) {
     observer.OnActivated();
@@ -1313,17 +1386,48 @@ PrerenderHost::AreCommonNavigationParamsCompatibleWithNavigation(
     return ActivationNavigationParamsMatch::kInitiatorOrigin;
   }
 
-  // The transition must match with the exception of the client redirect flag.
+  // The transition must match with the exception of the client redirect flag,
+  // or be a compatible pair of user navigation transitions for embedder
+  // prerenders without a custom `url_match_predicate` (embedders with custom
+  // predicates such as Default Search Engine prerendering rely on exact
+  // transition matching to avoid activating on filtered or paginated URLs).
   // The renderer may add the client redirect flag when it has enough
   // information to be certain that this navigation would replace the current
   // history entry (e.g., a renderer-initiated navigation to the current URL).
-  int32_t potential_activation_transition =
-      potential_activation.transition & ~ui::PAGE_TRANSITION_CLIENT_REDIRECT;
-  if (!allow_partial_mismatch &&
-      (potential_activation_transition != common_params_->transition)) {
-    RecordPrerenderActivationTransition(potential_activation_transition,
-                                        GetHistogramSuffix());
-    return ActivationNavigationParamsMatch::kTransition;
+  if (!allow_partial_mismatch) {
+    int32_t potential_activation_transition =
+        potential_activation.transition & ~ui::PAGE_TRANSITION_CLIENT_REDIRECT;
+    bool is_transition_compatible =
+        potential_activation_transition == common_params_->transition;
+    if (!is_transition_compatible &&
+        trigger_type() == PreloadingTriggerType::kEmbedder &&
+        !attributes_.url_match_predicate) {
+      auto is_allowed_embedder_transition = [](ui::PageTransition transition) {
+        if ((ui::PageTransitionGetQualifier(transition) &
+             ~ui::PAGE_TRANSITION_FROM_ADDRESS_BAR) != 0) {
+          return false;
+        }
+        switch (ui::PageTransitionStripQualifier(transition)) {
+          case ui::PAGE_TRANSITION_LINK:
+          case ui::PAGE_TRANSITION_TYPED:
+          case ui::PAGE_TRANSITION_GENERATED:
+          case ui::PAGE_TRANSITION_KEYWORD:
+            return true;
+          default:
+            return false;
+        }
+      };
+      is_transition_compatible =
+          is_allowed_embedder_transition(
+              ui::PageTransitionFromInt(common_params_->transition)) &&
+          is_allowed_embedder_transition(
+              ui::PageTransitionFromInt(potential_activation_transition));
+    }
+    if (!is_transition_compatible) {
+      RecordPrerenderActivationTransition(potential_activation_transition,
+                                          GetHistogramSuffix());
+      return ActivationNavigationParamsMatch::kTransition;
+    }
   }
 
   CHECK_EQ(common_params_->navigation_type,
@@ -1722,6 +1826,7 @@ void PrerenderHost::SetFailureReason(const PrerenderCancellationReason& reason,
     case PrerenderFinalStatus::kFormSubmitWhenPrerendering:
     case PrerenderFinalStatus::kCrossDocumentRestart:
     case PrerenderFinalStatus::kUnexpectedMainFrameNavigation:
+    case PrerenderFinalStatus::kAudioOutput:
       if (attempt_) {
         attempt_->SetFailureReason(
             ToPreloadingFailureReason(reason.final_status()));

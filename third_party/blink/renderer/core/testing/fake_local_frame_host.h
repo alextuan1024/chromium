@@ -124,7 +124,8 @@ class FakeLocalFrameHost : public mojom::blink::LocalFrameHost {
   void TextSelectionChanged(const String& text,
                             uint32_t offset,
                             const gfx::Range& range,
-                            bool has_selection) override;
+                            bool has_selection,
+                            bool set_by_script) override;
   void ShowPopupMenu(
       mojo::PendingRemote<mojom::blink::PopupMenuClient> popup_client,
       const gfx::Rect& bounds,
@@ -153,6 +154,7 @@ class FakeLocalFrameHost : public mojom::blink::LocalFrameHost {
       mojom::blink::FrameOwnerPropertiesPtr frame_owner_properties) override;
   void DidChangeOpener(
       const std::optional<LocalFrameToken>& opener_frame) override;
+  void DidChangeName(const String& name, const String& unique_name) override;
   void DidChangeIframeAttributes(const blink::FrameToken& child_frame_token,
                                  mojom::blink::IframeAttributesPtr) override;
   void DidChangeFramePolicy(const blink::FrameToken& child_frame_token,

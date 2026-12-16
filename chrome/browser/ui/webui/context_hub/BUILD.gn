@@ -16,14 +16,6 @@ mojom("mojo_bindings") {
     {
       types = [
         {
-          mojom = "browser.context_hub.mojom.AutoTodoStatus"
-          cpp = "::context_hub::AutoTodoEntry::Status"
-        },
-        {
-          mojom = "browser.context_hub.mojom.AutoTodoGroup"
-          cpp = "::context_hub::ThirdPartyData::GroupType"
-        },
-        {
           mojom = "browser.context_hub.mojom.GmailReference"
           cpp = "::context_hub::GmailReference"
         },
@@ -40,30 +32,6 @@ mojom("mojo_bindings") {
           cpp = "::context_hub::SourceReference"
         },
         {
-          mojom = "browser.context_hub.mojom.FirstPartyData"
-          cpp = "::context_hub::FirstPartyData"
-        },
-        {
-          mojom = "browser.context_hub.mojom.ThirdPartyData"
-          cpp = "::context_hub::ThirdPartyData"
-        },
-        {
-          mojom = "browser.context_hub.mojom.AutoTodoData"
-          cpp = "::std::variant<::context_hub::FirstPartyData, ::context_hub::ThirdPartyData>"
-        },
-        {
-          mojom = "browser.context_hub.mojom.AutoTodoItem"
-          cpp = "::context_hub::AutoTodoEntry"
-        },
-        {
-          mojom = "browser.context_hub.mojom.AutoTodosGenerationMetadata"
-          cpp = "::context_hub::AutoTodosGenerationMetadata"
-        },
-        {
-          mojom = "browser.context_hub.mojom.LaunchpadTask"
-          cpp = "::launchpad::LaunchpadTask"
-        },
-        {
           mojom = "browser.context_hub.mojom.EntryType"
           cpp = "::context_hub::MemoryBankType"
         },
@@ -76,6 +44,38 @@ mojom("mojo_bindings") {
           cpp = "::personal_context::proto::SmartSearchItem"
         },
         {
+          mojom = "browser.context_hub.mojom.ProjectCardKind"
+          cpp = "::personal_context::proto::ProjectCard::Kind"
+        },
+        {
+          mojom = "browser.context_hub.mojom.ProjectCardStatus"
+          cpp = "::personal_context::proto::ProjectCard::Status"
+        },
+        {
+          mojom = "browser.context_hub.mojom.ProjectPendingActionType"
+          cpp = "::personal_context::proto::ProjectCard::PendingAction::Type"
+        },
+        {
+          mojom = "browser.context_hub.mojom.ProjectPendingAction"
+          cpp = "::personal_context::proto::ProjectCard::PendingAction"
+        },
+        {
+          mojom = "browser.context_hub.mojom.ProjectHighlight"
+          cpp = "::personal_context::proto::ProjectCard::Highlight"
+        },
+        {
+          mojom = "browser.context_hub.mojom.ProjectResource"
+          cpp = "::personal_context::proto::ProjectCard::Resource"
+        },
+        {
+          mojom = "browser.context_hub.mojom.CalendarDate"
+          cpp = "::personal_context::proto::Date"
+        },
+        {
+          mojom = "browser.context_hub.mojom.ProjectCard"
+          cpp = "::personal_context::proto::ProjectCard"
+        },
+        {
           mojom = "browser.context_hub.mojom.ChatReference"
           cpp = "::context_hub::MemoryBankChatCitation"
         },
@@ -86,7 +86,6 @@ mojom("mojo_bindings") {
       ]
       traits_headers = [ "context_hub_mojom_traits.h" ]
       traits_sources = [ "context_hub_mojom_traits.cc" ]
-      traits_public_deps = [ "//chrome/browser/launchpad" ]
       traits_deps = [
         "//base",
         "//chrome/browser/context_hub/auto_todos",
@@ -117,12 +116,11 @@ source_set("context_hub_page_handler") {
 
   deps = [
     "//chrome/browser/context_hub",
+    "//chrome/browser/context_hub/project_resume",
     "//chrome/browser/favicon",
     "//chrome/browser/history",
-    "//chrome/browser/launchpad",
     "//chrome/browser/page_image_service",
     "//chrome/browser/profiles:profile",
-    "//chrome/browser/ui/browser_window",
     "//chrome/common",
     "//chrome/common:channel_info",
     "//components/favicon/core",
@@ -131,6 +129,7 @@ source_set("context_hub_page_handler") {
     "//components/keyed_service/core",
     "//components/page_image_service",
     "//components/page_image_service/mojom:mojo_bindings",
+    "//components/personal_context/proto:personal_context_proto",
     "//components/sessions",
     "//skia",
   ]
@@ -144,13 +143,17 @@ source_set("context_hub_page_handler") {
     deps += [
       "//base:i18n",
       "//chrome/browser/context_hub:memory_banks_shortcut",
+      "//chrome/browser/context_hub/record_replay:side_panel_coordinator",
       "//chrome/browser/glic",
+      "//chrome/browser/skills",
       "//chrome/browser/tab_group_sync:factories",
       "//chrome/browser/ui:browser_commands",
       "//chrome/browser/ui:browser_tabstrip",
       "//chrome/browser/ui:singleton_tabs",
+      "//chrome/browser/ui/browser_window",
       "//chrome/browser/ui/tabs:tab_strip",
       "//chrome/browser/ui/tabs/saved_tab_groups",
+      "//chrome/browser/ui/webui:webui_util",
       "//components/prefs",
       "//components/saved_tab_groups/public",
       "//components/tab_groups",
@@ -177,17 +180,17 @@ source_set("context_hub") {
 
   deps = [
     "//chrome/browser/context_hub:features",
-    "//chrome/browser/launchpad",
     "//chrome/browser/profiles:profile",
     "//chrome/browser/resources/context_hub:resources",
     "//chrome/common",
   ]
 
   if (!is_android) {
+    public_deps += [ "//chrome/browser/launchpad/mojom:mojo_bindings" ]
     deps += [
-      "//chrome/browser/glic",
-      "//chrome/browser/glic/actor",
+      "//chrome/browser/launchpad",
       "//chrome/browser/ui/webui:favicon_source",
+      "//chrome/browser/ui/webui/launchpad",
       "//chrome/browser/ui/webui/sanitized_image:sanitized_image_source",
     ]
   }
@@ -203,7 +206,6 @@ source_set("unit_tests") {
     "//chrome/browser/context_hub",
     "//chrome/browser/favicon",
     "//chrome/browser/history",
-    "//chrome/browser/launchpad",
     "//chrome/browser/optimization_guide:test_support",
     "//chrome/browser/personal_context",
     "//chrome/browser/tab_group_sync:factories",
@@ -214,6 +216,7 @@ source_set("unit_tests") {
     "//components/history/core/browser",
     "//components/history/core/test",
     "//components/optimization_guide/core",
+    "//components/optimization_guide/proto:optimization_guide_proto",
     "//components/passage_embeddings/core:test_support",
     "//components/personal_context/core:test_support",
     "//components/personal_context/proto:personal_context_proto",
@@ -232,12 +235,26 @@ source_set("unit_tests") {
     sources += [ "context_hub_tab_provider_desktop_unittest.cc" ]
     deps += [
       "//chrome/browser/context_hub:memory_banks_shortcut",
+      "//chrome/browser/context_hub/record_replay",
+      "//chrome/browser/context_hub/record_replay:side_panel_coordinator",
       "//chrome/browser/glic",
       "//chrome/browser/glic/test_support",
+      "//chrome/browser/launchpad",
+      "//chrome/browser/launchpad:types",
+      "//chrome/browser/launchpad/mojom:mojo_bindings",
       "//chrome/browser/speech",
       "//chrome/browser/ui:browser_manager_service",
       "//chrome/browser/ui:test_support",
+      "//chrome/browser/ui/browser_window/test:test_support",
+      "//chrome/browser/ui/side_panel",
+      "//chrome/browser/ui/side_panel:side_panel_views_dependent",
+      "//chrome/browser/ui/side_panel:test_support",
+      "//chrome/browser/ui/tabs:tab_strip",
       "//chrome/browser/ui/tabs:test_support",
+      "//chrome/browser/ui/webui:webui_util",
+      "//components/prefs",
+      "//components/skills:features",
+      "//components/skills/public",
       "//components/tabs:test_support",
       "//ui/base",
       "//ui/base:test_support",

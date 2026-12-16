@@ -7,7 +7,6 @@ package org.chromium.chrome.browser.tabmodel.undo;
 import static org.chromium.chrome.browser.tabmodel.undo.UndoClosureSnapshot.forArchived;
 import static org.chromium.chrome.browser.tabmodel.undo.UndoClosureSnapshot.forTabModel;
 
-import org.chromium.base.Token;
 import org.chromium.base.supplier.LazyOneshotSupplier;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
@@ -25,6 +24,7 @@ import org.chromium.components.tab_group_sync.TabGroupSyncService;
 import org.chromium.components.tab_groups.TabGroupId;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -49,8 +49,9 @@ public final class UndoClosureSnapshotFactory {
      * @param closingSource The UI surface from which the tab closure originated.
      * @param entryId The TabRestoreService session ID for the saved closure, or {@link
      *     TabRestoreEntryId#INVALID_TAB_RESTORE_ENTRY_ID} if none.
-     * @param undoRunnable Optional callback invoked after the closure is undone.
-     * @return The immutable snapshot representing the closure state.
+     * @param undoCallback Optional {@link UndoClosureCallback} invoked after the closure is undone,
+     *     receiving a mapping from pre-close tab IDs to restored tab IDs.
+     * @return The snapshot representing the closure state.
      */
     public static UndoClosureSnapshot captureFromTabModel(
             TabModel tabModel,
@@ -60,19 +61,19 @@ public final class UndoClosureSnapshotFactory {
             @Nullable TabGroupSyncService tabGroupSyncService,
             @TabClosingSource int closingSource,
             @TabRestoreEntryId int entryId,
-            @Nullable Runnable undoRunnable) {
+            @Nullable UndoClosureCallback undoCallback) {
         List<ClosedTab> closedTabs = new ArrayList<>(tabs.size());
-        Map<Token, GroupData> groups = new HashMap<>();
+        Map<TabGroupId, GroupData> groups = new HashMap<>();
 
         LazyOneshotSupplier<Set<TabGroupId>> lazyGroupIds =
                 tabModel.getLazyAllTabGroupIds(tabs, /* includePendingClosures= */ true);
 
         int selectedIndex = tabModel.index();
-        Set<Token> closedGroupIds = new HashSet<>();
+        Set<TabGroupId> closedGroupIds = new HashSet<>();
         for (Tab tab : tabs) {
             @TabId int id = tab.getId();
             String title = tab.getTitle();
-            Token groupId = tab.getTabGroupId();
+            TabGroupId groupId = tab.getTabGroupId();
             int modelIndex = tabModel.indexOf(tab);
             boolean wasSelected =
                     modelIndex != TabList.INVALID_TAB_INDEX && modelIndex == selectedIndex;
@@ -90,18 +91,15 @@ public final class UndoClosureSnapshotFactory {
                             tab.getIsPinned(),
                             wasSelected));
             if (groupId != null && closedGroupIds.add(groupId)) {
-                String groupTitle = tabModel.getTabGroupTitle(TabGroupId.fromRawToken(groupId));
-                int groupColor =
-                        tabModel.getTabGroupColorWithFallback(TabGroupId.fromRawToken(groupId));
-                boolean groupCollapsed =
-                        tabModel.getTabGroupCollapsed(TabGroupId.fromRawToken(groupId));
-                boolean groupIsHiding =
-                        tabModel.isTabGroupHiding(TabGroupId.fromOptionalToken(groupId));
+                String groupTitle = tabModel.getTabGroupTitle(groupId);
+                int groupColor = tabModel.getTabGroupColorWithFallback(groupId);
+                boolean groupCollapsed = tabModel.getTabGroupCollapsed(groupId);
+                boolean groupIsHiding = tabModel.isTabGroupHiding(groupId);
 
                 boolean survivesInModel = false;
                 Set<TabGroupId> lazySet = lazyGroupIds.get();
                 if (lazySet != null) {
-                    survivesInModel = lazySet.contains(TabGroupId.fromRawToken(groupId));
+                    survivesInModel = lazySet.contains(groupId);
                 }
 
                 SavedTabGroup savedGroup =
@@ -129,7 +127,7 @@ public final class UndoClosureSnapshotFactory {
                 isAllTabs,
                 entryId,
                 closingSource,
-                undoRunnable);
+                undoCallback);
     }
 
     /**
@@ -140,7 +138,7 @@ public final class UndoClosureSnapshotFactory {
      * @param tabs The archived tabs being closed.
      * @param syncIds The sync identifiers of the archived saved tab groups being closed.
      * @param tabGroupSyncService The service used to look up saved tab group details.
-     * @return The immutable snapshot representing the closure state.
+     * @return The snapshot representing the closure state.
      */
     public static UndoClosureSnapshot captureArchived(
             List<Tab> tabs,
@@ -159,6 +157,49 @@ public final class UndoClosureSnapshotFactory {
                             /* wasSelected= */ false));
         }
 
+        return createArchived(
+                closedTabs,
+                /* entryId= */ TabRestoreEntryId.INVALID_TAB_RESTORE_ENTRY_ID,
+                syncIds,
+                tabGroupSyncService);
+    }
+
+    /**
+     * Captures a {@link UndoClosureSnapshot.ClosureKind#ARCHIVED} snapshot combining an optional
+     * archived-tab closure snapshot with closed archived saved tab groups. Any deferred cleanup
+     * runnable attached to {@code tabSnapshot} is transferred to the returned snapshot.
+     *
+     * @param tabSnapshot The pre-captured tab closure snapshot, or {@code null} if no archived tabs
+     *     were saved for undo.
+     * @param syncIds The sync identifiers of the archived saved tab groups being closed.
+     * @param tabGroupSyncService The service used to look up saved tab group details.
+     * @return The snapshot representing the closure state.
+     */
+    public static UndoClosureSnapshot captureArchivedSavedGroups(
+            @Nullable UndoClosureSnapshot tabSnapshot,
+            List<String> syncIds,
+            @Nullable TabGroupSyncService tabGroupSyncService) {
+        List<ClosedTab> closedTabs =
+                tabSnapshot != null ? tabSnapshot.tabs : Collections.emptyList();
+        @TabRestoreEntryId
+        int entryId =
+                tabSnapshot != null
+                        ? tabSnapshot.entryId
+                        : TabRestoreEntryId.INVALID_TAB_RESTORE_ENTRY_ID;
+
+        UndoClosureSnapshot archivedSnapshot =
+                createArchived(closedTabs, entryId, syncIds, tabGroupSyncService);
+        if (tabSnapshot != null) {
+            tabSnapshot.transferCleanupTo(archivedSnapshot);
+        }
+        return archivedSnapshot;
+    }
+
+    private static UndoClosureSnapshot createArchived(
+            List<ClosedTab> closedTabs,
+            @TabRestoreEntryId int entryId,
+            List<String> syncIds,
+            @Nullable TabGroupSyncService tabGroupSyncService) {
         String savedGroupTitle = null;
         int savedGroupTabCount = 0;
         if (syncIds.size() == 1 && tabGroupSyncService != null) {
@@ -169,11 +210,6 @@ public final class UndoClosureSnapshotFactory {
             }
         }
 
-        return forArchived(
-                closedTabs,
-                syncIds,
-                savedGroupTitle,
-                savedGroupTabCount,
-                /* entryId= */ TabRestoreEntryId.INVALID_TAB_RESTORE_ENTRY_ID);
+        return forArchived(closedTabs, syncIds, savedGroupTitle, savedGroupTabCount, entryId);
     }
 }

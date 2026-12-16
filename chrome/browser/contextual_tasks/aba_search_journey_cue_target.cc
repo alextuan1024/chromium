@@ -95,15 +95,10 @@ void AbaSearchJourneyCueTarget::CheckEligibility(
                                weak_ptr_factory_.GetWeakPtr());
   }
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-      FROM_HERE,
-      base::BindOnce(std::move(callback), eligible, std::move(generator)));
-}
-
-bool AbaSearchJourneyCueTarget::IsPageEligible(
-    const page_content_annotations::PageContentAnnotationsResult& result,
-    content::WebContents* active_web_contents) const {
-  // This target doesn't use PageContentAnnotationsResult.
-  return false;
+      FROM_HERE, base::BindOnce(std::move(callback),
+                                EligibilityCheckResult{
+                                    .eligible = eligible,
+                                    .generator = std::move(generator)}));
 }
 
 void AbaSearchJourneyCueTarget::OnChipShown() {

@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
@@ -13,8 +14,10 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
+#include "base/i18n/test/scoped_rtl_for_testing.h"
 #include "base/memory/ptr_util.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/raw_ref.h"
 #include "base/memory/weak_ptr.h"
 #include "base/run_loop.h"
 #include "base/scoped_observation.h"
@@ -25,6 +28,7 @@
 #include "base/test/scoped_feature_list.h"
 #include "build/build_config.h"
 #include "cc/paint/display_item_list.h"
+#include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/accessibility/accessibility_features.h"
@@ -51,6 +55,8 @@
 #include "ui/events/test/event_generator.h"
 #include "ui/gfx/color_palette.h"
 #include "ui/gfx/geometry/point.h"
+#include "ui/gfx/geometry/size.h"
+#include "ui/gfx/geometry/size_f.h"
 #include "ui/gfx/native_ui_types.h"
 #include "ui/gfx/scoped_animation_duration_scale_mode.h"
 #include "ui/native_theme/mock_os_settings_provider.h"
@@ -73,6 +79,7 @@
 #include "ui/views/test/views_test_utils.h"
 #include "ui/views/test/widget_activation_waiter.h"
 #include "ui/views/test/widget_test.h"
+#include "ui/views/view_hierarchy_changed_details.h"
 #include "ui/views/view_test_api.h"
 #include "ui/views/view_tracker.h"
 #include "ui/views/views_features.h"
@@ -3735,6 +3742,107 @@ TEST_F(WidgetTest, LockPaintAsActive_BecomesActive) {
   EXPECT_TRUE(widget->ShouldPaintAsActive());
 }
 
+TEST_F(WidgetTest, IsTreeActive) {
+  WidgetAutoclosePtr parent(CreateTopLevelPlatformWidget());
+  parent->ShowInactive();
+  internal::NativeWidgetDelegate* parent_delegate = parent.get();
+  parent_delegate->OnNativeWidgetActivationChanged(/*active=*/false);
+  Widget* child = CreateChildPlatformWidget(parent->GetNativeView());
+  child->ShowInactive();
+  internal::NativeWidgetDelegate* child_delegate = child;
+
+  int parent_changes = 0;
+  int child_changes = 0;
+  auto parent_sub = parent->RegisterTreeActiveChangedCallback(
+      base::BindLambdaForTesting([&]() { ++parent_changes; }));
+  auto child_sub = child->RegisterTreeActiveChangedCallback(
+      base::BindLambdaForTesting([&]() { ++child_changes; }));
+
+  // A paint-as-active lock does not make the tree active.
+  auto lock = parent->LockPaintAsActive();
+  EXPECT_TRUE(parent->ShouldPaintAsActive());
+  EXPECT_FALSE(parent->IsTreeActive());
+  lock.reset();
+  EXPECT_EQ(0, parent_changes);
+
+  // An active child makes its parent tree-active.
+  child_delegate->OnNativeWidgetActivationChanged(/*active=*/true);
+  EXPECT_TRUE(parent->IsTreeActive());
+  EXPECT_EQ(1, parent_changes);
+  child_delegate->OnNativeWidgetActivationChanged(/*active=*/false);
+  EXPECT_FALSE(parent->IsTreeActive());
+  EXPECT_EQ(2, parent_changes);
+
+  // Children follow the parent's activation.
+  child_changes = 0;
+  parent_delegate->OnNativeWidgetActivationChanged(/*active=*/true);
+  EXPECT_TRUE(child->IsTreeActive());
+  EXPECT_EQ(1, child_changes);
+  parent_delegate->OnNativeWidgetActivationChanged(/*active=*/false);
+  EXPECT_FALSE(child->IsTreeActive());
+  EXPECT_EQ(2, child_changes);
+}
+
+TEST_F(WidgetTest, IsTreeActive_GrandchildAndReparent) {
+  WidgetAutoclosePtr parent(CreateTopLevelPlatformWidget());
+  internal::NativeWidgetDelegate* parent_delegate = parent.get();
+  parent_delegate->OnNativeWidgetActivationChanged(/*active=*/true);
+  Widget* child = CreateChildPlatformWidget(parent->GetNativeView());
+  Widget* grandchild = CreateChildPlatformWidget(child->GetNativeView());
+  internal::NativeWidgetDelegate* grandchild_delegate = grandchild;
+
+  // An active grandchild keeps the tree active after the parent deactivates.
+  grandchild_delegate->OnNativeWidgetActivationChanged(/*active=*/true);
+  parent_delegate->OnNativeWidgetActivationChanged(/*active=*/false);
+  EXPECT_TRUE(parent->IsTreeActive());
+  EXPECT_TRUE(child->IsTreeActive());
+  int child_changes = 0;
+  auto child_sub = child->RegisterTreeActiveChangedCallback(
+      base::BindLambdaForTesting([&]() { ++child_changes; }));
+  grandchild_delegate->OnNativeWidgetActivationChanged(/*active=*/false);
+  EXPECT_FALSE(parent->IsTreeActive());
+  EXPECT_FALSE(child->IsTreeActive());
+  EXPECT_EQ(1, child_changes);
+
+  // Reparenting an inactive child to an active parent notifies the change.
+  WidgetAutoclosePtr other(CreateTopLevelPlatformWidget());
+  internal::NativeWidgetDelegate* other_delegate = other.get();
+  other_delegate->OnNativeWidgetActivationChanged(/*active=*/true);
+  child_changes = 0;
+  Widget::ReparentNativeView(child->GetNativeView(), other->GetNativeView());
+  EXPECT_TRUE(child->IsTreeActive());
+  EXPECT_EQ(1, child_changes);
+}
+
+TEST_F(WidgetTest, IsTreeActive_CloseActiveChild) {
+  WidgetAutoclosePtr parent(CreateTopLevelPlatformWidget());
+  Widget* child = CreateChildPlatformWidget(parent->GetNativeView());
+  internal::NativeWidgetDelegate* child_delegate = child;
+
+  EXPECT_FALSE(parent->IsTreeActive());
+  child_delegate->OnNativeWidgetActivationChanged(/*active=*/true);
+  EXPECT_TRUE(parent->IsTreeActive());
+
+  base::RunLoop run_loop;
+  int parent_changes = 0;
+  auto parent_sub = parent->RegisterTreeActiveChangedCallback(
+      base::BindLambdaForTesting([&]() {
+        ++parent_changes;
+        run_loop.Quit();
+      }));
+
+  // Closing an active child keeps the parent tree-active until the child's
+  // native widget is destroyed.
+  child->Close();
+  child_delegate->OnNativeWidgetActivationChanged(/*active=*/false);
+  EXPECT_TRUE(parent->IsTreeActive());
+  EXPECT_EQ(0, parent_changes);
+
+  run_loop.Run();
+  EXPECT_FALSE(parent->IsTreeActive());
+  EXPECT_EQ(1, parent_changes);
+}
+
 class PaintAsActiveCallbackCounter {
  public:
   explicit PaintAsActiveCallbackCounter(Widget* widget) {
@@ -4179,6 +4287,68 @@ TEST_F(WidgetWindowTitleTest, SetWindowTitleChanged_DesktopNativeWidget) {
   RunTest(desktop_native_widget);
 }
 
+// A mixed-direction title that resolves to LTR under UAX #9 P2 must not be
+// embedded as RTL in an LTR UI, while RTL-first and LRE-wrapped RTL URL titles
+// still receive locale direction adjustment.
+TEST_F(WidgetTest, MixedDirectionWindowTitleNotEmbeddedAsRtl) {
+  auto widget = std::make_unique<Widget>();
+  Widget::InitParams params = CreateParams(
+      Widget::InitParams::CLIENT_OWNS_WIDGET, Widget::InitParams::TYPE_WINDOW);
+  auto native_widget =
+      std::make_unique<testing::NiceMock<MockNativeWidget>>(widget.get());
+  ON_CALL(*native_widget, CreateFrameView).WillByDefault([]() {
+    return std::make_unique<FrameView>();
+  });
+  params.native_widget = native_widget.get();
+  widget->Init(std::move(params));
+
+  const std::u16string kLtrFirstMixed =
+      u"Of contraseñas, תואמסיס, and 密码 - Chromium";
+  const std::u16string kRtlFirst = u"תואמסיס - Chromium";
+  const std::u16string kLreWrappedRtlUrl =
+      u"\u202Aדוגמה.ישראל\u202C - Chromium";
+
+  {
+    base::i18n::ScopedRTLForTesting scoped_rtl(false);
+    EXPECT_CALL(*native_widget, SetWindowTitle(kLtrFirstMixed))
+        .WillOnce(testing::Return(true));
+    widget->widget_delegate()->SetTitle(kLtrFirstMixed);
+
+#if BUILDFLAG(IS_WIN)
+    const std::u16string expected_rtl_first = kRtlFirst;
+    const std::u16string expected_lre_url = kLreWrappedRtlUrl;
+#else
+    const std::u16string expected_rtl_first =
+        u"\u200E\u202B" + kRtlFirst + u"\u202C\u200E";
+    const std::u16string expected_lre_url =
+        u"\u200E\u202B" + kLreWrappedRtlUrl + u"\u202C\u200E";
+#endif
+    EXPECT_CALL(*native_widget, SetWindowTitle(expected_rtl_first))
+        .WillOnce(testing::Return(true));
+    widget->widget_delegate()->SetTitle(kRtlFirst);
+
+    EXPECT_CALL(*native_widget, SetWindowTitle(expected_lre_url))
+        .WillOnce(testing::Return(true));
+    widget->widget_delegate()->SetTitle(kLreWrappedRtlUrl);
+  }
+
+  {
+    base::i18n::ScopedRTLForTesting scoped_rtl(true);
+#if BUILDFLAG(IS_WIN)
+    const std::u16string expected_rtl_ui =
+        u"\u202B" + kLtrFirstMixed + u"\u202C";
+#else
+    const std::u16string expected_rtl_ui =
+        u"\u200F\u202B" + kLtrFirstMixed + u"\u202C\u200F";
+#endif
+    EXPECT_CALL(*native_widget, SetWindowTitle(expected_rtl_ui))
+        .WillOnce(testing::Return(true));
+    widget->widget_delegate()->SetTitle(kLtrFirstMixed);
+  }
+
+  widget.reset();
+}
+
 TEST_F(WidgetTest, WidgetDeleted_InOnMousePressed) {
   Widget* widget = new Widget;
   Widget::InitParams params =
@@ -4445,10 +4615,7 @@ TEST_F(DesktopWidgetTest, ValidDuringOnNativeWidgetDestroyingFromClose) {
   widget->Close();
   EXPECT_EQ(gfx::Rect(), observer.bounds());
   base::RunLoop().RunUntilIdle();
-// Broken on Linux. See http://crbug.com/515379.
-#if !BUILDFLAG(IS_LINUX)
   EXPECT_EQ(screen_rect, observer.bounds());
-#endif
 }
 
 // Tests that we do not crash when a Widget is destroyed by going out of
@@ -6324,6 +6491,49 @@ TEST_P(WidgetSetAspectRatioTest, SetAspectRatioIncludesMargin) {
   widget()->SetAspectRatio(aspect_ratio);
 }
 
+TEST_P(WidgetSetAspectRatioTest, SetAspectRatioForwardsEmptyAspectRatio) {
+  const gfx::Rect root_view_bounds(0, 0, 100, 200);
+  ASSERT_GT(root_view_bounds.width(), margin().width());
+  ASSERT_GT(root_view_bounds.height(), margin().height());
+  widget()->non_client_view()->SetBoundsRect(root_view_bounds);
+
+  // Empty aspect ratios are forwarded with an empty excluded margin so the
+  // native widget resets its aspect ratio constraint.
+  EXPECT_CALL(*native_widget(), SetAspectRatio(gfx::SizeF(), gfx::Size()));
+  EXPECT_CALL(*native_widget(),
+              SetAspectRatio(gfx::SizeF(0.0f, 1.0f), gfx::Size()));
+  EXPECT_CALL(*native_widget(),
+              SetAspectRatio(gfx::SizeF(1.0f, 0.0f), gfx::Size()));
+  widget()->SetAspectRatio(gfx::SizeF());
+  widget()->SetAspectRatio(gfx::SizeF(0.0f, 1.0f));
+  widget()->SetAspectRatio(gfx::SizeF(1.0f, 0.0f));
+}
+
+TEST_P(WidgetSetAspectRatioTest, SetAspectRatioIgnoresInvalidAspectRatio) {
+  const gfx::Rect root_view_bounds(0, 0, 100, 200);
+  ASSERT_GT(root_view_bounds.width(), margin().width());
+  ASSERT_GT(root_view_bounds.height(), margin().height());
+  widget()->non_client_view()->SetBoundsRect(root_view_bounds);
+
+  EXPECT_CALL(*native_widget(), SetAspectRatio).Times(0);
+
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  widget()->SetAspectRatio(gfx::SizeF(kInf, 1.0f));
+  widget()->SetAspectRatio(gfx::SizeF(1.0f, kInf));
+  widget()->SetAspectRatio(gfx::SizeF(kInf, kInf));
+
+  gfx::SizeF nan_size(1.0f, 1.0f);
+  nan_size.InvScale(std::numeric_limits<float>::quiet_NaN());
+  widget()->SetAspectRatio(nan_size);
+
+  gfx::SizeF negative_size(2.0f, 1.0f);
+  negative_size.InvScale(-1.0f);
+  widget()->SetAspectRatio(negative_size);
+
+  constexpr float kMax = std::numeric_limits<float>::max();
+  widget()->SetAspectRatio(gfx::SizeF(kMax, 1.0e-5f));
+}
+
 INSTANTIATE_TEST_SUITE_P(WidgetSetAspectRatioTestInstantiation,
                          WidgetSetAspectRatioTest,
                          ::testing::Values(gfx::Size(15, 20), gfx::Size(0, 0)));
@@ -7607,14 +7817,21 @@ TEST_F(WidgetTest, ScheduledThemeChangeCancelledOnNativeWidgetDestruction) {
 }
 
 TEST_F(WidgetTest, NonClientViewOverlayViewOwnership) {
+  class OverlayWidgetDelegate : public WidgetDelegate {
+   public:
+    explicit OverlayWidgetDelegate(ViewTracker& tracker) : tracker_(tracker) {}
+    std::unique_ptr<View> CreateOverlayView() override {
+      auto view = std::make_unique<View>();
+      tracker_->SetView(view.get());
+      return view;
+    }
+
+   private:
+    const raw_ref<ViewTracker> tracker_;
+  };
+
   ViewTracker initial_tracker;
-  auto delegate = std::make_unique<WidgetDelegate>();
-  delegate->SetOverlayViewFactory(
-      base::BindLambdaForTesting([&initial_tracker]() {
-        auto view = std::make_unique<View>();
-        initial_tracker.SetView(view.get());
-        return view;
-      }));
+  auto delegate = std::make_unique<OverlayWidgetDelegate>(initial_tracker);
 
   auto widget = std::make_unique<Widget>();
   Widget::InitParams params = CreateParams(
@@ -7747,6 +7964,23 @@ TEST_F(WidgetTest, MakeCloseSynchronousLatchesClosedReasonUnlessBlocked) {
   EXPECT_FALSE(widget);
   EXPECT_EQ(observer.destroyed_closed_reason(),
             Widget::ClosedReason::kEscKeyPressed);
+}
+
+TEST_F(WidgetTest, MakeCloseSynchronousRespectsBlockCloseForTesting) {
+  std::unique_ptr<Widget> widget =
+      CreateTestWidget(Widget::InitParams::CLIENT_OWNS_WIDGET);
+
+  int close_count = 0;
+  widget->MakeCloseSynchronous(
+      base::BindLambdaForTesting([&](Widget::ClosedReason) { ++close_count; }));
+  widget->SetBlockCloseForTesting(true);
+
+  widget->CloseWithReason(Widget::ClosedReason::kLostFocus);
+  EXPECT_EQ(close_count, 0);
+
+  widget->SetBlockCloseForTesting(false);
+  widget->CloseWithReason(Widget::ClosedReason::kLostFocus);
+  EXPECT_EQ(close_count, 1);
 }
 
 }  // namespace views::test

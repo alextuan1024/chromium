@@ -9,6 +9,7 @@
 
 #include <memory>
 
+#include "base/feature_list.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
 #include "base/memory/weak_ptr.h"
@@ -273,7 +274,12 @@ class TopSitesImplTest : public HistoryUnitTestBase {
     wait_top_sites_loaded_observer.Run();
   }
 
+ protected:
+  explicit TopSitesImplTest(const base::Feature& enabled_feature)
+      : scoped_feature_list_(enabled_feature) {}
+
  private:
+  base::test::ScopedFeatureList scoped_feature_list_;
   base::test::TaskEnvironment task_environment_;
 
   base::ScopedTempDir scoped_temp_dir_;
@@ -440,8 +446,6 @@ TEST_F(TopSitesImplTest, GetMostVisitedURLsAndQueries) {
     ASSERT_NO_FATAL_FAILURE(ContainsPrepopulatePages(querier, 1));
     EXPECT_EQ(news, querier.urls()[0].url);
 
-    histogram_tester.ExpectTotalCount("History.TopSites.QueryFromHistoryTime",
-                                      1);
     histogram_tester.ExpectTotalCount("History.QueryMostRepeatedQueriesTimeV2",
                                       0);
     histogram_tester.ExpectTotalCount(
@@ -474,8 +478,6 @@ TEST_F(TopSitesImplTest, GetMostVisitedURLsAndQueries) {
     EXPECT_EQ(srp_1, querier.urls()[1].url);
     EXPECT_EQ(srp_2, querier.urls()[2].url);
 
-    histogram_tester.ExpectTotalCount("History.TopSites.QueryFromHistoryTime",
-                                      1);
     histogram_tester.ExpectTotalCount("History.QueryMostRepeatedQueriesTimeV2",
                                       1);
     histogram_tester.ExpectTotalCount(
@@ -508,8 +510,6 @@ TEST_F(TopSitesImplTest, GetMostVisitedURLsAndQueries) {
     EXPECT_EQ(srp_2, querier.urls()[1].url);
     EXPECT_EQ(news, querier.urls()[2].url);
 
-    histogram_tester.ExpectTotalCount("History.TopSites.QueryFromHistoryTime",
-                                      1);
     histogram_tester.ExpectTotalCount("History.QueryMostRepeatedQueriesTimeV2",
                                       1);
     histogram_tester.ExpectTotalCount(
@@ -542,8 +542,6 @@ TEST_F(TopSitesImplTest, GetMostVisitedURLsAndQueries) {
     EXPECT_EQ(srp_1, querier.urls()[0].url);
     EXPECT_EQ(news, querier.urls()[1].url);
 
-    histogram_tester.ExpectTotalCount("History.TopSites.QueryFromHistoryTime",
-                                      1);
     histogram_tester.ExpectTotalCount("History.QueryMostRepeatedQueriesTimeV2",
                                       1);
     histogram_tester.ExpectTotalCount(
@@ -1050,6 +1048,29 @@ TEST_F(TopSitesImplTest, AddPrepopulatedPages) {
   EXPECT_EQ(GetPrepopulatedPages().size(), pages.size());
   q.set_urls(pages);
   ASSERT_NO_FATAL_FAILURE(ContainsPrepopulatePages(q, 0));
+}
+
+class TopSitesImplUserBlockingInitTest : public TopSitesImplTest {
+ public:
+  TopSitesImplUserBlockingInitTest()
+      : TopSitesImplTest(kTopSitesUserBlockingInit) {}
+};
+
+// Exercises the enabled path end to end (init and read at `USER_BLOCKING`,
+// in-task downgrade, then a `USER_VISIBLE` write) so that DCHECKs and
+// sanitizers cover it. Task priority is not observable from this fixture.
+TEST_F(TopSitesImplUserBlockingInitTest, PersistsUpdateAfterInitialLoad) {
+  const GURL custom_url("http://example.com/");
+  MostVisitedURLList pages;
+  pages.emplace_back(custom_url, u"Example");
+  SetTopSites(pages);
+
+  RecreateTopSitesAndBlock();
+  TopSitesQuerier querier;
+  querier.QueryTopSites(top_sites(), true);
+  ASSERT_EQ(1u + GetPrepopulatedPages().size(), querier.urls().size());
+  EXPECT_EQ(custom_url, querier.urls()[0].url);
+  ASSERT_NO_FATAL_FAILURE(ContainsPrepopulatePages(querier, 1));
 }
 
 }  // namespace history

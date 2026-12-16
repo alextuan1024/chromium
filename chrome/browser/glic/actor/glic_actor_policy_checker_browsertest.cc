@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "base/base_switches.h"
+#include "base/command_line.h"
 #include "base/containers/to_value_list.h"
 #include "base/strings/strcat.h"
 #include "base/test/metrics/histogram_tester.h"
@@ -42,6 +43,7 @@
 #include "chrome/test/base/chrome_test_utils.h"
 #include "chrome/test/base/in_process_browser_test.h"
 #include "components/actor/core/actor_features.h"
+#include "components/actor/core/actor_surface_handle.h"
 #include "components/actor/core/actor_util.h"
 #include "components/actor/public/mojom/actor_types.mojom.h"
 #include "components/enterprise/buildflags/buildflags.h"
@@ -52,10 +54,12 @@
 #include "components/policy/core/common/mock_configuration_policy_provider.h"
 #include "components/policy/policy_constants.h"
 #include "components/prefs/pref_service.h"
+#include "components/safe_browsing/buildflags.h"
 #include "components/signin/public/base/gaia_id_hash.h"
 #include "components/signin/public/identity_manager/account_capabilities_test_mutator.h"
 #include "components/signin/public/identity_manager/account_managed_status_finder.h"
 #include "components/subscription_eligibility/subscription_eligibility_prefs.h"
+#include "components/sync/base/command_line_switches.h"
 #include "components/tabs/public/tab_interface.h"
 #include "components/variations/service/variations_service.h"
 #include "content/public/test/browser_test.h"
@@ -102,6 +106,15 @@ class GlicActorPolicyCheckerBrowserTestBase : public GlicBrowserTest {
         /* disabled_features = */ {features::kGlicActorPolicyControlExemption});
   }
   ~GlicActorPolicyCheckerBrowserTestBase() override = default;
+
+  void SetUpCommandLine(base::CommandLine* command_line) override {
+    GlicBrowserTest::SetUpCommandLine(command_line);
+    // Policy checker tests sign in with IdentityTestEnvironment without a fake
+    // Sync server. Disable Sync so SyncEngineBackend does not schedule delayed
+    // retry tasks on ThreadPool that outlive TearDown() and race
+    // ~ScopedFeatureList() on Android.
+    command_line->AppendSwitch(syncer::kDisableSync);
+  }
 
   void SetUpOnMainThread() override {
     content::SetupCrossSiteRedirector(embedded_test_server());
@@ -384,11 +397,15 @@ class GlicActorPolicyCheckerBrowserTestManagedBrowser
     ASSERT_TRUE(browser_management_service);
     ASSERT_TRUE(browser_management_service->IsManaged());
 
-    // This is a managed browser, so a non-enterprise account must be signed in
-    // in order to get the actuation capability.
-    SimulatePrimaryAccountChangedSignIn(&kNonEnterpriseAccount);
+    // This is a managed browser, so a non-enterprise account is signed in by
+    // default in order to get the actuation capability.
+    SimulatePrimaryAccountChangedSignIn(&GetInitialAccount());
     GetProfile()->GetPrefs()->SetInteger(
         subscription_eligibility::prefs::kAiSubscriptionTier, 1);
+  }
+
+  virtual const TestAccount& GetInitialAccount() const {
+    return kNonEnterpriseAccount;
   }
 
   void TearDownOnMainThread() override {
@@ -537,9 +554,17 @@ IN_PROC_BROWSER_TEST_F(GlicActorPolicyCheckerBrowserTestManagedBrowser,
   ExpectErrorResult(result, actor::mojom::ActionResultCode::kTaskPaused);
 }
 
-IN_PROC_BROWSER_TEST_F(GlicActorPolicyCheckerBrowserTestManagedBrowser,
-                       ManagedEnterpriseAccountDoesNotRequireTierCheck) {
-  SimulatePrimaryAccountChangedSignIn(&kEnterpriseAccount);
+class GlicActorPolicyCheckerBrowserTestManagedBrowserEnterpriseAccount
+    : public GlicActorPolicyCheckerBrowserTestManagedBrowser {
+ public:
+  const TestAccount& GetInitialAccount() const override {
+    return kEnterpriseAccount;
+  }
+};
+
+IN_PROC_BROWSER_TEST_F(
+    GlicActorPolicyCheckerBrowserTestManagedBrowserEnterpriseAccount,
+    ManagedEnterpriseAccountDoesNotRequireTierCheck) {
   GetProfile()->GetPrefs()->SetInteger(
       subscription_eligibility::prefs::kAiSubscriptionTier, 0);
 
@@ -550,7 +575,7 @@ IN_PROC_BROWSER_TEST_F(GlicActorPolicyCheckerBrowserTestManagedBrowser,
 }
 
 class GlicActorPolicyCheckerBrowserTestManagedBrowserFeatureDisabled
-    : public GlicActorPolicyCheckerBrowserTestManagedBrowser {
+    : public GlicActorPolicyCheckerBrowserTestManagedBrowserEnterpriseAccount {
  public:
   GlicActorPolicyCheckerBrowserTestManagedBrowserFeatureDisabled() {
     scoped_feature_list_.InitAndDisableFeature(
@@ -567,7 +592,6 @@ class GlicActorPolicyCheckerBrowserTestManagedBrowserFeatureDisabled
 IN_PROC_BROWSER_TEST_F(
     GlicActorPolicyCheckerBrowserTestManagedBrowserFeatureDisabled,
     ManagedEnterpriseAccountRequiresTierCheckWhenFeatureDisabled) {
-  SimulatePrimaryAccountChangedSignIn(&kEnterpriseAccount);
   GetProfile()->GetPrefs()->SetInteger(
       subscription_eligibility::prefs::kAiSubscriptionTier, 0);
 
@@ -578,6 +602,7 @@ IN_PROC_BROWSER_TEST_F(
             CannotActReason::kAccountMissingChromeBenefits);
 }
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 IN_PROC_BROWSER_TEST_F(GlicActorPolicyCheckerBrowserTestManagedBrowser,
                        BlocklistUrl) {
   TestPolicyCombination(
@@ -818,8 +843,9 @@ IN_PROC_BROWSER_TEST_F(GlicActorPolicyCheckerBrowserTestManagedBrowser,
   ASSERT_TRUE(task);
 
   base::test::TestFuture<actor::mojom::ActionResultPtr> future;
-  task->AddTab(active_tab().GetHandle(), /*stop_task_on_detach=*/true,
-               future.GetCallback());
+  task->AddActorSurface(
+      actor::ActorSurfaceHandle::From(active_tab().GetHandle()),
+      /*stop_task_on_detach=*/true, future.GetCallback());
   ASSERT_THAT(future.Get(), testing::Pointee(testing::Field(
                                 &actor::mojom::ActionResult::code,
                                 actor::mojom::ActionResultCode::kOk)));
@@ -829,6 +855,7 @@ IN_PROC_BROWSER_TEST_F(GlicActorPolicyCheckerBrowserTestManagedBrowser,
   observer.Wait();
   EXPECT_FALSE(observer.last_navigation_succeeded());
 }
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 // Makes sure that on policy-managed clients, when the default pref is
 // kForcedDisabled, the policy value is discarded.

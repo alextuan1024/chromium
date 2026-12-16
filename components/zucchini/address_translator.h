@@ -7,7 +7,6 @@
 
 #include <stdint.h>
 
-#include <tuple>
 #include <vector>
 
 #include "base/memory/raw_ptr.h"
@@ -59,8 +58,8 @@ namespace zucchini {
 //   All existent RVAs are valid RVAs.
 using rva_t = uint32_t;
 // Divide by 2 to match |kOffsetBound|.
-constexpr rva_t kRvaBound = static_cast<rva_t>(-1) / 2;
-constexpr rva_t kInvalidRva = static_cast<rva_t>(-2);
+inline constexpr rva_t kRvaBound = static_cast<rva_t>(-1) / 2;
+inline constexpr rva_t kInvalidRva = static_cast<rva_t>(-2);
 
 // A utility to translate between offsets and RVAs in an image.
 class AddressTranslator {
@@ -97,10 +96,7 @@ class AddressTranslator {
                                  : fake_offset_begin + rva;
     }
     bool HasDanglingRva() const { return rva_size > offset_size; }
-    friend bool operator==(const Unit& a, const Unit& b) {
-      return std::tie(a.offset_begin, a.offset_size, a.rva_begin, a.rva_size) ==
-             std::tie(b.offset_begin, b.offset_size, b.rva_begin, b.rva_size);
-    }
+    friend bool operator==(const Unit&, const Unit&) = default;
 
     offset_t offset_begin;
     offset_t offset_size;
@@ -116,7 +112,7 @@ class AddressTranslator {
     // lifetime.
     explicit OffsetToRvaCache(const AddressTranslator& translator);
     OffsetToRvaCache(const OffsetToRvaCache&) = delete;
-    const OffsetToRvaCache& operator=(const OffsetToRvaCache&) = delete;
+    OffsetToRvaCache& operator=(const OffsetToRvaCache&) = delete;
 
     rva_t Convert(offset_t offset) const;
 
@@ -133,7 +129,7 @@ class AddressTranslator {
     // lifetime.
     explicit RvaToOffsetCache(const AddressTranslator& translator);
     RvaToOffsetCache(const RvaToOffsetCache&) = delete;
-    const RvaToOffsetCache& operator=(const RvaToOffsetCache&) = delete;
+    RvaToOffsetCache& operator=(const RvaToOffsetCache&) = delete;
 
     bool IsValid(rva_t rva) const;
 
@@ -153,14 +149,15 @@ class AddressTranslator {
   };
 
   AddressTranslator();
-  AddressTranslator(AddressTranslator&&);
+  AddressTranslator(AddressTranslator&&) noexcept;
+  AddressTranslator& operator=(AddressTranslator&&) noexcept;
   AddressTranslator(const AddressTranslator&) = delete;
-  const AddressTranslator& operator=(const AddressTranslator&) = delete;
+  AddressTranslator& operator=(const AddressTranslator&) = delete;
   ~AddressTranslator();
 
   // Consumes |units| to populate data in this class. Performs consistency
   // checks and overlapping Units. Returns Status to indicate success.
-  Status Initialize(std::vector<Unit>&& units);
+  Status Initialize(std::vector<Unit> units);
 
   // Returns the (possibly dangling) RVA corresponding to |offset|, or
   // kInvalidRva if not found.

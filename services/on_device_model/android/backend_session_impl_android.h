@@ -5,7 +5,9 @@
 #ifndef SERVICES_ON_DEVICE_MODEL_ANDROID_BACKEND_SESSION_IMPL_ANDROID_H_
 #define SERVICES_ON_DEVICE_MODEL_ANDROID_BACKEND_SESSION_IMPL_ANDROID_H_
 
+#include <optional>
 #include <string>
+#include <vector>
 
 #include "base/android/scoped_java_ref.h"
 #include "base/memory/weak_ptr.h"
@@ -72,6 +74,10 @@ class BackendSessionImplAndroid : public BackendSession {
                     base::OnceCallback<void(uint32_t)> callback) override;
   void Score(const std::string& text,
              base::OnceCallback<void(float)> callback) override;
+  void ScoreTokens(
+      std::vector<std::string> texts,
+      base::OnceCallback<void(const std::optional<std::vector<float>>&)>
+          callback) override;
   void GetProbabilitiesBlocking(
       const std::string& input,
       base::OnceCallback<void(const std::vector<float>&)> callback) override;
@@ -80,6 +86,7 @@ class BackendSessionImplAndroid : public BackendSession {
                  mojo::PendingRemote<on_device_model::mojom::AsrStreamResponder>
                      response) override;
   void AsrAddAudioChunk(on_device_model::mojom::AudioDataPtr data) override;
+  void AsrEndStream() override;
   void Hint(on_device_model::mojom::HintOptionsPtr options) override;
 
   // Called by Java (can be called on any thread):
@@ -91,14 +98,25 @@ class BackendSessionImplAndroid : public BackendSession {
   // AiCoreSession.
   void OnSizeInTokensResult(uint32_t size);
 
+  const std::string& GetBufferedResponseForTesting() const {
+    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+    return response_text_;
+  }
+
  private:
   BackendSessionImplAndroid(
       optimization_guide::proto::ModelExecutionFeature feature,
       on_device_model::mojom::SessionParamsPtr params,
       std::vector<on_device_model::mojom::InputPiecePtr> context_input_pieces);
 
+  void OnAppendSizeInTokensResult(
+      on_device_model::mojom::InputPtr input,
+      mojo::Remote<on_device_model::mojom::ContextClient> client,
+      base::OnceClosure on_complete,
+      uint32_t tokens_processed);
   void OnResponseOnSequence(const std::string& response);
   void OnCompleteOnSequence(GenerateResult generate_result);
+  void FinishGenerate(bool succeeded, uint32_t output_token_count);
   void OnSizeInTokensResultOnSequence(uint32_t size);
 
   // The Java counterpart of this object.
@@ -108,6 +126,11 @@ class BackendSessionImplAndroid : public BackendSession {
   // responder is fine because `Generate` is only called until the previous one
   // completes.
   mojo::Remote<on_device_model::mojom::StreamingResponder> responder_;
+
+  // State for the current `Generate` call.
+  std::string response_text_;
+  base::OnceClosure generate_on_complete_;
+  bool add_output_tokens_to_context_ = false;
 
   // Callback for the current GetSizeInTokens call.
   base::OnceCallback<void(uint32_t)> size_in_tokens_callback_;

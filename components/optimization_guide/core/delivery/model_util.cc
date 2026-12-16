@@ -14,6 +14,8 @@
 #include "base/strings/utf_string_conversions.h"
 #include "build/build_config.h"
 #include "components/optimization_guide/proto/models.pb.h"
+#include "url/gurl.h"
+#include "url/url_constants.h"
 
 namespace optimization_guide {
 
@@ -152,6 +154,8 @@ std::string_view GetStringNameForOptimizationTarget(
       return "ContextualTasksMultiTurnTabRelevance";
     case proto::OPTIMIZATION_TARGET_SHOPPING_CLASSIFIER:
       return "ShoppingClassifier";
+    case proto::OPTIMIZATION_TARGET_TRAVEL_CLASSIFIER:
+      return "TravelClassifier";
       // Whenever a new value is added, make sure to add it to the OptTarget
       // variant list in
       // //tools/metrics/histograms/metadata/optimization/histograms.xml.
@@ -290,6 +294,10 @@ std::optional<proto::ModelInfo> ParseModelInfoFromFile(
   DCHECK(model_info.has_version());
   DCHECK(model_info.has_optimization_target());
   return model_info;
+}
+
+bool IsValidModelDownloadURL(const GURL& url) {
+  return url.is_valid() && url.SchemeIs(url::kHttpsScheme);
 }
 
 }  // namespace optimization_guide

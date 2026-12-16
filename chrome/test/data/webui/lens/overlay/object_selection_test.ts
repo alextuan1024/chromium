@@ -15,7 +15,7 @@ import {loadTimeData} from 'chrome-untrusted://resources/js/load_time_data.js';
 import {assertEquals} from 'chrome-untrusted://webui-test/chai_assert.js';
 import type {MetricsTracker} from 'chrome-untrusted://webui-test/metrics_test_support.js';
 import {fakeMetricsPrivate} from 'chrome-untrusted://webui-test/metrics_test_support.js';
-import {flushTasks} from 'chrome-untrusted://webui-test/polymer_test_util.js';
+import {microtasksFinished} from 'chrome-untrusted://webui-test/test_util.js';
 
 import {assertBoxesWithinThreshold, createObject} from '../utils/object_utils.js';
 import {simulateClick} from '../utils/selection_utils.js';
@@ -53,7 +53,7 @@ suite('ObjectSelection', function() {
     selectionOverlayElement.$.selectionOverlay.style.width = '100%';
     selectionOverlayElement.$.selectionOverlay.style.height = '100%';
     metrics = fakeMetricsPrivate();
-    await flushTasks();
+    await microtasksFinished();
     await addObjects();
   });
 
@@ -70,21 +70,20 @@ suite('ObjectSelection', function() {
 
   function addObjects() {
     // The object at index 0 will have a segmentation mask.
-    objects =
-        [
-          {x: 20, y: 15, width: 20, height: 10},
-          {x: 120, y: 15, width: 30, height: 10},
-          {x: 70, y: 35, width: 50, height: 20},
-          {x: 320, y: 50, width: 80, height: 30},
-          {x: 320, y: 50, width: 40, height: 20},
-          {x: 320, y: 50, width: 60, height: 25},
-        ]
-            .map(
-                (rect, i) => createObject(
-                    i.toString(), normalizedBox(rect),
-                    /*includeSegmentationMask=*/ i === 0));
+    objects = [
+      {x: 20, y: 15, width: 20, height: 10},
+      {x: 120, y: 15, width: 30, height: 10},
+      {x: 70, y: 35, width: 50, height: 20},
+      {x: 320, y: 50, width: 80, height: 30},
+      {x: 320, y: 50, width: 40, height: 20},
+      {x: 320, y: 50, width: 60, height: 25},
+    ].map((rect, i) => {
+      return createObject(
+          i.toString(), normalizedBox(rect),
+          /*includeSegmentationMask=*/ i === 0);
+    });
     callbackRouterRemote.objectsReceived(objects);
-    return flushTasks();
+    return microtasksFinished();
   }
 
   function getRenderedObjects() {

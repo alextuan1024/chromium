@@ -72,16 +72,18 @@ export class CategoriesElement extends CategoriesElementBase {
   static override get properties() {
     return {
       collections_: {type: Array},
+      hideHeading: {type: Boolean},
       theme_: {type: Object},
       selectedCategory_: {type: Object},
       isClassicChromeSelected_: {type: Boolean},
       isLocalImageSelected_: {type: Boolean},
       isWallpaperSearchSelected_: {type: Boolean},
-      wallpaperSearchEnabled_: {type: Boolean},
-      chromeWebStoreThemesEnabled_: {type: Boolean},
-      organizerPanelEnabled_: {type: Boolean},
     };
   }
+
+  // Whether the side panel header shows the heading and the back button of
+  // this page instead.
+  accessor hideHeading: boolean = false;
 
   protected accessor collections_: BackgroundCollection[] = [];
   private accessor selectedCategory_:
@@ -90,11 +92,11 @@ export class CategoriesElement extends CategoriesElementBase {
   protected accessor isClassicChromeSelected_: boolean = false;
   protected accessor isLocalImageSelected_: boolean = false;
   protected accessor isWallpaperSearchSelected_: boolean = false;
-  protected accessor wallpaperSearchEnabled_: boolean =
+  protected readonly wallpaperSearchEnabled_: boolean =
       loadTimeData.getBoolean('wallpaperSearchEnabled');
-  protected accessor chromeWebStoreThemesEnabled_: boolean =
+  protected readonly chromeWebStoreThemesEnabled_: boolean =
       loadTimeData.getBoolean('chromeWebStoreThemesEnabled');
-  private accessor organizerPanelEnabled_: boolean =
+  private readonly organizerPanelEnabled_: boolean =
       loadTimeData.getBoolean('organizerPanelEnabled');
   private imageErrorDetectionEnabled_: boolean =
       loadTimeData.getBoolean('imageErrorDetectionEnabled');
@@ -138,7 +140,8 @@ export class CategoriesElement extends CategoriesElementBase {
         this.selectedCategory_.type === CategoryType.WALLPAPER_SEARCH;
   }
 
-  override firstUpdated() {
+  override firstUpdated(changedProperties: PropertyValues<this>) {
+    super.firstUpdated(changedProperties);
     this.registerHelpBubble(
         CHANGE_CHROME_THEME_CLASSIC_ELEMENT_ID, '#classicChromeTile');
   }

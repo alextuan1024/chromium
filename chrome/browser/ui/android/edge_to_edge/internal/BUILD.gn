@@ -12,7 +12,7 @@ android_library("java") {
     "//chrome/android:chrome_all_java",
     "//chrome/android/javatests:*",
     "//chrome/browser/ui/android/edge_to_edge/test:*",
-    "//chrome/browser/ui/android/toolbar:junit",
+    "//chrome/browser/ui/android/toolbar:*",
   ]
   sources = [
     "java/src/org/chromium/chrome/browser/ui/edge_to_edge/EdgeToEdgeBottomChinCoordinator.java",
@@ -39,8 +39,8 @@ android_library("java") {
     "//chrome/browser/tab:java",
     "//chrome/browser/ui/android/edge_to_edge:java",
     "//chrome/browser/ui/android/layouts:java",
-    "//chrome/browser/ui/android/native_page:java",
     "//chrome/browser/ui/android/theme:java",
+    "//chrome/browser/ui/side_ui/public:java",
     "//components/browser_ui/widget/android:java",
     "//content/public/android:content_java",
     "//third_party/androidx:androidx_annotation_annotation_java",
@@ -69,6 +69,7 @@ robolectric_library("junit") {
     "junit/src/org/chromium/chrome/browser/ui/edge_to_edge/EdgeToEdgeTopScalpViewBinderTest.java",
     "junit/src/org/chromium/chrome/browser/ui/edge_to_edge/SimpleEdgeToEdgeControllerUnitTest.java",
     "junit/src/org/chromium/chrome/browser/ui/edge_to_edge/SimpleEdgeToEdgePadAdjusterUnitTest.java",
+    "junit/src/org/chromium/chrome/browser/ui/edge_to_edge/TopPageColorObserverUnitTest.java",
     "junit/src/org/chromium/chrome/browser/ui/edge_to_edge/TransitiveTopInsetProviderUnitTest.java",
   ]
 
@@ -82,14 +83,12 @@ robolectric_library("junit") {
     "//chrome/browser/flags:java",
     "//chrome/browser/fullscreen/android:java",
     "//chrome/browser/ntp_customization:java",
-    "//chrome/browser/ntp_customization:ntp_customization_test_support_java",
     "//chrome/browser/tab:java",
     "//chrome/browser/ui/android/edge_to_edge:java",
     "//chrome/browser/ui/android/layouts:java",
     "//chrome/browser/ui/android/native_page:java",
-    "//chrome/browser/ui/android/theme:java",
-    "//chrome/test/android:chrome_java_unit_test_support",
-    "//components/browser_ui/widget/android:java",
+    "//chrome/browser/ui/side_ui/public:java",
+    "//components/browser_ui/display_cutout/android:java",
     "//components/embedder_support/android:util_java",
     "//content/public/android:content_java",
     "//content/public/test/android:content_java_test_support",

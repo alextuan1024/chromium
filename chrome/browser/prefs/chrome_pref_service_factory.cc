@@ -7,16 +7,22 @@
 #include <stddef.h>
 
 #include <array>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "base/check.h"
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
+#include "base/feature_list.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/metrics/field_trial.h"
+#include "base/metrics/histogram_functions.h"
+#include "base/not_fatal_until.h"
 #include "base/path_service.h"
 #include "base/strings/stringprintf.h"
 #include "base/task/sequenced_task_runner.h"
@@ -26,8 +32,10 @@
 #include "build/branding_buildflags.h"
 #include "build/build_config.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/enterprise/browser_management/management_service_factory.h"
 #include "chrome/browser/enterprise/signin/enterprise_signin_prefs.h"
 #include "chrome/browser/policy/chrome_browser_policy_connector.h"
+#include "chrome/browser/prefs/browser_prefs.h"
 #include "chrome/browser/prefs/chrome_command_line_pref_store.h"
 #include "chrome/browser/prefs/chrome_pref_model_associator_client.h"
 #include "chrome/browser/prefs/profile_pref_store_manager.h"
@@ -79,6 +87,8 @@
 
 #if BUILDFLAG(IS_CHROMEOS)
 #include "base/files/file_util.h"
+#include "chrome/browser/ash/policy/core/browser_policy_connector_ash.h"
+#include "chromeos/ash/components/dbus/dbus_thread_manager.h"
 #endif
 
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
@@ -87,6 +97,7 @@
 
 #if BUILDFLAG(IS_WIN)
 #include "base/enterprise_util.h"
+#include "chrome/browser/first_run/first_run.h"
 #include "services/preferences/tracked/features.h"
 #endif  // BUILDFLAG(IS_WIN)
 
@@ -249,13 +260,14 @@ enum SettingsEnforcementGroup {
 
 SettingsEnforcementGroup GetSettingsEnforcementGroup() {
 #if BUILDFLAG(IS_WIN)
-  if (!g_disable_domain_check_for_testing) {
-    static const bool is_domain_joined = base::IsEnterpriseDevice();
-    if (is_domain_joined &&
-        !base::FeatureList::IsEnabled(
-            tracked::kEnableEncryptedTrackedPrefOnEnterprise)) {
-      return GROUP_NO_ENFORCEMENT;
-    }
+  // Check the default-enabled feature before `base::IsEnterpriseDevice()`
+  // (already cached internally) so default startups short-circuit loading
+  // netapi32.dll and querying Azure AD on the main thread.
+  if (!g_disable_domain_check_for_testing &&
+      !base::FeatureList::IsEnabled(
+          tracked::kEnableEncryptedTrackedPrefOnEnterprise) &&
+      base::IsEnterpriseDevice()) {
+    return GROUP_NO_ENFORCEMENT;
   }
 #endif
 
@@ -419,15 +431,79 @@ const char kAccountPreferencesPrefix[] = "account_values";
 
 std::unique_ptr<PrefService> CreateLocalState(
     const base::FilePath& pref_filename,
-    scoped_refptr<PersistentPrefStore> pref_store,
-    policy::PolicyService* policy_service,
     scoped_refptr<PrefRegistry> pref_registry,
     policy::BrowserPolicyConnector* policy_connector) {
+  // ManagementService needs Local State but creating local state needs
+  // ManagementService, instantiate the underlying PrefStore early and share it
+  // between both.
+  auto pref_store = base::MakeRefCounted<JsonPrefStore>(pref_filename);
+
+  // Try and read the local state prefs, if it succeeds, use it as the
+  // ManagementService's cache.
+  const auto read_error = pref_store->ReadPrefs();
+
+  // Record whether `ReadPrefs()` found the Local State file.
+  // Use `read_error` to avoid a separate `PathExists()` call at startup.
+  base::UmaHistogramBoolean(
+      "UMA.Startup.LocalStateFileExistence",
+      read_error != JsonPrefStore::PREF_READ_ERROR_NO_FILE);
+
+  if (read_error == JsonPrefStore::PREF_READ_ERROR_NONE) {
+    policy::ManagementServiceFactory::GetForPlatform()->UsePrefStoreAsCache(
+        pref_store);
+  }
+
+  // Get the policy service only after the management cache is set. The first
+  // `GetPolicyService()` call creates the platform policy provider, which loads
+  // policies synchronously and reads the management trustworthiness.
+  policy::PolicyService* policy_service = policy_connector->GetPolicyService();
+
   sync_preferences::PrefServiceSyncableFactory factory;
-  PrepareFactory(&factory, pref_filename, policy_service, pref_store,
+  PrepareFactory(&factory, pref_filename, policy_service, std::move(pref_store),
                  /*extension_prefs=*/nullptr,
                  /*async=*/false, policy_connector);
   return factory.Create(std::move(pref_registry));
+}
+
+LocalStateAndPolicyConnector::LocalStateAndPolicyConnector() = default;
+LocalStateAndPolicyConnector::LocalStateAndPolicyConnector(
+    LocalStateAndPolicyConnector&&) noexcept = default;
+LocalStateAndPolicyConnector::~LocalStateAndPolicyConnector() = default;
+
+LocalStateAndPolicyConnector CreateLocalStateAndPolicyConnector() {
+  base::FilePath local_state_file;
+  bool result =
+      base::PathService::Get(chrome::FILE_LOCAL_STATE, &local_state_file);
+  CHECK(result, base::NotFatalUntil::M161);
+
+  auto pref_registry = base::MakeRefCounted<PrefRegistrySimple>();
+  RegisterLocalState(pref_registry.get());
+
+  LocalStateAndPolicyConnector created;
+#if BUILDFLAG(IS_CHROMEOS)
+  // DBus must be initialized before constructing the policy connector.
+  CHECK(ash::DBusThreadManager::IsInitialized());
+  created.browser_policy_connector =
+      std::make_unique<policy::BrowserPolicyConnectorAsh>();
+#else
+  created.browser_policy_connector =
+      std::make_unique<policy::ChromeBrowserPolicyConnector>();
+#endif  // BUILDFLAG(IS_CHROMEOS)
+
+  created.local_state =
+      chrome_prefs::CreateLocalState(local_state_file, std::move(pref_registry),
+                                     created.browser_policy_connector.get());
+
+  // Apply local test policies from the `kLocalTestPoliciesForNextStartup` pref
+  // if there are any.
+  created.browser_policy_connector->MaybeApplyLocalTestPolicies(
+      created.local_state.get());
+
+#if BUILDFLAG(IS_WIN)
+  first_run::MaybeSetInitialLocaleFromInstaller(*created.local_state);
+#endif  // BUILDFLAG(IS_WIN)
+
+  return created;
 }
 
 std::unique_ptr<sync_preferences::PrefServiceSyncable> CreateProfilePrefs(

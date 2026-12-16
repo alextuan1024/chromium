@@ -4,10 +4,12 @@
 
 #include "media/base/audio_buffer.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <ranges>
+#include <utility>
 
 #include "base/bits.h"
 #include "base/compiler_specific.h"
@@ -32,8 +34,15 @@ AudioBuffer::ExternalMemory::ExternalMemory() = default;
 AudioBuffer::ExternalMemory::ExternalMemory(base::span<uint8_t> span)
     : span_(span) {}
 AudioBuffer::ExternalMemory::~ExternalMemory() = default;
-AudioBuffer::ExternalMemory::ExternalMemory(const ExternalMemory&) = default;
-AudioBuffer::ExternalMemory::ExternalMemory(ExternalMemory&&) = default;
+AudioBuffer::ExternalMemory::ExternalMemory(ExternalMemory&& other)
+    : span_(std::exchange(other.span_, {})) {}
+AudioBuffer::ExternalMemory& AudioBuffer::ExternalMemory::operator=(
+    ExternalMemory&& other) {
+  if (this != &other) {
+    span_ = std::exchange(other.span_, {});
+  }
+  return *this;
+}
 
 namespace {
 
@@ -44,6 +53,8 @@ class SelfOwnedMemory : public AudioBuffer::ExternalMemory {
             base::AlignedUninit<uint8_t>(size, AudioBus::kChannelAlignment)) {
     span_ = heap_array_.as_span();
   }
+
+  ~SelfOwnedMemory() override { span_ = {}; }
 
  private:
   base::AlignedHeapArray<uint8_t> heap_array_;
@@ -104,6 +115,7 @@ AudioBufferMemoryPool::ExternalMemoryFromPool::~ExternalMemoryFromPool() {
     auto pool = std::move(pool_);
     pool->ReturnBuffer(std::move(*this));
   }
+  span_ = {};
 }
 
 size_t AudioBufferMemoryPool::GetPoolSizeForTesting() {
@@ -126,8 +138,10 @@ AudioBufferMemoryPool::CreateBuffer(size_t size) {
 
   // FFmpeg may not always initialize the entire output memory, so just like
   // for VideoFrames we need to zero out the memory. https://crbug.com/1144070.
-  auto memory = base::AlignedUninit<uint8_t>(size, GetChannelAlignment());
-  std::ranges::fill(memory, 0u);
+  // Use AlignedZeroed() rather than std::ranges::fill() on a HeapArray:
+  // libc++'s std::ranges::fill() does not unwrap CheckedContiguousIterator to
+  // a raw pointer, preventing memset lowering.
+  auto memory = base::AlignedZeroed<uint8_t>(size, GetChannelAlignment());
   return std::make_unique<ExternalMemoryFromPool>(
       ExternalMemoryFromPool(this, std::move(memory)));
 }
@@ -202,7 +216,7 @@ AudioBuffer::AudioBuffer(base::PassKey<AudioBuffer>,
       needs_zeroing = zero_portion;
     }
 
-    std::ranges::fill(needs_zeroing, 0u);
+    std::fill_n(needs_zeroing.data(), needs_zeroing.size(), 0u);
     return;
   }
 
@@ -236,7 +250,7 @@ AudioBuffer::AudioBuffer(base::PassKey<AudioBuffer>,
         CHECK_EQ(data[i].size(), data_size_per_channel);
         channel.copy_from_nonoverlapping(data[i]);
       }
-      std::ranges::fill(padding, 0u);
+      std::fill_n(padding.data(), padding.size(), 0u);
       channel_spans_.push_back(channel);
     }
 
@@ -521,7 +535,9 @@ std::unique_ptr<AudioBus> AudioBuffer::WrapOrCopyToAudioBus(
   }
 
   // `buffer` can't be wrapped directly. Convert and copy it instead.
-  auto audio_bus = AudioBus::Create(channels, frames);
+  auto audio_bus = buffer->IsBitstreamFormat()
+                       ? AudioBus::CreateBitstream(channels, frames)
+                       : AudioBus::Create(channels, frames);
   buffer->ReadFrames(frames, 0, 0, audio_bus.get());
 
   return audio_bus;
@@ -547,7 +563,7 @@ void AudioBuffer::ReadFrames(int frames_to_copy,
   CHECK_LE(source_frame_offset + frames_to_copy, adjusted_frame_count_);
   CHECK_LE(dest_frame_offset + frames_to_copy, dest->frames());
 
-  dest->set_is_bitstream_format(IsBitstreamFormat());
+  CHECK_EQ(dest->is_bitstream_format(), IsBitstreamFormat());
 
   if (IsBitstreamFormat()) {
     // For bitstream formats, we only support 2 modes: 1) Overwrite the data to

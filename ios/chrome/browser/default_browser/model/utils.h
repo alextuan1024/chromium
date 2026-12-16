@@ -20,15 +20,6 @@ class TimeDelta;
 
 enum class DefaultBrowserPromoOverflowMenuType;
 
-// Enum for the different types of default browser modal promo. These are stored
-// as values, if adding a new one, make sure to add it at the end.
-typedef NS_ENUM(NSUInteger, DefaultPromoType) {
-  DefaultPromoTypeGeneral = 0,
-  DefaultPromoTypeStaySafe = 1,
-  DefaultPromoTypeMadeForIOS = 2,
-  DefaultPromoTypeAllTabs = 3,
-};
-
 // Enum actions for default browser promo UMA metrics. Entries should not be
 // renumbered and numeric values should never be reused.
 enum class IOSDefaultBrowserPromoAction {
@@ -57,16 +48,19 @@ enum class IOSDefaultBrowserPromoSurface {
 };
 // LINT.ThenChange(//tools/metrics/histograms/metadata/ios/enums.xml:IOSDefaultBrowserPromoSurface)
 
-// Enum for the default browser promo UMA histograms. These values are persisted
-// to logs. Entries should not be renumbered and numeric values should never be
+// The types of fullscreen default browser promo. Recorded by the
+// `IOS.DefaultBrowserPromo.Shown` histogram, so these values are persisted to
+// logs. Entries should not be renumbered and numeric values should never be
 // reused.
-enum class DefaultPromoTypeForUMA {
+// LINT.IfChange(IOSDefaultBrowserPromoType)
+enum class IOSDefaultBrowserPromoType {
   kGeneral = 0,
   kMadeForIOS = 1,
   kStaySafe = 2,
   kAllTabs = 3,
   kMaxValue = kAllTabs,
 };
+// LINT.ThenChange(//tools/metrics/histograms/metadata/ios/enums.xml:IOSDefaultBrowserPromoType)
 
 // Enum actions for the IOS.DefaultBrowserVideoPromo.(Fullscreen || Halfscreen)*
 // UMA metrics.
@@ -78,7 +72,7 @@ enum class IOSDefaultBrowserVideoPromoAction {
   kMaxValue = kTertiaryActionTapped,
 };
 
-// Enum buckets for the IOS.DefaultBrowserVideoPromo.Fullscreen.Opportunity.*
+// Enum buckets for the IOS.DefaultBrowserVideoPromo.Fullscreen.Opportunity2.*
 // UMA metrics. These values are persisted to logs. Entries should not be
 // renumbered and numeric values should never be reused.
 // LINT.IfChange(IOSDefaultBrowserVideoPromoOpportunity)
@@ -88,7 +82,10 @@ enum class IOSDefaultBrowserVideoPromoOpportunity {
   kScore0_2To0_4 = 2,
   kScore0_4To0_6 = 3,
   kScore0_6AndAbove = 4,
-  kMaxValue = kScore0_6AndAbove,
+  // Model was unavailable or execution failed to produce a score.
+  kModelExecutionFailed = 5,
+  // Must remain equal to the highest enumerator value for UMA bounds.
+  kMaxValue = kModelExecutionFailed,
 };
 // LINT.ThenChange(//tools/metrics/histograms/metadata/ios/enums.xml:IOSDefaultBrowserVideoPromoOpportunity)
 
@@ -182,16 +179,18 @@ void RecordDefaultBrowserBlueDotFirstDisplay();
 bool ShouldTriggerDefaultBrowserHighlightFeature(
     feature_engagement::Tracker* tracker);
 
-// Returns true if the default browser promo should be shown in the
-// overflow menu. Uses FET and tracks active menus using `UserData` in a
-// multi-window environment.
+// Returns true if the default browser promo placement `type` should be shown
+// in the overflow menu. Uses FET and tracks active menus per placement using
+// `UserData` in a multi-window environment.
 bool ShouldShowDefaultBrowserPromoOverflowMenu(
     DefaultBrowserPromoOverflowMenuType type,
     feature_engagement::Tracker* tracker);
 
-// Dismisses the default browser promo overflow menu FET feature and cleans up
-// active tracking data across windows if no active menus remain.
+// Dismisses the default browser promo overflow menu FET feature for placement
+// `type` and cleans up active tracking data across windows if no active menus
+// remain.
 void DismissDefaultBrowserPromoOverflowMenu(
+    DefaultBrowserPromoOverflowMenuType type,
     feature_engagement::Tracker* tracker);
 
 // Returns the number of times the user has seen and interacted with the
@@ -231,14 +230,16 @@ const NSArray<NSString*>* DefaultBrowserUtilsLegacyKeysForTesting();
 // post restore default browser promo.
 bool IsPostRestoreDefaultBrowserEligibleUser();
 
-// Log given default browser promo action to the UMA histogram coorespnding to
+// Log given default browser promo action to the UMA histogram corresponding to
 // the given promo type.
 void LogDefaultBrowserPromoHistogramForAction(
-    DefaultPromoType type,
+    IOSDefaultBrowserPromoType type,
     IOSDefaultBrowserPromoAction action);
 
 // Logs opportunity bucket and continuous score telemetry for the fullscreen
-// default browser video promo.
+// default browser video promo using `score`. When `score` is `std::nullopt` or
+// non-finite, records `kModelExecutionFailed` to `Opportunity2.Regular` only,
+// without recording `OpportunityScore2.*` or locking the `FirstTime` cohort.
 void LogDefaultBrowserFullscreenPromoOpportunity(std::optional<float> score);
 
 // Returns the feature associated with a given promo reason.

@@ -75,6 +75,18 @@ public final class SettingsIaArmHelper {
             createGroups(NESTED_IN_PRIVACY_DIRECTION_2);
     private static final List<Group> GROUPS_DIRECTION_3 = createGroups(Set.of());
 
+    /**
+     * Top-level rows with a one line summary of what they contain in main_preferences.xml, per UX
+     * spec. The summaries are only shown, and indexed for search, under SettingsIaReorganization.
+     */
+    static final Set<String> ROWS_WITH_SUMMARY =
+            Set.of(
+                    MainSettings.PREF_PRIVACY,
+                    MainSettings.PREF_APPEARANCE,
+                    MainSettings.PREF_TABS,
+                    MainSettings.PREF_LANGUAGES,
+                    MainSettings.PREF_ACCESSIBILITY);
+
     private SettingsIaArmHelper() {}
 
     /**
@@ -101,6 +113,7 @@ public final class SettingsIaArmHelper {
                         R.string.prefs_group_personalization,
                         List.of(
                                 MainSettings.PREF_GLIC,
+                                MainSettings.PREF_TTC,
                                 MainSettings.PREF_APPEARANCE,
                                 // Shown only until they move into appearance.
                                 MainSettings.PREF_ADDRESS_BAR,
@@ -129,9 +142,18 @@ public final class SettingsIaArmHelper {
         return result;
     }
 
-    /** Returns the experiment arm, or {@link Arm#DIRECTION_1} if the param is not a known arm. */
+    /**
+     * Returns the experiment arm, or {@link Arm#DIRECTION_1} if the param is not a known arm.
+     *
+     * <p>Reads the param from native, not a cached copy, so a change in chrome://flags applies on
+     * the next launch. Requires native: only call after checking that SettingsIaReorganization is
+     * enabled.
+     */
     static @Arm String getArm() {
-        String arm = ChromeFeatureList.sSettingsIaReorganizationArm.getValue();
+        String arm =
+                ChromeFeatureList.getFieldTrialParamByFeatureAsString(
+                        ChromeFeatureList.SETTINGS_IA_REORGANIZATION,
+                        ChromeFeatureList.SETTINGS_IA_REORGANIZATION_ARM);
         switch (arm) {
             case Arm.DIRECTION_2:
             case Arm.DIRECTION_3:
@@ -144,6 +166,14 @@ public final class SettingsIaArmHelper {
     /** Returns the top-level groups of the current arm in display order. */
     static List<Group> getGroups() {
         return getGroups(getArm());
+    }
+
+    /** Returns the name of the group {@code groupId} of the current arm, or 0 if there is none. */
+    static @StringRes int getGroupNameRes(String groupId) {
+        for (Group group : getGroups()) {
+            if (group.id.equals(groupId)) return group.nameRes;
+        }
+        return 0;
     }
 
     /** Returns the top-level groups of {@code arm} in display order. */
@@ -204,6 +234,21 @@ public final class SettingsIaArmHelper {
                 indexData.updateEntry(
                         id, new SettingsIndexData.Entry.Builder(entry).setHeader(name).build());
             }
+        }
+    }
+
+    /**
+     * Removes the summaries of {@link #ROWS_WITH_SUMMARY} from the top-level settings search
+     * entries, for when SettingsIaReorganization is disabled and the summaries are not shown.
+     */
+    static void removeSummariesFromSearchIndex(
+            SettingsIndexData indexData, BaseSearchIndexProvider provider) {
+        for (String key : ROWS_WITH_SUMMARY) {
+            String id = provider.getUniqueId(key);
+            SettingsIndexData.Entry entry = indexData.getEntry(id);
+            if (entry == null) continue;
+            indexData.updateEntry(
+                    id, new SettingsIndexData.Entry.Builder(entry).setSummary(null).build());
         }
     }
 }

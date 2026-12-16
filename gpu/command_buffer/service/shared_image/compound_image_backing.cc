@@ -12,6 +12,7 @@
 #include "base/logging.h"
 #include "base/memory/ptr_util.h"
 #include "base/memory/scoped_refptr.h"
+#include "base/memory/stack_allocated.h"
 #include "base/metrics/histogram_macros.h"
 #include "base/strings/stringprintf.h"
 #include "base/trace_event/memory_allocator_dump_guid.h"
@@ -430,6 +431,11 @@ class WrappedSkiaGaneshCompoundImageRepresentation
   void EndReadAccess() final {
     wrapped()->EndReadAccess();
     NotifyEndAccess(AccessMode::kRead);
+  }
+
+  std::vector<scoped_refptr<GaneshTextureHolder>> GetGaneshTextureHolders()
+      final {
+    return wrapped()->GetGaneshTextureHolders();
   }
 };
 
@@ -912,6 +918,8 @@ std::unique_ptr<SharedImageBacking> CompoundImageBacking::Create(
     const Mailbox& mailbox,
     const SharedImageInfo& si_info,
     gfx::GpuMemoryBufferHandle buffer_handle) {
+  CHECK(!buffer_handle.is_null());
+
   auto& format = si_info.format;
   auto& size = si_info.size;
   auto& usage = si_info.usage;
@@ -980,29 +988,32 @@ std::unique_ptr<SharedImageBacking> CompoundImageBacking::CreateSharedMemory(
   }
 
   // When GPU usages are present alongside shared memory, an accompanying GPU
-  // backing factory is required and cross-thread GPU access is not supported
-  // when combining shared memory with a lazy GPU backing.
+  // backing factory is required.
   const bool has_gpu_usage = HasGpuSharedImageUsage(si_info.usage);
-  if (has_gpu_usage &&
-      shared_image_factory->IsSharedBetweenThreads(si_info.usage)) {
-    return nullptr;
-  }
-
   base::WeakPtr<SharedImageBackingFactory> gpu_backing_factory;
+  // When `gpu_usage` is shared between threads (e.g. DISPLAY_* under DrDC),
+  // GetFactoryByUsage() shall return a factory that can create a thread-safe
+  // backing.
+  bool gpu_backing_is_thread_safe = false;
+
   if (has_gpu_usage) {
+    const SharedImageUsageSet gpu_usage = GetGpuSharedImageUsage(si_info.usage);
     auto* factory = shared_image_factory->GetFactoryByUsage(
-        GetGpuSharedImageUsage(si_info.usage), si_info.format, si_info.size,
+        gpu_usage, si_info.format, si_info.size,
         /*pixel_data=*/{}, gfx::EMPTY_BUFFER, /*stream=*/std::nullopt,
         /*params=*/nullptr);
     if (!factory) {
       return nullptr;
     }
     gpu_backing_factory = factory->GetWeakPtr();
+    gpu_backing_is_thread_safe =
+        shared_image_factory->IsSharedBetweenThreads(gpu_usage);
   }
 
   return CreateSharedMemoryInternal(
       mailbox, si_info, std::move(handle), std::move(buffer_usage),
-      std::move(gpu_backing_factory), shared_image_factory->copy_manager(),
+      std::move(gpu_backing_factory), gpu_backing_is_thread_safe,
+      shared_image_factory->copy_manager(),
       shared_image_factory->GetFactoryRef());
 }
 
@@ -1014,6 +1025,7 @@ CompoundImageBacking::CreateSharedMemoryInternal(
     gfx::GpuMemoryBufferHandle handle,
     std::optional<gfx::BufferUsage> buffer_usage,
     base::WeakPtr<SharedImageBackingFactory> gpu_backing_factory,
+    bool gpu_backing_is_thread_safe,
     scoped_refptr<SharedImageCopyManager> copy_manager,
     scoped_refptr<SharedImageFactoryRef> shared_image_factory) {
   if (si_info.array_layers > 1 ||
@@ -1021,6 +1033,9 @@ CompoundImageBacking::CreateSharedMemoryInternal(
     return nullptr;
   }
 
+  // The shared memory backing has no lock of its own; in a compound shared
+  // between threads, every CPU upload/readback that touches it runs under this
+  // compound's lock (NotifyBeginAccess(), CopyToGpuMemoryBuffer()).
   SharedImageInfo shm_si_info(si_info.format, si_info.size, si_info.color_space,
                               si_info.surface_origin, si_info.alpha_type,
                               GetShmSharedImageUsage(si_info.usage),
@@ -1047,10 +1062,11 @@ CompoundImageBacking::CreateSharedMemoryInternal(
   auto compound = base::WrapUnique(new CompoundImageBacking(
       mailbox, si_info, std::move(shm_element), std::move(copy_manager),
       std::move(shared_image_factory), std::move(buffer_usage)));
-  if (gpu_backing_factory) {
-    compound->AddLazyGpuElement(std::move(gpu_backing_factory),
-                                GetGpuSharedImageUsage(si_info.usage),
-                                si_info.debug_label);
+  if (gpu_backing_factory &&
+      !compound->AddGpuElement(
+          std::move(gpu_backing_factory), GetGpuSharedImageUsage(si_info.usage),
+          gpu_backing_is_thread_safe, si_info.debug_label)) {
+    return nullptr;
   }
   return compound;
 }
@@ -1100,7 +1116,8 @@ CompoundImageBacking::CreateSharedMemoryForTesting(
   return CreateSharedMemoryInternal(
       mailbox, si_info, std::move(handle), /*buffer_usage=*/std::nullopt,
       gpu_backing_factory ? gpu_backing_factory->GetWeakPtr() : nullptr,
-      std::move(copy_manager), /*shared_image_factory=*/nullptr);
+      /*gpu_backing_is_thread_safe=*/false, std::move(copy_manager),
+      /*shared_image_factory=*/nullptr);
 }
 
 // static
@@ -1116,7 +1133,8 @@ CompoundImageBacking::CreateSharedMemoryForTesting(
   return CreateSharedMemoryInternal(
       mailbox, si_info, gfx::GpuMemoryBufferHandle(), buffer_usage,
       gpu_backing_factory ? gpu_backing_factory->GetWeakPtr() : nullptr,
-      std::move(copy_manager), std::move(shared_image_factory));
+      /*gpu_backing_is_thread_safe=*/false, std::move(copy_manager),
+      std::move(shared_image_factory));
 }
 
 CompoundImageBacking::CompoundImageBacking(
@@ -1148,18 +1166,35 @@ CompoundImageBacking::CompoundImageBacking(
   max_elements_allocated_ = elements_.size();
 }
 
-void CompoundImageBacking::AddLazyGpuElement(
+bool CompoundImageBacking::AddGpuElement(
     base::WeakPtr<SharedImageBackingFactory> gpu_backing_factory,
     SharedImageUsageSet gpu_usage,
+    bool is_thread_safe,
     std::string debug_label) {
   AutoLock auto_lock(this);
   CHECK(gpu_backing_factory);
 
-  // Create placeholder for GPU-backed element (streams = all except kMemory
-  // and kExternal, which belong exclusively to the shared-memory element).
+  // Create element for GPU-backed access (streams = all except kMemory and
+  // kExternal, which belong exclusively to the shared-memory element).
   ElementHolder gpu_element;
   gpu_element.access_streams =
       base::Difference(AccessStreamSet::All(), kMemoryAndExternalStreamSet);
+
+  if (is_thread_safe) {
+    // Backing factories are bound to the creating thread, so a GPU backing
+    // shared across threads must be allocated eagerly here rather than lazily
+    // on first access.
+    elements_.push_back(std::move(gpu_element));
+    CreateBackingFromBackingFactory(
+        gpu_backing_factory.get(), std::move(debug_label), gpu_usage, format(),
+        /*is_thread_safe=*/true, elements_.back().backing);
+    if (!elements_.back().backing) {
+      elements_.pop_back();
+      return false;
+    }
+    max_elements_allocated_ = elements_.size();
+    return true;
+  }
 
   SharedImageBackingType factory_type = gpu_backing_factory->GetBackingType();
   gpu_element.create_callback = base::BindOnce(
@@ -1168,6 +1203,7 @@ void CompoundImageBacking::AddLazyGpuElement(
       std::move(debug_label));
   elements_.push_back(std::move(gpu_element));
   max_elements_allocated_ = elements_.size();
+  return true;
 }
 
 CompoundImageBacking::~CompoundImageBacking() {
@@ -1189,7 +1225,7 @@ bool CompoundImageBacking::NotifyBeginAccess(SharedImageBacking* backing,
 
   // FAST PATH: If this is a permanent element and it already has the latest
   // content, we can skip synchronization for read access.
-  if (access_element && access_element->content_id_ == latest_content_id_) {
+  if (access_element && HasLatestContent(*access_element)) {
     if (mode == RepresentationAccessMode::kWrite) {
       // For write access, this backing will become the new "source of truth".
       ++latest_content_id_;
@@ -1217,27 +1253,26 @@ bool CompoundImageBacking::NotifyBeginAccess(SharedImageBacking* backing,
     return false;
   }
 
+  SharedImageBacking* src_backing = latest_content_element->GetBacking();
+  const gfx::Rect src_cleared_rect = src_backing->ClearedRect();
   bool copy_succeeded = false;
 
   // Skip copying if the source backing has never been cleared, as there is no
   // initialized pixel data to synchronize.
-  if (!latest_content_element->GetBacking()->ClearedRect().IsEmpty()) {
+  if (!src_cleared_rect.IsEmpty()) {
     // Copy data from the latest permanent backing into the current backing
     // (which could be another permanent backing or a transient one).
     copy_succeeded = copy_manager_->CopyImage(
-        /*src_backing=*/latest_content_element->GetBacking(),
+        /*src_backing=*/src_backing,
         /*dst_backing=*/backing);
 
     if (copy_succeeded) {
       // Sync the clear rect from the source backing to the destination backing
       // and the container itself.
-      const gfx::Rect src_cleared_rect =
-          latest_content_element->GetBacking()->ClearedRect();
       SetClearedRectInternal(src_cleared_rect);
       backing->SetClearedRect(src_cleared_rect);
     } else {
-      LOG(ERROR) << "Failed to copy from "
-                 << latest_content_element->GetBacking()->GetName() << " to "
+      LOG(ERROR) << "Failed to copy from " << src_backing->GetName() << " to "
                  << backing->GetName();
     }
 
@@ -1252,8 +1287,7 @@ bool CompoundImageBacking::NotifyBeginAccess(SharedImageBacking* backing,
     //   DD = dst_type (SharedImageBackingType: 00..19)
     //   AA = stream   (SharedImageAccessStream: 00..09)
     const int32_t copy_info =
-        static_cast<int32_t>(latest_content_element->GetBacking()->GetType()) *
-            10000 +
+        static_cast<int32_t>(src_backing->GetType()) * 10000 +
         static_cast<int32_t>(backing->GetType()) * 100 +
         static_cast<int32_t>(stream);
 
@@ -1261,7 +1295,7 @@ bool CompoundImageBacking::NotifyBeginAccess(SharedImageBacking* backing,
                           copy_succeeded);
     UMA_HISTOGRAM_ENUMERATION(
         "GPU.CompoundImageBacking.ContentSync.SourceBackingType",
-        latest_content_element->GetBacking()->GetType());
+        src_backing->GetType());
     UMA_HISTOGRAM_ENUMERATION(
         "GPU.CompoundImageBacking.ContentSync.DestBackingType",
         backing->GetType());
@@ -1344,18 +1378,30 @@ void CompoundImageBacking::NotifyEndAccess(SharedImageBacking* backing,
     // here, even to those that will never be read. This can be a performance
     // bottleneck when there are multiple backings.
     if (is_thread_safe() && is_transient_backing) {
+      if (backing->ClearedRect().IsEmpty()) {
+        // Nothing was initialized by the transient write. Restore the previous
+        // content version if no permanent element holds `latest_content_id_`
+        // so future accesses can still synchronize.
+        if (!GetElementWithLatestContent(/*exclude_element=*/nullptr) &&
+            latest_content_id_ > 1) {
+          --latest_content_id_;
+        }
+        return;
+      }
+
       for (auto& element : elements_) {
         auto* dst_backing = element.GetBacking();
-        if (dst_backing && dst_backing != backing &&
-            element.content_id_ != latest_content_id_) {
-          if (copy_manager_->CopyImage(backing, dst_backing)) {
-            element.content_id_ = latest_content_id_;
-            // Propagate the cleared rect after the copy.
-            dst_backing->SetClearedRect(ClearedRectInternal());
-          } else {
-            LOG(ERROR) << "DCSI: Proactive copy from " << backing->GetName()
-                       << " to " << dst_backing->GetName() << " failed.";
-          }
+        if (!dst_backing || dst_backing == backing ||
+            HasLatestContent(element)) {
+          continue;
+        }
+        if (copy_manager_->CopyImage(backing, dst_backing)) {
+          element.content_id_ = latest_content_id_;
+          // Propagate the cleared rect after the copy.
+          dst_backing->SetClearedRect(ClearedRectInternal());
+        } else {
+          LOG(ERROR) << "DCSI: Proactive copy from " << backing->GetName()
+                     << " to " << dst_backing->GetName() << " failed.";
         }
       }
     }
@@ -1422,81 +1468,141 @@ void CompoundImageBacking::Update(gfx::GpuFenceHandle in_fence) {
   // of truth." Subsequent access to other backings will trigger an
   // efficient copy from this element to ensure consistency.
   external_element->content_id_ = ++latest_content_id_;
+  // Mirror the external backing's cleared state (e.g. restored by
+  // SharedMemoryImageBacking::Update() after an earlier discard).
+  SetClearedRectInternal(external_element->backing->ClearedRect());
+}
+
+// Outcome of PrepareCopyToGpuMemoryBuffer():
+// - `already_current` true: destination already has the latest content.
+// - `dst_element` and `src_element` non-null: copy `src_element` into
+//   `dst_element`.
+// - Otherwise: validation failed; reject the copy.
+// Pointers into `elements_` are only valid while `lock_` is held.
+struct CompoundImageBacking::CopyToGmbPlan {
+  bool already_current = false;
+  ElementHolder* dst_element = nullptr;
+  ElementHolder* src_element = nullptr;
+
+  STACK_ALLOCATED();
+};
+
+CompoundImageBacking::CopyToGmbPlan
+CompoundImageBacking::PrepareCopyToGpuMemoryBuffer(bool is_async) {
+  if (elements_.empty() || !elements_[0].backing ||
+      elements_[0].backing->GetType() !=
+          SharedImageBackingType::kSharedMemory) {
+    DLOG_IF(ERROR, is_async)
+        << "CopyToGpuMemoryBufferAsync called without shared memory backing";
+    return {};
+  }
+  ElementHolder& dst_element = elements_[0];
+  // Copying to a client-mapped GpuMemoryBuffer reads back full planes, so both
+  // the container and source backing must be fully cleared.
+  if (!IsClearedInternal()) {
+    DLOG(ERROR) << "Attempt to copy uninitialized CompoundImageBacking to "
+                   "GpuMemoryBuffer";
+    return {};
+  }
+  if (HasLatestContent(dst_element)) {
+    return {.already_current = true};
+  }
+  if (is_async && pending_copy_to_gmb_callback_) {
+    DLOG(ERROR) << "Existing CopyToGpuMemoryBuffer operation pending";
+    return {};
+  }
+
+  ElementHolder* src_element =
+      GetElementWithLatestContent(/*exclude_element=*/&dst_element);
+  if (!src_element || !src_element->GetBacking()->IsCleared()) {
+    LOG(ERROR) << "Failed to copy to shared memory";
+    return {};
+  }
+  return {.dst_element = &dst_element, .src_element = src_element};
 }
 
 bool CompoundImageBacking::CopyToGpuMemoryBuffer() {
   AutoLock auto_lock(this);
-  if (elements_.empty() || !elements_[0].backing ||
-      elements_[0].backing->GetType() !=
-          SharedImageBackingType::kSharedMemory) {
-    return false;
-  }
-  auto& shm_element = elements_[0];
-  if (HasLatestContent(shm_element)) {
+  CopyToGmbPlan plan = PrepareCopyToGpuMemoryBuffer(/*is_async=*/false);
+  if (plan.already_current) {
     return true;
   }
+  if (!plan.src_element) {
+    return false;
+  }
 
-  ElementHolder* src_element =
-      GetElementWithLatestContent(/*exclude_element=*/&shm_element);
-  if (!src_element || !copy_manager_->CopyImage(src_element->GetBacking(),
-                                                shm_element.backing.get())) {
+  if (!copy_manager_->CopyImage(plan.src_element->GetBacking(),
+                                plan.dst_element->backing.get())) {
     LOG(ERROR) << "Failed to copy to shared memory";
     return false;
   }
 
-  shm_element.content_id_ = latest_content_id_;
-  shm_element.backing->SetClearedRect(ClearedRectInternal());
+  plan.dst_element->content_id_ = latest_content_id_;
+  plan.dst_element->backing->SetClearedRect(ClearedRectInternal());
   return true;
 }
 
 void CompoundImageBacking::CopyToGpuMemoryBufferAsync(
     base::OnceCallback<void(bool)> callback) {
+  if (is_thread_safe()) {
+    // SharedMemoryImageBacking has no lock of its own, so thread-safe
+    // compounds must hold the container lock across the entire readback to
+    // avoid racing with cross-thread NotifyBeginAccess()/Update().
+    std::move(callback).Run(CopyToGpuMemoryBuffer());
+    return;
+  }
+
   SharedImageBacking* src_backing = nullptr;
-  SharedImageBacking* shm_backing = nullptr;
+  SharedImageBacking* dst_backing = nullptr;
+  uint64_t src_content_id = 0;
   bool immediate_success = false;
+  base::OnceCallback<void(bool)> immediate_callback;
   {
     AutoLock auto_lock(this);
-    if (elements_.empty() || !elements_[0].backing ||
-        elements_[0].backing->GetType() !=
-            SharedImageBackingType::kSharedMemory) {
-      DLOG(ERROR)
-          << "CopyToGpuMemoryBufferAsync called without shared memory backing";
+    CopyToGmbPlan plan = PrepareCopyToGpuMemoryBuffer(/*is_async=*/true);
+    if (plan.src_element) {
+      src_backing = plan.src_element->GetBacking();
+      dst_backing = plan.dst_element->backing.get();
+      src_content_id = plan.src_element->content_id_;
+      pending_copy_to_gmb_callback_ = std::move(callback);
     } else {
-      auto& shm_element = elements_[0];
-      if (HasLatestContent(shm_element)) {
-        immediate_success = true;
-      } else if (pending_copy_to_gmb_callback_) {
-        DLOG(ERROR) << "Existing CopyToGpuMemoryBuffer operation pending";
-      } else if (ElementHolder* src_element = GetElementWithLatestContent(
-                     /*exclude_element=*/&shm_element)) {
-        src_backing = src_element->GetBacking();
-        shm_backing = shm_element.backing.get();
-        pending_copy_to_gmb_callback_ = std::move(callback);
-      } else {
-        LOG(ERROR) << "Failed to copy to shared memory";
-      }
+      immediate_success = plan.already_current;
+      immediate_callback = std::move(callback);
     }
   }
 
   if (!src_backing) {
-    std::move(callback).Run(immediate_success);
+    std::move(immediate_callback).Run(immediate_success);
     return;
   }
 
   copy_manager_->CopyImageAsync(
-      src_backing, shm_backing,
+      src_backing, dst_backing,
       base::BindOnce(&CompoundImageBacking::OnCopyToGpuMemoryBufferComplete,
-                     base::Unretained(this)));
+                     base::Unretained(this), src_content_id));
 }
 
-void CompoundImageBacking::OnCopyToGpuMemoryBufferComplete(bool success) {
+void CompoundImageBacking::OnCopyToGpuMemoryBufferComplete(
+    uint64_t src_content_id,
+    bool success) {
   base::OnceCallback<void(bool)> callback;
   {
     AutoLock auto_lock(this);
     if (success) {
+      // `shm_element.content_id_` is set by originating copy rather than
+      // `latest_content_id_`, because the GPU element can be written while this
+      // copy was in flight, and shared memory holds pixels from before that GPU
+      // write.
+      // Shared memory can hold a newer `content_id_` if `Update()` ran while
+      // this copy was in flight, maintain most recent
+      // `shm_element.content_id_`.
       auto& shm_element = elements_[0];
-      shm_element.content_id_ = latest_content_id_;
-      shm_element.backing->SetClearedRect(ClearedRectInternal());
+      if (src_content_id > shm_element.content_id_) {
+        shm_element.content_id_ = src_content_id;
+        if (HasLatestContent(shm_element)) {
+          shm_element.backing->SetClearedRect(ClearedRectInternal());
+        }
+      }
     }
     callback = std::move(pending_copy_to_gmb_callback_);
   }
@@ -1824,8 +1930,8 @@ CompoundImageBacking::GetElementWithLatestContent(
   // optimize this code by using better algorithm or more suitable data
   // structure later if needed.
   for (auto& element : elements_) {
-    if (&element != exclude_element &&
-        element.content_id_ == latest_content_id_ && element.GetBacking()) {
+    if (&element != exclude_element && HasLatestContent(element) &&
+        element.GetBacking()) {
       return &element;
     }
   }
@@ -1848,7 +1954,7 @@ SharedImageBacking* CompoundImageBacking::GetOrAllocateBacking(
   for (auto& element : elements_) {
     if (element.access_streams.Has(stream) && element.GetBacking()) {
       if (element.GetBacking()->SupportsAccess(stream, params)) {
-        if (element.content_id_ == latest_content_id_) {
+        if (HasLatestContent(element)) {
           best_match = &element;
           break;
         }
@@ -1888,7 +1994,8 @@ SharedImageBacking* CompoundImageBacking::GetOrAllocateBacking(
                                      stream, &params);
       if (gpu_backing_factory) {
         CreateBackingFromBackingFactory(gpu_backing_factory, debug_label(),
-                                        usage, backing_format, new_backing);
+                                        usage, backing_format,
+                                        /*is_thread_safe=*/false, new_backing);
       }
     });
 
@@ -1961,6 +2068,7 @@ void CompoundImageBacking::CreateBackingFromBackingFactory(
     std::string debug_label,
     SharedImageUsageSet usage,
     viz::SharedImageFormat backing_format,
+    bool is_thread_safe,
     std::unique_ptr<SharedImageBacking>& backing) {
   // This method assumes the caller has already ensured the factory is alive
   // and synchronized (e.g. by holding the SharedImageFactoryRef lock).
@@ -1971,9 +2079,8 @@ void CompoundImageBacking::CreateBackingFromBackingFactory(
   SharedImageInfo si_info(backing_format, size(), color_space(),
                           surface_origin(), alpha_type(), usage,
                           std::move(debug_label), array_layers());
-  backing =
-      backing_factory->CreateSharedImage(mailbox(), si_info, kNullSurfaceHandle,
-                                         /*is_thread_safe=*/false);
+  backing = backing_factory->CreateSharedImage(
+      mailbox(), si_info, kNullSurfaceHandle, is_thread_safe);
   if (!backing) {
     DLOG(ERROR) << "Failed to allocate GPU backing";
     return;
@@ -2011,7 +2118,8 @@ void CompoundImageBacking::LazyCreateBacking(
       auto* bf = factory->GetFactoryByType(factory_type);
       if (bf) {
         CreateBackingFromBackingFactory(bf, std::move(debug_label), usage,
-                                        format(), backing);
+                                        format(), /*is_thread_safe=*/false,
+                                        backing);
       }
     });
   } else if (test_factory) {
@@ -2019,7 +2127,8 @@ void CompoundImageBacking::LazyCreateBacking(
     // These tests are currently single-threaded.
     CHECK_IS_TEST();
     CreateBackingFromBackingFactory(test_factory.get(), std::move(debug_label),
-                                    usage, format(), backing);
+                                    usage, format(), /*is_thread_safe=*/false,
+                                    backing);
   }
 }
 

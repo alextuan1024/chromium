@@ -41,6 +41,7 @@ class CORE_EXPORT MediaValuesDynamic : public MediaValues {
   bool StrictMode() const override;
   const String MediaType() const override;
   blink::mojom::DisplayMode DisplayMode() const override;
+  mojom::blink::ApplicationContext ApplicationContext() const override;
   ui::mojom::blink::WindowShowState WindowShowState() const override;
   bool Resizable() const override;
   ColorSpaceGamut ColorGamut() const override;
@@ -49,6 +50,7 @@ class CORE_EXPORT MediaValuesDynamic : public MediaValues {
   bool PrefersReducedMotion() const override;
   bool PrefersReducedData() const override;
   bool PrefersReducedTransparency() const override;
+  bool PrefersBoldText() const override;
   ForcedColors GetForcedColors() const override;
   NavigationControls GetNavigationControls() const override;
   int GetHorizontalViewportSegments() const override;

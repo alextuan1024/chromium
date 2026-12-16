@@ -39,15 +39,6 @@ class URLLoaderThrottle;
 namespace content {
 
 class DedicatedWorkerHost;
-
-// Returns true if `policies` sandbox a worker into an opaque origin, i.e. its
-// script response carried `Content-Security-Policy: sandbox` without
-// `allow-same-origin`.
-inline bool IsSandboxedToOpaqueOrigin(const PolicyContainerPolicies& policies) {
-  return (policies.sandbox_flags & network::mojom::WebSandboxFlags::kOrigin) ==
-         network::mojom::WebSandboxFlags::kOrigin;
-}
-class DevToolsAgentHostImpl;
 class RenderFrameHostImpl;
 class ServiceWorkerContextWrapper;
 class ServiceWorkerMainResourceHandle;
@@ -153,7 +144,6 @@ class WorkerScriptFetcher : public network::mojom::URLLoaderClient {
           url_loader_factory_override,
       StoragePartitionImpl* storage_partition,
       const std::string& storage_domain,
-      DevToolsAgentHostImpl* devtools_agent_host,
       const base::UnguessableToken& devtools_worker_token,
       bool require_cross_site_request_for_cookies,
       net::StorageAccessApiStatus storage_access_api_status,
@@ -221,6 +211,7 @@ class WorkerScriptFetcher : public network::mojom::URLLoaderClient {
       const GURL& initial_request_url,
       RenderFrameHostImpl& ancestor_render_frame_host,
       RenderFrameHostImpl* creator_render_frame_host,
+      const DedicatedWorkerHost* creator_worker,
       const net::IsolationInfo& trusted_isolation_info,
       network::mojom::ClientSecurityStatePtr client_security_state,
       std::unique_ptr<network::ResourceRequest> resource_request,
@@ -233,7 +224,6 @@ class WorkerScriptFetcher : public network::mojom::URLLoaderClient {
       scoped_refptr<network::SharedURLLoaderFactory> blob_url_loader_factory,
       scoped_refptr<network::SharedURLLoaderFactory>
           url_loader_factory_override,
-      DevToolsAgentHostImpl* devtools_agent_host,
       const base::UnguessableToken& devtools_worker_token,
       bool require_cross_site_request_for_cookies,
       const base::UnguessableToken& worker_network_restrictions_id,
@@ -274,6 +264,9 @@ class WorkerScriptFetcher : public network::mojom::URLLoaderClient {
 
   std::vector<net::RedirectInfo> redirect_infos_;
   std::vector<network::mojom::URLResponseHeadPtr> redirect_response_heads_;
+
+  // True while `url_loader_` runs its throttles inside Start().
+  bool is_starting_ = false;
 
   base::WeakPtrFactory<WorkerScriptFetcher> weak_factory_{this};
 };

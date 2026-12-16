@@ -31,7 +31,6 @@ import org.chromium.base.ApiCompatibilityUtils;
 import org.chromium.base.ApkInfo;
 import org.chromium.base.ContextUtils;
 import org.chromium.base.DeviceInfo;
-import org.chromium.base.FakeTimeTestRule;
 import org.chromium.base.ThreadUtils;
 import org.chromium.base.test.util.Batch;
 import org.chromium.base.test.util.CommandLineFlags;
@@ -40,11 +39,9 @@ import org.chromium.base.test.util.CriteriaHelper;
 import org.chromium.base.test.util.DisableIf;
 import org.chromium.base.test.util.DisabledTest;
 import org.chromium.base.test.util.Feature;
-import org.chromium.base.test.util.HistogramWatcher;
 import org.chromium.base.test.util.Restriction;
 import org.chromium.base.test.util.UrlUtils;
 import org.chromium.chrome.R;
-import org.chromium.chrome.browser.back_press.BackPressMetrics;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.Tab.LoadUrlResult;
 import org.chromium.chrome.browser.tab.TabObserver;
@@ -54,7 +51,10 @@ import org.chromium.chrome.browser.tabmodel.TabModelUtils;
 import org.chromium.chrome.browser.toolbar.ToolbarManager;
 import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
+import org.chromium.chrome.test.transit.ChromeTriggers;
 import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
+import org.chromium.chrome.test.transit.page.CtaPageStation;
+import org.chromium.chrome.test.transit.page.PageLoadStoppedCondition;
 import org.chromium.chrome.test.transit.page.WebPageStation;
 import org.chromium.chrome.test.util.ActivityTestUtils;
 import org.chromium.chrome.test.util.ChromeTabUtils;
@@ -69,6 +69,7 @@ import org.chromium.net.test.EmbeddedTestServer;
 import org.chromium.net.test.EmbeddedTestServerRule;
 import org.chromium.net.test.util.TestWebServer;
 import org.chromium.ui.base.DeviceFormFactor;
+import org.chromium.ui.base.PageTransition;
 import org.chromium.url.GURL;
 import org.chromium.url.Origin;
 
@@ -77,6 +78,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /** Navigate in UrlBar tests. */
 @RunWith(ChromeJUnit4ClassRunner.class)
@@ -90,35 +92,30 @@ public class NavigateTest {
     public FreshCtaTransitTestRule mActivityTestRule =
             ChromeTransitTestRules.freshChromeTabbedActivityRule();
 
-    @Rule public FakeTimeTestRule mFakeTime = new FakeTimeTestRule();
-
     private static final String HTTPS_SCHEME = "https://";
 
     private OmniboxTestUtils mOmnibox;
     private EmbeddedTestServer mTestServer;
-    private WebPageStation mStartingPage;
+    private CtaPageStation mPage;
 
     @Before
     public void setUp() {
-        mStartingPage = mActivityTestRule.startOnBlankPage();
+        mPage = mActivityTestRule.startOnBlankPage();
         mTestServer = sTestServerRule.getServer();
         mOmnibox = new OmniboxTestUtils(mActivityTestRule.getActivity());
     }
 
-    private void navigateAndObserve(final String url) throws Exception {
-        new TabLoadObserver(mActivityTestRule.getActivityTab()).fullyLoadUrl(url);
+    private void navigateAndObserve(final String url) {
+        Tab tab = mPage.getTab();
+        mPage =
+                mPage.runOnUiThreadTo(
+                                () -> tab.loadUrl(new LoadUrlParams(url, PageTransition.LINK)))
+                        .waitForAnd(new PageLoadStoppedCondition(tab, /* expectedUrl= */ null))
+                        .reach(WebPageStation.at(url).inSameTab(mPage));
 
         // Note: Omnibox does not present the scheme.
         mOmnibox.checkText(equalTo(expectedLocation(url)), null);
-
-        CriteriaHelper.pollUiThread(
-                () -> {
-                    Criteria.checkThat(
-                            "Tab url wrong",
-                            ChromeTabUtils.getUrlStringOnUiThread(
-                                    mActivityTestRule.getActivity().getActivityTab()),
-                            Matchers.is(url));
-                });
+        Assert.assertEquals("Tab url wrong", url, ChromeTabUtils.getUrlStringOnUiThread(tab));
     }
 
     /**
@@ -154,6 +151,33 @@ public class NavigateTest {
     private String expectedLocation(String url) {
         Assert.assertTrue("url was:" + url, url.startsWith(HTTPS_SCHEME));
         return url.replaceFirst(HTTPS_SCHEME, "");
+    }
+
+    private void clickNodeAndNavigate(String nodeId, String expectedUrl) {
+        Tab tab = mPage.getTab();
+        mPage =
+                mPage.runTo(
+                                () -> {
+                                    try {
+                                        DOMUtils.clickNode(tab.getWebContents(), nodeId);
+                                    } catch (TimeoutException e) {
+                                        throw new RuntimeException(e);
+                                    }
+                                })
+                        .reach(WebPageStation.at(expectedUrl).inSameTab(mPage));
+    }
+
+    private void switchToDesktopUserAgent(String url) {
+        Tab tab = mPage.getTab();
+        boolean needsSwitch =
+                ThreadUtils.runOnUiThreadBlocking(
+                        () -> !TabUtils.isUsingDesktopUserAgent(tab.getWebContents()));
+        if (needsSwitch) {
+            mPage =
+                    ChromeTriggers.switchToDesktopUserAgentTo(tab)
+                            .withContext(mPage)
+                            .reach(WebPageStation.at(url).inSameTab(mPage));
+        }
     }
 
     /** Verify Selection on the Location Bar. */
@@ -212,17 +236,10 @@ public class NavigateTest {
     @Feature({"Navigation"})
     public void testOpenAndNavigate() throws Exception {
         final String url = mTestServer.getURL("/chrome/test/data/android/navigate/simple.html");
-        navigateAndObserve(url);
+        mPage = mPage.loadWebPageProgrammatically(url);
+        mOmnibox.checkText(equalTo(expectedLocation(url)), null);
 
-        final int tabCount = mActivityTestRule.tabsCount(/* incognito= */ false);
-        ChromeTabUtils.newTabFromMenu(
-                InstrumentationRegistry.getInstrumentation(), mActivityTestRule.getActivity());
-        UiUtils.settleDownUI(InstrumentationRegistry.getInstrumentation());
-
-        Assert.assertEquals(
-                "Wrong number of tabs",
-                tabCount + 1,
-                mActivityTestRule.tabsCount(/* incognito= */ false));
+        mPage = mPage.openNewTabFast();
         String result = typeInOmniboxAndNavigate(url, "Simple");
         Assert.assertEquals(expectedLocation(url), result);
     }
@@ -240,8 +257,7 @@ public class NavigateTest {
 
         Tab tab = mActivityTestRule.getActivityTab();
 
-        DOMUtils.clickNode(tab.getWebContents(), "aboutLink");
-        ChromeTabUtils.waitForTabPageLoaded(tab, url2);
+        clickNodeAndNavigate("aboutLink", url2);
         Assert.assertEquals(
                 "Desired Link not open", url2, ChromeTabUtils.getUrlStringOnUiThread(tab));
     }
@@ -378,14 +394,10 @@ public class NavigateTest {
         final Tab tab = mActivityTestRule.getActivityTab();
 
         navigateAndObserve(url1);
-        ChromeTabUtils.waitForTabPageLoaded(tab, url1);
-
         navigateAndObserve(url2);
         if (overrideUserAgent) {
-            ThreadUtils.runOnUiThreadBlocking(
-                    () -> TabUtils.switchUserAgent(tab, /* switchToDesktop= */ true));
+            switchToDesktopUserAgent(url2);
         }
-        ChromeTabUtils.waitForTabPageLoaded(tab, url2);
         return tab;
     }
 
@@ -404,10 +416,7 @@ public class NavigateTest {
         String url = mTestServer.getURL("/echocriticalheader");
         final Tab tab = mActivityTestRule.getActivityTab();
         navigateAndObserve(url);
-        ThreadUtils.runOnUiThreadBlocking(
-                () -> TabUtils.switchUserAgent(tab, /* switchToDesktop= */ true));
-
-        ChromeTabUtils.waitForTabPageLoaded(tab, url);
+        switchToDesktopUserAgent(url);
         String content =
                 JavaScriptUtils.executeJavaScriptAndWaitForResult(
                         tab.getWebContents(), "document.body.textContent");
@@ -439,8 +448,7 @@ public class NavigateTest {
                 };
         Tab tab = mActivityTestRule.getActivityTab();
         ThreadUtils.runOnUiThreadBlocking(() -> tab.addObserver(onPageLoadStartedObserver));
-        DOMUtils.clickNode(tab.getWebContents(), "aboutLink");
-        ChromeTabUtils.waitForTabPageLoaded(tab, url2);
+        clickNodeAndNavigate("aboutLink", url2);
         Assert.assertEquals(
                 "Desired Link not open",
                 url2,
@@ -661,140 +669,6 @@ public class NavigateTest {
         onView(withId(R.id.back_button)).check(matches(Matchers.not(isEnabled())));
     }
 
-    /** Test the basic scenario in which the first navigation is triggered by gesture. */
-    @Test
-    @MediumTest
-    @Feature({"Navigation"})
-    public void testBackFalsing_basic() throws Exception {
-        final String[] urls = {
-            mTestServer.getURL("/chrome/test/data/android/navigate/one.html"),
-            mTestServer.getURL("/chrome/test/data/android/navigate/two.html"),
-        };
-        navigateAndObserve(urls[0]);
-
-        Tab tab = mActivityTestRule.getActivityTab();
-        // Record FORWARD if the first gesture triggered by gesture and second gesture is FORWARD.
-        navigateAndObserve(urls[1]);
-        ThreadUtils.runOnUiThreadBlocking(tab::goBack);
-        ChromeTabUtils.waitForTabPageLoaded(tab, urls[0]);
-        HistogramWatcher watcher =
-                HistogramWatcher.newSingleRecordWatcher(
-                        "Android.BackPress.Backfalsing2",
-                        BackPressMetrics.NavigationDirection.FORWARD);
-        ThreadUtils.runOnUiThreadBlocking(tab::goForward);
-        ChromeTabUtils.waitForTabPageLoaded(tab, urls[1]);
-
-        watcher.assertExpected("Should record backfalsing histogram");
-
-        ThreadUtils.runOnUiThreadBlocking(tab::goBack);
-        ChromeTabUtils.waitForTabPageLoaded(tab, urls[0]);
-
-        // Record BACKWARD if the first gesture triggered by gesture and second gesture is BACKWARD.
-        ThreadUtils.runOnUiThreadBlocking(tab::goForward);
-        ChromeTabUtils.waitForTabPageLoaded(tab, urls[1]);
-        watcher =
-                HistogramWatcher.newSingleRecordWatcher(
-                        "Android.BackPress.Backfalsing2",
-                        BackPressMetrics.NavigationDirection.BACKWARD);
-        ThreadUtils.runOnUiThreadBlocking(tab::goBack);
-        ChromeTabUtils.waitForTabPageLoaded(tab, urls[0]);
-
-        watcher.assertExpected("Should record backfalsing histogram");
-    }
-
-    /**
-     * Test that the histogram is not recorded when two consecutive navigations happen over 3
-     * seconds.
-     */
-    @Test
-    @MediumTest
-    @Feature("Navigation")
-    public void testBackFalsing_timeOut() throws Exception {
-        final String[] urls = {
-            mTestServer.getURL("/chrome/test/data/android/navigate/one.html"),
-            mTestServer.getURL("/chrome/test/data/android/navigate/two.html"),
-        };
-        navigateAndObserve(urls[0]);
-
-        Tab tab = mActivityTestRule.getActivityTab();
-        // Record FORWARD if the first gesture triggered by gesture and second gesture is FORWARD.
-        navigateAndObserve(urls[1]);
-        ThreadUtils.runOnUiThreadBlocking(tab::goBack);
-        ChromeTabUtils.waitForTabPageLoaded(tab, urls[0]);
-        HistogramWatcher watcher =
-                HistogramWatcher.newBuilder()
-                        .expectIntRecord(
-                                "Android.BackPress.Backfalsing2",
-                                BackPressMetrics.NavigationDirection.FORWARD)
-                        .expectIntRecord(
-                                "Android.BackPress.StrictBackfalsing",
-                                BackPressMetrics.NavigationDirection.FORWARD)
-                        .build();
-        ThreadUtils.runOnUiThreadBlocking(tab::goForward);
-        ChromeTabUtils.waitForTabPageLoaded(tab, urls[1]);
-
-        watcher.assertExpected("Should record backfalsing histogram");
-
-        ThreadUtils.runOnUiThreadBlocking(tab::goBack);
-        ChromeTabUtils.waitForTabPageLoaded(tab, urls[0]);
-
-        // Record BACKWARD if the first gesture triggered by gesture and second gesture is BACKWARD.
-        ThreadUtils.runOnUiThreadBlocking(tab::goForward);
-        ChromeTabUtils.waitForTabPageLoaded(tab, urls[1]);
-        watcher =
-                HistogramWatcher.newBuilder()
-                        .expectIntRecord(
-                                "Android.BackPress.Backfalsing2",
-                                BackPressMetrics.NavigationDirection.BACKWARD)
-                        .expectNoRecords("Android.BackPress.StrictBackfalsing")
-                        .build();
-        mFakeTime.advanceMillis(4 * 1000);
-        ThreadUtils.runOnUiThreadBlocking(tab::goBack);
-        ChromeTabUtils.waitForTabPageLoaded(tab, urls[0]);
-
-        watcher.assertExpected(
-                "Should not record strict backfalsing histogram if navigations are over 3 seconds");
-    }
-
-    /** Test the histogram should not be recorded if the url does not change when navigating. */
-    @Test
-    @MediumTest
-    @Feature({"Navigation"})
-    public void testBackFalsing_allSameUrls() throws Exception {
-        String url = mTestServer.getURL("/chrome/test/data/android/navigate/one.html");
-        HistogramWatcher watcher =
-                HistogramWatcher.newBuilder()
-                        .expectNoRecords("Android.BackPress.Backfalsing2")
-                        .build();
-        navigateAndObserve(url);
-        navigateAndObserve(url);
-        navigateAndObserve(url);
-        watcher.assertExpected("No record if visiting the same urls");
-    }
-
-    /** Test the histogram should not recorded if the navigation is not triggered by gesture. */
-    @Test
-    @MediumTest
-    @Feature({"Navigation"})
-    public void testBackFalsing_clickOnLinks() throws Exception {
-        final String[] urls = {
-            mTestServer.getURL("/chrome/test/data/android/navigate/one.html"),
-            mTestServer.getURL("/chrome/test/data/android/navigate/two.html"),
-        };
-        navigateAndObserve(urls[0]);
-        Tab tab = mActivityTestRule.getActivityTab();
-
-        // Not record when the first navigation is not triggered by gesture.
-        HistogramWatcher watcher =
-                HistogramWatcher.newSingleRecordWatcher(
-                        "Android.BackPress.Backfalsing2",
-                        BackPressMetrics.NavigationDirection.NEITHER);
-        navigateAndObserve(urls[1]);
-        ThreadUtils.runOnUiThreadBlocking(tab::goBack);
-        ChromeTabUtils.waitForTabPageLoaded(tab, urls[0]);
-        watcher.assertExpected("Neither if first transition is not triggered by gesture.");
-    }
-
     @Test
     @DisableIf.Build(hardware_is = "sprout", message = "fails on android-one: crbug.com/40439157")
     @MediumTest
@@ -836,7 +710,7 @@ public class NavigateTest {
                             checkAction);
 
             // Navigate to the spoofable URL
-            mStartingPage.loadWebPageProgrammatically(
+            mPage.loadWebPageProgrammatically(
                     UrlUtils.encodeHtmlDataUri(
                             "<head>  <meta name=\"viewport\"     "
                                 + " content=\"initial-scale=0.5,maximum-scale=0.5,user-scalable=no\"></head><script>"
@@ -938,8 +812,7 @@ public class NavigateTest {
                 };
         Tab tab = mActivityTestRule.getActivityTab();
         ThreadUtils.runOnUiThreadBlocking(() -> tab.addObserver(onPageLoadStartedObserver));
-        DOMUtils.clickNode(tab.getWebContents(), "rendererInitiated");
-        ChromeTabUtils.waitForTabPageLoaded(tab, finalUrl);
+        clickNodeAndNavigate("rendererInitiated", finalUrl);
     }
 
     private void waitForPageScaleFactor(float mobileScale) {

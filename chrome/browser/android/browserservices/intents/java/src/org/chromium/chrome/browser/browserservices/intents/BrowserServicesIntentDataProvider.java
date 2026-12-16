@@ -16,6 +16,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.drawable.Drawable;
+import android.os.Bundle;
 import android.widget.RemoteViews;
 
 import androidx.annotation.ColorInt;
@@ -113,6 +114,7 @@ public abstract class BrowserServicesIntentDataProvider {
         IncognitoCctCallerId.EPHEMERAL_TAB,
         IncognitoCctCallerId.DOWNLOAD_HOME,
         IncognitoCctCallerId.CONTEXTUAL_POPUP,
+        IncognitoCctCallerId.FEDCM,
     })
     @Retention(RetentionPolicy.SOURCE)
     public @interface IncognitoCctCallerId {
@@ -139,8 +141,11 @@ public abstract class BrowserServicesIntentDataProvider {
         // Contextual popups launched with a |window.open()| JavaScript call.
         int CONTEXTUAL_POPUP = 7;
 
+        // FedCM modal dialog opened from an Incognito tab.
+        int FEDCM = 8;
+
         // Update {@link IncognitoCctCallerId} in enums.xml when adding new items.
-        int NUM_ENTRIES = 8;
+        int NUM_ENTRIES = 9;
     }
 
     /**
@@ -456,9 +461,10 @@ public abstract class BrowserServicesIntentDataProvider {
      * {@code IncognitoTabHost} so that the primary OTR profile outlives it.
      */
     public boolean usesPrimaryOtrProfile() {
-        // Incognito popups opened by Chrome share the primary OTR profile with their opener.
+        // Incognito popups and FedCM modal dialogs opened by Chrome share the primary OTR profile
+        // with their opener.
         return getCustomTabMode() == CustomTabProfileType.INCOGNITO
-                && getUiType() == CustomTabsUiType.POPUP
+                && (getUiType() == CustomTabsUiType.POPUP || getFedCmId() != null)
                 && isOpenedByChrome();
     }
 
@@ -887,6 +893,14 @@ public abstract class BrowserServicesIntentDataProvider {
     }
 
     /**
+     * Returns whether this launch asks to open the Tabbed CCT tab switcher directly instead of
+     * loading a URL.
+     */
+    public boolean shouldOpenTabSwitcherOnLaunch() {
+        return false;
+    }
+
+    /**
      * @return The {@link CustomTabIntentDataHolder} for this provider, or null if not applicable.
      */
     public @Nullable CustomTabIntentDataHolder getCustomTabIntentDataHolder() {
@@ -939,6 +953,13 @@ public abstract class BrowserServicesIntentDataProvider {
 
     /** Returns the FedCM request identifier associated with the intent, or null if not set. */
     public @Nullable Integer getFedCmId() {
+        return null;
+    }
+
+    /**
+     * Returns internal-only intent extras preserved across Activity recreation, or null if none.
+     */
+    public @Nullable Bundle getInternalExtras() {
         return null;
     }
 }

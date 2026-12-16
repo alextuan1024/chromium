@@ -80,6 +80,18 @@ class NavigationCapturingOverride {
   std::optional<int> tab_index_;
 };
 
+// Returns false if `apps::features::kPwaNavigationCapturingRespectSandboxFlags`
+// is disabled. Otherwise returns true if `params` targets a popup or new tab
+// whose main frame inherits active sandbox flags (for example, opened from a
+// sandboxed frame without `allow-popups-to-escape-sandbox`).
+bool HasInheritedSandboxFlags(const NavigateParams& params);
+
+// Returns true if the frame of `handle` inherits sandbox flags from its parent
+// or opener, and `apps::features::kPwaNavigationCapturingRespectSandboxFlags`
+// is enabled. Navigation throttles use this to not move such a navigation into
+// another, unsandboxed tab or app container.
+bool HasInheritedSandboxFlags(content::NavigationHandle& handle);
+
 // This class encompasses all of the logic for navigations in the browser to be
 // captured into installed web app launches.
 //
@@ -187,9 +199,9 @@ class NavigationCapturingProcess
       content::WebContents& web_contents,
       content::NavigationHandle* navigation_handle);
 
-  // Returns true if based on the NavigateParams this instance was created with
-  // the navigation capturing reimpl experiment is enabled.
-  bool IsNavigationCapturingReimplExperimentEnabled();
+  // Returns true if navigation capturing is supported for the display mode of
+  // the app for the first navigation.
+  bool IsNavigationCapturingEnabledForDisplayMode();
 
   // Called when this process is attached to a NavigationHandle.
   void OnAttachedToNavigationHandle();
@@ -227,7 +239,6 @@ class NavigationCapturingProcess
       NavigationCapturingInitialResult result);
   MaybeNavigationCapturingOverride NoCapturingOverrideBrowser(
       BrowserWindowInterface* browser);
-  MaybeNavigationCapturingOverride AuxiliaryContext();
   MaybeNavigationCapturingOverride AuxiliaryContextInAppWindow(
       BrowserWindowInterface* app_browser);
   MaybeNavigationCapturingOverride NoInitialActionRedirectionHandlingEligible();

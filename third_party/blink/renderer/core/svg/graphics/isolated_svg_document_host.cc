@@ -27,8 +27,11 @@
 
 #include "third_party/blink/renderer/core/svg/graphics/isolated_svg_document_host.h"
 
+#include <optional>
+
 #include "base/notreached.h"
 #include "base/trace_event/trace_event.h"
+#include "base/unguessable_token.h"
 #include "services/network/public/cpp/single_request_url_loader_factory.h"
 #include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/renderer/core/dom/events/event_dispatch_forbidden_scope.h"
@@ -39,7 +42,9 @@
 #include "third_party/blink/renderer/core/page/page.h"
 #include "third_party/blink/renderer/core/svg/graphics/svg_image_chrome_client.h"
 #include "third_party/blink/renderer/core/svg/svg_svg_element.h"
+#include "third_party/blink/renderer/platform/bindings/script_forbidden_scope.h"
 #include "third_party/blink/renderer/platform/instrumentation/histogram.h"
+#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 
 namespace blink {
 
@@ -97,6 +102,10 @@ IsolatedSVGDocumentHost::IsolatedSVGDocumentHost(
   // allow this since it means an SVG data url can synchronously load like other
   // image types.
   EventDispatchForbiddenScope::AllowUserAgentEvents allow_user_agent_events;
+  std::optional<ScriptForbiddenScope> forbid_script;
+  if (RuntimeEnabledFeatures::PreserveScriptForbiddenInLifecycleEnabled()) {
+    forbid_script.emplace();
+  }
 
   CHECK_EQ(load_state_, kNotStarted);
   load_state_ = kPending;
@@ -136,6 +145,7 @@ IsolatedSVGDocumentHost::IsolatedSVGDocumentHost(
         nullptr, mojo::NullRemote());
     frame->SetView(MakeGarbageCollected<LocalFrameView>(*frame));
     frame->Init(/*opener=*/nullptr, DocumentToken(),
+                /*devtools_navigation_token=*/base::UnguessableToken::Create(),
                 /*initiator_state_token=*/InitiatorStateToken(),
                 /*policy_container=*/nullptr, StorageKey(),
                 /*document_ukm_source_id=*/ukm::kInvalidSourceId,
@@ -192,6 +202,7 @@ void IsolatedSVGDocumentHost::CopySettingsFrom(
       inherited_settings.GetImageAnimationPolicy());
   settings.SetPrefersReducedMotion(
       inherited_settings.GetPrefersReducedMotion());
+  settings.SetPrefersBoldText(inherited_settings.GetPrefersBoldText());
 
   // Also copy the preferred-color-scheme to ensure a responsiveness to
   // dark/light color schemes.
@@ -259,6 +270,10 @@ void IsolatedSVGDocumentHost::Shutdown() {
   // execution. All script execution is forbidden when an SVG is loaded as an
   // image subresource - see SetScriptEnabled in IsolatedSVGDocumentHost().
   EventDispatchForbiddenScope::AllowUserAgentEvents allow_events;
+  std::optional<ScriptForbiddenScope> forbid_script;
+  if (RuntimeEnabledFeatures::PreserveScriptForbiddenInLifecycleEnabled()) {
+    forbid_script.emplace();
+  }
   Page* current_page = page_.Release();
   // Break both the loader and view references to the frame.
   current_page->WillBeDestroyed();

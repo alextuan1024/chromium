@@ -2,16 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import 'chrome://webui-toolbar.top-chrome/lazy_load.js';
+import 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
 
 import {assertNotReached} from '//resources/js/assert.js';
 import {CrLitElement, html} from '//resources/lit/v3_0/lit.rollup.js';
 import {assertEquals, assertFalse, assertTrue} from 'chrome://webui-test/chai_assert.js';
 import {microtasksFinished} from 'chrome://webui-test/test_util.js';
-import {OverflowableToolbarActionContainerMixin, OverflowableToolbarActionMixin} from 'chrome://webui-toolbar.top-chrome/lazy_load.js';
-import type {OverflowableToolbarActionElement} from 'chrome://webui-toolbar.top-chrome/lazy_load.js';
-import {PinnedToolbarAction} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
-import type {OverflowMenuItem} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
+import {OverflowableToolbarActionContainerMixin, OverflowableToolbarActionMixin, PinnedToolbarAction} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
+import type {OverflowableToolbarActionElement, OverflowMenuItem} from 'chrome://webui-toolbar.top-chrome/webui_toolbar.js';
 
 const DummyActionElementBase = OverflowableToolbarActionMixin(CrLitElement);
 
@@ -25,6 +23,7 @@ class DummyIconElement extends DummyActionElementBase {
       action: {type: Number},
       enabled: {type: Boolean},
       hasOverflowMenuItem: {type: Boolean},
+      overflowedElementId: {type: String},
     };
   }
 
@@ -32,6 +31,7 @@ class DummyIconElement extends DummyActionElementBase {
   accessor enabled: boolean = true;
   // If false, getOverflowMenuItem() returns null.
   accessor hasOverflowMenuItem: boolean = true;
+  accessor overflowedElementId: string|undefined = undefined;
 
   override getOverflowMenuItem(): OverflowMenuItem|null {
     if (!this.hasOverflowMenuItem) {
@@ -43,6 +43,10 @@ class DummyIconElement extends DummyActionElementBase {
       },
       isEnabled: this.enabled,
     };
+  }
+
+  override getOverflowedElementId(): string|undefined {
+    return this.overflowedElementId;
   }
 }
 customElements.define(DummyIconElement.is, DummyIconElement);
@@ -98,11 +102,11 @@ class TestDynamicOverflowableToolbarActionContainerElement extends
 
   override render() {
     return html`
-      ${
-        this.items.map(
-            item => item === 'divider' ?
-                html`<dummy-divider id="divider"></dummy-divider>` :
-                html`<dummy-icon id="${item}"></dummy-icon>`)}
+      ${this.items.map(item => {
+      return item === 'divider' ?
+          html`<dummy-divider id="divider"></dummy-divider>` :
+          html`<dummy-icon id="${item}"></dummy-icon>`;
+    })}
     `;
   }
 
@@ -463,5 +467,55 @@ suite('OverflowableToolbarActionContainerMixinTest', () => {
     icon1.preventOverflow = false;
     await microtasksFinished();
     assertEquals(1, layoutFiredCount);
+  });
+
+  test('layout methods see actions added before updated() runs', () => {
+    // Append a new action directly without triggering a Lit update cycle on
+    // the container (simulating a child firing 'layout-now' before the
+    // container's updated() has run).
+    const emptyControl =
+        document.createElement(
+            'test-dynamic-overflowable-toolbar-action-container') as
+        TestDynamicOverflowableToolbarActionContainerElement;
+    emptyControl.items = [];
+    document.body.appendChild(emptyControl);
+    assertFalse(emptyControl.shouldBeShown());
+
+    const icon = document.createElement('dummy-icon') as DummyIconElement;
+    emptyControl.shadowRoot.appendChild(icon);
+
+    assertTrue(emptyControl.shouldBeShown());
+    emptyControl.setToMinWidth();
+    assertTrue(icon.classList.contains('overflow-display-none'));
+    assertEquals(1, emptyControl.controlsToAddToOverflowMenu().length);
+  });
+
+  test('getOverflowedElementIds', () => {
+    const actions = control.getActions();
+    const icon1 = actions[0]! as DummyIconElement;
+    const icon2 = actions[1]! as DummyIconElement;
+    const icon3 = actions[3]! as DummyIconElement;
+
+    icon1.overflowedElementId = 'kIcon1ElementId';
+    icon2.overflowedElementId = undefined;
+    icon3.overflowedElementId = 'kIcon3ElementId';
+
+    // None overflowed initially.
+    assertEquals(0, control.getOverflowedElementIds().length);
+
+    // Overflow all actions; only overflowed non-divider actions with IDs are
+    // returned.
+    control.setToMinWidth();
+    const overflowedIds = control.getOverflowedElementIds();
+    assertEquals(2, overflowedIds.length);
+    assertEquals('kIcon1ElementId', overflowedIds[0]);
+    assertEquals('kIcon3ElementId', overflowedIds[1]);
+
+    // When icon3 is not overflowed, only icon1's ID is returned.
+    icon3.preventOverflow = true;
+    control.setToMinWidth();
+    const remainingIds = control.getOverflowedElementIds();
+    assertEquals(1, remainingIds.length);
+    assertEquals('kIcon1ElementId', remainingIds[0]);
   });
 });

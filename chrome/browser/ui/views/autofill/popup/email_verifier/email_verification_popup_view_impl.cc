@@ -7,24 +7,31 @@
 #include <memory>
 #include <utility>
 
+#include "base/check.h"
 #include "base/functional/bind.h"
 #include "base/memory/weak_ptr.h"
+#include "build/build_config.h"
 #include "chrome/browser/ui/autofill/email_verifier/email_verification_popup_controller.h"
+#include "chrome/browser/ui/autofill/email_verifier/email_verification_prompt_utils.h"
 #include "chrome/browser/ui/views/autofill/popup/popup_view_utils.h"
 #include "chrome/browser/ui/views/chrome_layout_provider.h"
 #include "chrome/grit/generated_resources.h"
+#include "components/autofill/core/browser/suggestions/suggestion_hiding_reason.h"
 #include "components/strings/grit/components_strings.h"
 #include "components/url_formatter/elide_url.h"
 #include "components/vector_icons/vector_icons.h"
 #include "net/base/schemeful_site.h"
 #include "skia/ext/image_operations.h"
 #include "ui/accessibility/ax_enums.mojom-shared.h"
+#include "ui/base/accelerators/accelerator.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/base/models/image_model.h"
 #include "ui/base/ui_base_types.h"
 #include "ui/color/color_id.h"
 #include "ui/events/event.h"
+#include "ui/events/event_constants.h"
+#include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/geometry/insets.h"
 #include "ui/gfx/geometry/size.h"
 #include "ui/gfx/image/image.h"
@@ -39,6 +46,7 @@
 #include "ui/views/controls/button/md_text_button_with_spinner.h"
 #include "ui/views/controls/image_view.h"
 #include "ui/views/controls/label.h"
+#include "ui/views/controls/styled_label.h"
 #include "ui/views/controls/throbber.h"
 #include "ui/views/layout/box_layout.h"
 #include "ui/views/layout/box_layout_view.h"
@@ -46,6 +54,7 @@
 #include "ui/views/metadata/view_factory.h"
 #include "ui/views/style/typography.h"
 #include "ui/views/view.h"
+#include "ui/views/view_class_properties.h"
 #include "ui/views/widget/widget.h"
 
 namespace autofill {
@@ -81,18 +90,38 @@ ui::ImageModel CreateHeaderIcon(const gfx::Image& issuer_logo) {
 }
 }  // namespace
 
+DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(EmailVerificationPopupViewImpl,
+                                      kElementId);
+
 EmailVerificationPopupViewImpl::EmailVerificationPopupViewImpl(
     base::WeakPtr<EmailVerificationPopupController> controller,
     views::Widget* parent_widget,
     const url::Origin& issuer_origin,
     const gfx::Image& issuer_logo,
     const std::u16string& email,
-    base::OnceCallback<void(bool)> callback)
+    base::OnceCallback<void(bool)> callback,
+    base::RepeatingClosure on_settings_link_clicked)
     : PopupBaseView(controller,
                     parent_widget,
                     views::Widget::InitParams::Activatable::kYes),
-      callback_(std::move(callback)) {
+      callback_(std::move(callback)),
+      on_settings_link_clicked_(std::move(on_settings_link_clicked)) {
+  CHECK(on_settings_link_clicked_);
+  SetProperty(views::kElementIdentifierKey, kElementId);
+  // Match `LocationBarBubbleDelegateView` for bubbles shown automatically
+  // without stealing focus so assistive technologies announce the prompt.
+  if constexpr (BUILDFLAG(IS_WIN)) {
+    SetAccessibleWindowRole(ax::mojom::Role::kAlert);
+  } else {
+    SetAccessibleWindowRole(ax::mojom::Role::kAlertDialog);
+  }
+  SetAccessibleTitle(
+      l10n_util::GetStringUTF16(IDS_AUTOFILL_EMAIL_VERIFIER_PROMPT_TITLE));
   SetBackground(views::CreateSolidBackground(ui::kColorDropdownBackground));
+  // Once the popup is activated (e.g., via click or keyboard focus shortcut),
+  // key presses go to its widget rather than to the page. Handle Esc here so
+  // that it dismisses the popup on every platform.
+  AddAccelerator(ui::Accelerator(ui::VKEY_ESCAPE, ui::EF_NONE));
 
   views::BoxLayout* box_layout =
       SetLayoutManager(std::make_unique<views::BoxLayout>(
@@ -134,24 +163,37 @@ EmailVerificationPopupViewImpl::EmailVerificationPopupViewImpl(
           .SetAccessibleRole(ax::mojom::Role::kHeading)
           .Build());
 
-  // Body (explanatory text)
+  // Body (explanatory text with link to settings)
   auto* body = AddChildView(
       views::Builder<views::BoxLayoutView>()
-          .SetOrientation(views::BoxLayout::Orientation::kHorizontal)
+          .SetOrientation(views::BoxLayout::Orientation::kVertical)
+          .SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kStretch)
           .SetBorder(views::CreateEmptyBorder(gfx::Insets::TLBR(
               kVerticalPadding / 2, kHorizontalMargin, 0, kHorizontalMargin)))
           .Build());
 
-  body->AddChildView(
-      views::Builder<views::Label>()
-          .SetText(l10n_util::GetStringFUTF16(
-              IDS_AUTOFILL_EMAIL_VERIFIER_PROMPT_BODY, issuer_site_string,
-              email))
-          .SetMultiLine(true)
-          .SetTextStyle(views::style::TextStyle::STYLE_BODY_4)
-          .SetEnabledColor(ui::kColorLabelForegroundSecondary)
+  const EmailVerificationPromptBody prompt_body =
+      FormatEmailVerificationPromptBody(issuer_site_string, email);
+
+  views::StyledLabel::RangeStyleInfo link_style =
+      views::StyledLabel::RangeStyleInfo::CreateForLink(base::BindRepeating(
+          &EmailVerificationPopupViewImpl::OnSettingsLinkClicked,
+          base::Unretained(this)));
+  link_style.text_style = views::style::STYLE_LINK_4;
+
+  description_label_ = body->AddChildView(
+      views::Builder<views::StyledLabel>()
+          .SetText(prompt_body.text)
+          .SetDefaultTextStyle(views::style::TextStyle::STYLE_BODY_4)
+          .SetDefaultEnabledColorId(ui::kColorLabelForegroundSecondary)
           .SetHorizontalAlignment(gfx::HorizontalAlignment::ALIGN_LEFT)
+          .AddStyleRange(prompt_body.link_range, link_style)
           .Build());
+  // Ignore the `StyledLabel` container itself so that its child `Label`s and
+  // `LinkFragment` are exposed directly under the popup, letting screen readers
+  // announce the link text rather than the full paragraph when focusing the
+  // link.
+  description_label_->GetViewAccessibility().SetIsIgnored(true);
 
   // Controls (buttons row)
   auto* controls = AddChildView(
@@ -232,9 +274,21 @@ void EmailVerificationPopupViewImpl::Hide() {
   DoHide();
 }
 
-void EmailVerificationPopupViewImpl::Show() {
-  DoShow();
+bool EmailVerificationPopupViewImpl::Show() {
+  if (!DoShow(/*show_inactive=*/true)) {
+    return false;
+  }
   input_protector_.VisibilityChanged(true);
+  if (views::Widget* widget = GetWidget()) {
+    views::View* root_view = widget->GetRootView();
+    root_view->GetViewAccessibility().SetDescription(
+        l10n_util::GetStringUTF16(IDS_SHOW_BUBBLE_INACTIVE_DESCRIPTION));
+    // On Windows, a native accessibility event can synchronously re-enter the
+    // UI thread and destroy `this`. Do not access members after this call.
+    root_view->GetViewAccessibility().NotifyEvent(ax::mojom::Event::kAlert,
+                                                  /*send_native_event=*/true);
+  }
+  return true;
 }
 
 bool EmailVerificationPopupViewImpl::OverlapsWithPictureInPictureWindow()
@@ -256,6 +310,25 @@ gfx::Size EmailVerificationPopupViewImpl::CalculatePreferredSize(
                    GetLayoutManager()->GetPreferredHeightForWidth(this, width));
 }
 
+bool EmailVerificationPopupViewImpl::AcceleratorPressed(
+    const ui::Accelerator& accelerator) {
+  if (accelerator.key_code() == ui::VKEY_ESCAPE) {
+    // Esc dismisses the popup without declining. The controller ignores this
+    // while the popup is loading, like other dismissals.
+    HideController(SuggestionHidingReason::kUserAborted);
+    return true;
+  }
+  return PopupBaseView::AcceleratorPressed(accelerator);
+}
+
+views::View* EmailVerificationPopupViewImpl::GetInitiallyFocusedView() {
+  // Default keyboard focus (e.g., via Alt+Shift+A / F6) to the safe "Not now"
+  // button rather than a body link or "Verify". Return nullptr while loading so
+  // focus shortcuts skip the non-actionable spinner state.
+  return cancel_button_ && cancel_button_->GetEnabled() ? cancel_button_.get()
+                                                        : nullptr;
+}
+
 void EmailVerificationPopupViewImpl::OnConfirm(const ui::Event& event) {
   if (input_protector_.IsPossiblyUnintendedInteraction(
           event, /*allow_key_events=*/false)) {
@@ -272,6 +345,15 @@ void EmailVerificationPopupViewImpl::OnCancel(const ui::Event& event) {
   }
 }
 
+void EmailVerificationPopupViewImpl::OnSettingsLinkClicked(
+    const ui::Event& event) {
+  if (input_protector_.IsPossiblyUnintendedInteraction(
+          event, /*allow_key_events=*/false)) {
+    return;
+  }
+  on_settings_link_clicked_.Run();
+}
+
 BEGIN_METADATA(EmailVerificationPopupViewImpl)
 END_METADATA
 
@@ -282,10 +364,11 @@ base::WeakPtr<EmailVerificationPopupView> EmailVerificationPopupView::Show(
     const url::Origin& issuer_origin,
     const gfx::Image& issuer_logo,
     const std::u16string& email,
-    base::OnceCallback<void(bool)> callback) {
-  return EmailVerificationPopupViewImpl::Show(controller, parent_widget,
-                                              issuer_origin, issuer_logo, email,
-                                              std::move(callback));
+    base::OnceCallback<void(bool)> callback,
+    base::RepeatingClosure on_settings_link_clicked) {
+  return EmailVerificationPopupViewImpl::Show(
+      controller, parent_widget, issuer_origin, issuer_logo, email,
+      std::move(callback), std::move(on_settings_link_clicked));
 }
 
 // static
@@ -296,12 +379,17 @@ EmailVerificationPopupViewImpl::Show(
     const url::Origin& issuer_origin,
     const gfx::Image& issuer_logo,
     const std::u16string& email,
-    base::OnceCallback<void(bool)> callback) {
-  auto* view = new EmailVerificationPopupViewImpl(controller, parent_widget,
-                                                  issuer_origin, issuer_logo,
-                                                  email, std::move(callback));
-  view->Show();
-  return view->weak_ptr_factory_.GetWeakPtr();
+    base::OnceCallback<void(bool)> callback,
+    base::RepeatingClosure on_settings_link_clicked) {
+  auto* view = new EmailVerificationPopupViewImpl(
+      controller, parent_widget, issuer_origin, issuer_logo, email,
+      std::move(callback), std::move(on_settings_link_clicked));
+  base::WeakPtr<EmailVerificationPopupViewImpl> weak_ptr =
+      view->weak_ptr_factory_.GetWeakPtr();
+  if (!view->Show() && weak_ptr) {
+    weak_ptr->Hide();
+  }
+  return weak_ptr;
 }
 
 }  // namespace autofill

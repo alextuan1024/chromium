@@ -29,12 +29,14 @@
 #include "chrome/browser/ui/omnibox/omnibox_controller.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/toolbar_controller_util.h"
+#include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/contents_web_view.h"
 #include "chrome/browser/ui/views/toolbar/toolbar_controller.h"
 #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
 #include "chrome/common/webui_url_constants.h"
 #include "chrome/test/base/interactive_test_utils.h"
 #include "chrome/test/interaction/interactive_browser_test.h"
+#include "components/actor/core/actor_surface_handle.h"
 #include "components/actor/core/task_id.h"
 #include "components/omnibox/browser/autocomplete_controller.h"
 #include "components/omnibox/browser/autocomplete_input.h"
@@ -62,6 +64,7 @@
 #include "ui/views/interaction/interaction_test_util_views.h"
 #include "ui/views/test/views_test_utils.h"
 #include "ui/views/view.h"
+#include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_utils.h"
 #include "url/gurl.h"
 
@@ -285,7 +288,7 @@ IN_PROC_BROWSER_TEST_F(OmniboxNotOpenPreconditionUiTest,
       CheckView(
           kBrowserViewElementId,
           [this](BrowserView* browser_view) {
-            OmniboxNotOpenPrecondition precond(*browser_view);
+            OmniboxNotOpenPrecondition precond(*browser_view->browser());
             return precond.CheckPrecondition(data_);
           },
           user_education::FeaturePromoResult::Success()),
@@ -303,7 +306,7 @@ IN_PROC_BROWSER_TEST_F(OmniboxNotOpenPreconditionUiTest,
       CheckView(
           kBrowserViewElementId,
           [this](BrowserView* browser_view) {
-            OmniboxNotOpenPrecondition precond(*browser_view);
+            OmniboxNotOpenPrecondition precond(*browser_view->browser());
             return precond.CheckPrecondition(data_);
           },
           user_education::FeaturePromoResult::kBlockedByUi));
@@ -328,7 +331,7 @@ IN_PROC_BROWSER_TEST_F(ToolbarNotCollapsedPreconditionUiTest,
       CheckView(
           kBrowserViewElementId,
           [this](BrowserView* browser_view) {
-            ToolbarNotCollapsedPrecondition precond(*browser_view);
+            ToolbarNotCollapsedPrecondition precond(*browser_view->browser());
             return precond.CheckPrecondition(data_);
           },
           user_education::FeaturePromoResult::Success()),
@@ -360,7 +363,7 @@ IN_PROC_BROWSER_TEST_F(ToolbarNotCollapsedPreconditionUiTest,
       CheckView(
           kBrowserViewElementId,
           [this](BrowserView* browser_view) {
-            ToolbarNotCollapsedPrecondition precond(*browser_view);
+            ToolbarNotCollapsedPrecondition precond(*browser_view->browser());
             return precond.CheckPrecondition(data_);
           },
           user_education::FeaturePromoResult::kWindowTooSmall));
@@ -371,23 +374,26 @@ using BrowserNotClosingPreconditionUiTest =
 
 IN_PROC_BROWSER_TEST_F(BrowserNotClosingPreconditionUiTest,
                        BrowserClosingOrNotClosing) {
-  RunTestSequence(WaitForShow(kBrowserViewElementId),
-                  CheckView(
-                      kBrowserViewElementId,
-                      [this](BrowserView* browser_view) {
-                        BrowserNotClosingPrecondition precond(*browser_view);
-                        return precond.CheckPrecondition(data_);
-                      },
-                      user_education::FeaturePromoResult::Success()),
-                  CheckView(
-                      kBrowserViewElementId,
-                      [this](BrowserView* browser_view) {
-                        BrowserNotClosingPrecondition precond(*browser_view);
-                        browser_view->GetWidget()->Close();
-                        return precond.CheckPrecondition(data_);
-                      },
-                      user_education::FeaturePromoResult::kBlockedByContext)
-                      .SetMustRemainVisible(false));
+  RunTestSequence(
+      WaitForShow(kBrowserViewElementId),
+      CheckView(
+          kBrowserViewElementId,
+          [this](BrowserView* browser_view) {
+            BrowserNotClosingPrecondition precond(*browser_view->browser(),
+                                                  *browser_view->GetWidget());
+            return precond.CheckPrecondition(data_);
+          },
+          user_education::FeaturePromoResult::Success()),
+      CheckView(
+          kBrowserViewElementId,
+          [this](BrowserView* browser_view) {
+            BrowserNotClosingPrecondition precond(*browser_view->browser(),
+                                                  *browser_view->GetWidget());
+            browser_view->GetWidget()->Close();
+            return precond.CheckPrecondition(data_);
+          },
+          user_education::FeaturePromoResult::kBlockedByContext)
+          .SetMustRemainVisible(false));
 }
 
 class UserNotActivePreconditionUiTest
@@ -417,8 +423,8 @@ class UserNotActivePreconditionUiTest
 
     auto* const browser_view = BrowserView::GetBrowserViewForBrowser(browser());
     time_provider_.set_clock_for_testing(&test_clock_);
-    precondition_ = std::make_unique<UserNotActivePrecondition>(*browser_view,
-                                                                time_provider_);
+    precondition_ = std::make_unique<UserNotActivePrecondition>(
+        *browser_view->GetWidget(), time_provider_);
     test_clock_.Advance(more_than_activity_time_);
     event_generator_ = std::make_unique<ui::test::EventGenerator>(
         views::GetRootWindow(browser_view->GetWidget()),
@@ -479,11 +485,10 @@ IN_PROC_BROWSER_TEST_P(UserNotActivePreconditionUiTest,
 
   RunTestSequence(
       WaitForShow(kBrowserViewElementId), Check([this]() {
-        // Use a keypress that is is not an accelerator but won't open the
-        // omnibox.
-        return ui_test_utils::SendKeyPressSync(browser(),
-                                               ui::KeyboardCode::VKEY_SPACE,
-                                               false, false, false, false);
+        // Use a keypress that is not an accelerator and won't open the omnibox
+        // (including when the WebUI location bar holds initial focus).
+        return ui_test_utils::SendKeyPressSync(
+            browser(), ui::KeyboardCode::VKEY_LEFT, false, false, false, false);
       }),
       CheckPrecondResult(expected_result), Advance(less_than_activity_time_),
       CheckPrecondResult(expected_result), Advance(more_than_activity_time_),
@@ -509,8 +514,10 @@ IN_PROC_BROWSER_TEST_F(ActorNotActuatingActiveTabPreconditionUiTest,
         actor::TaskId task_id = service->CreateTask(
             actor::TestTaskSourceInfo(), actor::NoEnterprisePolicyChecker());
         auto* task = service->GetTask(task_id);
-        task->AddTab(browser()->GetActiveTabInterface()->GetHandle(),
-                     /*stop_task_on_detach=*/true, base::DoNothing());
+        task->AddActorSurface(
+            actor::ActorSurfaceHandle::From(
+                browser()->GetActiveTabInterface()->GetHandle()),
+            /*stop_task_on_detach=*/true, base::DoNothing());
       }),
       // Precondition should block
       CheckResult(
@@ -537,8 +544,9 @@ IN_PROC_BROWSER_TEST_F(ActorNotActuatingActiveTabPreconditionUiTest,
         actor::TaskId task_id = service->CreateTask(
             actor::TestTaskSourceInfo(), actor::NoEnterprisePolicyChecker());
         auto* task = service->GetTask(task_id);
-        task->AddTab(
-            browser()->GetTabStripModel()->GetTabAtIndex(0)->GetHandle(),
+        task->AddActorSurface(
+            actor::ActorSurfaceHandle::From(
+                browser()->GetTabStripModel()->GetTabAtIndex(0)->GetHandle()),
             /*stop_task_on_detach=*/true, base::DoNothing());
       }),
       CheckResult(

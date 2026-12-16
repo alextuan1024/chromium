@@ -41,7 +41,16 @@ enum class OnDeviceTranslationErrorReason {
   kCreateTranslatorLibraryInstallFailed = 14,
   kCreateTranslatorLanguagePackDownloadFailed = 15,
   kCreateTranslatorNotEnoughDiskSpace = 16,
-  kMaxValue = kCreateTranslatorNotEnoughDiskSpace,
+  kCreateTranslatorOffline = 17,
+  kCanTranslateUnsupportedDevice = 18,
+  kCreateTranslatorUnsupportedDevice = 19,
+  kCreateTranslatorDataSaverEnabled = 20,
+  kCreateTranslatorExceedsLanguagePackCountLimitation = 21,
+  kCreateTranslatorMeteredConnectionBlocked = 22,
+  kCanTranslateNotEnoughDiskSpace = 23,
+  kCanTranslateDataSaverEnabled = 24,
+  kCanTranslateMeteredConnectionBlocked = 25,
+  kMaxValue = kCanTranslateMeteredConnectionBlocked,
 };
 // LINT.ThenChange(//tools/metrics/histograms/metadata/accessibility/enums.xml:OnDeviceTranslationErrorReason)
 

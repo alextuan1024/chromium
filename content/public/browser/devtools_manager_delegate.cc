@@ -105,6 +105,9 @@ void DevToolsManagerDelegate::ClientAttached(
     DevToolsAgentHostClientChannel* channel) {}
 void DevToolsManagerDelegate::ClientDetached(
     DevToolsAgentHostClientChannel* channel) {}
+void DevToolsManagerDelegate::TargetCreatedFromHttpRequest(
+    DevToolsAgentHost* agent_host,
+    const net::IPEndPoint& remote_endpoint) {}
 
 bool DevToolsManagerDelegate::AllowInspectingTarget(
     DevToolsAgentHost* agent_host) {
@@ -150,6 +153,10 @@ void DevToolsManagerDelegate::GetBrowserWindowCaptureDevice(
 void DevToolsManagerDelegate::AcceptDebugging(AcceptCallback callback) {
   std::move(callback).Run(
       content::DevToolsManagerDelegate::AcceptConnectionResult::kDeny);
+}
+
+bool DevToolsManagerDelegate::ShouldIssueDebuggingAuthTokens() const {
+  return false;
 }
 
 void DevToolsManagerDelegate::SetActiveWebSocketConnections(size_t count) {}

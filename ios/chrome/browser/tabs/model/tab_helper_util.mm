@@ -4,6 +4,7 @@
 
 #import "ios/chrome/browser/tabs/model/tab_helper_util.h"
 
+#import "base/check_deref.h"
 #import "base/feature_list.h"
 #import "components/breadcrumbs/core/breadcrumbs_status.h"
 #import "components/commerce/ios/browser/commerce_tab_helper.h"
@@ -58,6 +59,8 @@
 #import "ios/chrome/browser/enterprise/data_protection/model/data_protection_tab_helper.h"
 #import "ios/chrome/browser/enterprise/proxy/model/enterprise_proxy_error_service_factory_ios.h"
 #import "ios/chrome/browser/enterprise/proxy/model/enterprise_proxy_tab_helper.h"
+#import "ios/chrome/browser/enterprise/proxy/model/proxy_service_controller.h"
+#import "ios/chrome/browser/enterprise/proxy/model/proxy_service_controller_factory.h"
 #import "ios/chrome/browser/favicon/model/favicon_service_factory.h"
 #import "ios/chrome/browser/find_in_page/model/find_tab_helper.h"
 #import "ios/chrome/browser/history/model/history_service_factory.h"
@@ -131,6 +134,7 @@
 #import "ios/chrome/browser/web/model/blocked_popup_tab_helper.h"
 #import "ios/chrome/browser/web/model/choose_file/choose_file_tab_helper.h"
 #import "ios/chrome/browser/web/model/choose_file/last_tap_location_tab_helper.h"
+#import "ios/chrome/browser/web/model/features.h"
 #import "ios/chrome/browser/web/model/font_size/font_size_tab_helper.h"
 #import "ios/chrome/browser/web/model/image_fetch/image_fetch_tab_helper.h"
 #import "ios/chrome/browser/web/model/invalid_url_tab_helper.h"
@@ -139,6 +143,7 @@
 #import "ios/chrome/browser/web/model/print/print_tab_helper.h"
 #import "ios/chrome/browser/web/model/repost_form_tab_helper.h"
 #import "ios/chrome/browser/web/model/sad_tab_tab_helper.h"
+#import "ios/chrome/browser/web/model/variations_header_redirect_tab_helper.h"
 #import "ios/chrome/browser/web/model/web_performance_metrics/web_performance_metrics_tab_helper.h"
 #import "ios/chrome/browser/web/model/web_view_proxy/web_view_proxy_tab_helper.h"
 #import "ios/chrome/browser/web_distiller/model/distiller_service_factory.h"
@@ -160,6 +165,7 @@
 #import "ios/public/provider/chrome/browser/intelligence/classification_metrics_tab_helper_api.h"
 #import "ios/web/common/annotations_utils.h"
 #import "ios/web/common/features.h"
+#import "ios/web/public/proxy/proxy_configuration_provider.h"
 #import "ios/web/public/web_state.h"
 
 void AttachTabHelpers(web::WebState* web_state, TabHelperFilter filter_flags) {
@@ -329,8 +335,8 @@ void AttachTabHelpers(web::WebState* web_state, TabHelperFilter filter_flags) {
       !attacher.IsOffTheRecord());
   attacher.CreateWhen<SupervisedUserErrorContainer>(!attacher.IsOffTheRecord());
 
-  // Must be attached before `AutofillTabHelper` so `ChromeAutofillClientIOS`
-  // can observe `ActorTabHelper` upon construction.
+  // Must be attached before `AutofillBottomSheetTabHelper` and
+  // `AutofillTabHelper` so they can observe `ActorTabHelper` upon construction.
   const bool is_actor_tab_helper_enabled =
       IsActorEnabled() && !attacher.IsForPrerender();
   attacher.CreateWhen<ActorTabHelper>(is_actor_tab_helper_enabled);
@@ -378,6 +384,12 @@ void AttachTabHelpers(web::WebState* web_state, TabHelperFilter filter_flags) {
   attacher.Create<HttpsOnlyModeUpgradeTabHelper>(
       profile->GetPrefs(), HttpsUpgradeServiceFactory::GetForProfile(profile));
   attacher.Create<HttpsOnlyModeContainer>();
+  // Must be attached after `HttpsOnlyModeUpgradeTabHelper` so HTTPS-Upgrades
+  // can intercept HTTPS->HTTP redirects before cleartext hits the wire (its
+  // upgraded load omits `extra_headers`). Any remaining ineligible redirects
+  // fall through here and have `X-Client-Data` stripped.
+  attacher.CreateWhen<VariationsHeaderRedirectTabHelper>(
+      IsStripVariationsHeaderOnRedirectEnabled());
 
   attacher
       .CreateDeferredWhen<TypedNavigationUpgradeTabHelper>(
@@ -468,14 +480,35 @@ void AttachTabHelpers(web::WebState* web_state, TabHelperFilter filter_flags) {
       .WithFactory<DeviceTrustServiceFactoryIOS>(profile);
 
   // Lets `ProxyServiceController` attribute proxy auth challenges to the
-  // pending navigation. `EnterpriseProxyErrorService` only exists while dynamic
-  // route fetching is enabled. Not needed for prerendering, which is cancelled
-  // on auth challenges, nor in Incognito, where the controller doesn't exist.
+  // pending navigation, and holds startup navigations (including prerendered
+  // pages and link previews) while the enterprise proxy startup gate is closed.
+  // Records the results of page loads in tabs with the proxy configurations
+  // that WebKit has, but not in other WebStates: prerendered pages and link
+  // previews can't answer the Secure Gateway proxy auth challenges, and e.g.
+  // Reader mode loads its distilled page without the network. A prerendered
+  // page or link preview starts recording once it becomes a tab, when this runs
+  // again without a filter. `EnterpriseProxyErrorService` only exists while
+  // dynamic route fetching is enabled. Excluded in Incognito, where the
+  // controller doesn't exist.
   // LINT.IfChange(EnterpriseProxyTabHelperGating)
-  if (!attacher.IsOffTheRecord() && !attacher.IsForPrerender()) {
+  if (!attacher.IsOffTheRecord()) {
     if (enterprise_net::EnterpriseProxyErrorService* error_service =
             EnterpriseProxyErrorServiceFactoryIOS::GetForProfile(profile)) {
-      attacher.Create<EnterpriseProxyTabHelper>(error_service);
+      ProxyServiceController& controller =
+          CHECK_DEREF(ProxyServiceControllerFactory::GetForProfile(profile));
+      const web::ProxyConfigurationProvider* proxy_configuration_provider =
+          attacher.IsNotInTabHelperFilter()
+              ? &web::ProxyConfigurationProvider::FromBrowserState(profile)
+              : nullptr;
+      attacher.Create<EnterpriseProxyTabHelper>(error_service,
+                                                proxy_configuration_provider,
+                                                controller.GetStartupGate());
+      if (proxy_configuration_provider) {
+        // A prerendered page or link preview that became a tab already has its
+        // tab helper, created without a provider.
+        EnterpriseProxyTabHelper::FromWebState(web_state)
+            ->SetProxyConfigurationProvider(proxy_configuration_provider);
+      }
     }
   }
   // LINT.ThenChange(//ios/chrome/browser/main/model/browser_agent_util.mm:EnterpriseProxyBrowserAgentGating)

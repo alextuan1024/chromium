@@ -72,7 +72,6 @@ class COMPONENT_EXPORT(UI_BASE_IME_LINUX) InputMethodAuraLinux
     kTargetDestroyed,  // Target was destroyed during the commit.
   };
   CommitResult MaybeCommitResult(bool filtered, const KeyEvent& event);
-  bool UpdateCompositionIfTextSelected();
   bool UpdateCompositionIfChanged(bool text_committed);
 
   // Shared implementation of OnPreeditChanged and OnPreeditEnd.
@@ -97,12 +96,16 @@ class COMPONENT_EXPORT(UI_BASE_IME_LINUX) InputMethodAuraLinux
   // async-mode.
   std::optional<ui::KeyEvent> ime_filtered_key_event_;
 
+  // Set when |ime_filtered_key_event_| was dispatched on an async preedit.
+  bool ime_filtered_key_event_dispatched_ = false;
+
   // Tracks last commit result during one key dispatch event.
   std::optional<CommitResult> last_commit_result_;
 
   std::optional<std::u16string> result_text_;
   std::optional<std::u16string> surrounding_text_;
   gfx::Range text_range_;
+  gfx::Range composition_range_;
   gfx::Range selection_range_;
 
   ui::CompositionText composition_;

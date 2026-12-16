@@ -56,6 +56,7 @@
 #include "extensions/browser/extension_registrar.h"
 #include "extensions/browser/extension_system.h"
 #include "extensions/browser/pref_names.h"
+#include "extensions/browser/process_manager.h"
 #include "extensions/buildflags/buildflags.h"
 #include "extensions/common/constants.h"
 #include "extensions/common/extension.h"
@@ -108,11 +109,6 @@ using content::BrowserThread;
 namespace extensions {
 
 namespace {
-
-#if BUILDFLAG(ENABLE_HANGOUT_SERVICES_EXTENSION)
-BASE_FEATURE(kHangoutsExtensionV3, base::FEATURE_ENABLED_BY_DEFAULT);
-BASE_FEATURE(kRemoveHangoutsExtension, base::FEATURE_DISABLED_BY_DEFAULT);
-#endif  // BUILDFLAG(ENABLE_HANGOUT_SERVICES_EXTENSION)
 
 bool g_enable_background_extensions_during_testing = false;
 
@@ -523,22 +519,6 @@ std::vector<ExtensionId> ComponentLoader::GetRegisteredComponentExtensionsIds()
   return result;
 }
 
-#if BUILDFLAG(ENABLE_HANGOUT_SERVICES_EXTENSION)
-void ComponentLoader::AddHangoutServicesExtension() {
-  if (base::FeatureList::IsEnabled(kRemoveHangoutsExtension)) {
-    return;
-  }
-  // Finch controlled migration to a v3 Manifest - see crbug.com/326877912.
-  if (base::FeatureList::IsEnabled(kHangoutsExtensionV3)) {
-    Add(IDR_HANGOUT_SERVICES_MANIFEST_V3,
-        base::FilePath(FILE_PATH_LITERAL("hangout_services")));
-  } else {
-    Add(IDR_HANGOUT_SERVICES_MANIFEST_V2,
-        base::FilePath(FILE_PATH_LITERAL("hangout_services")));
-  }
-}
-#endif  // BUILDFLAG(ENABLE_HANGOUT_SERVICES_EXTENSION)
-
 void ComponentLoader::AddNetworkSpeechSynthesisExtension() {
   if (::features::IsExtensionManifestV3NetworkSpeechSynthesisEnabled()) {
     Add(IDR_NETWORK_SPEECH_SYNTHESIS_MANIFEST_MV3,
@@ -734,9 +714,6 @@ void ComponentLoader::AddDefaultComponentExtensions(
 
 void ComponentLoader::AddDefaultComponentExtensionsForKioskMode(
     bool skip_session_components) {
-  // Do not add component extensions that have background pages here -- add them
-  // to AddDefaultComponentExtensionsWithBackgroundPagesForKioskMode.
-
   // No component extension for kiosk app launch splash screen.
   if (skip_session_components) {
     return;
@@ -746,8 +723,6 @@ void ComponentLoader::AddDefaultComponentExtensionsForKioskMode(
   // Add virtual keyboard.
   AddKeyboardApp();
 #endif  // BUILDFLAG(IS_CHROMEOS)
-
-  AddDefaultComponentExtensionsWithBackgroundPagesForKioskMode();
 
 #if BUILDFLAG(ENABLE_PDF)
   Add(pdf_extension_util::GetManifest(),
@@ -767,18 +742,6 @@ void ComponentLoader::AddDefaultComponentExtensionsWithBackgroundPages(
       (command_line->HasSwitch(::switches::kTestType) ||
        command_line->HasSwitch(
            ::switches::kDisableComponentExtensionsWithBackgroundPages));
-
-#if BUILDFLAG(ENABLE_HANGOUT_SERVICES_EXTENSION)
-  const bool enable_hangout_services_extension_for_testing =
-      command_line->HasSwitch(::switches::kTestType) &&
-      command_line->HasSwitch(
-          ::switches::kEnableHangoutServicesExtensionForTesting);
-  if (!skip_session_components &&
-      (!should_disable_background_extensions ||
-       enable_hangout_services_extension_for_testing)) {
-    AddHangoutServicesExtension();
-  }
-#endif  // BUILDFLAG(ENABLE_HANGOUT_SERVICES_EXTENSION)
 
   if (should_disable_background_extensions) {
     return;
@@ -825,25 +788,6 @@ void ComponentLoader::AddDefaultComponentExtensionsWithBackgroundPages(
 #if BUILDFLAG(GOOGLE_CHROME_BRANDING) && !BUILDFLAG(IS_CHROMEOS)
   AddNetworkSpeechSynthesisExtension();
 #endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING) && !BUILDFLAG(IS_CHROMEOS)
-}
-
-void ComponentLoader::
-    AddDefaultComponentExtensionsWithBackgroundPagesForKioskMode() {
-  const base::CommandLine* command_line =
-      base::CommandLine::ForCurrentProcess();
-
-  // Component extensions with background pages are not enabled during tests
-  // because they generate a lot of background behavior that can interfere.
-  if (!g_enable_background_extensions_during_testing &&
-      (command_line->HasSwitch(::switches::kTestType) ||
-       command_line->HasSwitch(
-           ::switches::kDisableComponentExtensionsWithBackgroundPages))) {
-    return;
-  }
-
-#if BUILDFLAG(ENABLE_HANGOUT_SERVICES_EXTENSION)
-  AddHangoutServicesExtension();
-#endif  // BUILDFLAG(ENABLE_HANGOUT_SERVICES_EXTENSION)
 }
 
 void ComponentLoader::UnloadComponent(ComponentExtensionInfo* component) {
@@ -941,11 +885,8 @@ void ComponentLoader::AddComponentFromDir(const base::FilePath& root_directory,
 void ComponentLoader::AddChromeOsSpeechSynthesisExtensions() {
   if (!ExistsOrPendingAdd(extension_misc::kGoogleSpeechSynthesisExtensionId)) {
     AddComponentFromDir(
-        ::features::IsAccessibilityManifestV3EnabledForGoogleTts()
-            ? base::FilePath(
-                  extension_misc::kGoogleSpeechSynthesisManifestV3ExtensionPath)
-            : base::FilePath(
-                  extension_misc::kGoogleSpeechSynthesisExtensionPath),
+        base::FilePath(
+            extension_misc::kGoogleSpeechSynthesisManifestV3ExtensionPath),
         extension_misc::kGoogleSpeechSynthesisExtensionId,
         base::BindRepeating(
             &ComponentLoader::FinishLoadSpeechSynthesisExtension,

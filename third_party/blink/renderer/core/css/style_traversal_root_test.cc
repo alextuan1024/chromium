@@ -23,12 +23,10 @@ class StyleTraversalRootTestImpl : public StyleTraversalRoot {
   void MarkDirty(const Node* node) {
     DCHECK(node);
     dirty_nodes_.insert(node);
-#if DCHECK_IS_ON()
     for (const Element* element = node->parentElement(); element;
          element = element->parentElement()) {
       child_dirty_nodes_.insert(element);
     }
-#endif
   }
   bool IsSingleRoot() const { return root_type_ == RootType::kSingleRoot; }
   bool IsCommonRoot() const { return root_type_ == RootType::kCommonRoot; }
@@ -48,18 +46,16 @@ class StyleTraversalRootTestImpl : public StyleTraversalRoot {
   ContainerNode* Parent(const Node& node) const override {
     return ParentInternal(node);
   }
+#endif  // DCHECK_IS_ON()
   bool IsChildDirty(const Node& node) const override {
     return child_dirty_nodes_.Contains(&node);
   }
-#endif  // DCHECK_IS_ON()
   bool IsDirty(const Node& node) const final {
     return dirty_nodes_.Contains(&node);
   }
 
   HeapHashSet<Member<const Node>> dirty_nodes_;
-#if DCHECK_IS_ON()
   HeapHashSet<Member<const Node>> child_dirty_nodes_;
-#endif
 };
 
 class StyleTraversalRootTest : public testing::Test {
@@ -161,6 +157,31 @@ TEST_F(StyleTraversalRootTest, Update_CommonRootDocumentFallback) {
   EXPECT_TRUE(root.IsCommonRoot());
 }
 
+TEST_F(StyleTraversalRootTest, Update_CommonRootFallbackRoot) {
+  StyleTraversalRootTestImpl root;
+
+  // Initially make B a common root for D and E.
+  root.MarkDirty(DivElement(kD));
+  root.Update(nullptr, DivElement(kD), DivElement(kA));
+  root.MarkDirty(DivElement(kE));
+  root.Update(DivElement(kB), DivElement(kE), DivElement(kA));
+  EXPECT_EQ(DivElement(kB), root.GetRootNode());
+  EXPECT_TRUE(root.IsCommonRoot());
+
+  // Adding F falls back to the provided fallback_root A instead of Document.
+  root.MarkDirty(DivElement(kF));
+  root.Update(DivElement(kA), DivElement(kF), DivElement(kA));
+  EXPECT_EQ(DivElement(kA), root.GetRootNode());
+  EXPECT_TRUE(root.IsCommonRoot());
+
+  // Subsequent updates below A stay rooted at A rather than falling back to
+  // Document.
+  root.MarkDirty(DivElement(kG));
+  root.Update(DivElement(kC), DivElement(kG), DivElement(kA));
+  EXPECT_EQ(DivElement(kA), root.GetRootNode());
+  EXPECT_TRUE(root.IsCommonRoot());
+}
+
 TEST_F(StyleTraversalRootTest, SubtreeModified) {
   StyleTraversalRootTestImpl root;
   // Initially make E a single root.
@@ -211,6 +232,56 @@ TEST_F(StyleTraversalRootTest, Update_CommonRoot_FlatTree) {
   root.MarkDirty(DivElement(kE));
   root.Update(DivElement(kB), DivElement(kE));
 
+  EXPECT_EQ(&GetDocument(), root.GetRootNode());
+  EXPECT_TRUE(root.IsCommonRoot());
+}
+
+TEST_F(StyleTraversalRootTest, Update_ChildDirtyNodeBecomesCommonRoot) {
+  Element* h1 = GetDocument().CreateRawElement(html_names::kDivTag);
+  Element* h2 = GetDocument().CreateRawElement(html_names::kDivTag);
+  DivElement(kD)->appendChild(h1);
+  DivElement(kD)->appendChild(h2);
+
+  StyleTraversalRootTestImpl root;
+  root.MarkDirty(h1);
+  root.MarkDirty(DivElement(kB));
+  root.Update(nullptr, DivElement(kB));
+  EXPECT_EQ(DivElement(kB), root.GetRootNode());
+  EXPECT_TRUE(root.IsCommonRoot());
+
+  // A subsequent Update() stopping at clean child-dirty D falls back to
+  // Document rather than replacing B with D.
+  root.MarkDirty(h2);
+  root.Update(DivElement(kD), h2);
+  EXPECT_EQ(&GetDocument(), root.GetRootNode());
+  EXPECT_TRUE(root.IsCommonRoot());
+}
+
+TEST_F(StyleTraversalRootTest,
+       Update_ChildDirtyUnderDirtyParentPromotesSingleRoot) {
+  Element* mid = GetDocument().CreateRawElement(html_names::kDivTag);
+  Element* h1 = GetDocument().CreateRawElement(html_names::kDivTag);
+  Element* h2 = GetDocument().CreateRawElement(html_names::kDivTag);
+  DivElement(kD)->appendChild(mid);
+  mid->appendChild(h1);
+  mid->appendChild(h2);
+
+  StyleTraversalRootTestImpl root;
+  root.MarkDirty(DivElement(kB));
+  root.Update(nullptr, DivElement(kB));
+  EXPECT_EQ(DivElement(kB), root.GetRootNode());
+  EXPECT_TRUE(root.IsSingleRoot());
+
+  // Connecting child-dirty D below dirty parent B promotes B to a common root.
+  root.MarkDirty(h1);
+  root.MarkDirty(DivElement(kD));
+  root.Update(DivElement(kB), DivElement(kD));
+  EXPECT_EQ(DivElement(kB), root.GetRootNode());
+  EXPECT_TRUE(root.IsCommonRoot());
+
+  // A subsequent Update() stopping at clean `mid` falls back to Document.
+  root.MarkDirty(h2);
+  root.Update(mid, h2);
   EXPECT_EQ(&GetDocument(), root.GetRootNode());
   EXPECT_TRUE(root.IsCommonRoot());
 }

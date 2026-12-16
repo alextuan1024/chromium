@@ -10,13 +10,12 @@
 #import "components/strings/grit/components_strings.h"
 #import "components/ukm/ios/ukm_url_recorder.h"
 #import "ios/chrome/browser/bubble/model/tab_based_iph_browser_agent.h"
+#import "ios/chrome/browser/bubble/ui_bundled/bubble_util.h"
 #import "ios/chrome/browser/bubble/ui_bundled/bubble_view_controller_presenter.h"
 #import "ios/chrome/browser/collaboration/model/messaging/messaging_backend_service_factory.h"
 #import "ios/chrome/browser/feature_engagement/model/tracker_factory.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent_observer_bridge.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_ui_updater.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
 #import "ios/chrome/browser/menu/ui_bundled/browser_action_factory.h"
 #import "ios/chrome/browser/ntp/model/new_tab_page_util.h"
@@ -35,9 +34,10 @@
 #import "ios/chrome/browser/shared/public/commands/gemini_commands.h"
 #import "ios/chrome/browser/shared/public/commands/popup_menu_commands.h"
 #import "ios/chrome/browser/shared/public/commands/scene_commands.h"
-#import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/symbols/symbols.h"
+#import "ios/chrome/browser/shared/ui/util/layout_guide_names.h"
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
+#import "ios/chrome/browser/shared/ui/util/util_swift.h"
 #import "ios/chrome/browser/toolbar/legacy/ui_bundled/adaptive_toolbar_coordinator+subclassing.h"
 #import "ios/chrome/browser/toolbar/legacy/ui_bundled/adaptive_toolbar_mediator.h"
 #import "ios/chrome/browser/toolbar/legacy/ui_bundled/adaptive_toolbar_view_controller.h"
@@ -66,8 +66,6 @@ using tab_groups::VersioningMessageController;
 @end
 
 @implementation AdaptiveToolbarCoordinator {
-  // Observer that updates `toolbarViewController` for fullscreen events.
-  std::unique_ptr<FullscreenUIUpdater> _fullscreenUIUpdater;
   // Bridge to observe the FullscreenBrowserAgent.
   std::unique_ptr<FullscreenBrowserAgentObserverBridge>
       _fullscreenBrowserAgentObserverBridge;
@@ -113,14 +111,9 @@ using tab_groups::VersioningMessageController;
       initWithBrowser:browser
              scenario:kMenuScenarioHistogramToolbarMenu];
 
-  if (IsFullscreenRefactoringEnabled()) {
-    _fullscreenBrowserAgentObserverBridge =
-        std::make_unique<FullscreenBrowserAgentObserverBridge>(
-            self.viewController, FullscreenBrowserAgent::FromBrowser(browser));
-  } else {
-    _fullscreenUIUpdater = std::make_unique<FullscreenUIUpdater>(
-        FullscreenController::FromBrowser(browser), self.viewController);
-  }
+  _fullscreenBrowserAgentObserverBridge =
+      std::make_unique<FullscreenBrowserAgentObserverBridge>(
+          self.viewController, FullscreenBrowserAgent::FromBrowser(browser));
 
   self.viewController.menuProvider = self.mediator;
 
@@ -134,7 +127,6 @@ using tab_groups::VersioningMessageController;
   [self.mediator disconnect];
   self.mediator = nil;
   [self.viewController disconnect];
-  _fullscreenUIUpdater = nullptr;
   _fullscreenBrowserAgentObserverBridge = nullptr;
   self.actionHandler.browserCoordinatorHandler = nil;
   self.actionHandler = nil;
@@ -166,26 +158,18 @@ using tab_groups::VersioningMessageController;
   [self.viewController showPrerenderingAnimation];
 }
 
+- (void)setControlButtonsHiddenForVerticalSidebar:(BOOL)hidden {
+  [self.viewController setControlButtonsHiddenForVerticalSidebar:hidden];
+}
+
 #pragma mark - AdaptiveToolbarViewControllerDelegate
 
 - (void)exitFullscreen:
     (FullscreenModeTransitionTrigger)fullscreenTransitionTrigger {
-  if (IsFullscreenRefactoringEnabled()) {
-    id<FullscreenCommands> fullscreenHandler = HandlerForProtocol(
-        self.browser->GetCommandDispatcher(), FullscreenCommands);
-    [fullscreenHandler exitForceFullscreen];
-    [fullscreenHandler exitFullscreenWithTrigger:fullscreenTransitionTrigger
-                                        animated:YES];
-  } else {
-    FullscreenController* fullscreenController =
-        FullscreenController::FromBrowser(self.browser);
-    if (fullscreenController->IsForceFullscreenMode()) {
-      fullscreenController->ExitForceFullscreenMode(
-          fullscreenTransitionTrigger);
-    } else {
-      fullscreenController->ExitFullscreen(fullscreenTransitionTrigger);
-    }
-  }
+  id<FullscreenCommands> fullscreenHandler = HandlerForProtocol(
+      self.browser->GetCommandDispatcher(), FullscreenCommands);
+  [fullscreenHandler
+      exitForceFullscreenWithTrigger:fullscreenTransitionTrigger];
 
   web::WebState* webState =
       self.browser->GetWebStateList()->GetActiveWebState();
@@ -281,10 +265,6 @@ using tab_groups::VersioningMessageController;
   return NO;
 }
 
-- (BOOL)shouldPointArrowDownForTabGridIPH {
-  return YES;
-}
-
 #pragma mark - Private
 
 // Returns the versioning message controller, if any.
@@ -323,7 +303,35 @@ using tab_groups::VersioningMessageController;
 - (void)displayAppUpdatedIPH {
   CHECK([self hasTabGridButton]);
 
-  BOOL shouldPointArrowDown = [self shouldPointArrowDownForTabGridIPH];
+  // Anchor to the visible tab grid button, which owns the guide: this
+  // toolbar's, or the vertical sidebar's (iPhone Duo folded) while it hides
+  // this toolbar's. Point to it from the middle of the window.
+  UIView* button = [self.viewController.layoutGuideCenter
+                       referencedViewUnderName:kTabSwitcherGuide]
+                       ?: [self.viewController tabGridButton];
+  // This runs asynchronously, by when the button may have left the window
+  // (e.g. the sidebar hid when unfolding) or be hidden. It may also not be laid
+  // out yet. Showing the IPH anyway would use it up without pointing at the
+  // button.
+  UIWindow* window = button.window;
+  if (!window || button.hidden) {
+    return;
+  }
+  CGRect frameInWindow = [button convertRect:button.bounds toView:nil];
+  if (CGRectIsEmpty(frameInWindow)) {
+    return;
+  }
+  CGRect windowBounds = window.bounds;
+  CGFloat windowWidth = CGRectGetWidth(windowBounds);
+  CGFloat buttonMidX = CGRectGetMidX(frameInWindow);
+  BOOL shouldPointArrowDown =
+      CGRectGetMidY(frameInWindow) > CGRectGetMidY(windowBounds);
+  // Extend the bubble away from the closer edge, so that it fits: the
+  // sidebar's button can be on either edge (e.g. on the left in LTR).
+  BubbleAlignment alignment =
+      bubble_util::IsInLeadingHalf(buttonMidX, windowWidth)
+          ? BubbleAlignmentTopOrLeading
+          : BubbleAlignmentBottomOrTrailing;
 
   // Present the IPH.
   NSString* IPHTitle = l10n_util::GetNSString(
@@ -334,18 +342,18 @@ using tab_groups::VersioningMessageController;
                       title:nil
              arrowDirection:shouldPointArrowDown ? BubbleArrowDirectionDown
                                                  : BubbleArrowDirectionUp
-                  alignment:BubbleAlignmentBottomOrTrailing
+                  alignment:alignment
                  bubbleType:BubbleViewTypeDefault
             pageControlPage:BubblePageControlPageNone
           dismissalCallback:nil];
   presenter.voiceOverAnnouncement = IPHTitle;
 
-  UIView* button = [self.viewController tabGridButton];
-  CGRect frameInWindow = [button convertRect:button.bounds toView:nil];
-  CGPoint anchorPoint =
-      CGPointMake(CGRectGetMidX(frameInWindow),
-                  shouldPointArrowDown ? CGRectGetMinY(frameInWindow)
-                                       : CGRectGetMaxY(frameInWindow));
+  // Keep the anchor far enough from the screen's edges for the bubble to fit:
+  // the sidebar's button is next to one.
+  CGPoint anchorPoint = CGPointMake(
+      bubble_util::AnchorXKeepingBubbleOnScreen(buttonMidX, windowWidth),
+      shouldPointArrowDown ? CGRectGetMinY(frameInWindow)
+                           : CGRectGetMaxY(frameInWindow));
   if (![presenter canPresentInView:self.baseViewController.view
                        anchorPoint:anchorPoint]) {
     return;

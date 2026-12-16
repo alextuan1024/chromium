@@ -8,7 +8,6 @@
 
 #include "base/android/callback_android.h"
 #include "base/android/jni_android.h"
-#include "base/android/jni_array.h"
 #include "base/android/scoped_java_ref.h"
 #include "base/functional/bind.h"
 #include "third_party/jni_zero/default_conversions.h"
@@ -34,7 +33,6 @@
 #include "ui/android/ui_android_jni_headers/ModalDialogWrapper_jni.h"
 
 using base::android::JavaRef;
-using base::android::ScopedJavaLocalRef;
 
 namespace ui {
 
@@ -211,7 +209,7 @@ ModalDialogWrapper::GetButtonStyles() const {
        !override_default_button.has_value());
 
   if (is_ok_prominent && is_cancel_prominent) {
-    NOTREACHED() << "Both buttons cannot be prominent.";
+    return ModalDialogButtonStyles::kPrimaryFilledNegativeFilled;
   }
 
   if (is_ok_prominent) {
@@ -311,44 +309,8 @@ void ModalDialogWrapper::BuildPropertyModel() {
   }
 
   if (!all_paragraph_spans.empty()) {
-    // vector<vector<u16string>> -> String[][]
-    ScopedJavaLocalRef<jobjectArray> first_spans_array = jni_zero::ToJniArray(
-        env, all_paragraph_spans[0], jni_zero::g_string_class);
-    ScopedJavaLocalRef<jclass> string_array_class =
-        ScopedJavaLocalRef<jclass>::Adopt(
-            env, env->GetObjectClass(first_spans_array.obj()));
-    ScopedJavaLocalRef<jobjectArray> java_spans_array =
-        jni_zero::NewArray<jobjectArray>(env, all_paragraph_spans.size(),
-                                         string_array_class.obj());
-    java_spans_array.Set(env, 0, first_spans_array);
-
-    for (size_t i = 1; i < all_paragraph_spans.size(); ++i) {
-      ScopedJavaLocalRef<jobjectArray> spans_array = jni_zero::ToJniArray(
-          env, all_paragraph_spans[i], jni_zero::g_string_class);
-      java_spans_array.Set(env, i, spans_array);
-    }
-
-    jclass jni_callback_class =
-        org_chromium_base_JniRepeatingCallback_clazz(env);
-    ScopedJavaLocalRef<jobjectArray> first_callbacks_array =
-        jni_zero::ToJniArray(env, all_paragraph_closures[0],
-                             jni_callback_class);
-    ScopedJavaLocalRef<jclass> callback_array_class =
-        ScopedJavaLocalRef<jclass>::Adopt(
-            env, env->GetObjectClass(first_callbacks_array.obj()));
-    ScopedJavaLocalRef<jobjectArray> java_callbacks_array =
-        jni_zero::NewArray<jobjectArray>(env, all_paragraph_closures.size(),
-                                         callback_array_class.obj());
-    java_callbacks_array.Set(env, 0, first_callbacks_array);
-
-    for (size_t i = 1; i < all_paragraph_closures.size(); ++i) {
-      ScopedJavaLocalRef<jobjectArray> callbacks_array = jni_zero::ToJniArray(
-          env, all_paragraph_closures[i], jni_callback_class);
-      java_callbacks_array.Set(env, i, callbacks_array);
-    }
-
     Java_ModalDialogWrapper_withMessageParagraphs(
-        env, java_obj_, java_spans_array, java_callbacks_array);
+        env, java_obj_, all_paragraph_spans, all_paragraph_closures);
   }
 
   if (!checkbox_text.empty()) {

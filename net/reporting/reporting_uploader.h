@@ -31,8 +31,13 @@ class NET_EXPORT ReportingUploader {
   enum class Outcome { SUCCESS, REMOVE_ENDPOINT, FAILURE };
 
   using UploadCallback = base::OnceCallback<void(Outcome outcome)>;
+  // Called before starting a payload request and when following a redirect on
+  // a payload request, with the request and the target URL for the upcoming
+  // hop (`request->url()` on initial start, `redirect_info.new_url` on
+  // redirect). Implementations should remove any previously-attached headers
+  // that are not eligible for the target URL.
   using PrepareUploadRequestCallback =
-      base::RepeatingCallback<void(URLRequest*)>;
+      base::RepeatingCallback<void(const GURL&, URLRequest*)>;
 
   virtual ~ReportingUploader();
 
@@ -40,7 +45,9 @@ class NET_EXPORT ReportingUploader {
   // |url|, and calls |callback| when complete (whether successful or not).
   // All of the reports in |json| must describe requests to the same origin;
   // |report_origin| must be that origin. Credentials may be sent with the
-  // upload if |eligible_for_credentials| is true.
+  // upload if |eligible_for_credentials| is true. Embedded URL credentials are
+  // never used, and cross-origin or CORS-tainted redirects to URLs with
+  // embedded credentials fail.
   virtual void StartUpload(const url::Origin& report_origin,
                            const GURL& url,
                            const IsolationInfo& isolation_info,

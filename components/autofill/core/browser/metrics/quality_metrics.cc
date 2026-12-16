@@ -45,12 +45,10 @@ namespace {
 void LogPerfectFillingMetric(const FormStructure& form) {
   // Denotes whether for a given FillingProduct, the form has a field which was
   // last filled with this product (and maybe user/JS edited afterwards).
-  const bool has_address = std::ranges::any_of(form, [](const auto& field) {
-    return field->filling_product() == FillingProduct::kAddress;
-  });
-  const bool has_credit_card = std::ranges::any_of(form, [](const auto& field) {
-    return field->filling_product() == FillingProduct::kCreditCard;
-  });
+  const bool has_address = std::ranges::contains(
+      form, FillingProduct::kAddress, &AutofillField::filling_product);
+  const bool has_credit_card = std::ranges::contains(
+      form, FillingProduct::kCreditCard, &AutofillField::filling_product);
 
   if (!has_address && !has_credit_card) {
     return;
@@ -78,24 +76,18 @@ void LogPerfectFillingMetric(const FormStructure& form) {
 
 // Logs metrics related to how long it took the user from load/interaction time
 // till form submission.
-void LogDurationMetrics(
-    const FormStructure& form,
-    base::TimeTicks load_time,
-    base::TimeTicks interaction_time,
-    base::TimeTicks now,
-    AutocompleteUnrecognizedBehavior ac_unrecognized_behavior) {
+void LogDurationMetrics(const FormStructure& form,
+                        base::TimeTicks load_time,
+                        base::TimeTicks interaction_time,
+                        base::TimeTicks now) {
   size_t num_detected_field_types =
       std::ranges::count_if(form, [](const auto& field) {
         return FieldHasMeaningfulPossibleFieldTypes(*field);
       });
-  bool form_has_autofilled_fields = std::ranges::any_of(
-      form.fields(), [](const std::unique_ptr<AutofillField>& field) {
-        return field->last_modifier() == FieldModifier::kAutofill;
-      });
-  bool has_observed_one_time_code_field = std::ranges::any_of(
-      form.fields(), [](const std::unique_ptr<AutofillField>& field) {
-        return field->html_type() == HtmlFieldType::kOneTimeCode;
-      });
+  bool form_has_autofilled_fields = std::ranges::contains(
+      form.fields(), FieldModifier::kAutofill, &AutofillField::last_modifier);
+  bool has_observed_one_time_code_field = std::ranges::contains(
+      form.fields(), HtmlFieldType::kOneTimeCode, &AutofillField::html_type);
   if (num_detected_field_types >= kMinRequiredFieldsForHeuristics ||
       num_detected_field_types >= kMinRequiredFieldsForQuery) {
     // `now` should always be available.
@@ -119,8 +111,7 @@ void LogDurationMetrics(
     if (!interaction_time.is_null() && now >= interaction_time) {
       base::TimeDelta elapsed = now - interaction_time;
       AutofillMetrics::LogFormFillDurationFromInteraction(
-          form.GetFormTypes(ac_unrecognized_behavior),
-          form_has_autofilled_fields, elapsed);
+          form.GetFormTypes(), form_has_autofilled_fields, elapsed);
     }
   }
   if (has_observed_one_time_code_field) {
@@ -217,6 +208,9 @@ void LogPredictionMetrics(
     base::TimeTicks now) {
   const QualityMetricType metric_type =
       observed_submission ? TYPE_SUBMISSION : TYPE_NO_SUBMISSION;
+  if (observed_submission) {
+    LogFieldTypeMetricsAtSubmission(form);
+  }
   for (const std::unique_ptr<AutofillField>& field : form) {
     LogFieldTypeAtSubmissionMetrics(*field);
     LogHeuristicPredictionQualityMetrics(form_interactions_ukm_logger,
@@ -231,13 +225,11 @@ void LogPredictionMetrics(
   }
 }
 
-void LogFillingMetrics(
-    const FormStructure& form,
-    FormInteractionsUkmLogger& form_interactions_ukm_logger,
-    ukm::SourceId source_id,
-    bool observed_submission,
-    base::TimeTicks now,
-    AutocompleteUnrecognizedBehavior ac_unrecognized_behavior) {
+void LogFillingMetrics(const FormStructure& form,
+                       FormInteractionsUkmLogger& form_interactions_ukm_logger,
+                       ukm::SourceId source_id,
+                       bool observed_submission,
+                       base::TimeTicks now) {
   const QualityMetricType metric_type =
       observed_submission ? TYPE_SUBMISSION : TYPE_NO_SUBMISSION;
   for (const std::unique_ptr<AutofillField>& field : form) {
@@ -248,8 +240,8 @@ void LogFillingMetrics(
     return;
   }
   LogPerfectFillingMetric(form);
-  LogFieldFillingStatsAndScore(form, ac_unrecognized_behavior);
-  LogFillingQualityMetrics(form, ac_unrecognized_behavior);
+  LogFieldFillingStatsAndScore(form);
+  LogFillingQualityMetrics(form);
 
   FieldTypeSet autofilled_field_types;
   for (const std::unique_ptr<AutofillField>& field : form) {
@@ -262,8 +254,7 @@ void LogFillingMetrics(
       autofilled_field_types.insert_all(field->Type().GetTypes());
     }
   }
-  if (form.GetFormTypes(ac_unrecognized_behavior)
-          .contains(FormType::kCreditCardForm)) {
+  if (form.GetFormTypes().contains(FormType::kCreditCardForm)) {
     AutofillMetrics::LogCreditCardSeamlessnessAtSubmissionTime(
         autofilled_field_types);
   }
@@ -271,27 +262,25 @@ void LogFillingMetrics(
 
 }  // namespace
 
-void LogQualityMetrics(
-    const FormStructure& form_structure,
-    base::TimeTicks load_time,
-    base::TimeTicks interaction_time,
-    base::TimeTicks submission_time,
-    FormInteractionsUkmLogger& form_interactions_ukm_logger,
-    ukm::SourceId source_id,
-    bool observed_submission,
-    AutocompleteUnrecognizedBehavior ac_unrecognized_behavior) {
+void LogQualityMetrics(const FormStructure& form_structure,
+                       base::TimeTicks load_time,
+                       base::TimeTicks interaction_time,
+                       base::TimeTicks submission_time,
+                       FormInteractionsUkmLogger& form_interactions_ukm_logger,
+                       ukm::SourceId source_id,
+                       bool observed_submission) {
   base::TimeTicks now = base::TimeTicks::Now();
   LogPredictionMetrics(form_structure, form_interactions_ukm_logger, source_id,
                        observed_submission, now);
   LogFillingMetrics(form_structure, form_interactions_ukm_logger, source_id,
-                    observed_submission, now, ac_unrecognized_behavior);
+                    observed_submission, now);
   if (observed_submission) {
     LogSubmittedCountryCodeMetric(form_structure);
     // TODO(crbug.com/359768803): Remove this metric once the feature is
     // launched.
     LogSubmittedAlternativeNameCharacterSetValues(form_structure);
     LogDurationMetrics(form_structure, load_time, interaction_time,
-                       submission_time, ac_unrecognized_behavior);
+                       submission_time);
   }
 }
 

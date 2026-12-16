@@ -10,6 +10,7 @@
 #include "base/command_line.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
+#include "base/memory/ptr_util.h"
 #include "base/memory/weak_ptr.h"
 #include "base/power_monitor/battery_state_sampler.h"
 #include "base/power_monitor/power_monitor_buildflags.h"
@@ -26,12 +27,13 @@
 #include "chrome/browser/performance_manager/policies/frame_throttling_policy.h"
 #include "chrome/browser/performance_manager/policies/freezing_opt_out_checker.h"
 #include "chrome/browser/performance_manager/policies/keep_alive_dse_policy.h"
+#include "chrome/browser/performance_manager/policies/memory_saver_mode_policy.h"
 #include "chrome/browser/performance_manager/policies/page_discarding_helper.h"
 #include "chrome/browser/performance_manager/policies/policy_features.h"
 #include "chrome/browser/performance_manager/policies/termination_target_policy.h"
 #include "chrome/browser/performance_manager/policies/transient_keep_alive_policy.h"
-#include "chrome/browser/performance_manager/policies/working_set_trimmer_policy.h"
 #include "chrome/browser/performance_manager/priority/side_panel_loading_voter.h"
+#include "chrome/browser/performance_manager/public/user_tuning/user_performance_tuning_manager.h"
 #include "chrome/browser/performance_manager/user_tuning/profile_discard_opt_out_list_helper.h"
 #include "chrome/browser/performance_manager/user_tuning/profile_force_foreground_priority_list_helper.h"
 #include "chrome/browser/profiles/profile_manager.h"
@@ -44,14 +46,16 @@
 #include "components/performance_manager/embedder/performance_manager_registry.h"
 #include "components/performance_manager/embedder/scoped_global_scenario_memory.h"
 #include "components/performance_manager/graph/policies/process_priority_policy.h"
+#include "components/performance_manager/memory_ballast/memory_ballast.h"
 #include "components/performance_manager/performance_manager_feature_observer_client.h"
 #include "components/performance_manager/public/decorators/page_live_state_decorator.h"
-#include "components/performance_manager/public/decorators/page_load_tracker_decorator_helper.h"
 #include "components/performance_manager/public/decorators/process_metrics_decorator.h"
 #include "components/performance_manager/public/features.h"
 #include "components/performance_manager/public/graph/graph.h"
 #include "components/performance_manager/public/metrics/page_resource_monitor.h"
+#include "components/performance_manager/public/performance_manager.h"
 #include "components/performance_manager/public/priority/priority_voting_system.h"
+#include "components/performance_manager/public/user_tuning/prefs.h"
 #include "components/performance_manager/public/user_tuning/tab_revisit_tracker.h"
 #include "components/prefs/pref_service.h"
 #include "content/public/browser/browser_task_traits.h"
@@ -65,6 +69,7 @@
 #include "base/allocator/buildflags.h"
 #include "chrome/browser/performance_manager/policies/oom_score_policy_chromeos.h"
 #include "chrome/browser/performance_manager/policies/report_page_processes_policy.h"
+#include "chrome/browser/performance_manager/policies/working_set_trimmer_policy_chromeos.h"
 #include "chromeos/dbus/power/power_manager_client.h"
 #include "components/performance_manager/power/battery_level_provider_chromeos.h"
 #include "components/performance_manager/power/dbus_power_manager_sampling_event_source.h"
@@ -85,11 +90,9 @@
 #include "chrome/browser/performance_manager/policies/process_rank_policy_android.h"
 #include "chrome/browser/performance_manager/policies/swap_pressure_discarding_policy_android.h"
 #else
-#include "chrome/browser/performance_manager/policies/memory_saver_mode_policy.h"
 #include "chrome/browser/performance_manager/policies/urgent_page_discarding_policy.h"
 #include "chrome/browser/performance_manager/public/user_tuning/battery_saver_mode_manager.h"
 #include "chrome/browser/performance_manager/public/user_tuning/performance_detection_manager.h"
-#include "chrome/browser/performance_manager/public/user_tuning/user_performance_tuning_manager.h"
 #include "chrome/browser/performance_manager/user_tuning/user_performance_tuning_notifier.h"
 #include "chrome/browser/tab_contents/form_interaction_tab_helper.h"
 #include "components/performance_manager/freezing/freezer.h"
@@ -164,13 +167,13 @@ void ChromeBrowserMainExtraPartsPerformanceManager::CreatePoliciesAndDecorators(
   graph->PassToGraph(
       std::make_unique<performance_manager::TabRevisitTracker>());
 
-  if (performance_manager::policies::WorkingSetTrimmerPolicy::
-          PlatformSupportsWorkingSetTrim()) {
-    graph->PassToGraph(performance_manager::policies::WorkingSetTrimmerPolicy::
-                           CreatePolicyForPlatform());
-  }
-
 #if BUILDFLAG(IS_CHROMEOS)
+  if (performance_manager::policies::WorkingSetTrimmerPolicyChromeOS::
+          PlatformSupportsWorkingSetTrim()) {
+    graph->PassToGraph(
+        std::make_unique<
+            performance_manager::policies::WorkingSetTrimmerPolicyChromeOS>());
+  }
 
   graph->PassToGraph(std::make_unique<
                      performance_manager::policies::OomScorePolicyChromeOS>());
@@ -213,14 +216,12 @@ void ChromeBrowserMainExtraPartsPerformanceManager::CreatePoliciesAndDecorators(
 
   graph->PassToGraph(FormInteractionTabHelper::CreateGraphObserver());
 
-#if URGENT_DISCARDING_FROM_PERFORMANCE_MANAGER()
   if (!base::FeatureList::IsEnabled(
           performance_manager::features::kDisableTabDiscarding)) {
     graph->PassToGraph(
         std::make_unique<
             performance_manager::policies::UrgentPageDiscardingPolicy>());
   }
-#endif  // URGENT_DISCARDING_FROM_PERFORMANCE_MANAGER()
 
   // The freezing policy isn't enabled on Android yet as it doesn't play well
   // with the freezing logic already in place in renderers. This logic should be
@@ -234,10 +235,10 @@ void ChromeBrowserMainExtraPartsPerformanceManager::CreatePoliciesAndDecorators(
   graph->PassToGraph(std::make_unique<performance_manager::FreezingPolicy>(
       std::make_unique<FreezingDiscarder>(),
       std::move(freezing_opt_out_checker)));
+#endif  // !BUILDFLAG(IS_ANDROID)
 
   graph->PassToGraph(
       std::make_unique<performance_manager::policies::MemorySaverModePolicy>());
-#endif  // !BUILDFLAG(IS_ANDROID)
 
 #if !BUILDFLAG(IS_ANDROID)
   base::RepeatingClosure all_restored_tabs_loaded_callback =
@@ -356,6 +357,8 @@ void ChromeBrowserMainExtraPartsPerformanceManager::PostCreateThreads() {
                              CreatePoliciesAndDecorators),
           g_browser_process->local_state());
 
+  memory_ballast_ = performance_manager::MemoryBallast::CreateIfEnabled();
+
   // There are no existing loaded profiles.
   CHECK(g_browser_process->profile_manager()->GetLoadedProfiles().empty(),
         base::NotFatalUntil::M163);
@@ -366,8 +369,6 @@ void ChromeBrowserMainExtraPartsPerformanceManager::PostCreateThreads() {
   // performance_manager::user_tuning::ProfileDiscardOptOutListHelper.
   profile_discard_opt_out_list_helper_ = std::make_unique<
       performance_manager::user_tuning::ProfileDiscardOptOutListHelper>();
-
-#if !BUILDFLAG(IS_ANDROID)
 
   // Only create the per-origin force foreground priority list helper if the
   // policy to force foreground priority for all tabs is disabled. If that
@@ -380,27 +381,31 @@ void ChromeBrowserMainExtraPartsPerformanceManager::PostCreateThreads() {
                              ProfileForceForegroundPriorityListHelper>();
   }
 
-  // Create the UserPerformanceTuningManager and BatterySaverMode here so that
-  // early UI code can register observers, but only start them in
-  // PreMainMessageLoopRun because they require other systems like the
-  // HostFrameSinkManager to exist.
-  base::ByteSize system_memory = base::SysInfo::AmountOfTotalPhysicalMemory();
+  // Create the UserPerformanceTuningManager here so that early UI code can
+  // register observers, but only start it in PreMainMessageLoopRun.
   user_performance_tuning_manager_ = base::WrapUnique(
       new performance_manager::user_tuning::UserPerformanceTuningManager(
-          g_browser_process->local_state(),
-          std::make_unique<
-              performance_manager::user_tuning::UserPerformanceTuningNotifier>(
-              base::WrapUnique(new performance_manager::user_tuning::
-                                   UserPerformanceTuningManager::
-                                       UserPerformanceTuningReceiverImpl),
-              /*resident_set_threshold=*/system_memory *
-                  performance_manager::user_tuning::
-                      UserPerformanceTuningNotifier::
-                          kMemoryPercentThresholdForPromo /
-                  100,
-              /*tab_count_threshold=*/
+          g_browser_process->local_state()));
+
+#if !BUILDFLAG(IS_ANDROID)
+  // Pass UserPerformanceTuningNotifier to the graph for desktop-only promos,
+  // and create BatterySaverModeManager here so that early UI code can register
+  // observers, but only start it in PreMainMessageLoopRun because it requires
+  // other systems like the HostFrameSinkManager to exist.
+  base::ByteSize system_memory = base::SysInfo::AmountOfTotalPhysicalMemory();
+  performance_manager::PerformanceManager::GetGraph()->PassToGraph(
+      std::make_unique<
+          performance_manager::user_tuning::UserPerformanceTuningNotifier>(
+          base::WrapUnique(new performance_manager::user_tuning::
+                               UserPerformanceTuningManager::
+                                   UserPerformanceTuningReceiverImpl()),
+          /*resident_set_threshold=*/system_memory *
               performance_manager::user_tuning::UserPerformanceTuningNotifier::
-                  kTabCountThresholdForPromo)));
+                  kMemoryPercentThresholdForPromo /
+              100,
+          /*tab_count_threshold=*/
+          performance_manager::user_tuning::UserPerformanceTuningNotifier::
+              kTabCountThresholdForPromo));
   battery_saver_mode_manager_ = base::WrapUnique(
       new performance_manager::user_tuning::BatterySaverModeManager(
           g_browser_process->local_state()));
@@ -413,8 +418,6 @@ void ChromeBrowserMainExtraPartsPerformanceManager::PostCreateThreads() {
       std::make_unique<performance_manager::PageLoadMetricsObserver>();
   page_live_state_data_helper_ =
       std::make_unique<performance_manager::PageLiveStateDecoratorHelper>();
-  page_load_tracker_decorator_helper_ =
-      std::make_unique<performance_manager::PageLoadTrackerDecoratorHelper>();
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
   extension_watcher_ =
       std::make_unique<performance_manager::ExtensionWatcher>();
@@ -455,11 +458,11 @@ void ChromeBrowserMainExtraPartsPerformanceManager::PostBrowserStart() {
 }
 
 void ChromeBrowserMainExtraPartsPerformanceManager::PreMainMessageLoopRun() {
+  user_performance_tuning_manager_->Start();
 #if !BUILDFLAG(IS_ANDROID)
   // This object requires the host frame sink manager to exist, which is
   // created after all the extra parts have run their PostCreateThreads.
   battery_saver_mode_manager_->Start();
-  user_performance_tuning_manager_->Start();
 
   // This object is created by the metrics service before threads, but it
   // needs the UserPerformanceTuningManager to exist. At this point it's
@@ -480,22 +483,20 @@ void ChromeBrowserMainExtraPartsPerformanceManager::PostMainMessageLoopRun() {
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
   extension_watcher_.reset();
 #endif
-  page_load_tracker_decorator_helper_.reset();
   page_live_state_data_helper_.reset();
   page_load_metrics_observer_.reset();
 
-#if BUILDFLAG(IS_ANDROID)
-  profile_discard_opt_out_list_helper_.reset();
-#else
-  battery_saver_mode_manager_.reset();
   user_performance_tuning_manager_.reset();
+
+#if !BUILDFLAG(IS_ANDROID)
+  battery_saver_mode_manager_.reset();
   performance_detection_manager_.reset();
-  profile_discard_opt_out_list_helper_.reset();
-  profile_force_foreground_priority_list_helper_.reset();
 
   if (battery_state_sampler_)
     battery_state_sampler_->Shutdown();
 #endif
+  profile_discard_opt_out_list_helper_.reset();
+  profile_force_foreground_priority_list_helper_.reset();
 
   // Releasing `performance_manager_lifetime_` will tear down the registry and
   // graph safely.

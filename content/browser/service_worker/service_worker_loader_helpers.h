@@ -10,14 +10,17 @@
 #include <string>
 #include <string_view>
 
+#include "base/feature_list.h"
 #include "content/browser/service_worker/service_worker_version.h"
 #include "content/browser/storage_partition_impl.h"
 #include "content/common/content_export.h"
 #include "services/network/public/cpp/resource_request.h"
 #include "services/network/public/cpp/url_loader_completion_status.h"
+#include "services/network/public/mojom/client_security_state.mojom-forward.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
 #include "third_party/blink/public/common/service_worker/service_worker_status_code.h"
 #include "third_party/blink/public/mojom/script/script_type.mojom.h"
+#include "url/origin.h"
 
 class GURL;
 
@@ -34,9 +37,17 @@ enum class ServiceWorkerUpdateViaCache;
 namespace content {
 
 class BrowserContext;
-class ServiceWorkerContextCore;
+struct PolicyContainerPolicies;
 
 namespace service_worker_loader_helpers {
+
+// Builds the ClientSecurityState used for requests initiated by or on behalf of
+// a service worker with `policies` and `origin`, including any embedder Local
+// Network Access policy overrides when `browser_context` is non-null.
+CONTENT_EXPORT network::mojom::ClientSecurityStatePtr
+BuildClientSecurityStateForWorker(const PolicyContainerPolicies& policies,
+                                  BrowserContext* browser_context,
+                                  const url::Origin& origin);
 
 // Check if |response_head| is a valid response for a service worker script
 // (e.g. bad mime type). Status codes and error message will be set when the
@@ -119,9 +130,12 @@ bool IsEligibleForSyntheticResponseInternal(
     const base::flat_set<std::string>& denied_url_params);
 bool IsSyntheticResponseDryRunModeEnabled();
 
+// Returns a synthetic registration result for `client_url` and `key`, scoped to
+// the first path segment of `client_url`. Must be called on the UI thread.
+// Synthetic IDs are cached per `(key, scope)` so distinct scopes under the same
+// `StorageKey` never share an ID even across concurrent async lookups.
 CONTENT_EXPORT storage::mojom::ServiceWorkerFindRegistrationResultPtr
-GetOrCreateSyntheticRegistration(ServiceWorkerContextCore* context,
-                                 const GURL& client_url,
+GetOrCreateSyntheticRegistration(const GURL& client_url,
                                  const blink::StorageKey& key);
 }  // namespace service_worker_loader_helpers
 

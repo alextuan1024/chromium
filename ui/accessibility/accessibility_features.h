@@ -69,9 +69,55 @@ AX_BASE_EXPORT bool IsAccessibilityHandleOccludingViewsEnabled();
 AX_BASE_EXPORT BASE_DECLARE_FEATURE(kAccessibilityLabeledBy);
 AX_BASE_EXPORT bool IsAccessibilityLabeledByEnabled();
 
-// When enabled, uses new Android API className mappings for roles.
-AX_BASE_EXPORT BASE_DECLARE_FEATURE(kAccessibilityMapToNewClassNames);
-AX_BASE_EXPORT bool IsAccessibilityMapToNewClassNamesEnabled();
+// When enabled, uses new Android API className mappings for editorial
+// annotation roles.
+AX_BASE_EXPORT BASE_DECLARE_FEATURE(
+    kAccessibilityMapToNewEditorialAnnotationsClassNames);
+AX_BASE_EXPORT bool
+IsAccessibilityMapToNewEditorialAnnotationsClassNamesEnabled();
+
+// When enabled alongside kAccessibilityMapToNewEditorialAnnotationsClassNames,
+// stops populating the role string in roleDescription for editorial annotation
+// roles that use the new Android className mappings.
+AX_BASE_EXPORT BASE_DECLARE_FEATURE(
+    kAccessibilityDeprecateEditorialAnnotationsRoleDescriptions);
+AX_BASE_EXPORT bool
+IsAccessibilityDeprecateEditorialAnnotationsRoleDescriptionsEnabled();
+
+// When enabled, uses new Android API className mappings for landmark roles
+// (banner, contentinfo, header, footer, sectionheader, sectionfooter, etc.)
+// while continuing to populate the role string in roleDescription until
+// deprecated.
+AX_BASE_EXPORT BASE_DECLARE_FEATURE(kAccessibilityMapToNewLandmarkClassNames);
+AX_BASE_EXPORT bool IsAccessibilityMapToNewLandmarkClassNamesEnabled();
+
+// When enabled alongside kAccessibilityMapToNewLandmarkClassNames, stops
+// populating the role string in roleDescription for landmark roles that use the
+// new Android className mappings (author-specified aria-roledescription is
+// preserved). Use ShouldDeprecateLandmarkRoleDescriptions() to check whether
+// deprecation is active, as it also requires
+// kAccessibilityMapToNewLandmarkClassNames to be enabled.
+AX_BASE_EXPORT BASE_DECLARE_FEATURE(
+    kAccessibilityDeprecateLandmarkRoleDescriptions);
+AX_BASE_EXPORT bool ShouldDeprecateLandmarkRoleDescriptions();
+
+// When enabled, uses new Android API className mappings for document structure
+// roles (note, term, article, feed, figure, definition, separator, etc.) while
+// continuing to populate the role string in roleDescription until deprecated.
+AX_BASE_EXPORT BASE_DECLARE_FEATURE(
+    kAccessibilityMapToNewDocumentStructureClassNames);
+AX_BASE_EXPORT bool IsAccessibilityMapToNewDocumentStructureClassNamesEnabled();
+
+// When enabled alongside kAccessibilityMapToNewDocumentStructureClassNames,
+// stops populating the role string in roleDescription for document structure
+// roles that use the new Android className mappings (author-specified
+// aria-roledescription is preserved). Use
+// ShouldDeprecateDocumentStructureRoleDescriptions() to check whether
+// deprecation is active, as it also requires
+// kAccessibilityMapToNewDocumentStructureClassNames to be enabled.
+AX_BASE_EXPORT BASE_DECLARE_FEATURE(
+    kAccessibilityDeprecateDocumentStructureRoleDescriptions);
+AX_BASE_EXPORT bool ShouldDeprecateDocumentStructureRoleDescriptions();
 
 // Expose the accessibility tree for views via an AXTree of AXNodes.
 AX_BASE_EXPORT BASE_DECLARE_FEATURE(kAccessibilityTreeForViews);
@@ -102,12 +148,6 @@ AX_BASE_EXPORT bool IsAccessibilityExposeSummaryAsHeadingEnabled();
 AX_BASE_EXPORT BASE_DECLARE_FEATURE(kExtensionManifestV3NetworkSpeechSynthesis);
 AX_BASE_EXPORT bool IsExtensionManifestV3NetworkSpeechSynthesisEnabled();
 
-// Expose document markers on inline text boxes in addition to
-// static nodes. (Note: This will make it possible for AXPosition in the browser
-// process to handle document markers, which will be platform agnositc)
-AX_BASE_EXPORT BASE_DECLARE_FEATURE(kUseAXPositionForDocumentMarkers);
-AX_BASE_EXPORT bool IsUseAXPositionForDocumentMarkersEnabled();
-
 // Randomly turn the accessibility engine on based on certain conditions. We do
 // not put this flag in chrome://flags so we can get the cleanest data possible.
 AX_BASE_EXPORT BASE_DECLARE_FEATURE(kAXRandomizedStressTests);
@@ -122,22 +162,21 @@ AX_BASE_EXPORT BASE_DECLARE_FEATURE(kAccessibilityOnScreenMode);
 // Returns true if the on screen AXMode is enabled.
 AX_BASE_EXPORT bool IsAccessibilityOnScreenAXModeEnabled();
 
-// Controls canvas accessibility mode.
+// Enables canvas accessibility.
 AX_BASE_EXPORT BASE_DECLARE_FEATURE(kAccessibilityCanvas);
-
-enum class CanvasAccessibilityMode {
-  kDisabled,
-  kBasic,     // Only rendered text.
-  kAdvanced,  // Rendered text + OCR.
-};
-
-AX_BASE_EXPORT CanvasAccessibilityMode GetCanvasAccessibilityMode();
+AX_BASE_EXPORT bool IsAccessibilityCanvasEnabled();
 
 // Controls whether canvas accessibility heuristic results are collected via
 // UKM.
 AX_BASE_EXPORT BASE_DECLARE_FEATURE(
     kEnableCollectAccessibilityHeuristicInCanvasUkm);
 AX_BASE_EXPORT bool IsCollectAccessibilityHeuristicInCanvasUkmEnabled();
+
+// Defers renderer accessibility actions, hit tests, image annotations,
+// Canvas2D, Autofill, and PDF accessibility updates until Blink layout, paint
+// properties, and accessibility state are clean.
+AX_BASE_EXPORT BASE_DECLARE_FEATURE(kAccessibilityAsyncActions);
+AX_BASE_EXPORT bool IsAccessibilityAsyncActionsEnabled();
 
 #if BUILDFLAG(IS_WIN)
 // This is a killswitch. Controls whether
@@ -199,9 +238,6 @@ AX_BASE_EXPORT bool IsAccessibilityShakeToLocateEnabled();
 AX_BASE_EXPORT BASE_DECLARE_FEATURE(kAccessibilityManifestV3ChromeVox);
 AX_BASE_EXPORT bool IsAccessibilityManifestV3EnabledForChromeVox();
 
-AX_BASE_EXPORT BASE_DECLARE_FEATURE(kAccessibilityManifestV3GoogleTts);
-AX_BASE_EXPORT bool IsAccessibilityManifestV3EnabledForGoogleTts();
-
 AX_BASE_EXPORT BASE_DECLARE_FEATURE(kAccessibilityChromeVoxJapaneseBraille);
 AX_BASE_EXPORT bool IsAccessibilityChromeVoxJapaneseBrailleEnabled();
 
@@ -216,6 +252,11 @@ AX_BASE_EXPORT bool IsAccessibilityHoverTextEnabled();
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
 #if BUILDFLAG(IS_ANDROID)
+
+// Clear `AccessibilityNodeInfo` cache on cross-document navigation to mitigate
+// memory leakage.
+AX_BASE_EXPORT BASE_DECLARE_FEATURE(kAccessibilityClearCacheOnCrossDocumentNav);
+AX_BASE_EXPORT bool IsAccessibilityClearCacheOnCrossDocumentNavEnabled();
 
 // When populating the AccessibilityNodeInfo on Android, Clank will insert Line
 // Separator U+2028 characters in the text to denote soft line breaks.
@@ -252,6 +293,14 @@ AX_BASE_EXPORT bool IsAccessibilityAndroidBackgroundThreadEnabled();
 AX_BASE_EXPORT BASE_DECLARE_FEATURE(kAccessibilitySelectionOffsetTypes);
 AX_BASE_EXPORT bool IsAccessibilitySelectionOffsetTypesEnabled();
 
+// Defers firing `TYPE_VIEW_TEXT_SELECTION_CHANGED` until the end of the
+// accessibility event batch on Android so `TYPE_VIEW_TEXT_CHANGED` is emitted
+// first, matching native Android `EditText` ordering.
+// TODO(crbug.com/535319660): Remove in M162 once verified on Stable.
+AX_BASE_EXPORT BASE_DECLARE_FEATURE(
+    kAccessibilityDeferDocumentSelectionChanged);
+AX_BASE_EXPORT bool IsAccessibilityDeferDocumentSelectionChangedEnabled();
+
 #endif  // BUILDFLAG(IS_ANDROID)
 
 // Controls the new native C++ implementation for Read Aloud,
@@ -266,6 +315,12 @@ AX_BASE_EXPORT bool IsReadAloudNativeEnabled();
 using ax::mojom::features::kReadAloudServerSynthesizer;
 AX_BASE_EXPORT bool IsReadAloudServerSynthesizerEnabled();
 
+// Controls local OS text-to-speech playback for Read Aloud, used as a fallback
+// when server synthesis is unavailable or when the user opts out of server
+// synthesis.
+using ax::mojom::features::kReadAloudSystemTtsFallback;
+AX_BASE_EXPORT bool IsReadAloudSystemTtsFallbackEnabled();
+
 #if !BUILDFLAG(IS_ANDROID)
 #if !BUILDFLAG(IS_CHROMEOS)
 // Shows the Page Colors control in chrome://settings/accessibility, which lets
@@ -274,11 +329,6 @@ AX_BASE_EXPORT bool IsReadAloudServerSynthesizerEnabled();
 AX_BASE_EXPORT BASE_DECLARE_FEATURE(kPageColorsSettings);
 AX_BASE_EXPORT bool IsPageColorsSettingsEnabled();
 #endif  // !BUILDFLAG(IS_CHROMEOS)
-
-// Identify and annotate the main node of the AXTree where one was not already
-// provided.
-AX_BASE_EXPORT BASE_DECLARE_FEATURE(kMainNodeAnnotations);
-AX_BASE_EXPORT bool IsMainNodeAnnotationsEnabled();
 
 // Enable Improved Read Aloud.
 AX_BASE_EXPORT BASE_DECLARE_FEATURE(kImprovedReadAloud);
@@ -310,9 +360,12 @@ AX_BASE_EXPORT BASE_DECLARE_FEATURE(kReadAnythingMenuShuffleExperiment);
 AX_BASE_EXPORT bool IsReadAnythingMenuShuffleExperimentEnabled();
 
 // Enable the experimental playback UI for Read Anything Read Aloud.
-AX_BASE_EXPORT BASE_DECLARE_FEATURE(
-    kReadAnythingReadAloudExperimentalPlaybackUi);
+using ax::mojom::features::kReadAnythingReadAloudExperimentalPlaybackUi;
 AX_BASE_EXPORT bool IsReadAnythingReadAloudExperimentalPlaybackUiEnabled();
+
+// Enable the "Other" free-text feedback view for AI Playback in Reading Mode.
+AX_BASE_EXPORT BASE_DECLARE_FEATURE(kReadAnythingAiPlaybackFeedbackOther);
+AX_BASE_EXPORT bool IsReadAnythingAiPlaybackFeedbackOtherEnabled();
 
 // Enable phrase highlighting in Read Anything Read Aloud.
 AX_BASE_EXPORT BASE_DECLARE_FEATURE(kReadAnythingReadAloudPhraseHighlighting);
@@ -322,9 +375,10 @@ AX_BASE_EXPORT bool IsReadAnythingReadAloudPhraseHighlightingEnabled();
 AX_BASE_EXPORT BASE_DECLARE_FEATURE(kReadAnythingOmniboxChip);
 AX_BASE_EXPORT bool IsReadAnythingOmniboxChipEnabled();
 
-// Enable the translate entrypoint for Read Anything.
-AX_BASE_EXPORT BASE_DECLARE_FEATURE(kReadAnythingTranslateEntryPoint);
-AX_BASE_EXPORT bool IsReadAnythingTranslateEntryPointEnabled();
+// Enable translating Reading Mode content and the translate entry point in
+// Reading Mode.
+AX_BASE_EXPORT BASE_DECLARE_FEATURE(kReadAnythingTranslation);
+AX_BASE_EXPORT bool IsReadAnythingTranslationEnabled();
 
 // Enable improved UI layouts and controls in Read Anything.
 AX_BASE_EXPORT BASE_DECLARE_FEATURE(kReadAnythingImprovedUi);
@@ -355,6 +409,12 @@ AX_BASE_EXPORT bool IsImmersiveReadAnythingPrintEnabled();
 // Enables the send feedback entry point for Reading Mode.
 AX_BASE_EXPORT BASE_DECLARE_FEATURE(kReadAnythingSendFeedback);
 AX_BASE_EXPORT bool IsReadAnythingSendFeedbackEnabled();
+
+// Enables logging metrics on how smart spacing would split long paragraphs in
+// reading mode. On by default, and only exists as a kill switch in case the
+// metrics cause crashes or slow down the panel.
+AX_BASE_EXPORT BASE_DECLARE_FEATURE(kReadAnythingSmartSpacingMetrics);
+AX_BASE_EXPORT bool IsReadAnythingSmartSpacingMetricsEnabled();
 
 // ScreenAI library's Main Content Extraction service is enabled.
 AX_BASE_EXPORT bool IsScreenAIMainContentExtractionEnabled();

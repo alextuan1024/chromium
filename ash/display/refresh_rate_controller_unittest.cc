@@ -8,6 +8,7 @@
 #include <optional>
 #include <vector>
 
+#include "ash/constants/ash_features.h"
 #include "ash/constants/ash_switches.h"
 #include "ash/shell.h"
 #include "ash/system/power/power_status.h"
@@ -16,16 +17,15 @@
 #include "base/memory/raw_ptr.h"
 #include "base/test/gmock_callback_support.h"
 #include "base/test/scoped_feature_list.h"
-#include "chromeos/ash/components/game_mode/game_mode_controller.h"
 #include "chromeos/dbus/power_manager/power_supply_properties.pb.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "ui/aura/window_tree_host.h"
+#include "ui/base/ui_base_features.h"
 #include "ui/compositor/compositor.h"
 #include "ui/display/manager/display_change_observer.h"
 #include "ui/display/manager/display_configurator.h"
 #include "ui/display/manager/display_manager.h"
 #include "ui/display/manager/test/action_logger.h"
-#include "ui/display/manager/test/action_logger_util.h"
 #include "ui/display/manager/test/fake_display_snapshot.h"
 #include "ui/display/manager/test/test_native_display_delegate.h"
 #include "ui/display/manager/util/display_manager_test_util.h"
@@ -43,14 +43,9 @@ using display::FakeDisplaySnapshot;
 using display::NativeDisplayDelegate;
 using display::test::ActionLogger;
 using display::test::TestNativeDisplayDelegate;
-using game_mode::GameModeController;
 using power_manager::PowerSupplyProperties;
 
-using ModeState = DisplayPerformanceModeController::ModeState;
 using DisplayStateList = display::DisplayConfigurator::DisplayStateList;
-using GameMode = ResourcedClient::GameMode;
-
-constexpr int kDefaultVsyncRateMin = 48;
 
 class MockNativeDisplayDelegate : public TestNativeDisplayDelegate {
  public:
@@ -113,7 +108,7 @@ std::unique_ptr<DisplaySnapshot> BuildDualRefreshPanelSnapshot(
 std::unique_ptr<DisplaySnapshot> BuildVrrPanelSnapshot(
     int64_t id,
     display::DisplayConnectionType type,
-    int vsync_rate_min = kDefaultVsyncRateMin) {
+    int vsync_rate_min) {
   return FakeDisplaySnapshot::Builder()
       .SetId(id)
       .SetType(type)
@@ -154,11 +149,8 @@ DisplayStateList SnapshotsToDisplayStateList(
 class RefreshRateControllerTest : public AshTestBase {
  public:
   RefreshRateControllerTest() {
-    scoped_features_.InitWithFeatures(
-        /*enabled_features=*/{ash::features::kSeamlessRefreshRateSwitching,
-                              ::features::kVariableRefreshRateAvailable,
-                              ::features::kEnableVariableRefreshRate},
-        /*disabled_features=*/{});
+    scoped_features_.InitAndEnableFeature(
+        features::kSeamlessRefreshRateSwitching);
   }
   RefreshRateControllerTest(const RefreshRateControllerTest&) = delete;
   RefreshRateControllerTest& operator=(const RefreshRateControllerTest&) =
@@ -173,15 +165,6 @@ class RefreshRateControllerTest : public AshTestBase {
         new testing::NiceMock<MockNativeDisplayDelegate>(logger_.get());
     display_manager()->configurator()->SetDelegateForTesting(
         std::unique_ptr<NativeDisplayDelegate>(native_display_delegate_));
-    game_mode_controller_ = std::make_unique<GameModeController>();
-    game_mode_controller_->set_game_mode_changed_callback(
-        base::BindRepeating([](aura::Window* window, GameMode game_mode) {
-          ash::Shell::Get()->refresh_rate_controller()->SetGameMode(
-              window, game_mode == GameMode::BOREALIS);
-        }));
-
-    performance_controller_ =
-        Shell::Get()->display_performance_mode_controller();
     controller_ = Shell::Get()->refresh_rate_controller();
     display_change_observer_ =
         std::make_unique<display::DisplayChangeObserver>(display_manager());
@@ -193,9 +176,7 @@ class RefreshRateControllerTest : public AshTestBase {
     display_manager()->configurator()->RemoveObserver(
         display_change_observer_.get());
     display_change_observer_.reset();
-    game_mode_controller_.reset();
     controller_ = nullptr;
-    performance_controller_ = nullptr;
     native_display_delegate_ = nullptr;
     AshTestBase::TearDown();
     logger_.reset();
@@ -222,12 +203,9 @@ class RefreshRateControllerTest : public AshTestBase {
   }
 
   std::unique_ptr<ActionLogger> logger_;
-  std::unique_ptr<GameModeController> game_mode_controller_;
   std::unique_ptr<display::DisplayChangeObserver> display_change_observer_;
   // Not owned.
   raw_ptr<RefreshRateController> controller_;
-  // Not owned.
-  raw_ptr<DisplayPerformanceModeController> performance_controller_;
   // Owned by DisplayConfigurator.
   raw_ptr<MockNativeDisplayDelegate> native_display_delegate_;
   base::test::ScopedFeatureList scoped_features_;
@@ -252,10 +230,8 @@ TEST_F(RefreshRateControllerTest, ThrottleStateSetAtConstruction) {
   base::CommandLine::ForCurrentProcess()->AppendSwitch(
       switches::kForceRefreshRateThrottle);
 
-  std::unique_ptr<RefreshRateController> controller =
-      std::make_unique<RefreshRateController>(
-          Shell::Get()->display_configurator(), PowerStatus::Get(),
-          performance_controller_);
+  auto controller = std::make_unique<RefreshRateController>(
+      Shell::Get()->display_configurator(), PowerStatus::Get());
 
   // Expect the state to be 60 Hz.
   {
@@ -263,6 +239,38 @@ TEST_F(RefreshRateControllerTest, ThrottleStateSetAtConstruction) {
     ASSERT_NE(snapshot, nullptr);
     ASSERT_NE(snapshot->current_mode(), nullptr);
     EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 60.f);
+  }
+}
+
+TEST_F(RefreshRateControllerTest,
+       ThrottleStateSetAtConstructionWithBatterySaver) {
+  constexpr int64_t kDisplayId = 12345;
+  std::vector<std::unique_ptr<DisplaySnapshot>> snapshots;
+  snapshots.push_back(BuildDualRefreshPanelSnapshot(
+      kDisplayId, display::DISPLAY_CONNECTION_TYPE_INTERNAL));
+  SetUpDisplays(std::move(snapshots));
+
+  // Enable Battery Saver while on AC without notifying the existing controller.
+  PowerStatus* power_status = PowerStatus::Get();
+  power_status->SetProtoForTesting(
+      BuildFakePowerSupplyProperties(PowerSupplyProperties::AC, 100.0f));
+  power_status->SetBatterySaverStateForTesting(true);
+  {
+    const DisplaySnapshot* snapshot = GetDisplaySnapshot(kDisplayId);
+    ASSERT_NE(snapshot, nullptr);
+    ASSERT_NE(snapshot->current_mode(), nullptr);
+    EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 120.0f);
+  }
+
+  // A newly constructed RefreshRateController should observe the active
+  // Battery Saver state immediately.
+  auto controller = std::make_unique<RefreshRateController>(
+      Shell::Get()->display_configurator(), power_status);
+  {
+    const DisplaySnapshot* snapshot = GetDisplaySnapshot(kDisplayId);
+    ASSERT_NE(snapshot, nullptr);
+    ASSERT_NE(snapshot->current_mode(), nullptr);
+    EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 60.0f);
   }
 }
 
@@ -301,8 +309,6 @@ TEST_F(RefreshRateControllerTest, ShouldThrottleWithBatterySaverMode) {
   snapshots.push_back(BuildDualRefreshPanelSnapshot(
       display_id, display::DISPLAY_CONNECTION_TYPE_INTERNAL));
   SetUpDisplays(std::move(snapshots));
-  std::unique_ptr<aura::Window> window(CreateTestWindowInShell(
-      {.bounds = GetPrimaryDisplay().work_area(), .window_id = 0}));
 
   // Expect the initial state to be 120 Hz.
   {
@@ -314,10 +320,11 @@ TEST_F(RefreshRateControllerTest, ShouldThrottleWithBatterySaverMode) {
 
   // Set power state to indicate the device is on AC, and
   // Battery Saver Mode is enabled.
-  PowerStatus::Get()->SetProtoForTesting(
-      BuildFakePowerSupplyProperties(PowerSupplyProperties::AC, 100.f));
-  PowerStatus::Get()->SetBatterySaverStateForTesting(true);
-  performance_controller_->OnPowerStatusChanged();
+  PowerStatus* power_status = PowerStatus::Get();
+  power_status->SetProtoForTesting(
+      BuildFakePowerSupplyProperties(PowerSupplyProperties::AC, 100.0f));
+  power_status->SetBatterySaverStateForTesting(true);
+  controller_->OnPowerStatusChanged();
 
   // Expect the new state to be 60Hz.
   {
@@ -327,20 +334,48 @@ TEST_F(RefreshRateControllerTest, ShouldThrottleWithBatterySaverMode) {
     EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 60.f);
   }
 
-  // Set the game mode to indicate the user is gaming.
-  game_mode_controller_->NotifySetGameMode(GameMode::BOREALIS,
-                                           ash::WindowState::Get(window.get()));
-
-  // Expect the new state to still be 60Hz.
+  // Disabling Battery Saver Mode while on AC should restore 120Hz.
+  power_status->SetBatterySaverStateForTesting(false);
+  controller_->OnPowerStatusChanged();
   {
     const DisplaySnapshot* snapshot = GetDisplaySnapshot(display_id);
     ASSERT_NE(snapshot, nullptr);
     ASSERT_NE(snapshot->current_mode(), nullptr);
-    EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 60.f);
+    EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 120.0f);
   }
 
-  game_mode_controller_->NotifySetGameMode(GameMode::OFF,
-                                           ash::WindowState::Get(window.get()));
+  // Enabling Battery Saver Mode on battery should throttle to 60Hz, and
+  // disabling it while still on battery should keep throttling active until AC
+  // is reconnected.
+  power_status->SetProtoForTesting(BuildFakePowerSupplyProperties(
+      PowerSupplyProperties::DISCONNECTED, 50.0f));
+  power_status->SetBatterySaverStateForTesting(true);
+  controller_->OnPowerStatusChanged();
+  {
+    const DisplaySnapshot* snapshot = GetDisplaySnapshot(display_id);
+    ASSERT_NE(snapshot, nullptr);
+    ASSERT_NE(snapshot->current_mode(), nullptr);
+    EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 60.0f);
+  }
+
+  power_status->SetBatterySaverStateForTesting(false);
+  controller_->OnPowerStatusChanged();
+  {
+    const DisplaySnapshot* snapshot = GetDisplaySnapshot(display_id);
+    ASSERT_NE(snapshot, nullptr);
+    ASSERT_NE(snapshot->current_mode(), nullptr);
+    EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 60.0f);
+  }
+
+  power_status->SetProtoForTesting(
+      BuildFakePowerSupplyProperties(PowerSupplyProperties::AC, 50.0f));
+  controller_->OnPowerStatusChanged();
+  {
+    const DisplaySnapshot* snapshot = GetDisplaySnapshot(display_id);
+    ASSERT_NE(snapshot, nullptr);
+    ASSERT_NE(snapshot->current_mode(), nullptr);
+    EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 120.0f);
+  }
 }
 
 TEST_F(RefreshRateControllerTest, ShouldThrottleOnBattery) {
@@ -370,201 +405,6 @@ TEST_F(RefreshRateControllerTest, ShouldThrottleOnBattery) {
     ASSERT_NE(snapshot->current_mode(), nullptr);
     EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 60.f);
   }
-}
-
-TEST_F(RefreshRateControllerTest,
-       ShouldNotThrottleForBorealisOnInternalDisplay) {
-  const int64_t display_id = GetPrimaryDisplay().id();
-  std::vector<std::unique_ptr<DisplaySnapshot>> snapshots;
-  snapshots.push_back(BuildDualRefreshPanelSnapshot(
-      display_id, display::DISPLAY_CONNECTION_TYPE_INTERNAL));
-  SetUpDisplays(std::move(snapshots));
-  std::unique_ptr<aura::Window> window(CreateTestWindowInShell(
-      {.bounds = GetPrimaryDisplay().work_area(), .window_id = 0}));
-
-  // Expect the initial state to be 120 Hz.
-  {
-    const DisplaySnapshot* snapshot = GetDisplaySnapshot(display_id);
-    ASSERT_NE(snapshot, nullptr);
-    ASSERT_NE(snapshot->current_mode(), nullptr);
-    EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 120.f);
-  }
-
-  // Set power state to indicate the device is on battery.
-  PowerStatus::Get()->SetProtoForTesting(BuildFakePowerSupplyProperties(
-      PowerSupplyProperties::DISCONNECTED, 80.0f));
-  controller_->OnPowerStatusChanged();
-
-  // Expect the new state to be 60 Hz.
-  {
-    const DisplaySnapshot* snapshot = GetDisplaySnapshot(display_id);
-    ASSERT_NE(snapshot, nullptr);
-    ASSERT_NE(snapshot->current_mode(), nullptr);
-    EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 60.f);
-  }
-
-  // Set the game mode to indicate the user is gaming.
-  game_mode_controller_->NotifySetGameMode(GameMode::BOREALIS,
-                                           ash::WindowState::Get(window.get()));
-
-  // Expect the new state to be 120 Hz.
-  {
-    const DisplaySnapshot* snapshot = GetDisplaySnapshot(display_id);
-    ASSERT_NE(snapshot, nullptr);
-    ASSERT_NE(snapshot->current_mode(), nullptr);
-    EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 120.f);
-  }
-
-  game_mode_controller_->NotifySetGameMode(GameMode::OFF,
-                                           ash::WindowState::Get(window.get()));
-}
-
-TEST_F(RefreshRateControllerTest,
-       ThrottlingUnaffectedForBorealisOnExternalDisplay) {
-  const int64_t internal_id = GetPrimaryDisplay().id();
-  const int64_t external_id = display::GetASynthesizedDisplayId();
-  std::vector<std::unique_ptr<DisplaySnapshot>> snapshots;
-  snapshots.push_back(BuildDualRefreshPanelSnapshot(
-      internal_id, display::DISPLAY_CONNECTION_TYPE_INTERNAL));
-  snapshots.push_back(BuildDualRefreshPanelSnapshot(
-      external_id, display::DISPLAY_CONNECTION_TYPE_HDMI));
-  SetUpDisplays(std::move(snapshots));
-  std::unique_ptr<aura::Window> window(CreateTestWindowInShell(
-      {.bounds = GetSecondaryDisplay().work_area(), .window_id = 0}));
-  ASSERT_EQ(display::Screen::Get()->GetDisplayNearestWindow(window.get()).id(),
-            external_id);
-
-  // Expect the initial state to be 120 Hz.
-  {
-    const DisplaySnapshot* snapshot = GetDisplaySnapshot(internal_id);
-    ASSERT_NE(snapshot, nullptr);
-    ASSERT_NE(snapshot->current_mode(), nullptr);
-    EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 120.f);
-  }
-
-  // Set power state to indicate the device is on battery.
-  PowerStatus::Get()->SetProtoForTesting(BuildFakePowerSupplyProperties(
-      PowerSupplyProperties::DISCONNECTED, 80.0f));
-  controller_->OnPowerStatusChanged();
-
-  // Expect the new state to be 60 Hz.
-  {
-    const DisplaySnapshot* snapshot = GetDisplaySnapshot(internal_id);
-    ASSERT_NE(snapshot, nullptr);
-    ASSERT_NE(snapshot->current_mode(), nullptr);
-    EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 60.f);
-  }
-
-  // Set the game mode to indicate the user is gaming on the external display.
-  game_mode_controller_->NotifySetGameMode(GameMode::BOREALIS,
-                                           ash::WindowState::Get(window.get()));
-
-  // Expect the state to be unaffected.
-  {
-    const DisplaySnapshot* snapshot = GetDisplaySnapshot(internal_id);
-    ASSERT_NE(snapshot, nullptr);
-    ASSERT_NE(snapshot->current_mode(), nullptr);
-    EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 60.f);
-  }
-
-  game_mode_controller_->NotifySetGameMode(GameMode::OFF,
-                                           ash::WindowState::Get(window.get()));
-}
-
-TEST_F(RefreshRateControllerTest, ThrottlingUpdatesWhenBorealisWindowMoves) {
-  const display::Display primary = GetPrimaryDisplay();
-  const int64_t secondary_id = display::GetASynthesizedDisplayId();
-  std::vector<std::unique_ptr<DisplaySnapshot>> snapshots;
-  snapshots.push_back(BuildDualRefreshPanelSnapshot(
-      primary.id(), display::DISPLAY_CONNECTION_TYPE_INTERNAL));
-  snapshots.push_back(BuildDualRefreshPanelSnapshot(
-      secondary_id, display::DISPLAY_CONNECTION_TYPE_HDMI));
-  SetUpDisplays(std::move(snapshots));
-  std::unique_ptr<aura::Window> window(CreateTestWindowInShell(
-      {.bounds = GetSecondaryDisplay().work_area(), .window_id = 0}));
-  ASSERT_EQ(display::Screen::Get()->GetDisplayNearestWindow(window.get()).id(),
-            secondary_id);
-
-  // Set power state to indicate the device is on battery.
-  PowerStatus::Get()->SetProtoForTesting(BuildFakePowerSupplyProperties(
-      PowerSupplyProperties::DISCONNECTED, 80.0f));
-  controller_->OnPowerStatusChanged();
-
-  // Set the game mode to indicate the user is gaming on the external display.
-  game_mode_controller_->NotifySetGameMode(GameMode::BOREALIS,
-                                           ash::WindowState::Get(window.get()));
-
-  // Expect the state to be 60Hz.
-  {
-    const DisplaySnapshot* snapshot = GetDisplaySnapshot(primary.id());
-    ASSERT_NE(snapshot, nullptr);
-    ASSERT_NE(snapshot->current_mode(), nullptr);
-    EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 60.f);
-  }
-
-  // Move the borealis window to the internal display.
-  window->SetBoundsInScreen(primary.work_area(), primary);
-  ASSERT_EQ(display::Screen::Get()->GetDisplayNearestWindow(window.get()).id(),
-            primary.id());
-
-  // Expect the new state to be 120 Hz.
-  {
-    const DisplaySnapshot* snapshot = GetDisplaySnapshot(primary.id());
-    ASSERT_NE(snapshot, nullptr);
-    ASSERT_NE(snapshot->current_mode(), nullptr);
-    EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 120.f);
-  }
-
-  game_mode_controller_->NotifySetGameMode(GameMode::OFF,
-                                           ash::WindowState::Get(window.get()));
-}
-
-TEST_F(RefreshRateControllerTest, ThrottlingUpdatesWhenDisplaysChange) {
-  const display::Display internal = GetPrimaryDisplay();
-  const int64_t external_id = display::GetASynthesizedDisplayId();
-  std::vector<std::unique_ptr<DisplaySnapshot>> snapshots;
-  snapshots.push_back(BuildDualRefreshPanelSnapshot(
-      internal.id(), display::DISPLAY_CONNECTION_TYPE_INTERNAL));
-  snapshots.push_back(BuildDualRefreshPanelSnapshot(
-      external_id, display::DISPLAY_CONNECTION_TYPE_HDMI));
-  SetUpDisplays(std::move(snapshots));
-  std::unique_ptr<aura::Window> window(CreateTestWindowInShell(
-      {.bounds = GetSecondaryDisplay().work_area(), .window_id = 0}));
-  ASSERT_EQ(display::Screen::Get()->GetDisplayNearestWindow(window.get()).id(),
-            external_id);
-
-  // Set power state to indicate the device is on battery.
-  PowerStatus::Get()->SetProtoForTesting(BuildFakePowerSupplyProperties(
-      PowerSupplyProperties::DISCONNECTED, 80.0f));
-  controller_->OnPowerStatusChanged();
-
-  // Set the game mode to indicate the user is gaming on the external display.
-  game_mode_controller_->NotifySetGameMode(GameMode::BOREALIS,
-                                           ash::WindowState::Get(window.get()));
-
-  // Expect the state to be 60Hz.
-  {
-    const DisplaySnapshot* snapshot = GetDisplaySnapshot(internal.id());
-    ASSERT_NE(snapshot, nullptr);
-    ASSERT_NE(snapshot->current_mode(), nullptr);
-    EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 60.f);
-  }
-
-  // Swap displays causing borealis window to move to the internal display.
-  SwapPrimaryDisplay();
-  ASSERT_EQ(display::Screen::Get()->GetDisplayNearestWindow(window.get()).id(),
-            internal.id());
-
-  // Expect the new state to be 120 Hz.
-  {
-    const DisplaySnapshot* snapshot = GetDisplaySnapshot(internal.id());
-    ASSERT_NE(snapshot, nullptr);
-    ASSERT_NE(snapshot->current_mode(), nullptr);
-    EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 120.f);
-  }
-
-  game_mode_controller_->NotifySetGameMode(GameMode::OFF,
-                                           ash::WindowState::Get(window.get()));
 }
 
 TEST_F(RefreshRateControllerTest, ShouldNotThrottleExternalDisplay) {
@@ -623,256 +463,6 @@ TEST_F(RefreshRateControllerTest, ShouldThrottleOnUSBCharger) {
     ASSERT_NE(snapshot->current_mode(), nullptr);
     EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 60.f);
   }
-}
-
-TEST_F(RefreshRateControllerTest, ShouldEnableVrrForBorealis) {
-  const int64_t internal_id = GetPrimaryDisplay().id();
-  const int64_t external_id = display::GetASynthesizedDisplayId();
-  std::vector<std::unique_ptr<DisplaySnapshot>> snapshots;
-  snapshots.push_back(BuildVrrPanelSnapshot(
-      internal_id, display::DISPLAY_CONNECTION_TYPE_INTERNAL));
-  snapshots.push_back(BuildVrrPanelSnapshot(
-      external_id, display::DISPLAY_CONNECTION_TYPE_HDMI));
-  SetUpDisplays(std::move(snapshots));
-  std::unique_ptr<aura::Window> window(CreateTestWindowInShell(
-      {.bounds = GetPrimaryDisplay().work_area(), .window_id = 0}));
-  ASSERT_EQ(display::Screen::Get()->GetDisplayNearestWindow(window.get()).id(),
-            internal_id);
-
-  // Expect VRR to be initially disabled.
-  {
-    const DisplaySnapshot* internal_snapshot = GetDisplaySnapshot(internal_id);
-    ASSERT_NE(internal_snapshot, nullptr);
-    ASSERT_TRUE(internal_snapshot->IsVrrCapable());
-    EXPECT_FALSE(internal_snapshot->IsVrrEnabled());
-    EXPECT_EQ(base::Hertz(kDefaultVsyncRateMin),
-              GetCompositorForDisplayId(internal_id)
-                  ->max_vsync_interval_for_testing());
-    EXPECT_EQ(display::VariableRefreshRateState::kVrrDisabled,
-              GetCompositorForDisplayId(internal_id)->vrr_state_for_testing());
-
-    const DisplaySnapshot* external_snapshot = GetDisplaySnapshot(external_id);
-    ASSERT_NE(external_snapshot, nullptr);
-    ASSERT_TRUE(external_snapshot->IsVrrCapable());
-    EXPECT_FALSE(external_snapshot->IsVrrEnabled());
-    EXPECT_EQ(base::Hertz(kDefaultVsyncRateMin),
-              GetCompositorForDisplayId(internal_id)
-                  ->max_vsync_interval_for_testing());
-    EXPECT_EQ(display::VariableRefreshRateState::kVrrDisabled,
-              GetCompositorForDisplayId(external_id)->vrr_state_for_testing());
-  }
-
-  // Set the game mode to indicate the user is gaming.
-  game_mode_controller_->NotifySetGameMode(GameMode::BOREALIS,
-                                           ash::WindowState::Get(window.get()));
-
-  // Expect the new state to have VRR enabled on the Borealis display only.
-  {
-    const DisplaySnapshot* internal_snapshot = GetDisplaySnapshot(internal_id);
-    ASSERT_NE(internal_snapshot, nullptr);
-    EXPECT_TRUE(internal_snapshot->IsVrrEnabled());
-    EXPECT_EQ(base::Hertz(kDefaultVsyncRateMin),
-              GetCompositorForDisplayId(internal_id)
-                  ->max_vsync_interval_for_testing());
-    EXPECT_EQ(display::VariableRefreshRateState::kVrrEnabled,
-              GetCompositorForDisplayId(internal_id)->vrr_state_for_testing());
-
-    const DisplaySnapshot* external_snapshot = GetDisplaySnapshot(external_id);
-    ASSERT_NE(external_snapshot, nullptr);
-    EXPECT_FALSE(external_snapshot->IsVrrEnabled());
-    EXPECT_EQ(base::Hertz(kDefaultVsyncRateMin),
-              GetCompositorForDisplayId(internal_id)
-                  ->max_vsync_interval_for_testing());
-    EXPECT_EQ(display::VariableRefreshRateState::kVrrDisabled,
-              GetCompositorForDisplayId(external_id)->vrr_state_for_testing());
-  }
-
-  // Reset the game mode.
-  game_mode_controller_->NotifySetGameMode(GameMode::OFF,
-                                           ash::WindowState::Get(window.get()));
-
-  // Expect the new state to have VRR disabled.
-  {
-    const DisplaySnapshot* internal_snapshot = GetDisplaySnapshot(internal_id);
-    ASSERT_NE(internal_snapshot, nullptr);
-    EXPECT_FALSE(internal_snapshot->IsVrrEnabled());
-    EXPECT_EQ(base::Hertz(kDefaultVsyncRateMin),
-              GetCompositorForDisplayId(internal_id)
-                  ->max_vsync_interval_for_testing());
-    EXPECT_EQ(display::VariableRefreshRateState::kVrrDisabled,
-              GetCompositorForDisplayId(internal_id)->vrr_state_for_testing());
-
-    const DisplaySnapshot* external_snapshot = GetDisplaySnapshot(external_id);
-    ASSERT_NE(external_snapshot, nullptr);
-    EXPECT_FALSE(external_snapshot->IsVrrEnabled());
-    EXPECT_EQ(base::Hertz(kDefaultVsyncRateMin),
-              GetCompositorForDisplayId(internal_id)
-                  ->max_vsync_interval_for_testing());
-    EXPECT_EQ(display::VariableRefreshRateState::kVrrDisabled,
-              GetCompositorForDisplayId(external_id)->vrr_state_for_testing());
-  }
-
-  game_mode_controller_->NotifySetGameMode(GameMode::OFF,
-                                           ash::WindowState::Get(window.get()));
-}
-
-TEST_F(RefreshRateControllerTest, ShouldDisableVrrWithBatterySaverMode) {
-  const int64_t display_id = GetPrimaryDisplay().id();
-  std::vector<std::unique_ptr<DisplaySnapshot>> snapshots;
-  snapshots.push_back(BuildVrrPanelSnapshot(
-      display_id, display::DISPLAY_CONNECTION_TYPE_INTERNAL));
-  SetUpDisplays(std::move(snapshots));
-  std::unique_ptr<aura::Window> window(CreateTestWindowInShell(
-      {.bounds = GetPrimaryDisplay().work_area(), .window_id = 0}));
-
-  // Set the game mode to indicate the user is gaming.
-  game_mode_controller_->NotifySetGameMode(GameMode::BOREALIS,
-                                           ash::WindowState::Get(window.get()));
-
-  // Expect the initial state to have VRR enabled.
-  {
-    const DisplaySnapshot* snapshot = GetDisplaySnapshot(display_id);
-    ASSERT_NE(snapshot, nullptr);
-    ASSERT_TRUE(snapshot->IsVrrCapable());
-    EXPECT_TRUE(snapshot->IsVrrEnabled());
-    EXPECT_EQ(base::Hertz(kDefaultVsyncRateMin),
-              GetCompositorForDisplayId(display_id)
-                  ->max_vsync_interval_for_testing());
-    EXPECT_EQ(display::VariableRefreshRateState::kVrrEnabled,
-              GetCompositorForDisplayId(display_id)->vrr_state_for_testing());
-  }
-
-  // Set power state to indicate the device is on AC, and
-  // Battery Saver Mode is enabled.
-  PowerStatus::Get()->SetProtoForTesting(
-      BuildFakePowerSupplyProperties(PowerSupplyProperties::AC, 100.f));
-  PowerStatus::Get()->SetBatterySaverStateForTesting(true);
-  performance_controller_->OnPowerStatusChanged();
-
-  // Expect the new state to have VRR disabled.
-  {
-    const DisplaySnapshot* snapshot = GetDisplaySnapshot(display_id);
-    ASSERT_NE(snapshot, nullptr);
-    EXPECT_FALSE(snapshot->IsVrrEnabled());
-    EXPECT_EQ(base::Hertz(kDefaultVsyncRateMin),
-              GetCompositorForDisplayId(display_id)
-                  ->max_vsync_interval_for_testing());
-    EXPECT_EQ(display::VariableRefreshRateState::kVrrDisabled,
-              GetCompositorForDisplayId(display_id)->vrr_state_for_testing());
-  }
-
-  game_mode_controller_->NotifySetGameMode(GameMode::OFF,
-                                           ash::WindowState::Get(window.get()));
-}
-
-TEST_F(RefreshRateControllerTest, VrrUpdatesWhenBorealisWindowMoves) {
-  constexpr int kVsyncRateMinInternal = 48;
-  constexpr int kVsyncRateMinExternal = 40;
-
-  const display::Display internal = GetPrimaryDisplay();
-  const int64_t external_id = display::GetASynthesizedDisplayId();
-  std::vector<std::unique_ptr<DisplaySnapshot>> snapshots;
-  snapshots.push_back(BuildVrrPanelSnapshot(
-      internal.id(), display::DISPLAY_CONNECTION_TYPE_INTERNAL,
-      kVsyncRateMinInternal));
-  snapshots.push_back(
-      BuildVrrPanelSnapshot(external_id, display::DISPLAY_CONNECTION_TYPE_HDMI,
-                            kVsyncRateMinExternal));
-  SetUpDisplays(std::move(snapshots));
-  const display::Display external = GetSecondaryDisplay();
-  std::unique_ptr<aura::Window> window(CreateTestWindowInShell(
-      {.bounds = internal.work_area(), .window_id = 0}));
-  ASSERT_EQ(display::Screen::Get()->GetDisplayNearestWindow(window.get()).id(),
-            internal.id());
-
-  // Expect VRR to be initially disabled.
-  {
-    const DisplaySnapshot* internal_snapshot =
-        GetDisplaySnapshot(internal.id());
-    ASSERT_NE(internal_snapshot, nullptr);
-    ASSERT_TRUE(internal_snapshot->IsVrrCapable());
-    EXPECT_FALSE(internal_snapshot->IsVrrEnabled());
-    EXPECT_EQ(base::Hertz(kVsyncRateMinInternal),
-              GetCompositorForDisplayId(internal.id())
-                  ->max_vsync_interval_for_testing());
-    EXPECT_EQ(
-        display::VariableRefreshRateState::kVrrDisabled,
-        GetCompositorForDisplayId(internal.id())->vrr_state_for_testing());
-
-    const DisplaySnapshot* external_snapshot =
-        GetDisplaySnapshot(external.id());
-    ASSERT_NE(external_snapshot, nullptr);
-    ASSERT_TRUE(external_snapshot->IsVrrCapable());
-    EXPECT_FALSE(external_snapshot->IsVrrEnabled());
-    EXPECT_EQ(base::Hertz(kVsyncRateMinExternal),
-              GetCompositorForDisplayId(external.id())
-                  ->max_vsync_interval_for_testing());
-    EXPECT_EQ(
-        display::VariableRefreshRateState::kVrrDisabled,
-        GetCompositorForDisplayId(external.id())->vrr_state_for_testing());
-  }
-
-  // Set the game mode to indicate the user is gaming on the internal display.
-  game_mode_controller_->NotifySetGameMode(GameMode::BOREALIS,
-                                           ash::WindowState::Get(window.get()));
-
-  // Expect the new state to have VRR enabled on the internal display only.
-  {
-    const DisplaySnapshot* internal_snapshot =
-        GetDisplaySnapshot(internal.id());
-    ASSERT_NE(internal_snapshot, nullptr);
-    EXPECT_TRUE(internal_snapshot->IsVrrEnabled());
-    EXPECT_EQ(base::Hertz(kVsyncRateMinInternal),
-              GetCompositorForDisplayId(internal.id())
-                  ->max_vsync_interval_for_testing());
-    EXPECT_EQ(
-        display::VariableRefreshRateState::kVrrEnabled,
-        GetCompositorForDisplayId(internal.id())->vrr_state_for_testing());
-
-    const DisplaySnapshot* external_snapshot =
-        GetDisplaySnapshot(external.id());
-    ASSERT_NE(external_snapshot, nullptr);
-    EXPECT_FALSE(external_snapshot->IsVrrEnabled());
-    EXPECT_EQ(base::Hertz(kVsyncRateMinExternal),
-              GetCompositorForDisplayId(external.id())
-                  ->max_vsync_interval_for_testing());
-    EXPECT_EQ(
-        display::VariableRefreshRateState::kVrrDisabled,
-        GetCompositorForDisplayId(external.id())->vrr_state_for_testing());
-  }
-
-  // Move borealis window to the external display.
-  window->SetBoundsInScreen(external.work_area(), external);
-  ASSERT_EQ(display::Screen::Get()->GetDisplayNearestWindow(window.get()).id(),
-            external.id());
-
-  // Expect the new state to have VRR enabled on the external display only.
-  {
-    const DisplaySnapshot* internal_snapshot =
-        GetDisplaySnapshot(internal.id());
-    ASSERT_NE(internal_snapshot, nullptr);
-    EXPECT_FALSE(internal_snapshot->IsVrrEnabled());
-    EXPECT_EQ(base::Hertz(kVsyncRateMinInternal),
-              GetCompositorForDisplayId(internal.id())
-                  ->max_vsync_interval_for_testing());
-    EXPECT_EQ(
-        display::VariableRefreshRateState::kVrrDisabled,
-        GetCompositorForDisplayId(internal.id())->vrr_state_for_testing());
-
-    const DisplaySnapshot* external_snapshot =
-        GetDisplaySnapshot(external.id());
-    ASSERT_NE(external_snapshot, nullptr);
-    EXPECT_TRUE(external_snapshot->IsVrrEnabled());
-    EXPECT_EQ(base::Hertz(kVsyncRateMinExternal),
-              GetCompositorForDisplayId(external.id())
-                  ->max_vsync_interval_for_testing());
-    EXPECT_EQ(
-        display::VariableRefreshRateState::kVrrEnabled,
-        GetCompositorForDisplayId(external.id())->vrr_state_for_testing());
-  }
-
-  game_mode_controller_->NotifySetGameMode(GameMode::OFF,
-                                           ash::WindowState::Get(window.get()));
 }
 
 TEST_F(RefreshRateControllerTest,
@@ -939,9 +529,9 @@ TEST_F(RefreshRateControllerTest, SeamlessRefreshRatesChanged) {
     EXPECT_EQ(snapshot->current_mode()->refresh_rate(), 120.f);
   }
 
-  // Set PowerSaver mode, which will prefer a throttled refresh rate.
-  controller_->OnDisplayPerformanceModeChanged(
-      DisplayPerformanceModeController::ModeState::kPowerSaver);
+  // Enable Battery Saver mode, which will prefer a throttled refresh rate.
+  PowerStatus::Get()->SetBatterySaverStateForTesting(true);
+  controller_->OnPowerStatusChanged();
 
   // Expect the state to be 120Hz, since there are no downclock modes.
   {

@@ -27,9 +27,11 @@
 #include "third_party/blink/renderer/core/html/parser/html_construction_site.h"
 
 #include <algorithm>
+#include <ranges>
 
 #include "base/compiler_specific.h"
 #include "base/notreached.h"
+#include "third_party/blink/renderer/core/dom/active_template_mutation_scope.h"
 #include "third_party/blink/renderer/core/dom/comment.h"
 #include "third_party/blink/renderer/core/dom/container_node.h"
 #include "third_party/blink/renderer/core/dom/document.h"
@@ -39,6 +41,7 @@
 #include "third_party/blink/renderer/core/dom/element_traversal.h"
 #include "third_party/blink/renderer/core/dom/node.h"
 #include "third_party/blink/renderer/core/dom/parser_content_policy.h"
+#include "third_party/blink/renderer/core/dom/patch_marker_map.h"
 #include "third_party/blink/renderer/core/dom/processing_instruction.h"
 #include "third_party/blink/renderer/core/dom/shadow_root.h"
 #include "third_party/blink/renderer/core/dom/template_content_document_fragment.h"
@@ -97,7 +100,20 @@ void HTMLConstructionSite::SetAttributes(Element* element,
   if (!is_scripting_content_allowed_) {
     element->StripScriptingAttributes(token->Attributes());
   }
-  element->ParserSetAttributes(token->Attributes());
+  // If a synchronous custom element constructor already ran on `element`, it
+  // may have manipulated attributes, children, or tree connectivity, so
+  // ParserSetAttributes() is no longer safe. This only happens for customized
+  // built-in elements (is="...") in InsertHTMLHtmlStartTagBeforeHTML and
+  // InsertScriptElement, and can be removed if customized built-in elements are
+  // removed.
+  if (element->GetCustomElementState() == CustomElementState::kCustom ||
+      element->GetCustomElementState() == CustomElementState::kFailed) {
+    for (const auto& attribute : token->Attributes()) {
+      element->setAttribute(attribute.GetName(), attribute.Value());
+    }
+  } else {
+    element->ParserSetAttributes(token->Attributes());
+  }
   if (token->HasDuplicateAttribute()) {
     // UseCounter is not free, and only the first call matters. Only call to it
     // if necessary.
@@ -190,8 +206,12 @@ static String TryCanonicalizeString(const StringView& string,
                                            RecomputeMode::kRecomputeIfNeeded);
 }
 
-static inline void Insert(HTMLConstructionSite::InsertionLocation location,
-                          Node* child) {
+void HTMLConstructionSite::Insert(
+    InsertionLocation location,
+    Node* child,
+    std::optional<V8MutationRecordActiveTemplateStatus::Enum>
+        active_template_status,
+    ActiveTemplateInvocation* active_template_invocation) {
   if (!location.IsValid()) {
     return;
   }
@@ -215,13 +235,23 @@ static inline void Insert(HTMLConstructionSite::InsertionLocation location,
     }
   }
 
+  V8MutationRecordActiveTemplateStatus::Enum status =
+      active_template_status.value_or(
+          V8MutationRecordActiveTemplateStatus::Enum::kUpdate);
+  ActiveTemplateInvocation* invocation =
+      active_template_status ? active_template_invocation
+                             : CurrentActiveTemplateInvocation(child);
+
   // https://html.spec.whatwg.org/C/#insert-a-foreign-element
   // 3.1, (3) Push (pop) an element queue
   CEReactionsScope reactions(child->GetDocument().GetAgent().isolate());
-  if (location.next_child) {
-    location.parent->ParserInsertBefore(child, *location.next_child);
-  } else {
-    location.parent->ParserAppendChild(child);
+  {
+    ActiveTemplateMutationScope template_scope(status, invocation);
+    if (location.next_child) {
+      location.parent->ParserInsertBefore(child, *location.next_child);
+    } else {
+      location.parent->ParserAppendChild(child);
+    }
   }
 }
 
@@ -267,6 +297,9 @@ void HTMLConstructionSite::FlushPendingText() {
                              ? location.next_child->previousSibling()
                              : location.parent->lastChild();
   if (auto* previous_text = DynamicTo<Text>(previous_child)) {
+    ActiveTemplateMutationScope template_scope(
+        V8MutationRecordActiveTemplateStatus::Enum::kUpdate,
+        CurrentActiveTemplateInvocation());
     previous_text->ParserAppendData(child->data());
   } else {
     Insert(location, child);
@@ -276,6 +309,9 @@ void HTMLConstructionSite::FlushPendingText() {
 
 bool HTMLConstructionSite::ShouldInsertChild(const InsertionLocation& location,
                                              Node* child) {
+  if (!location.IsValid()) {
+    return false;
+  }
   auto* parent_doc = DynamicTo<Document>(location.parent);
   if ((!parent_doc || parent_doc->documentElement()) && sanitizer_) {
     if (!sanitizer_->Sanitize(child)) {
@@ -300,9 +336,40 @@ Sanitizer::Action HTMLConstructionSite::SanitizeAndReturnAction(
   return sanitizer_->SanitizeAndReturnAction(node);
 }
 
-void HTMLConstructionSite::Attach(InsertionLocation location,
-                                  Node* child,
-                                  bool self_closing) {
+ActiveTemplateInvocation* HTMLConstructionSite::CurrentActiveTemplateInvocation(
+    Node* node_being_inserted) const {
+  if (open_elements_.OpenTemplates().empty() ||
+      !RuntimeEnabledFeatures::MutationObserverActiveTemplateEnabled()) {
+    return nullptr;
+  }
+  for (const auto& item : std::views::reverse(open_elements_.OpenTemplates())) {
+    if (node_being_inserted && item->GetNode() == node_being_inserted) {
+      continue;
+    }
+    auto* template_element = DynamicTo<HTMLTemplateElement>(item->GetNode());
+    if (!template_element) {
+      continue;
+    }
+    if (Patch* patch = template_element->GetPatch()) {
+      if (!patch->IsExternal()) {
+        return patch->invocation();
+      }
+      return nullptr;
+    }
+    if (!template_element->IsShadowRootModeTemplate()) {
+      return nullptr;
+    }
+  }
+  return nullptr;
+}
+
+void HTMLConstructionSite::Attach(
+    InsertionLocation location,
+    Node* child,
+    bool self_closing,
+    std::optional<V8MutationRecordActiveTemplateStatus::Enum>
+        active_template_status,
+    ActiveTemplateInvocation* active_template_invocation) {
   auto* element = DynamicTo<Element>(child);
   DCHECK(is_scripting_content_allowed_ || !element ||
          !element->IsScriptElement());
@@ -325,12 +392,26 @@ void HTMLConstructionSite::Attach(InsertionLocation location,
   }
 
   FlushPendingText();
-  Insert(adjusted_location, child);
-
-  if (auto* element_child = DynamicTo<Element>(child)) {
-    element_child->BeginParsingChildren();
-    if (self_closing) {
-      element_child->FinishParsingChildren();
+  if (RuntimeEnabledFeatures::HTMLParserTrackOpenElementsEnabled()) {
+    // Mark the element as being parsed before inserting it so InsertedInto()
+    // (and IdTargetObserver callbacks) can distinguish open parser elements
+    // from complete ones.
+    if (element) {
+      element->BeginParsingChildren();
+    }
+    Insert(adjusted_location, child, active_template_status,
+           active_template_invocation);
+    if (element && self_closing) {
+      element->FinishParsingChildren();
+    }
+  } else {
+    Insert(adjusted_location, child, active_template_status,
+           active_template_invocation);
+    if (element) {
+      element->BeginParsingChildren();
+      if (self_closing) {
+        element->FinishParsingChildren();
+      }
     }
   }
 }
@@ -371,6 +452,7 @@ HTMLConstructionSite::HTMLConstructionSite(
       attachment_root_(fragment_target && fragment_target->IsDocumentFragment()
                            ? fragment_target
                            : static_cast<ContainerNode*>(&document)),
+      context_element_(context_element),
       root_insertion_point_(root_insertion_point),
       parser_content_policy_(parser_content_policy),
       is_scripting_content_allowed_(
@@ -405,6 +487,7 @@ void HTMLConstructionSite::Trace(Visitor* visitor) const {
   visitor->Trace(reentry_permit_);
   visitor->Trace(document_);
   visitor->Trace(attachment_root_);
+  visitor->Trace(context_element_);
   visitor->Trace(root_insertion_point_);
   visitor->Trace(head_);
   visitor->Trace(form_);
@@ -413,6 +496,7 @@ void HTMLConstructionSite::Trace(Visitor* visitor) const {
   visitor->Trace(pending_text_);
   visitor->Trace(custom_element_registry_);
   visitor->Trace(sanitizer_);
+  visitor->Trace(fragment_patch_markers_);
 }
 
 void HTMLConstructionSite::Detach() {
@@ -422,6 +506,8 @@ void HTMLConstructionSite::Detach() {
   pending_text_.Discard();
   document_ = nullptr;
   attachment_root_ = nullptr;
+  context_element_ = nullptr;
+  fragment_patch_markers_ = nullptr;
 }
 
 HTMLFormElement* HTMLConstructionSite::TakeForm() {
@@ -440,6 +526,9 @@ void HTMLConstructionSite::InsertHTMLHtmlStartTagBeforeHTML(
     element = To<HTMLHtmlElement>(document_->CreateElement(
         html_names::kHTMLTag, GetCreateElementFlags(), is_attribute->Value(),
         CustomElementRegistry::DefaultRegistry(*document_)));
+    if (!attachment_root_) {
+      return;
+    }
   } else {
     element = MakeGarbageCollected<HTMLHtmlElement>(*document_);
   }
@@ -709,12 +798,7 @@ ProcessingInstruction* CreateProcessingInstructionFromToken(
 
 HTMLConstructionSite::InsertionLocation
 HTMLConstructionSite::CurrentInsertionLocation() {
-  return (CurrentIsRootNode() && root_insertion_point_)
-             ? InsertionLocation{root_insertion_point_->target.Get(),
-                                 root_insertion_point_->ref_node
-                                     ? root_insertion_point_->ref_node.Get()
-                                     : nullptr}
-             : InsertionLocation{CurrentNode(), nullptr};
+  return InsertionLocation{CurrentNode(), nullptr};
 }
 
 // Returns true if `item` is an open element that the sanitizer replaces with
@@ -731,6 +815,9 @@ static bool IsUnwrappedBySanitizer(StreamingSanitizer* sanitizer,
 
 HTMLConstructionSite::InsertionLocation
 HTMLConstructionSite::AdjustInsertionLocation(InsertionLocation location) {
+  if (root_insertion_point_ && root_insertion_point_->IsAborted()) {
+    return {nullptr, nullptr};
+  }
   if (IsEmpty()) {
     return location;
   }
@@ -753,29 +840,58 @@ HTMLConstructionSite::AdjustInsertionLocation(InsertionLocation location) {
   }
 
   CHECK(RuntimeEnabledFeatures::NewHTMLSettingMethodsEnabled());
+  if (!root_insertion_point_->CheckValid()) {
+    return {nullptr, nullptr};
+  }
   location.parent = root_insertion_point_->target.Get();
   location.next_child = root_insertion_point_->ref_node.Get();
   return location;
 }
 
+void HTMLConstructionSite::AttachProcessingInstruction(
+    InsertionLocation location,
+    ProcessingInstruction* pi) {
+  Attach(location, pi);
+  if (RuntimeEnabledFeatures::HTMLPatchingMarkerMapEnabled() &&
+      is_parsing_fragment_ && !root_insertion_point_ && pi->parentNode() &&
+      !pi->IsInTreeScope() && !pi->PatchMarkerName().empty()) {
+    if (!fragment_patch_markers_) {
+      fragment_patch_markers_ = MakeGarbageCollected<PatchMarkerMap>();
+    }
+    fragment_patch_markers_->Add(*pi);
+  }
+}
+
+std::optional<const PatchMarkerMap*>
+HTMLConstructionSite::FragmentPatchMarkersForLookup() const {
+  if (!RuntimeEnabledFeatures::HTMLPatchingMarkerMapEnabled() ||
+      !is_parsing_fragment_ || root_insertion_point_) {
+    return std::nullopt;
+  }
+  return fragment_patch_markers_.Get();
+}
+
 void HTMLConstructionSite::InsertProcessingInstruction(AtomicHTMLToken* token) {
   DCHECK_EQ(token->GetType(), HTMLToken::kProcessingInstruction);
-  Attach(CurrentInsertionLocation(), CreateProcessingInstructionFromToken(
-                                         token, OwnerDocumentForCurrentNode()));
+  AttachProcessingInstruction(CurrentInsertionLocation(),
+                              CreateProcessingInstructionFromToken(
+                                  token, OwnerDocumentForCurrentNode()));
 }
 
 void HTMLConstructionSite::InsertProcessingInstructionOnDocument(
     AtomicHTMLToken* token) {
   DCHECK_EQ(token->GetType(), HTMLToken::kProcessingInstruction);
-  Attach(attachment_root_,
-         CreateProcessingInstructionFromToken(token, *document_));
+  AttachProcessingInstruction(
+      {attachment_root_, nullptr},
+      CreateProcessingInstructionFromToken(token, *document_));
 }
 
 void HTMLConstructionSite::InsertProcessingInstructionOnHTMLHtmlElement(
     AtomicHTMLToken* token) {
   DCHECK_EQ(token->GetType(), HTMLToken::kProcessingInstruction);
-  Attach(open_elements_.RootNode(),
-         CreateProcessingInstructionFromToken(token, *document_));
+  AttachProcessingInstruction(
+      {open_elements_.RootNode(), nullptr},
+      CreateProcessingInstructionFromToken(token, *document_));
 }
 
 void HTMLConstructionSite::InsertComment(AtomicHTMLToken* token) {
@@ -842,8 +958,9 @@ void HTMLConstructionSite::InsertHTMLTemplateElement(
   // Shadow Root (has a valid attribute value and parent element), then the
   // template is only added to the stack of open elements, but is not attached
   // to the DOM tree.
-  auto* template_element = To<HTMLTemplateElement>(
-      CreateElement(token, html_names::xhtmlNamespaceURI));
+  bool is_customized_builtin = false;
+  auto* template_element = To<HTMLTemplateElement>(CreateElement(
+      token, html_names::xhtmlNamespaceURI, &is_customized_builtin));
 
   AtomicString patch_target =
       template_element->FastGetAttribute(html_names::kForAttr);
@@ -916,9 +1033,18 @@ void HTMLConstructionSite::InsertHTMLTemplateElement(
 
   HTMLStackItem* stack_item = HTMLStackItem::Create(template_element, token);
 
-  auto current_insertion_location = CurrentInsertionLocation();
-  open_elements_.Push(stack_item);
   if (!should_attach_template) {
+    open_elements_.Push(stack_item);
+    return;
+  }
+  if (!patch_target.IsNull()) {
+    FlushPendingText();
+  }
+  auto unadjusted_insertion_location = CurrentInsertionLocation();
+  auto current_insertion_location =
+      AdjustInsertionLocation(unadjusted_insertion_location);
+  open_elements_.Push(stack_item);
+  if (!current_insertion_location.IsValid()) {
     return;
   }
 
@@ -935,8 +1061,10 @@ void HTMLConstructionSite::InsertHTMLTemplateElement(
     patch_content_policy = kAllowScriptingContentAndMarkAsParserInserted;
   }
   if (Patch* patch = Patch::Prepare(current_insertion_location.parent,
-                                    patch_target, template_element,
-                                    sanitizer_.Get(), patch_content_policy)) {
+                                    context_element_.Get(), patch_target,
+                                    *template_element, is_customized_builtin,
+                                    sanitizer_.Get(), patch_content_policy,
+                                    FragmentPatchMarkersForLookup())) {
     UseCounter::Count(OwnerDocumentForCurrentNode(), WebFeature::kHTMLPatching);
     template_element->SetPatch(patch);
 
@@ -945,9 +1073,32 @@ void HTMLConstructionSite::InsertHTMLTemplateElement(
     }
 
     CHECK(RuntimeEnabledFeatures::DeclarativeFragmentEnabled());
+    Attach(unadjusted_insertion_location, template_element);
+    return;
   }
 
-  Attach(current_insertion_location, template_element);
+  const bool has_external_src =
+      RuntimeEnabledFeatures::DeclarativeFragmentEnabled() &&
+      !template_element->FastGetAttribute(html_names::kSrcAttr).empty();
+  if (!patch_target.empty() && !has_external_src &&
+      RuntimeEnabledFeatures::MutationObserverActiveTemplateEnabled()) {
+    ContainerNode* target_parent = current_insertion_location.parent;
+    while (auto* tmpl = DynamicTo<HTMLTemplateElement>(target_parent)) {
+      Patch* outer_patch = tmpl->GetPatch();
+      target_parent = (outer_patch && !outer_patch->IsExternal())
+                          ? outer_patch->parent()
+                          : tmpl->InsertionTarget();
+    }
+    ActiveTemplateInvocation* abort_invocation =
+        ActiveTemplateInvocation::Create(template_element, target_parent);
+    Attach(unadjusted_insertion_location, template_element,
+           /*self_closing=*/false,
+           V8MutationRecordActiveTemplateStatus::Enum::kAbort,
+           abort_invocation);
+    return;
+  }
+
+  Attach(unadjusted_insertion_location, template_element);
 }
 
 void HTMLConstructionSite::InsertHTMLElement(AtomicHTMLToken* token) {
@@ -1129,6 +1280,9 @@ void HTMLConstructionSite::TakeAllChildren(HTMLStackItem* new_parent,
   if (!location.IsValid()) {
     return;
   }
+  ActiveTemplateMutationScope template_scope(
+      V8MutationRecordActiveTemplateStatus::Enum::kUpdate,
+      CurrentActiveTemplateInvocation());
   location.parent->ParserTakeAllChildrenFrom(
       *To<ContainerNode>(old_parent->GetNode()));
 }
@@ -1136,6 +1290,9 @@ void HTMLConstructionSite::TakeAllChildren(HTMLStackItem* new_parent,
 void HTMLConstructionSite::RemoveNode(HTMLStackItem* child) {
   if (Node* node = child->GetNode()) {
     if (node->parentNode()) {
+      ActiveTemplateMutationScope template_scope(
+          V8MutationRecordActiveTemplateStatus::Enum::kUpdate,
+          CurrentActiveTemplateInvocation());
       node->parentNode()->ParserRemoveChild(*node);
     }
   }
@@ -1159,8 +1316,15 @@ Document& HTMLConstructionSite::OwnerDocumentForCurrentNode() {
   // be re-targeted to the .content() document of the template. This function is
   // used in those places. The spec needs to be updated to reflect this
   // behavior, and when that happens, a link to the spec should be placed here.
-  ContainerNode* parent =
-      AdjustInsertionLocation(CurrentInsertionLocation()).parent;
+  InsertionLocation location = CurrentInsertionLocation();
+  if (ShouldFosterParent()) {
+    FindFosterSite(location);
+  }
+  location = AdjustInsertionLocation(location);
+  if (!location.IsValid()) {
+    return document_->EnsureTemplateDocument();
+  }
+  ContainerNode* parent = location.parent;
   while (auto* template_element = DynamicTo<HTMLTemplateElement>(parent)) {
     if (auto* patch = template_element->GetPatch()) {
       if (!patch->IsExternal()) {
@@ -1208,7 +1372,8 @@ CustomElementDefinition* HTMLConstructionSite::LookUpCustomElementDefinition(
 // https://html.spec.whatwg.org/C/#create-an-element-for-the-token
 Element* HTMLConstructionSite::CreateElement(
     AtomicHTMLToken* token,
-    const AtomicString& namespace_uri) {
+    const AtomicString& namespace_uri,
+    bool* has_custom_element_definition) {
   // "3. Let document be intended parent's node document."
   Document& document = OwnerDocumentForCurrentNode();
 
@@ -1253,7 +1418,12 @@ Element* HTMLConstructionSite::CreateElement(
   if (intended_parent == open_elements_.RootNode() && root_insertion_point_) {
     intended_parent = root_insertion_point_->target.Get();
   }
-  if (intended_parent != open_elements_.RootNode()) {
+  if (document.IsTemplateDocument()) {
+    // Template content documents have no browsing context, so no registry
+    // can exist. This covers deeper descendants inside template content as
+    // well as elements created after an insertion location becomes invalid.
+    registry = nullptr;
+  } else if (intended_parent != open_elements_.RootNode()) {
     if (auto* tmpl = DynamicTo<HTMLTemplateElement>(intended_parent)) {
       if (tmpl->GetPatch() && !tmpl->GetPatch()->IsExternal()) {
         // Keep custom_element_registry_
@@ -1269,10 +1439,6 @@ Element* HTMLConstructionSite::CreateElement(
         // document which has no browsing context, so no registry can exist.
         registry = nullptr;
       }
-    } else if (document.IsTemplateDocument()) {
-      // Template content documents have no browsing context, so no registry
-      // can exist. This covers deeper descendants inside template content.
-      registry = nullptr;
     } else if (is_parsing_fragment_ ||
                document.ScopedCustomElementRegistryUsed() ||
                &document != document_) {
@@ -1301,6 +1467,9 @@ Element* HTMLConstructionSite::CreateElement(
   if (!sanitizer_ || sanitizer_->IsElementAllowed(tag_name)) {
     definition =
         LookUpCustomElementDefinition(document, tag_name, is, registry);
+  }
+  if (has_custom_element_definition) {
+    *has_custom_element_definition = definition != nullptr;
   }
   // "5. If definition is non-null and the parser was not originally created
   // for the HTML fragment parsing algorithm, then let will execute script
@@ -1574,9 +1743,18 @@ void HTMLConstructionSite::FosterParent(Node* node) {
     return;
   }
   FlushPendingText();
-  Insert(adjusted_location, node);
-  if (auto* element_child = DynamicTo<Element>(node)) {
-    element_child->BeginParsingChildren();
+  auto* element_child = DynamicTo<Element>(node);
+  if (RuntimeEnabledFeatures::HTMLParserTrackOpenElementsEnabled()) {
+    // See the comment in Attach() for why this precedes Insert().
+    if (element_child) {
+      element_child->BeginParsingChildren();
+    }
+    Insert(adjusted_location, node);
+  } else {
+    Insert(adjusted_location, node);
+    if (element_child) {
+      element_child->BeginParsingChildren();
+    }
   }
 }
 

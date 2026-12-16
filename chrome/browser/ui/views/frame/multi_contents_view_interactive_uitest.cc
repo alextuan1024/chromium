@@ -8,17 +8,22 @@
 #include "base/numerics/clamped_math.h"
 #include "base/numerics/ranges.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/test/test_timeouts.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/bookmarks/bookmark_model_factory.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_element_identifiers.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+#include "chrome/browser/ui/location_bar/location_bar.h"
+#include "chrome/browser/ui/omnibox/omnibox_view.h"
 #include "chrome/browser/ui/side_panel/side_panel_action_callback.h"
 #include "chrome/browser/ui/side_panel/side_panel_enums.h"
 #include "chrome/browser/ui/tabs/features.h"
 #include "chrome/browser/ui/tabs/organizer/organizer_panel_utils.h"
 #include "chrome/browser/ui/tabs/split_tab_highlight_controller.h"
+#include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/toolbar/app_menu_model.h"
 #include "chrome/browser/ui/toolbar/bookmark_sub_menu_model.h"
@@ -35,10 +40,12 @@
 #include "chrome/browser/ui/views/frame/multi_contents_view_drop_target_controller.h"
 #include "chrome/browser/ui/views/frame/multi_contents_view_mini_toolbar.h"
 #include "chrome/browser/ui/views/frame/scrim_view.h"
+#include "chrome/browser/ui/views/page_info/page_info_bubble_view_base.h"
 #include "chrome/browser/ui/views/page_info/page_info_main_view.h"
 #include "chrome/browser/ui/views/side_panel/side_panel.h"
 #include "chrome/browser/ui/views/test/split_view_interactive_test_mixin.h"
 #include "chrome/browser/ui/views/test/tab_strip_interactive_test_mixin.h"
+#include "chrome/browser/ui/views/toolbar/webui_test_utils.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/common/webui_url_constants.h"
 #include "chrome/test/base/interactive_test_utils.h"
@@ -55,16 +62,26 @@
 #include "third_party/blink/public/common/input/web_mouse_event.h"
 #include "ui/actions/actions.h"
 #include "ui/base/accelerators/accelerator.h"
+#include "ui/base/interaction/element_tracker.h"
 #include "ui/base/interaction/state_observer.h"
 #include "ui/events/base_event_utils.h"
 #include "ui/events/event_modifiers.h"
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/vector2d.h"
 #include "ui/views/controls/separator.h"
 #include "ui/views/test/views_test_utils.h"
+#include "ui/views/test/widget_activation_waiter.h"
+#include "ui/views/view.h"
+#include "ui/views/widget/root_view.h"
+#include "ui/views/widget/widget.h"
 
 #if BUILDFLAG(IS_MAC)
 #include "base/mac/mac_util.h"
+#endif
+
+#if defined(USE_AURA)
+#include "ui/aura/env.h"
 #endif
 
 namespace {
@@ -106,6 +123,17 @@ class MultiContentsViewUiTest
       public ::testing::WithParamInterface<split_tabs::SplitTabLayout> {
  public:
   MultiContentsViewUiTest() = default;
+
+  void SetUp() override {
+#if defined(USE_AURA)
+    // On ChromeOS, Aura holds pointer moves while a child surface resizes
+    // until the compositing ack arrives. Tests that inspect drag state before
+    // releasing the mouse would race with the held move, so disable throttling
+    // as MultiContentsViewTabDragEntrypointsUiTest does.
+    aura::Env::set_initial_throttle_input_on_resize_for_testing(false);
+#endif
+    SplitViewInteractiveTestMixin::SetUp();
+  }
 
   const std::vector<base::test::FeatureRef> GetDisabledFeatures() override {
     // TODO(crbug.com/584313535): Remove the Tab Search tests and re-enable
@@ -727,6 +755,113 @@ IN_PROC_BROWSER_TEST_P(MultiContentsViewUiTest,
 }
 
 IN_PROC_BROWSER_TEST_P(MultiContentsViewUiTest,
+                       ResizeCaptureClearedWhenSplitClosed) {
+  using ResizeAreaLoadObserver =
+      views::test::PollingViewObserver<bool, MultiContentsResizeArea>;
+  DEFINE_LOCAL_STATE_IDENTIFIER_VALUE(ResizeAreaLoadObserver,
+                                      kResizeAreaLoadObserver);
+  DEFINE_LOCAL_STATE_IDENTIFIER_VALUE(MultiContentsViewLayoutObserver,
+                                      kMultiContentsViewLayoutObserver);
+  const gfx::Vector2d drag_offset =
+      GetParam() == split_tabs::SplitTabLayout::kSideBySide
+          ? gfx::Vector2d(40, 0)
+          : gfx::Vector2d(0, 40);
+  auto get_drag_target = [drag_offset]() {
+    return base::BindOnce(
+        [](gfx::Vector2d offset, ui::TrackedElement* el) {
+          return el->GetScreenBounds().CenterPoint() + offset;
+        },
+        drag_offset);
+  };
+  auto get_root_view = [this]() {
+    return static_cast<views::internal::RootView*>(
+        multi_contents_view()->GetWidget()->GetRootView());
+  };
+
+  RunTestSequence(
+      CreateTabsAndEnterSplitView(),
+      MoveMouseTo(MultiContentsResizeArea::kMultiContentsResizeAreaElementId),
+      DragMouseTo(MultiContentsResizeArea::kMultiContentsResizeAreaElementId,
+                  get_drag_target(), /*release=*/false),
+      CheckResult(
+          [this]() {
+            return multi_contents_view()
+                ->resize_area_for_testing()
+                ->is_resizing();
+          },
+          true),
+      CheckResult(
+          [this]() { return multi_contents_view()->GetWidget()->HasCapture(); },
+          true),
+      CheckResult(
+          [get_root_view]() {
+            return get_root_view()->mouse_pressed_handler_for_testing();
+          },
+          static_cast<const views::View*>(
+              multi_contents_view()->resize_area_for_testing())),
+      // Closing the split during an active drag must clear widget capture,
+      // root view mouse/gesture handlers, and resize state.
+      Do([this]() {
+        tab_strip_model()->CloseWebContentsAt(1, TabCloseTypes::CLOSE_NONE);
+      }),
+      CheckResult([this]() { return multi_contents_view()->IsInSplitView(); },
+                  false),
+      CheckResult(
+          [this]() {
+            return multi_contents_view()
+                ->resize_area_for_testing()
+                ->is_resizing();
+          },
+          false),
+      CheckResult(
+          [this]() { return multi_contents_view()->GetWidget()->HasCapture(); },
+          false),
+      CheckResult(
+          [get_root_view]() {
+            return get_root_view()->mouse_pressed_handler_for_testing();
+          },
+          static_cast<const views::View*>(nullptr)),
+      CheckResult(
+          [get_root_view]() {
+            return get_root_view()->gesture_handler_for_testing();
+          },
+          static_cast<const views::View*>(nullptr)),
+      ReleaseMouse(),
+      // Re-entering split view starts a fresh resize cleanly.
+      Do([this]() {
+        chrome::NewSplitTab(browser(), GetParam(),
+                            split_tabs::SplitTabCreatedSource::kToolbarButton);
+      }),
+      PollView(kResizeAreaLoadObserver,
+               MultiContentsResizeArea::kMultiContentsResizeAreaElementId,
+               [](const MultiContentsResizeArea* resize_area) -> bool {
+                 return resize_area->size().width() > 0 &&
+                        resize_area->size().height() > 0;
+               }),
+      WaitForState(kResizeAreaLoadObserver, true),
+      StopObservingState(kResizeAreaLoadObserver), FinishTabstripAnimations(),
+      MoveMouseTo(MultiContentsResizeArea::kMultiContentsResizeAreaElementId),
+      DragMouseTo(MultiContentsResizeArea::kMultiContentsResizeAreaElementId,
+                  get_drag_target(), /*release=*/true),
+      CheckResizeValues(
+          base::BindRepeating([](double start_size, double end_size) {
+            return !base::IsApproximatelyEqual(start_size, end_size, 1.0) &&
+                   (start_size > end_size);
+          }),
+          kMultiContentsViewLayoutObserver),
+      CheckResult(
+          [this]() {
+            return multi_contents_view()
+                ->resize_area_for_testing()
+                ->is_resizing();
+          },
+          false),
+      CheckResult(
+          [this]() { return multi_contents_view()->GetWidget()->HasCapture(); },
+          false));
+}
+
+IN_PROC_BROWSER_TEST_P(MultiContentsViewUiTest,
                        ResizeMouseDoubleClickSwapsSplitViews) {
   using MultiContentsViewSwapObserver =
       views::test::PollingViewObserver<bool, MultiContentsView>;
@@ -883,12 +1018,14 @@ IN_PROC_BROWSER_TEST_P(MultiContentsViewUiTest, RoundedCornersForSplitView) {
       // Add a regular tab to the tab strip
       AddInstrumentedTab(kSecondTab, GURL(chrome::kChromeUISettingsURL), 2),
       WaitForActiveTabChange(2),
-      // Ensure the active contents web view doesn't have rounded corners.
+      // Ensure the active contents web view no longer has the split view
+      // rounded corners. It still follows the window's corners, which are
+      // rounded at the bottom on Linux.
       CheckView(kMultiContentsViewElementId,
                 [](MultiContentsView* multi_contents_view) -> bool {
                   return multi_contents_view->GetActiveContentsView()
-                      ->GetBackgroundRadii()
-                      .IsEmpty();
+                             ->GetBackgroundRadii() ==
+                         multi_contents_view->GetBackgroundRadii();
                 }));
 }
 #endif
@@ -993,6 +1130,18 @@ class MultiContentsViewOutlineHighlightUiTest : public MultiContentsViewUiTest {
  public:
   MultiContentsViewOutlineHighlightUiTest() = default;
 
+  auto FocusOmniboxAndEnterQuery(const std::u16string& query = u"query") {
+    return Do([this, query]() {
+      chrome::FocusLocationBar(browser());
+      OmniboxView* const omnibox_view =
+          BrowserView::GetBrowserViewForBrowser(browser())
+              ->GetLocationBar()
+              ->GetOmniboxView();
+      ASSERT_TRUE(omnibox_view);
+      omnibox_view->SetUserText(query);
+    });
+  }
+
   auto SimulateTriggeringPermissionPrompt(bool show_prompt) {
     return Do([this, show_prompt]() {
       split_tabs::SplitTabHighlightController* const
@@ -1045,13 +1194,13 @@ IN_PROC_BROWSER_TEST_P(MultiContentsViewOutlineHighlightUiTest,
       FocusElement(kNewTab), CheckOutlineHighlightState(0, false),
       CheckOutlineHighlightState(1, false),
       // Focus omnibox and verify the start tab has an outline
-      FocusElement(kOmniboxElementId), EnterText(kOmniboxElementId, u"query"),
-      CheckOutlineHighlightState(0, true), CheckOutlineHighlightState(1, false),
-      // Move focus to the end tab and verify start tab outline is hidden
+      FocusOmniboxAndEnterQuery(), CheckOutlineHighlightState(0, true),
+      CheckOutlineHighlightState(1, false),
+      // Move focus to the end tab and verify neither tab is highlighted
       FocusInactiveTabInSplit(), CheckOutlineHighlightState(0, false),
+      CheckOutlineHighlightState(1, false),
       // Focus omnibox and confirm that highlight is shown in the end tab
-      FocusElement(kOmniboxElementId), EnterText(kOmniboxElementId, u"query"),
-      CheckOutlineHighlightState(0, false),
+      FocusOmniboxAndEnterQuery(), CheckOutlineHighlightState(0, false),
       CheckOutlineHighlightState(1, true));
 }
 
@@ -1122,6 +1271,12 @@ IN_PROC_BROWSER_TEST_P(MultiContentsViewOutlineHighlightUiTest,
 
 IN_PROC_BROWSER_TEST_P(MultiContentsViewOutlineHighlightUiTest,
                        HighlightShowsForPageInfoBubble) {
+  ASSERT_TRUE(ui_test_utils::BringBrowserWindowToFront(browser()));
+  if (features::IsWebUILocationBarEnabled()) {
+    WaitForInitialWebUIToolbar(browser());
+    ASSERT_TRUE(SetWebUIToolbarClickSuppressionThreshold(
+        browser(), TestTimeouts::action_timeout()));
+  }
   RunTestSequence(
       CheckOutlineHighlightState(0, false),
       CheckOutlineHighlightState(1, false), InstrumentTab(kNewTab),
@@ -1131,6 +1286,20 @@ IN_PROC_BROWSER_TEST_P(MultiContentsViewOutlineHighlightUiTest,
       FocusElement(kNewTab), CheckOutlineHighlightState(0, false),
       CheckOutlineHighlightState(1, false), PressButton(kLocationIconElementId),
       CheckOutlineHighlightState(0, true), CheckOutlineHighlightState(1, false),
+      InAnyContext(WaitForShow(
+          PageInfoBubbleViewBase::kPageInfoBubbleElementIdentifier)),
+      InAnyContext(
+          WithView(PageInfoBubbleViewBase::kPageInfoBubbleElementIdentifier,
+                   [](views::View* view) {
+                     views::Widget* bubble_widget = view->GetWidget();
+                     ASSERT_TRUE(bubble_widget);
+                     bubble_widget->Activate();
+                     views::test::WaitForWidgetActive(bubble_widget, true);
+                   })),
+      Check([this]() {
+        return !features::IsWebUILocationBarEnabled() ||
+               FlushWebUIToolbarPipes(browser());
+      }),
       // Clicking the location icon again should close the page info bubble and
       // hide the scrim.
       MoveMouseTo(kLocationIconElementId), ClickMouse(),

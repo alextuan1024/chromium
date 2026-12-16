@@ -14,7 +14,6 @@ import androidx.annotation.IntDef;
 import androidx.annotation.VisibleForTesting;
 
 import org.chromium.base.Callback;
-import org.chromium.base.Token;
 import org.chromium.base.metrics.RecordUserAction;
 import org.chromium.base.supplier.MonotonicObservableSupplier;
 import org.chromium.build.annotations.NullMarked;
@@ -30,6 +29,7 @@ import org.chromium.chrome.browser.toolbar.R;
 import org.chromium.components.browser_ui.widget.BrowserUiListMenuUtils;
 import org.chromium.components.browser_ui.widget.ListItemBuilder;
 import org.chromium.components.feature_engagement.EventConstants;
+import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.ui.listmenu.BasicListMenu;
 import org.chromium.ui.listmenu.ListItemType;
 import org.chromium.ui.listmenu.ListMenu;
@@ -83,7 +83,7 @@ public class TabSwitcherActionMenuCoordinator {
          * @param currentTabGroupId The current tab group ID, or null.
          * @return Whether another tab group exists.
          */
-        boolean hasOtherTabGroups(TabModel tabModel, @Nullable Token currentTabGroupId);
+        boolean hasOtherTabGroups(TabModel tabModel, @Nullable TabGroupId currentTabGroupId);
     }
 
     /**
@@ -120,6 +120,7 @@ public class TabSwitcherActionMenuCoordinator {
                         recordUserActions(id);
                         onItemClicked.onResult(id);
                     });
+            RecordUserAction.record("MobileToolbarTabSwitcherLongPress");
             TrackerFactory.getTrackerForProfile(profile)
                     .notifyEvent(EventConstants.TAB_SWITCHER_BUTTON_LONG_CLICKED);
             return true;
@@ -139,6 +140,10 @@ public class TabSwitcherActionMenuCoordinator {
             RecordUserAction.record("MobileMenuAddToGroup.LongTapMenu");
         } else if (id == R.id.add_tab_to_new_group_menu_id) {
             RecordUserAction.record("MobileMenuAddToNewGroup.LongTapMenu");
+        } else if (id == R.id.new_window_menu_id) {
+            RecordUserAction.record("MobileMenuNewWindow.LongTapMenu");
+        } else if (id == R.id.new_incognito_window_menu_id) {
+            RecordUserAction.record("MobileMenuNewIncognitoWindow.LongTapMenu");
         }
     }
 
@@ -247,7 +252,7 @@ public class TabSwitcherActionMenuCoordinator {
         if (!tabModel.isTabStateInitialized()) return;
 
         Tab currentTab = selector.getCurrentTabSupplier().get();
-        Token currentTabGroupId = currentTab != null ? currentTab.getTabGroupId() : null;
+        TabGroupId currentTabGroupId = currentTab != null ? currentTab.getTabGroupId() : null;
         if (mTabGroupExistenceChecker.hasOtherTabGroups(tabModel, currentTabGroupId)) {
             itemList.add(buildListItemByMenuItemType(MenuItemType.ADD_TAB_TO_GROUP));
         } else {

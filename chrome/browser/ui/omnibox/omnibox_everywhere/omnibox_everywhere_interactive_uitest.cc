@@ -3,6 +3,10 @@
 // found in the LICENSE file.
 
 #include "base/check_deref.h"
+#include "base/functional/callback_helpers.h"
+#include "base/no_destructor.h"
+#include "base/run_loop.h"
+#include "base/scoped_observation.h"
 #include "base/strings/stringprintf.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/test/bind.h"
@@ -33,6 +37,7 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "chrome/browser/ui/chrome_pages.h"
+#include "chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_context_menu_controller.h"
 #include "chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_controller.h"
 #include "chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_prefs.h"
 #include "chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_ui_manager.h"
@@ -65,9 +70,13 @@
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
 #include "extensions/buildflags/buildflags.h"
+#include "mojo/public/cpp/bindings/remote.h"
 #include "services/network/public/cpp/shared_url_loader_factory.h"
 #include "testing/gmock/include/gmock/gmock.h"
+#include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/mojom/page/draggable_region.mojom.h"
+#include "third_party/omnibox_proto/input_type.pb.h"
+#include "third_party/omnibox_proto/searchbox_config.pb.h"
 #include "ui/base/accelerators/accelerator.h"
 #include "ui/base/mojom/window_open_disposition.mojom-shared.h"
 #include "ui/base/ozone_buildflags.h"
@@ -77,16 +86,21 @@
 #include "ui/display/screen.h"
 #include "ui/events/event_constants.h"
 #include "ui/events/keycodes/keyboard_codes.h"
+#include "ui/views/controls/menu/menu_config.h"
+#include "ui/views/controls/menu/menu_item_view.h"
 #include "ui/views/interaction/interactive_views_test.h"
 #include "ui/views/test/widget_activation_waiter.h"
 #include "ui/views/test/widget_test.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_delegate.h"
+#include "ui/views/widget/widget_observer.h"
 #include "ui/views/window/dialog_client_view.h"
 #include "ui/views/window/dialog_delegate.h"
+#include "ui/webui/resources/cr_components/composebox/composebox.mojom.h"
 
 #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 #include "extensions/browser/view_type_utils.h"
+#include "extensions/common/mojom/view_type.mojom-shared.h"
 #endif
 
 #if BUILDFLAG(IS_OZONE)
@@ -137,6 +151,8 @@ class OmniboxEverywhereBrowserTest : public InteractiveBrowserTest {
     ASSERT_TRUE(temp_start_menu_dir_.CreateUniqueTempDir());
     start_menu_override_.emplace(base::DIR_START_MENU,
                                  temp_start_menu_dir_.GetPath());
+    taskbar_pins_override_.emplace(base::DIR_TASKBAR_PINS);
+    implicit_app_shortcuts_override_.emplace(base::DIR_IMPLICIT_APP_SHORTCUTS);
 #endif
     InteractiveBrowserTest::SetUp();
   }
@@ -345,6 +361,8 @@ class OmniboxEverywhereBrowserTest : public InteractiveBrowserTest {
 #if BUILDFLAG(IS_WIN)
   base::ScopedTempDir temp_start_menu_dir_;
   std::optional<base::ScopedPathOverride> start_menu_override_;
+  std::optional<base::ScopedPathOverride> taskbar_pins_override_;
+  std::optional<base::ScopedPathOverride> implicit_app_shortcuts_override_;
 #endif
 };
 
@@ -473,6 +491,23 @@ class EligibleAimEligibilityService : public ChromeAimEligibilityService {
   bool IsAimEligible() const override { return true; }
   bool IsFuseboxEligible() const override { return true; }
   bool IsAimAllowedByDse() const override { return true; }
+  // Provide an explicit SearchboxConfig so InputStateModel populates
+  // allowed_input_types even on Google-branded builds where
+  // fieldtrial_testing_config.json is disabled.
+  const omnibox::SearchboxConfig* GetSearchboxConfig() const override {
+    static const base::NoDestructor<omnibox::SearchboxConfig> kConfig([]() {
+      omnibox::SearchboxConfig config;
+      config.mutable_rule_set();
+      config.add_input_type_configs()->set_input_type(
+          omnibox::INPUT_TYPE_LENS_IMAGE);
+      config.add_input_type_configs()->set_input_type(
+          omnibox::INPUT_TYPE_LENS_FILE);
+      config.add_input_type_configs()->set_input_type(
+          omnibox::INPUT_TYPE_BROWSER_TAB);
+      return config;
+    }());
+    return kConfig.get();
+  }
 };
 
 }  // namespace
@@ -809,6 +844,46 @@ IN_PROC_BROWSER_TEST_F(OmniboxEverywhereBrowserTest, VoicePermissionState) {
   EXPECT_FALSE(ui_manager.widget()->IsVisible());
   ui_manager.Shutdown();
   EXPECT_FALSE(ui_manager.widget());
+}
+
+IN_PROC_BROWSER_TEST_F(OmniboxEverywhereBrowserTest,
+                       BindsProductionHandlersOnlyInPopup) {
+  GetController()->OnInvoke(InvocationSource::kGlobalHotkey,
+                            browser()->GetProfile());
+  content::WebContents* popup_contents = GetUIManager()->web_contents();
+  ASSERT_TRUE(popup_contents);
+  ASSERT_TRUE(content::WaitForLoadStop(popup_contents));
+  ASSERT_TRUE(popup_contents->GetWebUI());
+  auto* popup_ui =
+      popup_contents->GetWebUI()->GetController()->GetAs<OmniboxEverywhereUI>();
+  ASSERT_TRUE(popup_ui);
+  EXPECT_TRUE(base::test::RunUntil(
+      [&]() { return popup_ui->omnibox_handler() != nullptr; }));
+
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      browser(), GURL(chrome::kChromeUIOmniboxEverywhereURL)));
+  content::WebContents* tab_contents =
+      browser()->tab_strip_model()->GetActiveWebContents();
+  ASSERT_TRUE(tab_contents->GetWebUI());
+  auto* tab_ui =
+      tab_contents->GetWebUI()->GetController()->GetAs<OmniboxEverywhereUI>();
+  ASSERT_TRUE(tab_ui);
+
+  mojo::Remote<composebox::mojom::PageHandlerFactory> composebox_factory;
+  tab_ui->BindInterface(composebox_factory.BindNewPipeAndPassReceiver());
+  composebox_factory.FlushForTesting();
+  EXPECT_FALSE(composebox_factory.is_connected());
+
+  mojo::Remote<searchbox::mojom::PageHandlerFactory> searchbox_factory;
+  tab_ui->BindInterface(tab_contents->GetPrimaryMainFrame(),
+                        searchbox_factory.BindNewPipeAndPassReceiver());
+  searchbox_factory.FlushForTesting();
+  EXPECT_FALSE(searchbox_factory.is_connected());
+
+  mojo::Remote<omnibox_everywhere::mojom::PageHandlerFactory> page_factory;
+  tab_ui->BindInterface(page_factory.BindNewPipeAndPassReceiver());
+  page_factory.FlushForTesting();
+  EXPECT_FALSE(page_factory.is_connected());
 }
 
 #if BUILDFLAG(IS_CHROMEOS)
@@ -1687,6 +1762,484 @@ IN_PROC_BROWSER_TEST_F(OmniboxEverywhereEphemeralBrowserTest,
                   }),
                   // Dismiss the widget to cleanly release keep-alives.
                   InvokeViaHotkey(), CheckWidgetVisible(false));
+}
+
+IN_PROC_BROWSER_TEST_F(OmniboxEverywhereBrowserTest,
+                       OverflowMenuShowsCustomizeKeyboardShortcutAccelerator) {
+  PrefService* local_state = g_browser_process->local_state();
+  ASSERT_TRUE(local_state);
+  base::ScopedClosureRunner reset_prefs(base::BindOnce([]() {
+    if (g_browser_process && g_browser_process->local_state()) {
+      g_browser_process->local_state()->ClearPref(
+          prefs::kOmniboxEverywhereHotkey);
+      g_browser_process->local_state()->ClearPref(prefs::kHotkeyEnabled);
+    }
+  }));
+  local_state->ClearPref(prefs::kOmniboxEverywhereHotkey);
+  local_state->ClearPref(prefs::kHotkeyEnabled);
+
+  PrefService* profile_prefs = browser()->GetProfile()->GetPrefs();
+  profile_prefs->SetBoolean(prefs::kFreDismissed, true);
+  // Hide most visited tiles so opening the overflow menu does not trigger a
+  // popup auto-resize that cancels the open Views menu.
+  profile_prefs->SetInteger(
+      prefs::kOmniboxEverywhereShowShortcuts,
+      static_cast<int>(prefs::ShowShortcutsPrefValue::kDisabled));
+
+  DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kOmniboxWebContentsId);
+  DEFINE_LOCAL_CUSTOM_ELEMENT_EVENT_TYPE(kOverflowMenuClosedEvent);
+
+  const DeepQuery kOverflowMenuButton = {
+      "omnibox-everywhere-app",
+      "omnibox-everywhere-omnibox",
+      "#overflowMenuButton",
+  };
+
+  StateChange overflow_menu_closed;
+  overflow_menu_closed.where = kOverflowMenuButton;
+  overflow_menu_closed.type = StateChange::Type::kExistsAndConditionTrue;
+  overflow_menu_closed.test_function =
+      "el => el.getAttribute('aria-expanded') === 'false'";
+  overflow_menu_closed.event = kOverflowMenuClosedEvent;
+
+  auto check_menu_item_shortcut = [this](std::u16string expected_shortcut) {
+    return InAnyContext(
+        WaitForShow(OmniboxEverywhereContextMenuController::
+                        kCustomizeKeyboardShortcutMenuItem),
+        MoveMouseTo(OmniboxEverywhereContextMenuController::
+                        kCustomizeKeyboardShortcutMenuItem),
+        CheckView(OmniboxEverywhereContextMenuController::
+                      kCustomizeKeyboardShortcutMenuItem,
+                  [expected_shortcut](views::MenuItemView* item) {
+                    std::u16string accel_text;
+                    const bool shown =
+                        views::MenuConfig::instance().ShouldShowAcceleratorText(
+                            item, &accel_text);
+                    return expected_shortcut.empty()
+                               ? !shown
+                               : (shown && accel_text == expected_shortcut);
+                  }));
+  };
+
+  auto check_overflow_menu_shortcut = [&](std::u16string expected_shortcut) {
+    return Steps(
+        MoveMouseTo(kOmniboxWebContentsId, kOverflowMenuButton),
+        InSameContextAs(kOmniboxWebContentsId, ClickMouse(ui_controls::LEFT)),
+        check_menu_item_shortcut(std::move(expected_shortcut)), Do([]() {
+          GetUIManager()->context_menu_controller_for_testing()->Cancel();
+        }),
+        InAnyContext(WaitForHide(OmniboxEverywhereContextMenuController::
+                                     kCustomizeKeyboardShortcutMenuItem)),
+        WaitForStateChange(kOmniboxWebContentsId, overflow_menu_closed));
+  };
+
+  const std::u16string alt_space_text =
+      ui::Accelerator(ui::VKEY_SPACE, ui::EF_ALT_DOWN).GetShortcutText();
+  const std::u16string ctrl_shift_space_text =
+      ui::Accelerator(ui::VKEY_SPACE, ui::EF_CONTROL_DOWN | ui::EF_SHIFT_DOWN)
+          .GetShortcutText();
+
+  int expected_body_height = 0;
+
+  RunTestSequence(
+      InvokeViaHotkey(), CheckWidgetVisible(true),
+      WaitForWidgetActiveState(true),
+      WaitForOmniboxWebUIReady(kOmniboxWebContentsId),
+      CheckResult(
+          []() {
+            return content::WaitForLoadStop(GetUIManager()->web_contents());
+          },
+          true),
+      Do([&expected_body_height]() {
+        expected_body_height =
+            content::EvalJs(
+                GetUIManager()->web_contents(),
+                "Math.round(document.body.getBoundingClientRect().height)")
+                .ExtractInt();
+      }),
+      // Wait for Blink's initial auto-resize to sync the widget bounds so a
+      // late ResizeDueToAutoResize does not cancel an open Views menu.
+      CheckResult(
+          [&expected_body_height]() {
+            return base::test::RunUntil([expected_body_height]() {
+              views::Widget* widget = GetUIManager()->widget();
+              if (!widget || expected_body_height <= 0) {
+                return false;
+              }
+              const gfx::Size size = widget->GetSize();
+              return size.width() == OmniboxEverywhereUIManager::
+                                         GetPopupExpandedFixedWidth() &&
+                     size.height() == expected_body_height;
+            });
+          },
+          true),
+      WaitForPointDraggable(kOmniboxWebContentsId, kOverflowMenuButton, false),
+      // Unbound by default: no accelerator shown in the 3-dot overflow menu.
+      check_overflow_menu_shortcut(std::u16string()),
+      // Binding a hotkey displays it in the 3-dot overflow menu.
+      Do([local_state]() {
+        local_state->SetString(prefs::kOmniboxEverywhereHotkey, "Alt+Space");
+      }),
+      check_overflow_menu_shortcut(alt_space_text),
+      // Updating the hotkey is reflected on the next menu open.
+      Do([local_state]() {
+        local_state->SetString(prefs::kOmniboxEverywhereHotkey,
+                               "Ctrl+Shift+Space");
+      }),
+      check_overflow_menu_shortcut(ctrl_shift_space_text),
+#if BUILDFLAG(IS_WIN)
+      // On Windows, the right-click Views context menu also shows the shortcut.
+      MoveMouseTo(kOmniboxWebContentsId, kOverflowMenuButton),
+      InSameContextAs(kOmniboxWebContentsId, ClickMouse(ui_controls::RIGHT)),
+      check_menu_item_shortcut(ctrl_shift_space_text), Do([]() {
+        GetUIManager()->context_menu_controller_for_testing()->Cancel();
+      }),
+      InAnyContext(WaitForHide(OmniboxEverywhereContextMenuController::
+                                   kCustomizeKeyboardShortcutMenuItem)),
+#endif  // BUILDFLAG(IS_WIN)
+      DismissViaHotkey());
+}
+
+class OmniboxEverywhereUnboundedBrowserTest
+    : public OmniboxEverywhereAimEligibleBrowserTest {
+ public:
+  OmniboxEverywhereUnboundedBrowserTest() {
+    unbounded_feature_list_.InitAndEnableFeature(
+        blink::features::kUnboundedElement);
+  }
+  ~OmniboxEverywhereUnboundedBrowserTest() override = default;
+
+ protected:
+  static content::WebContents* popup_contents() {
+    return GetUIManager()->web_contents();
+  }
+
+  auto WaitForDialogUnboundedState(std::string dialog_expr,
+                                   bool expected_open) {
+    return CheckResult(
+        [dialog_expr = std::move(dialog_expr), expected_open]() {
+          const std::string script = base::StringPrintf(
+              "new Promise(resolve => {"
+              "  let remaining = 100;"
+              "  const check = () => {"
+              "    const d = %s;"
+              "    if (%s) { resolve(true); return; }"
+              "    if (--remaining <= 0) { resolve(false); return; }"
+              "    setTimeout(check, 50);"
+              "  };"
+              "  check();"
+              "})",
+              dialog_expr.c_str(),
+              expected_open
+                  ? "Boolean(d && d.open && d.matches(':unbounded'))"
+                  : "Boolean(!d || (!d.open && !d.matches(':unbounded')))");
+          auto result = content::EvalJs(popup_contents(), script);
+          return result.is_ok() && result.ExtractBool();
+        },
+        true);
+  }
+
+  // Observes `OnWidgetBoundsChanged` until the widget height matches the
+  // settled WebUI `document.body` height.
+  class WidgetResizeWaiter : public views::WidgetObserver {
+   public:
+    explicit WidgetResizeWaiter(views::Widget* widget) {
+      observation_.Observe(widget);
+    }
+
+    void WaitForHeight(int expected_height) {
+      if (observation_.GetSource()->GetSize().height() == expected_height) {
+        return;
+      }
+      expected_height_ = expected_height;
+      run_loop_.Run();
+    }
+
+    void OnWidgetBoundsChanged(views::Widget* widget,
+                               const gfx::Rect& new_bounds) override {
+      if (new_bounds.height() == expected_height_) {
+        run_loop_.Quit();
+      }
+    }
+
+   private:
+    int expected_height_ = 0;
+    base::RunLoop run_loop_;
+    base::ScopedObservation<views::Widget, views::WidgetObserver> observation_{
+        this};
+  };
+
+  auto WaitForHostAutoResizeSettled(int* out_height) {
+    return Do([out_height]() {
+      ASSERT_TRUE(base::test::RunUntil([]() {
+        views::Widget* widget = GetUIManager()->widget();
+        return widget && widget->GetSize().height() > 0;
+      }));
+      views::Widget* widget = GetUIManager()->widget();
+      const int body_height =
+          content::EvalJs(
+              popup_contents(),
+              "(async () => {"
+              "  await document.fonts.ready;"
+              "  const app = document.querySelector('omnibox-everywhere-app');"
+              "  await app?.updateComplete;"
+              "  const child = app?.shadowRoot?.querySelector("
+              "      'omnibox-everywhere-omnibox, "
+              "omnibox-everywhere-composebox');"
+              "  await child?.updateComplete;"
+              "  return await new Promise(resolve => {"
+              "    let last = 0;"
+              "    let stable = 0;"
+              "    let remaining = 60;"
+              "    const check = () => {"
+              "      const h = Math.round("
+              "          document.body.getBoundingClientRect().height);"
+              "      if (h > 0 && h === last) {"
+              "        if (++stable >= 4) { resolve(h); return; }"
+              "      } else {"
+              "        stable = 0;"
+              "      }"
+              "      last = h;"
+              "      if (--remaining <= 0) { resolve(h); return; }"
+              "      setTimeout(check, 50);"
+              "    };"
+              "    setTimeout(check, 50);"
+              "  });"
+              "})()")
+              .ExtractInt();
+      ASSERT_GT(body_height, 0);
+      WidgetResizeWaiter(widget).WaitForHeight(body_height);
+      *out_height = widget->GetSize().height();
+    });
+  }
+
+ private:
+  base::test::ScopedFeatureList unbounded_feature_list_;
+};
+
+IN_PROC_BROWSER_TEST_F(OmniboxEverywhereUnboundedBrowserTest,
+                       OmniboxUnboundedMenusAndMutualExclusion) {
+  DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kOmniboxWebContentsId);
+
+  const std::string kOmniboxExpr =
+      "document.querySelector('omnibox-everywhere-app')"
+      "?.shadowRoot?.querySelector('omnibox-everywhere-omnibox')";
+  const std::string kContextDialogExpr =
+      kOmniboxExpr +
+      "?.shadowRoot?.querySelector('#context')"
+      "?.shadowRoot?.querySelector('#menu')"
+      "?.shadowRoot?.querySelector('#menu')"
+      "?.shadowRoot?.querySelector('dialog')";
+  const std::string kScreenshotDialogExpr =
+      kOmniboxExpr +
+      "?.shadowRoot?.querySelector('#screenshotMenu')"
+      "?.shadowRoot?.querySelector('dialog')";
+  const std::string kProfileDialogExpr =
+      kOmniboxExpr +
+      "?.shadowRoot?.querySelector('omnibox-everywhere-profile-icon')"
+      "?.shadowRoot?.querySelector('#profileMenu')"
+      "?.shadowRoot?.querySelector('dialog')";
+
+  int baseline_height = 0;
+
+  RunTestSequence(
+      InvokeViaHotkey(), CheckWidgetVisible(true),
+      WaitForWidgetActiveState(true),
+      WaitForOmniboxWebUIReady(kOmniboxWebContentsId),
+      CheckResult([]() { return content::WaitForLoadStop(popup_contents()); },
+                  true),
+      Do([&]() {
+        ASSERT_TRUE(base::test::RunUntil([&]() {
+          return content::EvalJs(
+                     popup_contents(),
+                     "Boolean(" + kOmniboxExpr +
+                         "?.shadowRoot?.querySelector('#context')"
+                         "?.shadowRoot?.querySelector('#entrypointButton')"
+                         "?.shadowRoot?.querySelector('#entrypoint'))")
+              .ExtractBool();
+        }));
+        // Expand the omnibox from its collapsed pill state so the '+' context
+        // entrypoint is visible before measuring `baseline_height`; otherwise
+        // opening the context menu sets `is-context-menu-open` and triggers a
+        // pill-to-card expansion resize.
+        ASSERT_TRUE(content::ExecJs(popup_contents(),
+                                    "(async () => {"
+                                    "  const omnibox = " +
+                                        kOmniboxExpr +
+                                        ";"
+                                        "  omnibox.setInputText('a');"
+                                        "  await omnibox.updateComplete;"
+                                        "})()"));
+      }),
+      WaitForHostAutoResizeSettled(&baseline_height),
+      // 1. Open Omnibox '+' context menu and verify it promotes to :unbounded
+      // without resizing the host widget.
+      Do([&]() {
+        ASSERT_TRUE(content::ExecJs(
+            popup_contents(),
+            kOmniboxExpr +
+                ".shadowRoot.querySelector('#context')"
+                ".shadowRoot.querySelector('#entrypointButton')"
+                ".shadowRoot.querySelector('#entrypoint').click();"));
+      }),
+      WaitForDialogUnboundedState(kContextDialogExpr, true),
+      CheckResult(
+          [&]() {
+            return content::EvalJs(popup_contents(),
+                                   kOmniboxExpr + ".isContextMenuOpen")
+                .ExtractBool();
+          },
+          true),
+      CheckResult(
+          [&]() {
+            return GetUIManager()->widget()->GetSize().height() ==
+                   baseline_height;
+          },
+          true),
+      // 2. Open screenshot menu and verify mutual exclusion closes '+'.
+      Do([&]() {
+        ASSERT_TRUE(content::ExecJs(
+            popup_contents(),
+            kOmniboxExpr +
+                ".shadowRoot.querySelector('#lensSearchButton').click();"));
+      }),
+      WaitForDialogUnboundedState(kScreenshotDialogExpr, true),
+      WaitForDialogUnboundedState(kContextDialogExpr, false),
+      CheckResult(
+          [&]() {
+            return content::EvalJs(popup_contents(),
+                                   kOmniboxExpr + ".isScreenshotMenuOpen")
+                .ExtractBool();
+          },
+          true),
+      // 3. Open profile switcher menu and verify it promotes to :unbounded,
+      // then closes cleanly without dismissing the host widget.
+      Do([&]() {
+        ASSERT_TRUE(content::ExecJs(
+            popup_contents(),
+            kOmniboxExpr +
+                ".shadowRoot.querySelector('omnibox-everywhere-profile-icon')"
+                ".shadowRoot.querySelector('#profileContainer').click();"));
+      }),
+      WaitForDialogUnboundedState(kProfileDialogExpr, true), Do([&]() {
+        ASSERT_TRUE(content::ExecJs(
+            popup_contents(),
+            kOmniboxExpr +
+                ".shadowRoot.querySelector('omnibox-everywhere-profile-icon')"
+                ".shadowRoot.querySelector('#profileMenu').close();"));
+      }),
+      WaitForDialogUnboundedState(kProfileDialogExpr, false),
+      CheckWidgetVisible(true), DismissViaHotkey());
+}
+
+IN_PROC_BROWSER_TEST_F(OmniboxEverywhereUnboundedBrowserTest,
+                       ComposeboxUnboundedMenusAndImageHeightStability) {
+  DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kOmniboxWebContentsId);
+
+  const std::string kAppExpr =
+      "document.querySelector('omnibox-everywhere-app')";
+  const std::string kComposeboxExpr =
+      kAppExpr + "?.shadowRoot?.querySelector('omnibox-everywhere-composebox')";
+  const std::string kContextDialogExpr =
+      kComposeboxExpr +
+      "?.shadowRoot?.querySelector('#contextEntrypoint')"
+      "?.shadowRoot?.querySelector('#menu')"
+      "?.shadowRoot?.querySelector('#menu')"
+      "?.shadowRoot?.querySelector('dialog')";
+  const std::string kScreenshotDialogExpr =
+      kComposeboxExpr +
+      "?.shadowRoot?.querySelector('#screenshotMenu')"
+      "?.shadowRoot?.querySelector('dialog')";
+
+  int baseline_height = 0;
+
+  RunTestSequence(
+      InvokeViaHotkey(), CheckWidgetVisible(true),
+      WaitForWidgetActiveState(true),
+      WaitForOmniboxWebUIReady(kOmniboxWebContentsId),
+      CheckResult([]() { return content::WaitForLoadStop(popup_contents()); },
+                  true),
+      // Switch to Composebox and attach an image (regression test for
+      // b/593494959).
+      Do([&]() {
+        ASSERT_TRUE(content::ExecJs(
+            popup_contents(),
+            "(async () => { await " + kAppExpr +
+                ".openComposebox({files: [{"
+                "  token: '00000000000000000000000000000001',"
+                "  fileInfo: {"
+                "    fileName: 'screenshot.png',"
+                "    mimeType: 'image/png',"
+                "    imageDataUrl: "
+                "'data:image/"
+                "png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFc"
+                "SJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',"
+                "    isDeletable: true,"
+                "    selectionTime: new Date(),"
+                "  },"
+                "}]});"
+                "const cb = " +
+                kComposeboxExpr +
+                ";"
+                "await cb.updateComplete; })()"));
+      }),
+      CheckResult(
+          [&]() {
+            auto res = content::EvalJs(
+                popup_contents(),
+                base::StringPrintf(
+                    "new Promise(resolve => {"
+                    "  let remaining = 100;"
+                    "  const check = () => {"
+                    "    const cb = %s;"
+                    "    if (cb?.showFileCarousel && "
+                    "cb.shadowRoot?.querySelector('#contextEntrypoint')) {"
+                    "      resolve(true); return;"
+                    "    }"
+                    "    if (--remaining <= 0) { resolve(false); return; }"
+                    "    setTimeout(check, 50);"
+                    "  };"
+                    "  check();"
+                    "})",
+                    kComposeboxExpr.c_str()));
+            return res.is_ok() && res.ExtractBool();
+          },
+          true),
+      WaitForHostAutoResizeSettled(&baseline_height),
+      // Open Composebox '+' context menu and verify :unbounded and that
+      // Composebox height does not increase (b/593494959).
+      Do([&]() {
+        ASSERT_TRUE(content::ExecJs(
+            popup_contents(),
+            kComposeboxExpr +
+                ".shadowRoot.querySelector('#contextEntrypoint')"
+                ".shadowRoot.querySelector('#entrypointButton')"
+                ".shadowRoot.querySelector('#entrypoint').click();"));
+      }),
+      WaitForDialogUnboundedState(kContextDialogExpr, true),
+      CheckResult(
+          [&]() {
+            return GetUIManager()->widget()->GetSize().height() ==
+                   baseline_height;
+          },
+          true),
+      // Open Composebox screenshot menu and verify mutual exclusion + stable
+      // height.
+      Do([&]() {
+        ASSERT_TRUE(content::ExecJs(
+            popup_contents(),
+            kComposeboxExpr +
+                ".shadowRoot.querySelector('#lensSearchButton').click();"));
+      }),
+      WaitForDialogUnboundedState(kScreenshotDialogExpr, true),
+      WaitForDialogUnboundedState(kContextDialogExpr, false),
+      CheckResult(
+          [&]() {
+            return GetUIManager()->widget()->GetSize().height() ==
+                   baseline_height;
+          },
+          true),
+      DismissViaHotkey());
 }
 
 }  // namespace omnibox_everywhere

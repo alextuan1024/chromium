@@ -11,27 +11,23 @@
 #include <utility>
 
 #include "base/check.h"
-#include "base/strings/utf_string_conversions.h"
-#include "chrome/browser/actor/actor_surface.h"
-#include "chrome/browser/actor/tools/navigate_tool_request.h"
+#include "base/functional/bind.h"
+#include "base/notreached.h"
+#include "base/strings/strcat.h"
+#include "base/strings/string_util.h"
+#include "chrome/browser/actor/composite_tool_dispatcher.h"
+#include "chrome/browser/actor/execution_engine_dispatcher.h"
 #include "chrome/browser/actor/tools/registry/tool_definition.h"
 #include "chrome/browser/actor/tools/registry/tool_definition_builder.h"
 #include "chrome/browser/actor/tools/registry/tool_schema_builder.h"
-#include "chrome/browser/actor/tools/site_based_search_tool.h"
-#include "chrome/browser/actor/tools/tool.h"
+#include "chrome/browser/actor/tools/template_url_search_tool_request.h"
 #include "chrome/browser/actor/tools/tool_delegate.h"
+#include "chrome/browser/actor/tools/tool_request.h"
 #include "chrome/browser/actor/tools/tool_request_visitor_functor.h"
-#include "chrome/browser/profiles/profile.h"
-#include "chrome/browser/search_engines/template_url_service_factory.h"
+#include "chrome/browser/actor/tools/tool_result.h"
 #include "chrome/common/actor/action_result.h"
-#include "components/actor/core/aggregated_journal.h"
-#include "components/actor/core/journal_details_builder.h"
+#include "components/actor/core/actor_surface_handle.h"
 #include "components/actor/public/mojom/actor_types.mojom.h"
-#include "components/optimization_guide/content/browser/page_content_proto_provider.h"
-#include "components/search_engines/template_url.h"
-#include "components/search_engines/template_url_service.h"
-#include "content/public/browser/render_frame_host.h"
-#include "content/public/browser/web_contents.h"
 #include "url/gurl.h"
 
 namespace actor {
@@ -40,22 +36,106 @@ namespace {
 
 // Default description for the `site_based_search` tool.
 constexpr std::string_view kSiteBasedSearchToolDescription =
-    "Searches within the currently active website using its search bar or "
-    "OpenSearch Description Document (OSDD) template.";
+    "Searches a specific website that the user names (for example \"search "
+    "for hats on ExampleSite\" or \"search ExampleSite for hats\") using its "
+    "registered OpenSearch Description Document (OSDD) template, if it "
+    "exists, and shows the site's own search results.";
+
+// Description for the `url` parameter of the `site_based_search` tool.
+constexpr std::string_view kUrlParamDescription =
+    "URL of the website to search, e.g. \"https://www.amazon.com\".";
 
 // Description for the `query` parameter of the `site_based_search` tool.
 constexpr std::string_view kQueryParamDescription =
-    "Search terms or query string to execute on the current website.";
+    "Search terms to search for on the website.";
+
+// Runs `site_based_search` as a composite of existing tools. It first runs a
+// `TemplateUrlSearchToolRequest` for the site, which navigates to the site's
+// own search results using the search TemplateURL registered for the site. If
+// the site has no usable search TemplateURL, it then runs a
+// `TemplateUrlSearchToolRequest` with no site URL (using the default search
+// engine) for the query restricted to the site, e.g. "hats site:example.com".
+// Each sub-request goes through all of ExecutionEngine's usual checks, and the
+// merged result is reported as the result of `site_based_search`.
+class SiteBasedSearchDispatcher : public CompositeToolDispatcher {
+ public:
+  SiteBasedSearchDispatcher(ActorSurfaceHandle actor_surface_handle,
+                            GURL site_url,
+                            std::string query,
+                            bool skip_observation_delay)
+      : CompositeToolDispatcher(SiteBasedSearchToolRequest::kName),
+        actor_surface_handle_(actor_surface_handle),
+        site_url_(std::move(site_url)),
+        query_(std::move(query)),
+        skip_observation_delay_(skip_observation_delay) {}
+  ~SiteBasedSearchDispatcher() override = default;
+
+ protected:
+  // CompositeToolDispatcher:
+  StepGenerators GetToolSequence() override {
+    return DefineToolSequence(
+        // First `GetNext()` call: search the site with its registered search
+        // TemplateURL.
+        base::BindOnce(
+            [](SiteBasedSearchDispatcher* self, ToolDelegate&) -> StepResult {
+              return std::make_unique<TemplateUrlSearchToolRequest>(
+                  self->actor_surface_handle_, self->site_url_, self->query_);
+            },
+            base::Unretained(this)),
+
+        // Second `GetNext()` call: if the site has no usable search
+        // TemplateURL, fall back to a default search restricted to the site.
+        // Otherwise, report the site search's result.
+        base::BindOnce(
+            [](SiteBasedSearchDispatcher* self, ToolDelegate&,
+               const ToolResultWithLatencyInfo* result) -> StepResult {
+              CHECK(result);
+              if (result->tool_result.Ok()) {
+                return self->GetMergedResult();
+              }
+              if (result->tool_result.deprecated_action_result()->code !=
+                  mojom::ActionResultCode::kSiteBasedSearchNotAvailable) {
+                return self->GetMergedResult();
+              }
+              return std::make_unique<TemplateUrlSearchToolRequest>(
+                  self->actor_surface_handle_, /*site_url=*/std::nullopt,
+                  base::StrCat({self->query_, " site:",
+                                TemplateUrlSearchToolRequest::GetSiteDomain(
+                                    self->site_url_)}));
+            },
+            base::Unretained(this)),
+
+        // Third `GetNext()` call (fallback only): report the default search's
+        // result as the result of `site_based_search`.
+        base::BindOnce(
+            [](SiteBasedSearchDispatcher* self, ToolDelegate&,
+               const ToolResultWithLatencyInfo* result) -> StepResult {
+              CHECK(result);
+              return self->GetMergedResult();
+            },
+            base::Unretained(this)));
+  }
+
+  bool ShouldSkipObservationDelay() const override {
+    return skip_observation_delay_;
+  }
+
+ private:
+  const ActorSurfaceHandle actor_surface_handle_;
+  const GURL site_url_;
+  const std::string query_;
+  const bool skip_observation_delay_;
+};
 
 }  // namespace
 
 SiteBasedSearchToolRequest::SiteBasedSearchToolRequest(
     ActorSurfaceHandle actor_surface_handle,
-    std::string query,
-    std::string document_identifier)
+    GURL site_url,
+    std::string query)
     : TabToolRequest(actor_surface_handle),
-      query_(std::move(query)),
-      document_identifier_(std::move(document_identifier)) {}
+      site_url_(std::move(site_url)),
+      query_(base::TrimWhitespaceASCII(query, base::TRIM_ALL)) {}
 
 SiteBasedSearchToolRequest::~SiteBasedSearchToolRequest() = default;
 
@@ -68,103 +148,36 @@ SiteBasedSearchToolRequest& SiteBasedSearchToolRequest::operator=(
 std::optional<ToolDefinition> SiteBasedSearchToolRequest::GetToolDefinition() {
   return ToolDefinitionBuilder(ToolId::kSiteBasedSearch, kModelFacingName,
                                kSiteBasedSearchToolDescription)
-      .SetToolParameterSchema(ToolSchemaBuilder().AddStringProperty(
-          kQueryParam, kQueryParamDescription))
+      .SetToolParameterSchema(
+          ToolSchemaBuilder()
+              .AddStringProperty(kUrlParam, kUrlParamDescription)
+              .AddStringProperty(kQueryParam, kQueryParamDescription))
       .Build();
 }
 
+// Delegates to navigation/search tools that can run on a crashed tab and
+// recover it by loading the search results page.
+bool SiteBasedSearchToolRequest::ActsOnWebContents() const {
+  return false;
+}
+
+// Navigates away from the current page (to the site or its search results),
+// rather than acting within it.
 bool SiteBasedSearchToolRequest::RequiresUrlCheckInCurrentTab() const {
-  return true;
+  return false;
 }
 
 ToolRequest::CreateToolResult SiteBasedSearchToolRequest::CreateTool(
     TaskId task_id,
     ToolDelegate& tool_delegate) const {
-  ActorSurface* actor_surface = GetActorSurfaceHandle().Get();
-  if (!actor_surface) {
-    return {/*tool=*/nullptr,
-            MakeResult(mojom::ActionResultCode::kTabWentAway,
-                       /*requires_page_stabilization=*/false,
-                       "The target surface is no longer present.")};
-  }
-  content::WebContents* web_contents = actor_surface->GetWebContents();
+  // ExecutionEngine runs this request through `CreateDispatcher()` instead.
+  NOTREACHED();
+}
 
-  if (query_.empty()) {
-    return {/*tool=*/nullptr,
-            MakeResult(mojom::ActionResultCode::kArgumentsInvalid,
-                       /*requires_page_stabilization=*/false,
-                       "Search query is empty.")};
-  }
-
-  if (document_identifier_.empty()) {
-    return {/*tool=*/nullptr,
-            MakeResult(mojom::ActionResultCode::kArgumentsInvalid,
-                       /*requires_page_stabilization=*/false,
-                       "Document identifier is empty.")};
-  }
-
-  content::RenderFrameHost* main_frame = web_contents->GetPrimaryMainFrame();
-  CHECK(main_frame);
-
-  const std::string current_doc_id =
-      optimization_guide::DocumentIdentifierUserData::
-          GetOrCreateForCurrentDocument(main_frame)
-              ->serialized_token();
-  if (current_doc_id != document_identifier_) {
-    return {/*tool=*/nullptr,
-            MakeResult(mojom::ActionResultCode::kFrameWentAway,
-                       /*requires_page_stabilization=*/false,
-                       "Document identifier does not match the current page.")};
-  }
-
-  TemplateURLService* template_url_service =
-      TemplateURLServiceFactory::GetForProfile(&tool_delegate.GetProfile());
-  if (!template_url_service) {
-    return {/*tool=*/nullptr,
-            MakeResult(mojom::ActionResultCode::kSearchServiceUnavailable,
-                       /*requires_page_stabilization=*/false,
-                       "TemplateURLService is unavailable.")};
-  }
-
-  // If a search URL with replaceable search terms exists, then this is now a
-  // navigation action.
-  const GURL& current_url = web_contents->GetLastCommittedURL();
-  if (current_url.is_valid() && current_url.SchemeIsHTTPOrHTTPS()) {
-    const std::u16string keyword = TemplateURL::GenerateKeyword(current_url);
-    const TemplateURL* turl =
-        keyword.empty()
-            ? nullptr
-            : template_url_service->GetTemplateURLForKeyword(keyword);
-    if (!turl) {
-      turl = template_url_service->GetTemplateURLForHost(current_url.GetHost());
-    }
-    if (!turl) {
-      tool_delegate.GetJournal().Log(
-          GetURLForJournal(), task_id, "SiteBasedSearchTemplateURLNotFound",
-          JournalDetailsBuilder().Add("host", current_url.GetHost()).Build());
-    }
-
-    const bool turl_supports_search_term_replacement =
-        turl && turl->type() == TemplateURL::NORMAL &&
-        turl->url_ref().SupportsReplacement(
-            template_url_service->search_terms_data());
-    if (turl_supports_search_term_replacement) {
-      GURL search_url = turl->GenerateSearchURL(
-          template_url_service->search_terms_data(), base::UTF8ToUTF16(query_));
-      CHECK(search_url.GetHost() == current_url.GetHost() ||
-            (!keyword.empty() && turl->keyword() == keyword));
-      if (search_url.is_valid() && search_url.SchemeIsHTTPOrHTTPS()) {
-        return NavigateToolRequest(GetActorSurfaceHandle(),
-                                   std::move(search_url))
-            .CreateTool(task_id, tool_delegate);
-      }
-    }
-  }
-
-  return {
-      std::make_unique<SiteBasedSearchTool>(
-          task_id, tool_delegate, *actor_surface, query_, document_identifier_),
-      MakeOkResult()};
+std::unique_ptr<ExecutionEngineDispatcher>
+SiteBasedSearchToolRequest::CreateDispatcher() const {
+  return std::make_unique<SiteBasedSearchDispatcher>(
+      GetActorSurfaceHandle(), site_url_, query_, ShouldSkipObservationDelay());
 }
 
 void SiteBasedSearchToolRequest::Apply(ToolRequestVisitorFunctor& f) const {

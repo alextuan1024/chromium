@@ -8,25 +8,27 @@
 #include <memory>
 #include <optional>
 
-#include "base/cancelable_callback.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/raw_ref.h"
 #include "base/memory/weak_ptr.h"
+#include "base/process/kill.h"
 #include "base/scoped_observation.h"
-#include "chrome/browser/ttc/core/page_context.h"
+#include "chrome/browser/ttc/core/page_context_result.h"
 #include "chrome/browser/ttc/core/session_controller.h"
 #include "chrome/browser/ttc/core/states.h"
 #include "components/actor/core/aggregated_journal.h"
 #include "components/optimization_guide/content/browser/page_content_proto_provider.h"
-#include "components/page_content_annotations/content/page_content_extraction_service.h"
+#include "components/ttc/app/public/page_context_types.h"
 #include "content/public/browser/web_contents_observer.h"
+#include "third_party/blink/public/mojom/content_extraction/ai_page_content_metadata.mojom-forward.h"
 
 namespace actor {
 class EnterprisePolicyChecker;
 }
 
 namespace content {
+class NavigationHandle;
 class Page;
 class WebContents;
 }  // namespace content
@@ -36,26 +38,23 @@ namespace ttc {
 class SessionControllerImpl;
 class SessionJournalImpl;
 
-// Monitors the primary page of the given WebContents via
-// PageContentExtractionService (PCES), invoking its callbacks when the page
-// changes in ways that invalidate the page context, and when fresh page
-// context is extracted for it.
+// Extracts page context from the monitored `WebContents` and dispatches it
+// (via a provided `PageContextFetchedCallback`) when the user starts speaking,
+// or immediately upon construction when the user is already speaking (or a
+// refresh was already pending) and the page is not loading. Invalidates page
+// context (via a provided `PageContextInvalidatedCallback`) when its primary
+// main frame navigates, and reports a restriction when its primary main-frame
+// renderer crashes.
 //
-// Registering as a PCES observer enables automatic page content extraction for
-// every tab in the profile (not just the monitored one) for as long as this
-// object exists.
+// Extracted page context is never emitted for a restricted page (see
+// `GetPageRestrictionForUrl()`). Instead, `PageContextError::Restricted(...)`
+// is emitted.
 //
-// Extracted page context is never emitted for a page whose URL is not
-// supported (see IsUrlSupportedForPageContext()). Instead, a
-// kPageContextNotEligible error is emitted.
-//
-// For a PDF, a kUnknown error is emitted instead (or kPageContextNotEligible if
-// its URL is not supported).
+// For an unrestricted PDF, `PageContextError::FetchFailed()` is emitted so the
+// tab metadata and MIME type can still be shared without APC.
 // TODO(b/555804152): Monitor for additional non-navigation, in-page changes.
-class TtcPageContextMonitor
-    : public page_content_annotations::PageContentExtractionService::Observer,
-      public content::WebContentsObserver,
-      public SessionController::Observer {
+class TtcPageContextMonitor : public content::WebContentsObserver,
+                              public SessionController::Observer {
  public:
   // Invoked whenever the page shown in the monitored tab changes in a way
   // that invalidates previously obtained page context.
@@ -64,34 +63,36 @@ class TtcPageContextMonitor
   // Invoked when fresh page context is extracted for `page`, the monitored
   // page, or with an error when page context can't be provided for it, e.g.
   // because its renderer crashed or its URL isn't supported. `page` is still
-  // the primary page of the monitored WebContents when this is invoked.
+  // the primary page of the monitored `WebContents` when this is invoked.
   using PageContextFetchedCallback =
-      base::RepeatingCallback<void(content::Page& page,
-                                   const PageContextResult&)>;
+      base::RepeatingCallback<void(content::Page& page, PageContextResult)>;
 
+  // If `refresh_immediately` is true (e.g. an outgoing monitor had an in-flight
+  // refresh) or the user is already speaking, triggers an extraction right away
+  // unless `web_contents` is currently loading.
   TtcPageContextMonitor(
       content::WebContents& web_contents,
       SessionControllerImpl& session_controller,
       const actor::EnterprisePolicyChecker* enterprise_policy_checker,
       PageContextInvalidatedCallback on_page_context_invalidated,
-      PageContextFetchedCallback on_page_context_fetched);
+      PageContextFetchedCallback on_page_context_fetched,
+      bool refresh_immediately = false);
   ~TtcPageContextMonitor() override;
 
   TtcPageContextMonitor(const TtcPageContextMonitor&) = delete;
   TtcPageContextMonitor& operator=(const TtcPageContextMonitor&) = delete;
 
+  // Returns true if an APC extraction, asynchronous URL restriction check, or
+  // posted restriction notification is pending.
+  bool HasPendingRefresh() const;
+
   // Returns true if an APC extraction request issued by this monitor is
   // currently in flight.
   bool IsFetchingForTesting() const;
 
-  // page_content_annotations::PageContentExtractionService::Observer:
-  void OnPageContentReset(content::Page& current_page,
-                          bool is_same_document) override;
-  void OnPageContentExtracted(
-      content::Page& page,
-      page_content_annotations::PageContent page_content) override;
-
   // content::WebContentsObserver:
+  void DidFinishNavigation(
+      content::NavigationHandle* navigation_handle) override;
   void PrimaryMainFrameRenderProcessGone(
       base::TerminationStatus status) override;
 
@@ -101,41 +102,39 @@ class TtcPageContextMonitor
  private:
   SessionJournalImpl& GetJournal();
 
-  // Requests page context for the monitored page on construction. If PCES
-  // already has content cached for the page, `on_page_context_fetched_` is
-  // invoked asynchronously (if the page's URL is supported); otherwise an
-  // extraction is triggered and `on_page_context_fetched_` is invoked once it
-  // completes.
-  void FetchPageContext();
-
-  // Triggers a fresh extraction of page context for the monitored page,
-  // bypassing any cached extraction, and invokes `on_page_context_fetched_`
-  // once it completes.
+  // Triggers a fresh actionable APC extraction for the monitored page. No-ops
+  // when the current page was already reported as restricted since the last
+  // navigation.
   void RefreshPageContext();
 
-  // Returns whether `page` is the primary page of the monitored WebContents.
+  // Cancels any in-flight extraction request or asynchronous URL restriction /
+  // restriction-delivery task.
+  void CancelPendingWork();
+
+  // Returns whether `page` is the primary page of the monitored `WebContents`.
   bool IsMonitoredPage(const content::Page& page) const;
 
-  // Asynchronously emits the result for `page`, a PDF, for which there is no
-  // APC, replacing any pending delivery of cached page context.
-  void PostPdfPageContext(content::Page& page);
+  // If `page` has an immediate non-extracted result (crashed renderer,
+  // synchronously restricted URL, or PDF), schedules delivery asynchronously
+  // and returns true.
+  bool MaybeNotifyImmediatePageContext(content::Page& page);
 
-  // Checks whether `page` has a supported URL and, if so and `page` is still
-  // the monitored page, invokes `on_page_context_fetched_` with `result`.
-  void MaybeNotifyPageContextFetched(base::WeakPtr<content::Page> page,
-                                     PageContextResult result);
-  void NotifyPageContextFetched(base::WeakPtr<content::Page> page,
-                                PageContextResult result,
-                                bool is_url_supported);
-  void OnFetchCompleted(
-      std::unique_ptr<actor::AggregatedJournal::PendingAsyncEntry>
-          journal_event,
-      std::optional<page_content_annotations::ExtractedPageContentResult>
-          result);
-  void OnActionablePageContentFetched(
-      std::unique_ptr<actor::AggregatedJournal::PendingAsyncEntry>
-          journal_event,
-      base::WeakPtr<content::Page> page,
+  // Posts `NotifyPageContextFetched()` asynchronously for an already-known
+  // restriction so `RefreshPageContext()` never re-enters session observers.
+  void PostRestrictedPageContext(content::Page& page,
+                                 PageRestrictionReason reason);
+
+  // Evaluates `GetPageRestrictionForUrl()` for `page` (including
+  // `PageContextEligibility` using `page_metadata` when available), then
+  // invokes `NotifyPageContextFetched()`.
+  void MaybeNotifyPageContextFetched(
+      content::Page& page,
+      PageContextResult result,
+      blink::mojom::PageMetadataPtr page_metadata);
+  void NotifyPageContextFetched(base::WeakPtr<content::Page> weak_page,
+                                PageContextResult result);
+  void OnPageContentFetched(
+      base::WeakPtr<content::Page> weak_page,
       optimization_guide::AIPageContentResultOrError result);
 
   const raw_ref<SessionControllerImpl> session_controller_;
@@ -145,22 +144,26 @@ class TtcPageContextMonitor
   const raw_ptr<const actor::EnterprisePolicyChecker>
       enterprise_policy_checker_;
 
-  const raw_ref<page_content_annotations::PageContentExtractionService>
-      extraction_service_;
-  base::ScopedObservation<
-      page_content_annotations::PageContentExtractionService,
-      page_content_annotations::PageContentExtractionService::Observer>
-      extraction_service_observation_{this};
-
   PageContextInvalidatedCallback on_page_context_invalidated_;
   PageContextFetchedCallback on_page_context_fetched_;
 
-  // Holds the posted task for delivering already-cached page content on
-  // construction, or the result for a PDF. Cancelled if a navigation or fresh
-  // extraction supersedes it.
-  base::CancelableOnceClosure pending_cached_notification_;
+  // Tracks the active `TtcPageContextRefresh` journal event. Owned here rather
+  // than bound into `GetAIPageContent()`'s callback so teardown and
+  // cancellation end the span before `ActorKeyedService` destroys the journal.
+  std::unique_ptr<actor::AggregatedJournal::PendingAsyncEntry>
+      pending_refresh_journal_event_;
 
+  // Set when a restricted `PageContextError` has been delivered for the
+  // current monitored page; cleared on navigation or when a non-restricted
+  // update is delivered. Used to skip redundant speech-turn refreshes before
+  // the next navigation.
+  std::optional<PageRestrictionReason> last_reported_restriction_;
+
+  // Scopes in-flight extraction requests (`IsFetchingForTesting()`).
   base::WeakPtrFactory<TtcPageContextMonitor> fetch_weak_ptr_factory_{this};
+  // Scopes asynchronous URL restriction checks
+  // (`MaybeNotifyPageContextFetched()`) and posted restriction deliveries
+  // (`PostRestrictedPageContext()`).
   base::WeakPtrFactory<TtcPageContextMonitor> weak_ptr_factory_{this};
 };
 

@@ -13,7 +13,6 @@
 #include <set>
 #include <string>
 #include <string_view>
-#include <variant>
 #include <vector>
 
 #include "base/byte_size.h"
@@ -86,6 +85,7 @@
 #include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
 #include "third_party/blink/public/mojom/ai/ai_manager.mojom-forward.h"
+#include "third_party/blink/public/mojom/choosers/file_chooser.mojom-forward.h"
 #include "third_party/blink/public/mojom/file_system_access/file_system_access_cloud_identifier.mojom-forward.h"
 #include "third_party/blink/public/mojom/file_system_access/file_system_access_error.mojom-forward.h"
 #include "third_party/blink/public/mojom/navigation/navigation_params.mojom-forward.h"
@@ -95,8 +95,8 @@
 #include "third_party/blink/public/mojom/worker/shared_worker_info.mojom.h"
 #include "third_party/blink/public/public_buildflags.h"
 #include "ui/base/clipboard/clipboard_metadata.h"
+#include "ui/base/mojom/window_open_disposition.mojom-forward.h"
 #include "ui/base/page_transition_types.h"
-#include "ui/base/window_open_disposition.h"
 #include "ui/color/color_provider_key.h"
 
 #if (BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_MAC)) || BUILDFLAG(IS_FUCHSIA)
@@ -110,6 +110,12 @@
 #if !BUILDFLAG(IS_ANDROID)
 #include "third_party/blink/public/mojom/installedapp/related_application.mojom-forward.h"
 #endif  // !BUILDFLAG(IS_ANDROID)
+
+#if BUILDFLAG(IS_WIN)
+namespace app_launch_prefetch {
+enum class SubprocessType;
+}  // namespace app_launch_prefetch
+#endif
 
 namespace net {
 class SiteForCookies;
@@ -256,7 +262,6 @@ class FeatureObserverClient;
 class FontAccessDelegate;
 class GuestPageHolder;
 class HidDelegate;
-class IdentityRequestDialogController;
 class NativeIdpFetcher;
 class LoginDelegate;
 class MediaObserver;
@@ -309,6 +314,10 @@ class TtsControllerDelegate;
 class SmartCardDelegate;
 #endif
 
+namespace webid {
+class DialogController;
+}  // namespace webid
+
 // Embedder API (or SPI) for participating in browser logic, to be implemented
 // by the client of the content browser. See ChromeContentBrowserClient for the
 // principal implementation. The methods are assumed to be called on the UI
@@ -333,6 +342,11 @@ class CONTENT_EXPORT ContentBrowserClient {
       base::OnceCallback<void(const ui::ClipboardFormatType& type,
                               const ClipboardPasteData& data,
                               std::optional<std::u16string> replacement_data)>;
+
+  // Callback used with `CheckFileChooserFilesAllowedByPolicy()`, receiving the
+  // subset of selected files allowed by policy (empty if no files are allowed).
+  using CheckFileChooserFilesAllowedCallback = base::OnceCallback<void(
+      std::vector<blink::mojom::FileChooserFileInfoPtr> files)>;
 
   // Checks if the drag operation initiated by the renderer is allowed by
   // enterprise policies. This mirrors `IsClipboardCopyAllowedByPolicy` but
@@ -648,9 +662,9 @@ class CONTENT_EXPORT ContentBrowserClient {
       const GURL& url);
 
   // Called when WebUI objects are created for collecting WebUI usage data. Only
-  // internal (e.g. chrome://) URLs are logged. The url variant is used for
+  // internal (e.g. chrome://) URLs are logged. `web_ui` may be nullptr for
   // WebUIs that don't have a WebUI object (crbug.com/40089364).
-  virtual void LogWebUIUsage(std::variant<WebUI*, GURL> webui_variant);
+  virtual void LogWebUIUsage(const GURL& web_ui_url, WebUI* web_ui);
 
   // http://crbug.com/829412
   // Renderers with WebUI bindings shouldn't make http(s) requests for security
@@ -850,18 +864,12 @@ class CONTENT_EXPORT ContentBrowserClient {
       BrowserContext* browser_context,
       const GURL& url);
 
-  // Returns true if the given |url| is for the initial WebUI scheme used
-  // by features like the WebUI reload button.
-  virtual bool IsInitialWebUIURL(const GURL& url);
-
-  // Returns true if the given `url` hosts a Top Chrome WebUI.
-  // This allows the embedder to identify WebUIs that are part of the browser
-  // chrome, e.g., Tab Search, Side Panel, Initial WebUI etc., so that content/
-  // can apply specific process-sharing or metric-gathering logic.
-  //
-  // This function is defined on all platforms, but is expected to always return
-  // false on platforms that do not support Top Chrome WebUIs, e.g., Android.
-  virtual bool IsTopChromeWebUIURL(const GURL& url);
+  // Returns true if `site_url` (the `SiteInstance` site URL) should use a Top
+  // Chrome WebUI renderer process (see
+  // `RenderProcessHost::IsForTopChromeWebUI()`). Used when creating a renderer
+  // process and when deciding whether a generic spare renderer may be adopted.
+  // Returns false by default.
+  virtual bool ShouldUseTopChromeWebUIProcess(const GURL& site_url);
 
   // Returns true if the given `render_frame_host` is allowed to use MojoJS
   // bindings.
@@ -889,6 +897,14 @@ class CONTENT_EXPORT ContentBrowserClient {
   // applies if it is set to a non-zero value.  Once this limit is exceeded,
   // existing processes will be reused whenever possible.
   virtual size_t GetMaxRendererProcessCountOverride();
+
+  // Allows the embedder to limit the number of renderer processes per shard in
+  // `browser_context` (see BrowserContext::SetSitesForEmbedderShard()). Only
+  // processes that are not locked to a site count towards the limit. Only
+  // applies if it is set to a non-zero value. Once a shard reaches the limit,
+  // existing processes will be reused whenever possible.
+  virtual size_t GetMaxRendererProcessCountPerShardOverride(
+      BrowserContext* browser_context);
 
   // Indicates whether a file path should be accessible via file URL given a
   // request from a browser context which lives within |profile_path|.
@@ -1216,19 +1232,6 @@ class CONTENT_EXPORT ContentBrowserClient {
   virtual std::string GetWebUIHostnameForCodeCacheMetrics(
       const GURL& webui_url) const;
 
-  // Returns true if WebUI bundled code caching is supported for `site_url`.
-  // This is evaluated once per renderer process, using the site URL the
-  // process was locked with. WebUIs that share a process lock (see
-  // `WebUIConfig::process_lock_host()`) must therefore return the same value.
-  virtual bool IsWebUIBundledCodeCachingEnabled(const GURL& site_url) const;
-
-  // Gets a mapping from the WebUI resource URL to its corresponding bundled
-  // bytecode cache resource ID. These mappings are used at load-time in
-  // renderers to get the appropriate bytecode cache during WebUI resource
-  // fetch. This mapping is propagated once to renderers once shortly after
-  // process-lock to ensure it's available for all subsequent resource fetches.
-  virtual base::flat_map<GURL, int> GetWebUIResourceUrlToCodeCacheMap() const;
-
   // Informs the embedder that a certificate error has occurred. If
   // |overridable| is true and if |strict_enforcement| is false, the user
   // can ignore the error and continue. The embedder can call the callback
@@ -1314,7 +1317,7 @@ class CONTENT_EXPORT ContentBrowserClient {
       const GURL& target_url,
       const Referrer& referrer,
       const std::string& frame_name,
-      WindowOpenDisposition disposition,
+      ui::mojom::WindowOpenDisposition disposition,
       const blink::mojom::WindowFeatures& features,
       bool user_gesture,
       bool opener_suppressed,
@@ -1737,6 +1740,14 @@ class CONTENT_EXPORT ContentBrowserClient {
   virtual std::optional<RendererSandboxPolicyExtension>
   GetRendererSandboxPolicyExtension(ChildProcessId render_process_id);
 
+  // Returns the App Launch PreFetch (ALPF) subprocess type for a renderer
+  // process being launched with `command_line`. Called on the UI thread after
+  // `AppendExtraCommandLineSwitches()` has populated embedder switches on
+  // `command_line`. Returns `app_launch_prefetch::SubprocessType::kRenderer`
+  // by default.
+  virtual app_launch_prefetch::SubprocessType GetRendererSubprocessType(
+      const base::CommandLine& command_line);
+
   // This may be called on the PROCESS_LAUNCHER thread before the child process
   // is launched. It gives the embedder a chance to indicate that a process will
   // not be compatible with Hardware-enforced Stack Protection (CET).
@@ -1849,6 +1860,33 @@ class CONTENT_EXPORT ContentBrowserClient {
   virtual std::vector<std::unique_ptr<blink::URLLoaderThrottle>>
   CreateURLLoaderThrottlesForKeepAlive(BrowserContext* browser_context,
                                        FrameTreeNodeId frame_tree_node_id);
+
+  // Creates browser-side throttles for a `fetchLater()` request associated
+  // with a previously bound `FetchLaterLoaderFactory`. Invoked on the UI
+  // thread once per request start and once per retry. May be invoked after the
+  // initiating `WebContents` has been destroyed, so callbacks returned by
+  // `CreateFetchLaterURLLoaderThrottleFactory()` must not retain raw pointers
+  // to `WebContents` or frame-scoped objects.
+  using FetchLaterURLLoaderThrottleFactory = base::RepeatingCallback<
+      std::vector<std::unique_ptr<blink::URLLoaderThrottle>>()>;
+
+  // Allows the embedder to return a per-factory callback for creating
+  // browser-side `URLLoaderThrottle`s for `fetchLater()` requests initiated
+  // from `web_contents`.
+  //
+  // Called on the UI thread when `FetchLaterLoaderFactory` is bound, while
+  // `web_contents` is alive.
+  // Unlike `CreateURLLoaderThrottlesForKeepAlive()`, this is scoped strictly to
+  // `fetchLater()` (which bypasses renderer throttles) and lets embedders bind
+  // lifetime-safe state (such as ref-counted policy rules) while `web_contents`
+  // is alive so deferred requests still enforce rules after `web_contents` is
+  // destroyed.
+  //
+  // Throttles returned by the callback run before any throttles from
+  // `CreateURLLoaderThrottlesForKeepAlive()`. Returns a null callback by
+  // default.
+  virtual FetchLaterURLLoaderThrottleFactory
+  CreateFetchLaterURLLoaderThrottleFactory(WebContents* web_contents);
 
   // Allows the embedder to register per-scheme URLLoaderFactory implementations
   // to handle navigation URL requests for schemes not handled by the Network
@@ -2750,6 +2788,17 @@ class CONTENT_EXPORT ContentBrowserClient {
   // any individual clipboard call is allowed.
   virtual bool IsClipboardAllowedForServiceWorker(const url::Origin& origin);
 
+#if BUILDFLAG(IS_CHROMEOS)
+  // Returns whether `origin` may use the reserved `fs/*` DataTransfer custom
+  // types. Embedder UI can use these types to pass file system entries between
+  // its own windows via copy/paste and drag-and-drop. The main example is the
+  // ChromeOS Files app (`chrome://file-manager`). content/ strips `fs/*` types
+  // from clipboard writes and drags that start in frames whose origin isn't
+  // allowed. Allowed origins also see all clipboard formats when the clipboard
+  // has files, not just the file list. Defaults to false.
+  virtual bool CanUseFileSystemCustomData(const url::Origin& origin) const;
+#endif
+
   // Determines if a clipboard paste containing |data| of type |data_type| is
   // allowed in this renderer frame.  Possible data types supported for paste
   // are in the ClipboardHostImpl class.  Text based formats will use the
@@ -2785,6 +2834,20 @@ class CONTENT_EXPORT ContentBrowserClient {
       const ui::ClipboardMetadata& metadata,
       const ClipboardPasteData& data,
       IsClipboardCopyAllowedCallback callback);
+
+  // Determines which files selected via a file chooser are allowed by
+  // enterprise policies before read permissions are granted to the renderer.
+  // `render_frame_host` must be non-null. The implementation may show UX to the
+  // user and must always invoke `callback` (synchronously or asynchronously)
+  // with the allowed subset of `files` (or an empty vector if no files are
+  // allowed). When `mode` is `kUploadFolder`, a blocked file may cause the
+  // entire folder upload to be blocked (an empty vector). The default
+  // implementation allows all `files`.
+  virtual void CheckFileChooserFilesAllowedByPolicy(
+      RenderFrameHost* render_frame_host,
+      std::vector<blink::mojom::FileChooserFileInfoPtr> files,
+      blink::mojom::FileChooserParams_Mode mode,
+      CheckFileChooserFilesAllowedCallback callback);
 
 #if BUILDFLAG(ENABLE_VR)
   // Allows the embedder to provide mechanisms to integrate with WebXR
@@ -2894,13 +2957,13 @@ class CONTENT_EXPORT ContentBrowserClient {
   // unsuccessfully.
   virtual void OnKeepaliveRequestFinished();
 
-  // Called for the browser-side lifetime of a fetch keepalive URLLoader. Both
-  // methods receive the same `browser_context` for a given loader. The context
-  // passed to OnFetchKeepAliveRequestDestroyed() may be in destruction
-  // (loaders are torn down with its StoragePartition), so it must only be used
-  // as a lookup key.
-  virtual void OnFetchKeepAliveRequestCreated(BrowserContext& browser_context);
-  virtual void OnFetchKeepAliveRequestDestroyed(
+  // Acquires an optional embedder hold for the active keepalive phase of a
+  // browser-side fetch keepalive URLLoader. The returned ScopedClosureRunner
+  // runs on loader destruction, or earlier when entering a long-lived retry
+  // wait. Because that closure may run during `browser_context` teardown (as
+  // loaders are torn down with its StoragePartition), the closure must not
+  // bind or dereference `browser_context`.
+  virtual base::ScopedClosureRunner AcquireFetchKeepAliveRequestHold(
       BrowserContext& browser_context);
 
   // Called when the user dismissed the XSLT deprecation warning banner with
@@ -2932,7 +2995,7 @@ class CONTENT_EXPORT ContentBrowserClient {
 
   // Creates a controller that intermediates the exchange of ID tokens for the
   // given |web_contents|.
-  virtual std::unique_ptr<IdentityRequestDialogController>
+  virtual std::unique_ptr<webid::DialogController>
   CreateIdentityRequestDialogController(WebContents* web_contents);
 
   // Creates a digital credential provider to fetch from native apps.
@@ -3119,13 +3182,37 @@ class CONTENT_EXPORT ContentBrowserClient {
                                    FrameTreeNodeId frame_tree_node_id,
                                    const GURL& url);
 
+  // Returns the origin of the owner of the document that `navigation_handle`
+  // commits, if the embedder generates that document instead of using the
+  // response body and reports an owner for it. Returns nullopt otherwise.
+  //
+  // The owner is the origin the embedder generated the document for. It is not
+  // the document's own origin. The document still commits at the navigation's
+  // URL with the origin computed for it as usual. For example, the page that
+  // hosts a MIME handler extension's viewer has the origin of the site that
+  // served the PDF, but its owner is the extension. See
+  // `blink::WebFrame::GetGeneratedDocumentOwnerOrigin()` for how the renderer
+  // may use the owner and which documents keep it.
+  //
+  // Called when the navigation's response starts, or when a navigation that
+  // needs no URL loader begins, before a `RenderFrameHost` is picked for it, so
+  // `navigation_handle.GetRenderFrameHost()` must not be used. Not called for a
+  // same-document navigation, which keeps the current document's owner, or for
+  // a navigation that is already an error page. If the navigation ends in an
+  // error page later, the answer is dropped. Runs for every such navigation, so
+  // it must be cheap.
+  virtual std::optional<url::Origin> GetOwnerOriginForGeneratedDocument(
+      NavigationHandle& navigation_handle);
+
   // Browser-side authoritative permission check, allowing embedders to grant
   // a file picker exemption to a known-trusted cross-origin subframe.
-  // Called only when `render_frame_host`'s `requesting_origin` differs from
-  // the outermost main frame's origin; the same-origin case is allowed by
-  // default and never reaches this hook. Returns true if the embedder
-  // considers `render_frame_host` exempt (e.g., a MIME handler extension
-  // frame). Default: false.
+  // Contexts where `blink::StorageKey::IsThirdPartyContext()` is true are
+  // rejected unconditionally before this hook is reached. Called only when
+  // `render_frame_host`'s `StorageKey` is first-party and `requesting_origin`
+  // differs from the outermost main frame's origin (same-origin first-party
+  // contexts are allowed by default and never reach this hook). Returns true
+  // if the embedder considers `render_frame_host` exempt (e.g., a MIME handler
+  // extension frame). Default: false.
   virtual bool IsCrossOriginSubframeAllowedToShowFilePicker(
       RenderFrameHost* render_frame_host,
       const url::Origin& requesting_origin);

@@ -763,6 +763,47 @@ TEST_F(CastRunnerIntegrationTest,
             url::Origin::Create(second_url).Serialize());
 }
 
+TEST_F(CastRunnerIntegrationTest,
+       BindingsManagerFuchsia_Origin_ClearedWhileNavigationPending) {
+  TestCastComponent component(test_realm_services());
+
+  component.bindings_manager().AddBinding(
+      "navigator",
+      "window.addEventListener('DOMContentLoaded', () => {"
+      "  var port = cast.__platform__.PortConnector.bind('nav');"
+      "  port.onmessage = (msg) => {"
+      "    window.location.href = msg.data;"
+      "  };"
+      "});");
+
+  const GURL first_url = test_server().GetURL("/connector.html");
+  const GURL hung_url = test_server().GetURL("/hung");
+  app_config_manager().AddApp(kTestAppId, first_url);
+
+  cast_api_bindings::TestMessagePortReceiver nav_receiver;
+  std::unique_ptr<cast_api_bindings::MessagePort> nav_port;
+  {
+    ScopedPortHandler echo_handler(component.bindings_manager(), "echo");
+    ScopedPortHandler nav_handler(component.bindings_manager(), "nav");
+
+    component.StartCastComponent(base::StrCat({"cast:", kTestAppId}));
+
+    ASSERT_TRUE(echo_handler.RunUntilPortConnected());
+    EXPECT_EQ(component.bindings_manager().origin(),
+              url::Origin::Create(first_url).Serialize());
+
+    nav_port = nav_handler.RunUntilPortConnected();
+    ASSERT_TRUE(nav_port);
+    nav_port->SetReceiver(&nav_receiver);
+  }
+
+  // Navigating to /hung never commits, so the old document stays alive and
+  // port disconnection + origin clearing must come from CastComponent.
+  nav_port->PostMessage(hung_url.spec());
+  nav_receiver.RunUntilDisconnected();
+  EXPECT_TRUE(component.bindings_manager().origin().empty());
+}
+
 TEST_F(CastRunnerIntegrationTest, UnknownCastAppId_Fails) {
   TestCastComponent component(test_realm_services());
   const char kUnknownComponentUrl[] = "cast:99999999";
@@ -811,9 +852,7 @@ TEST_F(CastRunnerIntegrationTest, RemoteDebugging) {
       GetDevToolsListFromPort(CastRunner::kRemoteDebuggingPort);
   EXPECT_EQ(devtools_list.size(), 1u);
 
-  const auto* devtools_url = devtools_list[0].GetDict().FindString("url");
-  ASSERT_TRUE(devtools_url);
-  EXPECT_EQ(*devtools_url, app_url.spec());
+  EXPECT_EQ(devtools_list[0].GetDict().FindStr("url"), app_url.spec());
 }
 
 TEST_F(CastRunnerIntegrationTest, IsolatedContext) {
@@ -1165,7 +1204,15 @@ TEST_F(CastRunnerIntegrationTest,
 
 // Verifies that starting a component fails if CORS exempt headers cannot be
 // fetched.
-TEST_F(CastRunnerIntegrationTest, MissingCorsExemptHeaderProvider) {
+// TODO(crbug.com/597638276): Flaky on Fuchsia arm64 when cast_runner exits
+// twice.
+#if defined(ARCH_CPU_ARM64)
+#define MAYBE_MissingCorsExemptHeaderProvider \
+  DISABLED_MissingCorsExemptHeaderProvider
+#else
+#define MAYBE_MissingCorsExemptHeaderProvider MissingCorsExemptHeaderProvider
+#endif
+TEST_F(CastRunnerIntegrationTest, MAYBE_MissingCorsExemptHeaderProvider) {
   // CastRunner is expected to exit when CorsExemptHeaderProvider is missing.
   ExpectAbnormalTermination("cast_runner");
 
@@ -1272,11 +1319,7 @@ TEST_F(CastRunnerIntegrationTest, FrameHostDebugging) {
   base::ListValue devtools_list =
       GetDevToolsListFromPort(remote_debugging_port);
   EXPECT_EQ(devtools_list.size(), 1u);
-  {
-    const auto* devtools_url = devtools_list[0].GetDict().FindString("url");
-    ASSERT_TRUE(devtools_url);
-    EXPECT_EQ(*devtools_url, url);
-  }
+  EXPECT_EQ(devtools_list[0].GetDict().FindStr("url"), url);
 
   // Create a new `FrameHost` client, and immediately close it. The DevTools
   // port should remain open regardless.
@@ -1293,11 +1336,7 @@ TEST_F(CastRunnerIntegrationTest, FrameHostDebugging) {
 
   devtools_list = GetDevToolsListFromPort(remote_debugging_port);
   EXPECT_EQ(devtools_list.size(), 1u);
-  {
-    const auto* devtools_url = devtools_list[0].GetDict().FindString("url");
-    ASSERT_TRUE(devtools_url);
-    EXPECT_EQ(*devtools_url, url2);
-  }
+  EXPECT_EQ(devtools_list[0].GetDict().FindStr("url"), url2);
 }
 
 #if defined(ARCH_CPU_ARM_FAMILY)

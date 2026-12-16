@@ -71,7 +71,7 @@ void DateTimeFieldElement::DefaultEventHandler(Event& event) {
       return;
   }
 
-  HTMLElement::DefaultEventHandler(event);
+  HTMLSpanElement::DefaultEventHandler(event);
 }
 
 void DateTimeFieldElement::DefaultKeyboardEventHandler(
@@ -155,11 +155,11 @@ void DateTimeFieldElement::SetFocused(bool value,
               .SetDoNotSetFocus(true)
               .Build());
     } else {
-      field_owner_->DidBlurFromField(focus_type);
+      field_owner_->DidBlurFromField(focus_type, blur_event_behavior);
     }
   }
 
-  Element::SetFocused(value, focus_type, blur_event_behavior);
+  HTMLSpanElement::SetFocused(value, focus_type, blur_event_behavior);
 }
 
 void DateTimeFieldElement::FocusOnNextField() {

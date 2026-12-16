@@ -166,11 +166,6 @@ class COMPONENT_EXPORT(AX_PLATFORM) AXPlatformNodeDelegate {
   bool HasStringListAttribute(ax::mojom::StringListAttribute attribute) const;
   base::span<const std::string> GetStringListAttribute(
       ax::mojom::StringListAttribute attribute) const;
-  // TODO(accessibility): Deprecate this method in favor of separate calls to
-  // Has and Get. This version forces a copy of the list, which is inefficient
-  // in cases where a const reference would suffice.
-  bool GetStringListAttribute(ax::mojom::StringListAttribute attribute,
-                              std::vector<std::string>* value) const;
   const base::StringPairs& GetHtmlAttributes() const;
   AXTextAttributes GetTextAttributes() const;
   AXStates GetStates() const;
@@ -467,6 +462,12 @@ class COMPONENT_EXPORT(AX_PLATFORM) AXPlatformNodeDelegate {
   // Get whether this node is in the web content vs. the Views layer.
   virtual bool IsWebContent() const;
 
+  // Returns true when this node belongs to a WebContents adapted for native
+  // browser UI (`AXMode::kNativeAdaptedWebContents`), so platform API usage
+  // should not escalate process-wide accessibility modes beyond
+  // `AXMode::kNativeAPIs`.
+  virtual bool IsNativeAdaptedWebContents() const;
+
   // Get whether this node is the root of the top-level web content.
   virtual bool IsTopLevelWebContentRoot() const;
 
@@ -499,13 +500,12 @@ class COMPONENT_EXPORT(AX_PLATFORM) AXPlatformNodeDelegate {
   // Given a node ID attribute (one where IsNodeIdIntAttribute is true), return
   // a target nodes for which this delegate's node has that relationship
   // attribute or NULL if there is no such relationship.
-  virtual AXPlatformNode* GetTargetNodeForRelation(
-      ax::mojom::IntAttribute attr);
+  AXPlatformNode* GetTargetNodeForRelation(ax::mojom::IntAttribute attr);
 
   // Given a node ID attribute (one where IsNodeIdIntListAttribute is true),
   // return a vector of all target nodes for which this delegate's node has that
   // relationship attribute.
-  virtual std::vector<AXPlatformNode*> GetTargetNodesForRelation(
+  std::vector<AXPlatformNode*> GetTargetNodesForRelation(
       ax::mojom::IntListAttribute attr);
 
   // Given an attribute which could be used to establish a reverse relationship
@@ -530,7 +530,7 @@ class COMPONENT_EXPORT(AX_PLATFORM) AXPlatformNodeDelegate {
   // locale. The author ID should be unique among sibling accessibility nodes
   // and is best if unique across the application, however, not meeting this
   // requirement is non-fatal.
-  virtual std::u16string GetAuthorUniqueId() const;
+  std::u16string GetAuthorUniqueId() const;
 
   // Returns an ID that is unique for this node across all accessibility trees
   // in the current application or desktop.
@@ -564,47 +564,47 @@ class COMPONENT_EXPORT(AX_PLATFORM) AXPlatformNodeDelegate {
   // Please note that aria has 1-based rows and columns.
   //
   bool IsTable() const;
-  virtual std::optional<int> GetTableDomColCount() const;
-  virtual std::optional<int> GetTableDomRowCount() const;
-  virtual std::optional<int> GetTableAriaColCount() const;
-  virtual std::optional<int> GetTableAriaRowCount() const;
-  virtual std::optional<int> GetTableCellCount() const;
+  std::optional<int> GetTableDomColCount() const;
+  std::optional<int> GetTableDomRowCount() const;
+  std::optional<int> GetTableAriaColCount() const;
+  std::optional<int> GetTableAriaRowCount() const;
+  std::optional<int> GetTableCellCount() const;
   virtual std::vector<int32_t> GetColHeaderNodeIds() const;
   virtual std::vector<int32_t> GetColHeaderNodeIds(int col_index) const;
-  virtual std::vector<int32_t> GetRowHeaderNodeIds() const;
-  virtual std::vector<int32_t> GetRowHeaderNodeIds(int row_index) const;
-  virtual std::vector<int32_t> GetRowNodeIds() const;
-  virtual std::vector<AXNodeID> GetTableUniqueCellIds() const;
+  std::vector<int32_t> GetRowHeaderNodeIds() const;
+  std::vector<int32_t> GetRowHeaderNodeIds(int row_index) const;
+  std::vector<int32_t> GetRowNodeIds() const;
+  std::vector<AXNodeID> GetTableUniqueCellIds() const;
   virtual AXPlatformNode* GetTableCaption() const;
 
   //
   // Nodes with a table row-like role.
   //
-  virtual bool IsTableRow() const;
-  virtual std::optional<int> GetTableRowRowIndex() const;
+  bool IsTableRow() const;
+  std::optional<int> GetTableRowRowIndex() const;
 
   //
   // Nodes with a table cell-like role.
   //
-  virtual bool IsTableCellOrHeader() const;
-  virtual std::optional<int> GetTableCellIndex() const;
-  virtual std::optional<int> GetTableCellDomColIndex() const;
-  virtual std::optional<int> GetTableCellDomRowIndex() const;
-  virtual std::optional<int> GetTableCellDomColSpan() const;
-  virtual std::optional<int> GetTableCellDomRowSpan() const;
-  virtual std::optional<int> GetTableCellAriaColIndex() const;
-  virtual std::optional<int> GetTableCellAriaRowIndex() const;
+  bool IsTableCellOrHeader() const;
+  std::optional<int> GetTableCellIndex() const;
+  std::optional<int> GetTableCellDomColIndex() const;
+  std::optional<int> GetTableCellDomRowIndex() const;
+  std::optional<int> GetTableCellDomColSpan() const;
+  std::optional<int> GetTableCellDomRowSpan() const;
+  std::optional<int> GetTableCellAriaColIndex() const;
+  std::optional<int> GetTableCellAriaRowIndex() const;
   virtual std::optional<int32_t> GetCellId(int row_index, int col_index) const;
-  virtual std::optional<int32_t> GetCellIdAriaCoords(int aria_row_index,
-                                                     int aria_col_index) const;
-  virtual std::optional<int32_t> CellIndexToId(int cell_index) const;
+  std::optional<int32_t> GetCellIdAriaCoords(int aria_row_index,
+                                             int aria_col_index) const;
+  std::optional<int32_t> CellIndexToId(int cell_index) const;
 
   // Returns true if this node is a cell or a row/column header in an ARIA grid
   // or treegrid.
-  virtual bool IsCellOrHeaderOfAriaGrid() const;
+  bool IsCellOrHeaderOfAriaGrid() const;
 
   // See `AXNode::IsRootWebAreaForPresentationalIframe()`.
-  virtual bool IsRootWebAreaForPresentationalIframe() const;
+  bool IsRootWebAreaForPresentationalIframe() const;
 
   // Ordered-set-like and item-like nodes.
   virtual bool IsOrderedSetItem() const;
@@ -613,8 +613,8 @@ class COMPONENT_EXPORT(AX_PLATFORM) AXPlatformNodeDelegate {
   virtual std::optional<int> GetSetSize() const;
 
   // Computed colors, taking blending into account.
-  virtual SkColor GetColor() const;
-  virtual SkColor GetBackgroundColor() const;
+  SkColor GetColor() const;
+  SkColor GetBackgroundColor() const;
 
   //
   // Events.
@@ -678,8 +678,6 @@ class COMPONENT_EXPORT(AX_PLATFORM) AXPlatformNodeDelegate {
 
   virtual std::string SubtreeToStringHelper(size_t level,
                                             bool stop_at_document);
-
-  virtual void NotifyAccessibilityApiUsage() const {}
 
   virtual BrowserAccessibility* ToBrowserAccessibility();
 

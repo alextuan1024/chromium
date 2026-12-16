@@ -21,6 +21,7 @@
 #include "base/location.h"
 #include "base/logging.h"
 #include "base/memory/ptr_util.h"
+#include "base/memory/weak_ptr.h"
 #include "base/no_destructor.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
@@ -34,12 +35,14 @@
 #include "content/public/browser/render_widget_host.h"
 #include "content/public/browser/web_contents.h"
 #include "net/base/filename_util.h"
+#include "net/base/is_potentially_trustworthy.h"
 #include "third_party/blink/public/common/mediastream/media_stream_request.h"
 #include "third_party/blink/public/common/permissions/permission_utils.h"
 #include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
 #include "third_party/jni_zero/default_conversions.h"
 #include "ui/base/mojom/window_open_disposition.mojom-shared.h"
 #include "url/gurl.h"
+#include "url/origin.h"
 
 // Must come after all headers that specialize FromJniType() / ToJniType().
 #include "android_webview/browser_jni_headers/AwWebContentsDelegate_jni.h"
@@ -56,6 +59,26 @@ using content::GlobalRenderFrameHostId;
 using content::WebContents;
 
 namespace android_webview {
+
+namespace {
+
+bool IsMediaAccessOriginPotentiallyTrustworthy(
+    content::RenderFrameHost* render_frame_host,
+    const url::Origin& requesting_origin) {
+  if (!render_frame_host ||
+      !net::IsOriginPotentiallyTrustworthy(requesting_origin)) {
+    return false;
+  }
+  for (content::RenderFrameHost* frame = render_frame_host; frame;
+       frame = frame->GetParentOrOuterDocument()) {
+    if (!net::IsOriginPotentiallyTrustworthy(frame->GetLastCommittedOrigin())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
 
 AwWebContentsDelegate::AwWebContentsDelegate(
     JNIEnv* env,
@@ -152,35 +175,47 @@ WebContents* AwWebContentsDelegate::AddNewContents(
   bool is_dialog = disposition == ui::mojom::WindowOpenDisposition::kNewPopup;
   ScopedJavaLocalRef<jobject> java_delegate = GetJavaDelegate(env);
   bool create_popup = false;
+  // Guard against pre-existing re-entrancy where the embedder destroys
+  // `source` synchronously during the `onCreateWindow()` JNI callback.
+  base::WeakPtr<WebContents> weak_source =
+      source ? source->GetWeakPtr() : nullptr;
 
   if (java_delegate.obj()) {
     create_popup = Java_AwWebContentsDelegate_addNewContents(
         env, java_delegate, is_dialog, user_gesture);
   }
 
+  AwContents* source_aw_contents =
+      weak_source ? AwContents::FromWebContents(weak_source.get()) : nullptr;
+  if (!source_aw_contents) {
+    create_popup = false;
+  } else if (create_popup &&
+             source_aw_contents->HasPendingWebContentsForPopup()) {
+    // TODO(crbug.com/593430497): Support holding multiple pop up window
+    // requests.
+    LOG(WARNING) << "Blocking popup window creation as an outstanding "
+                 << "popup window is still pending.";
+    create_popup = false;
+  }
+
   if (create_popup) {
     // The embedder would like to display the popup and we will receive
     // a callback from them later with an AwContents to use to display
     // it. The source AwContents takes ownership of the new WebContents
-    // until then, and when the callback is made we will swap the WebContents
-    // out into the new AwContents.
+    // until then, and when the callback is made we will swap the
+    // WebContents out into the new AwContents.
     WebContents* raw_new_contents = new_contents.get();
-    AwContents::FromWebContents(source)->SetPendingWebContentsForPopup(
-        std::move(new_contents));
-    // It's possible that SetPendingWebContentsForPopup deletes |new_contents|,
-    // but it only does so asynchronously, so it's safe to use a raw pointer
-    // here.
+    source_aw_contents->SetPendingWebContentsForPopup(std::move(new_contents));
     // Hide the WebContents for the pop up now, we will show it again
     // when the user calls us back with an AwContents to use to show it.
     raw_new_contents->WasHidden();
-  } else {
-    // The embedder has forgone their chance to display this popup
-    // window, so we're done with the WebContents now. We use
-    // DeleteSoon as WebContentsImpl may call methods on |new_contents|
-    // after this method returns.
+  } else if (!base::FeatureList::IsEnabled(
+                 features::kWebViewSynchronouslyDeleteRejectedPopups)) {
     base::SingleThreadTaskRunner::GetCurrentDefault()->DeleteSoon(
         FROM_HERE, std::move(new_contents));
   }
+  // Otherwise, if the popup was rejected or another popup is already pending,
+  // `new_contents` is destroyed synchronously when it goes out of scope.
 
   if (was_blocked) {
     *was_blocked = !create_popup;
@@ -213,7 +248,10 @@ void AwWebContentsDelegate::WebContentsCreated(
     const std::string& frame_name,
     const GURL& target_url,
     content::WebContents* new_contents) {
-  // Intentionally left empty to override implementation in superclasses.
+  if (new_contents && base::FeatureList::IsEnabled(
+                          features::kWebViewDeferPendingPopupRequests)) {
+    AwContentsIoThreadClient::MarkPendingPopup(*new_contents);
+  }
 }
 
 void AwWebContentsDelegate::CloseContents(WebContents* source) {
@@ -265,6 +303,19 @@ void AwWebContentsDelegate::RequestMediaAccessPermission(
         nullptr);
     return;
   }
+  if (base::FeatureList::IsEnabled(
+          features::kWebViewMediaAccessRequiresSecureOrigin)) {
+    content::RenderFrameHost* render_frame_host =
+        content::RenderFrameHost::FromID(request.render_process_id,
+                                         request.render_frame_id);
+    if (!IsMediaAccessOriginPotentiallyTrustworthy(render_frame_host,
+                                                   request.url_origin)) {
+      std::move(callback).Run(
+          blink::mojom::StreamDevicesSet(),
+          blink::mojom::MediaStreamRequestResult::PERMISSION_DENIED, nullptr);
+      return;
+    }
+  }
   AwSettings* aw_settings = AwSettings::FromWebContents(web_contents);
   bool allow_file_access_from_file_urls =
       aw_settings->GetAllowFileAccessFromFileURLs();
@@ -283,6 +334,12 @@ bool AwWebContentsDelegate::CheckMediaAccessPermission(
   WebContents* web_contents =
       WebContents::FromRenderFrameHost(render_frame_host);
   if (!web_contents) {
+    return false;
+  }
+  if (base::FeatureList::IsEnabled(
+          features::kWebViewMediaAccessRequiresSecureOrigin) &&
+      !IsMediaAccessOriginPotentiallyTrustworthy(render_frame_host,
+                                                 security_origin)) {
     return false;
   }
   AwSettings* aw_settings = AwSettings::FromWebContents(web_contents);

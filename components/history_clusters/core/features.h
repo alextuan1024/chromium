@@ -24,9 +24,8 @@ BASE_DECLARE_FEATURE(kJourneysImages);
 // Enables images to cover the full container for Journeys in UI.
 extern const base::FeatureParam<bool> kJourneysImagesCover;
 
-// Enables the `HistoryClusterProvider` to surface Journeys as a suggestion row
-// instead of an action chip. Journeys must also be enabled for this to take
-// effect.
+// Enables the `HistoryClusterProvider` to surface Journeys as a suggestion row.
+// Journeys must also be enabled for this to take effect.
 BASE_DECLARE_FEATURE(kOmniboxHistoryClusterProvider);
 
 // Enables debug info in non-user-visible surfaces, like Chrome Inspector.
@@ -36,9 +35,6 @@ BASE_DECLARE_FEATURE(kNonUserVisibleDebug);
 // Enables debug info in user-visible surfaces, like the actual WebUI page.
 // Does nothing if Journeys is disabled.
 BASE_DECLARE_FEATURE(kUserVisibleDebug);
-
-// Enables the history clusters internals page.
-BASE_DECLARE_FEATURE(kHistoryClustersInternalsPage);
 
 // Order consistently with config.h.
 

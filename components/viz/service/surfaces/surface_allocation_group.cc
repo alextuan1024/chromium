@@ -206,7 +206,7 @@ void SurfaceAllocationGroup::OnFirstSurfaceActivation(Surface* surface) {
   base::flat_map<Surface*, SurfaceId> embedders_to_notify;
   for (const auto& entry : blocked_embedders_) {
     if (!entry.second.IsNewerThan(surface->surface_id()))
-      embedders_to_notify[entry.first] = entry.second;
+      embedders_to_notify[entry.first.get()] = entry.second;
   }
   for (const auto& entry : embedders_to_notify)
     blocked_embedders_.erase(entry.first);
@@ -215,7 +215,7 @@ void SurfaceAllocationGroup::OnFirstSurfaceActivation(Surface* surface) {
 }
 
 void SurfaceAllocationGroup::WillNotRegisterNewSurfaces() {
-  base::flat_map<Surface*, SurfaceId> embedders = std::move(blocked_embedders_);
+  auto embedders = std::move(blocked_embedders_);
   blocked_embedders_.clear();
   for (const auto& entry : embedders) {
     entry.first->OnActivationDependencyResolved(entry.second, this);
@@ -234,7 +234,7 @@ void SurfaceAllocationGroup::AckLastestActiveUnAckedFrame() {
     lastest_active->SendAckToClient();
 }
 
-std::vector<raw_ptr<Surface, VectorExperimental>>::const_iterator
+std::vector<raw_ptr<Surface>>::const_iterator
 SurfaceAllocationGroup::FindLatestSurfaceUpTo(
     const SurfaceId& surface_id) const {
   DCHECK_EQ(submitter_, surface_id.frame_sink_id());
@@ -265,7 +265,7 @@ SurfaceAllocationGroup::FindLatestSurfaceUpTo(
   return surfaces_.begin() + begin;
 }
 
-std::vector<raw_ptr<Surface, VectorExperimental>>::const_iterator
+std::vector<raw_ptr<Surface>>::const_iterator
 SurfaceAllocationGroup::FindLatestActiveSurfaceUpTo(
     const SurfaceId& surface_id) const {
   // Start from the last older or equal surface and keep iterating back until we

@@ -240,6 +240,43 @@ public class CastWebContentsActivityTest {
     }
 
     @Test
+    public void testBrowserNotInitializedFinishesWithoutRelaunching() {
+        ActivityController<CastWebContentsActivityWithFinishCounter> lifecycle =
+                Robolectric.buildActivity(
+                        CastWebContentsActivityWithFinishCounter.class,
+                        defaultIntentForCastWebContentsActivity(mWebContents));
+        CastWebContentsActivityWithFinishCounter activity = lifecycle.get();
+        // Intentionally omit testingModeForTesting() so createdAndNotTestingState runs with
+        // CastBrowserHelper.isBrowserInitialized() == false.
+        lifecycle.create().start().stop().destroy();
+
+        assertTrue(activity.isFinishing());
+        assertEquals(1, activity.getFinishAndRemoveTaskCount());
+        assertNull(Shadows.shadowOf(activity).getNextStartedActivity());
+    }
+
+    @Test
+    public void testNewIntentWhenBrowserNotInitializedDoesNotRelaunch() {
+        ActivityController<CastWebContentsActivityWithFinishCounter> lifecycle =
+                Robolectric.buildActivity(
+                        CastWebContentsActivityWithFinishCounter.class,
+                        defaultIntentForCastWebContentsActivity(mWebContents));
+        CastWebContentsActivityWithFinishCounter activity = lifecycle.get();
+        lifecycle.create();
+
+        Intent newIntent =
+                new Intent(
+                        Intent.ACTION_VIEW,
+                        null,
+                        RuntimeEnvironment.getApplication(),
+                        CastWebContentsActivity.class);
+        lifecycle.newIntent(newIntent);
+
+        assertEquals(1, activity.getFinishAndRemoveTaskCount());
+        assertNull(Shadows.shadowOf(activity).getNextStartedActivity());
+    }
+
+    @Test
     public void testDropsIntentWithoutUri() {
         CastWebContentsSurfaceHelper surfaceHelper = mock(CastWebContentsSurfaceHelper.class);
         WebContents newWebContents = mock(ObservableWebContents.class);
@@ -503,7 +540,7 @@ public class CastWebContentsActivityTest {
     public void testStopWhileInPipModeDoesNotCloseActivity() {
         mShadowPackageManager.setSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE, true);
         mShadowActivityManager.setLockTaskModeState(ActivityManager.LOCK_TASK_MODE_NONE);
-        mShadowPowerManager.setIsInteractive(false);
+        mShadowPowerManager.turnScreenOn(false);
         mActivityLifecycle.create().start().resume();
         updateMediaState(true, true);
         mActivity.onUserLeaveHint();
@@ -521,7 +558,7 @@ public class CastWebContentsActivityTest {
     public void testStopWhileInPipModeWithScreenOnClosesActivity() {
         mShadowPackageManager.setSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE, true);
         mShadowActivityManager.setLockTaskModeState(ActivityManager.LOCK_TASK_MODE_NONE);
-        mShadowPowerManager.setIsInteractive(true);
+        mShadowPowerManager.turnScreenOn(true);
         mActivityLifecycle.create().start().resume();
         updateMediaState(true, true);
         mActivity.onUserLeaveHint();
@@ -885,6 +922,7 @@ public class CastWebContentsActivityTest {
         intent.putExtra(CastWebContentsIntentUtils.INTENT_EXTRA_FROM_CAST_CORE, true);
         mActivityLifecycle = Robolectric.buildActivity(CastWebContentsActivity.class, intent);
         mActivity = mActivityLifecycle.get();
+        mActivity.testingModeForTesting();
         mActivityLifecycle.create();
         Shadows.shadowOf(getMainLooper()).idle();
         verify(mockReceiver, times(1)).onReceive(any(Context.class), mIntentCaptor.capture());
@@ -1187,10 +1225,11 @@ public class CastWebContentsActivityTest {
         mActivityLifecycle.create().start().resume();
 
         // Drain initial TaskRemovedMonitorService start intent.
-        assertNotNull(Shadows.shadowOf(RuntimeEnvironment.application).getNextStartedService());
+        assertNotNull(
+                Shadows.shadowOf(RuntimeEnvironment.getApplication()).getNextStartedService());
 
         Intent castCoreIntent =
-                new Intent(RuntimeEnvironment.application, CastWebContentsActivity.class);
+                new Intent(RuntimeEnvironment.getApplication(), CastWebContentsActivity.class);
         castCoreIntent.putExtra(CastWebContentsIntentUtils.INTENT_EXTRA_FROM_CAST_CORE, true);
         castCoreIntent.putExtra(
                 CastWebContentsIntentUtils.INTENT_EXTRA_SESSION_ID, "placeholder-root-session-id");
@@ -1200,7 +1239,7 @@ public class CastWebContentsActivityTest {
                 () -> mActivityLifecycle.newIntent(castCoreIntent),
                 false);
 
-        assertNull(Shadows.shadowOf(RuntimeEnvironment.application).getNextStartedService());
+        assertNull(Shadows.shadowOf(RuntimeEnvironment.getApplication()).getNextStartedService());
         assertEquals(mSessionId, CastWebContentsIntentUtils.getSessionId(mActivity.getIntent()));
         assertTrue(
                 Shadows.shadowOf(mActivity.getWindow())

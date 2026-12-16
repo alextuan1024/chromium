@@ -17,7 +17,6 @@
 #include "base/test/gtest_util.h"
 #include "base/test/simple_test_clock.h"
 #include "base/test/test_future.h"
-#include "base/test/with_feature_override.h"
 #include "base/time/default_clock.h"
 #include "build/build_config.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
@@ -37,6 +36,7 @@
 #include "chrome/browser/web_applications/test/fake_os_integration_manager.h"
 #include "chrome/browser/web_applications/test/fake_web_app_origin_association_manager.h"
 #include "chrome/browser/web_applications/test/fake_web_app_provider.h"
+#include "chrome/browser/web_applications/test/test_file_utils.h"
 #include "chrome/browser/web_applications/test/web_app_install_test_utils.h"
 #include "chrome/browser/web_applications/test/web_app_test.h"
 #include "chrome/browser/web_applications/test/web_app_test_utils.h"
@@ -50,7 +50,6 @@
 #include "chrome/browser/web_applications/web_app_management_type.h"
 #include "chrome/browser/web_applications/web_app_provider.h"
 #include "chrome/browser/web_applications/web_app_registrar.h"
-#include "chrome/common/chrome_features.h"
 #include "components/content_settings/core/browser/host_content_settings_map.h"
 #include "components/sync/base/time.h"
 #include "components/webapps/browser/install_result_code.h"
@@ -65,6 +64,7 @@
 
 #if BUILDFLAG(IS_LINUX)
 #include "base/nix/xdg_util.h"
+#include "base/test/with_feature_override.h"
 #include "chrome/browser/web_applications/os_integration/web_app_shortcut_linux.h"
 #endif  // BUILDFLAG(IS_LINUX)
 
@@ -941,11 +941,39 @@ TEST_F(FinalizeInstallOrUpdateJobTest, OnWebAppManifestUpdatedTriggered) {
                       /*overwrite_existing_manifest_fields=*/true,
                       webapps::WebappInstallSource::EXTERNAL_POLICY);
 
+  base::SimpleTestClock clock;
+  clock.SetNow(base::Time::UnixEpoch() + base::Microseconds(1234567));
+  provider().SetClockForTesting(&clock);
   FinalizeInstallResult result = AwaitFinalizeInstallOrUpdate(
       *info, FinalizeJobOptions::ForSilentUpdate());
 
-  EXPECT_EQ(webapps::InstallResultCode::kSuccessAlreadyInstalled, result.code);
+  provider().SetClockForTesting(base::DefaultClock::GetInstance());
+
+  ASSERT_EQ(webapps::InstallResultCode::kSuccessAlreadyInstalled, result.code);
+  const WebApp* app = registrar().GetAppById(result.installed_app_id);
+  ASSERT_TRUE(app);
+  EXPECT_EQ(syncer::ProtoTimeToTime(syncer::TimeToProtoTime(clock.Now())),
+            app->manifest_update_time());
   EXPECT_TRUE(install_manager_observer_->web_app_manifest_updated_called());
+}
+
+TEST_F(FinalizeInstallOrUpdateJobTest,
+       FailedSilentUpdateLeavesManifestUpdateTimeUnset) {
+  auto info = CreateAppInfo(kDefaultAppUrl, kDefaultAppTitle);
+  const webapps::AppId app_id = test::InstallWebApp(
+      profile(), std::make_unique<WebAppInstallInfo>(info->Clone()),
+      /*overwrite_existing_manifest_fields=*/true,
+      webapps::WebappInstallSource::EXTERNAL_POLICY);
+
+  info->icon_bitmaps = CreateDummyIconBitmaps();
+  provider().file_utils()->AsTestFileUtils()->SetRemainingDiskSpaceSize(0);
+  FinalizeInstallResult result = AwaitFinalizeInstallOrUpdate(
+      *info, FinalizeJobOptions::ForSilentUpdate());
+
+  ASSERT_EQ(webapps::InstallResultCode::kWriteDataFailed, result.code);
+  const WebApp* app = registrar().GetAppById(app_id);
+  ASSERT_TRUE(app);
+  EXPECT_TRUE(app->manifest_update_time().is_null());
 }
 
 TEST_F(FinalizeInstallOrUpdateJobTest, ManifestUpdateOsIntegrationDefaultApps) {
@@ -1103,16 +1131,7 @@ TEST_F(FinalizeInstallOrUpdateJobTest,
             updated_app->shortcuts_menu_item_infos()[0].name);
 }
 
-class FinalizeInstallOrUpdateJobShortcutReasonTest
-    : public base::test::WithFeatureOverride,
-      public FinalizeInstallOrUpdateJobTest {
- public:
-  FinalizeInstallOrUpdateJobShortcutReasonTest()
-      : base::test::WithFeatureOverride(features::kWebAppInstallDialog) {}
-};
-
-TEST_P(FinalizeInstallOrUpdateJobShortcutReasonTest,
-       UserInstallShortcutCreationReason) {
+TEST_F(FinalizeInstallOrUpdateJobTest, UserInstallShortcutCreationReason) {
   auto info = CreateAppInfo(kDefaultAppUrl, kDefaultAppTitle);
   FinalizeJobOptions options(
       webapps::WebappInstallSource::OMNIBOX_INSTALL_ICON);
@@ -1122,17 +1141,13 @@ TEST_P(FinalizeInstallOrUpdateJobShortcutReasonTest,
   EXPECT_EQ(webapps::InstallResultCode::kSuccessNewInstall, result.code);
   ASSERT_TRUE(os_integration_manager_->last_synchronize_options().has_value());
 #if BUILDFLAG(IS_MAC)
-  EXPECT_EQ(IsParamFeatureEnabled() ? SHORTCUT_CREATION_AUTOMATED
-                                    : SHORTCUT_CREATION_BY_USER,
+  EXPECT_EQ(SHORTCUT_CREATION_AUTOMATED,
             os_integration_manager_->last_synchronize_options()->reason);
 #else
   EXPECT_EQ(SHORTCUT_CREATION_BY_USER,
             os_integration_manager_->last_synchronize_options()->reason);
 #endif
 }
-
-INSTANTIATE_FEATURE_OVERRIDE_TEST_SUITE(
-    FinalizeInstallOrUpdateJobShortcutReasonTest);
 
 #if BUILDFLAG(IS_LINUX)
 class FinalizeInstallOrUpdateJobPortalPreflightTest

@@ -57,10 +57,7 @@ static jni_zero::JniUniquePtr<CompositorView> JNI_CompositorView_Init(
     JNIEnv* env,
     const JavaRef<jobject>& obj,
     ui::WindowAndroid* window_android,
-    const JavaRef<jobject>& jtab_content_manager) {
-  TabContentManager* tab_content_manager =
-      TabContentManager::FromJavaObject(jtab_content_manager);
-
+    TabContentManager* tab_content_manager) {
   CHECK(tab_content_manager, base::NotFatalUntil::M161);
 
   // TODO(clholgat): Remove the compositor tabstrip flag.
@@ -129,11 +126,6 @@ CompositorView::~CompositorView() {
 
 ui::ResourceManager* CompositorView::GetResourceManager() {
   return compositor_ ? &compositor_->GetResourceManager() : nullptr;
-}
-
-base::android::ScopedJavaLocalRef<jobject> CompositorView::GetResourceManager(
-    JNIEnv* env) {
-  return compositor_->GetResourceManager().GetJavaObject();
 }
 
 void CompositorView::RecreateSurface() {
@@ -256,8 +248,26 @@ void CompositorView::SetLayoutBounds() {
   root_layer_->SetBounds(gfx::Size(content_width_, content_height_));
 }
 
+void CompositorView::SetBackgroundColor(int32_t color) {
+  background_color_ = static_cast<SkColor>(color);
+  UpdateBackgroundColor();
+}
+
+void CompositorView::UpdateBackgroundColor() {
+  bool is_transparent_overlay =
+      overlay_immersive_ar_mode_ || overlay_xr_full_screen_mode_;
+  SkColor color =
+      is_transparent_overlay ? SK_ColorTRANSPARENT : background_color_;
+  compositor_->SetBackgroundColor(color);
+  if (!scene_layer_) {
+    SetBackground(color != SK_ColorTRANSPARENT, color);
+  }
+}
+
 void CompositorView::SetBackground(bool visible, SkColor color) {
-  // TODO(crbug.com/41347744): Set the background color on the compositor.
+  // Note: the compositor clear color is controlled by UpdateBackgroundColor()
+  // so that hiding root_layer_ (or using a transparent pre-tab scene layer)
+  // exposes the activity's configured background color (crbug.com/41347744).
   // TODO(crbug.com/40219248): Remove FromColor and make all SkColor4f.
   root_layer_->SetBackgroundColor(SkColor4f::FromColor(color));
   root_layer_->SetIsDrawable(visible);
@@ -286,8 +296,7 @@ void CompositorView::SetOverlayImmersiveArMode(bool enabled) {
   // This mode needs a transparent background color.
   // ContentViewRenderView::SetOverlayVideoMode applies this, but the
   // CompositorView::SetOverlayVideoMode version in this file doesn't.
-  compositor_->SetBackgroundColor(enabled ? SK_ColorTRANSPARENT
-                                          : SK_ColorWHITE);
+  UpdateBackgroundColor();
   compositor_->SetNeedsComposite();
 }
 
@@ -299,15 +308,11 @@ void CompositorView::SetOverlayXrFullScreenMode(bool enabled) {
   overlay_xr_full_screen_mode_ = enabled;
 
   // XR full screen mode requires a transparent background.
-  compositor_->SetBackgroundColor(enabled ? SK_ColorTRANSPARENT
-                                          : SK_ColorWHITE);
+  UpdateBackgroundColor();
   compositor_->SetNeedsComposite();
 }
 
-void CompositorView::SetSceneLayer(JNIEnv* env,
-                                   const JavaRef<jobject>& jscene_layer) {
-  SceneLayer* scene_layer = SceneLayer::FromJavaObject(env, jscene_layer);
-
+void CompositorView::SetSceneLayer(SceneLayer* scene_layer) {
   if (scene_layer_ != scene_layer) {
     // The old tree should be detached only if it is not the cached layer or
     // the cached layer is not somewhere in the new root.

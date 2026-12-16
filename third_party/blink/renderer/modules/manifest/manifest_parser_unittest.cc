@@ -29,8 +29,11 @@
 #include "third_party/blink/public/mojom/manifest/manifest_launch_handler.mojom-blink.h"
 #include "third_party/blink/public/mojom/manifest/manifest_migration_behavior.mojom-blink.h"
 #include "third_party/blink/public/mojom/use_counter/metrics/webdx_feature.mojom.h"
+#include "third_party/blink/renderer/core/execution_context/agent.h"
+#include "third_party/blink/renderer/core/execution_context/execution_context.h"
 #include "third_party/blink/renderer/core/frame/web_feature.h"
 #include "third_party/blink/renderer/core/loader/document_loader.h"
+#include "third_party/blink/renderer/core/testing/sim/sim_request.h"
 #include "third_party/blink/renderer/core/testing/sim/sim_test.h"
 #include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
 #include "third_party/blink/renderer/platform/weborigin/kurl.h"
@@ -196,6 +199,52 @@ class ManifestParserTest : public SimTest {
     expected_manifest->scope = KURL(document_url.BaseAsString().ToString());
     return manifest == expected_manifest;
   }
+
+  void NavigateToNonOpaqueOriginIfNeeded() {
+    if (GetDocument().GetExecutionContext()->GetSecurityOrigin()->IsOpaque()) {
+      SimRequest main_resource("https://foo.com/index.html", "text/html");
+      LoadURL("https://foo.com/index.html");
+      main_resource.Complete("");
+    }
+    ASSERT_FALSE(
+        GetDocument().GetExecutionContext()->GetSecurityOrigin()->IsOpaque());
+  }
+
+  // Sets the process-global `Agent` isolated-context flag to true for the
+  // current scope, ensuring `Agent::ResetIsIsolatedContextForTest()` always
+  // runs on exit (even on early `ASSERT_*` failure). Resets first because
+  // `Agent` rejects re-setting the flag without an intervening reset.
+  class ScopedAgentIsolatedContext {
+   public:
+    ScopedAgentIsolatedContext() {
+      Agent::ResetIsIsolatedContextForTest();
+      Agent::SetIsIsolatedContext(true);
+    }
+    ScopedAgentIsolatedContext(const ScopedAgentIsolatedContext&) = delete;
+    ScopedAgentIsolatedContext& operator=(const ScopedAgentIsolatedContext&) =
+        delete;
+    ~ScopedAgentIsolatedContext() { Agent::ResetIsIsolatedContextForTest(); }
+  };
+
+  // Navigates to a non-opaque origin so `ExecutionContext::IsIsolatedContext()`
+  // can become true, then enables `Agent` isolated-context state for the scope.
+  // Resets the process-global `Agent` state both before setting (via
+  // `ScopedAgentIsolatedContext`) and on destruction so state never leaks.
+  class ScopedIsolatedContext {
+   public:
+    explicit ScopedIsolatedContext(ManifestParserTest& test) {
+      test.NavigateToNonOpaqueOriginIfNeeded();
+      agent_isolated_context_.emplace();
+      EXPECT_TRUE(
+          test.GetDocument().GetExecutionContext()->IsIsolatedContext());
+    }
+    ScopedIsolatedContext(const ScopedIsolatedContext&) = delete;
+    ScopedIsolatedContext& operator=(const ScopedIsolatedContext&) = delete;
+    ~ScopedIsolatedContext() = default;
+
+   private:
+    std::optional<ScopedAgentIsolatedContext> agent_isolated_context_;
+  };
 
  private:
   mojom::blink::ManifestPtr manifest_;
@@ -1128,20 +1177,8 @@ TEST_F(ManifestParserTest, DisplayParseRules) {
     EXPECT_EQ("inapplicable 'display' value ignored.", errors()[0]);
   }
 
-  // Parsing fails for 'unframed' when flag is disabled.
+  // Do not accept 'unframed' as a display mode.
   {
-    base::test::ScopedFeatureList feature_list;
-    feature_list.InitAndDisableFeature(blink::features::kUnframedIwa);
-    auto& manifest = ParseManifest(R"({ "display": "unframed" })");
-    EXPECT_EQ(manifest->display, blink::mojom::DisplayMode::kUndefined);
-    EXPECT_EQ(1u, GetErrorCount());
-    EXPECT_EQ("inapplicable 'display' value ignored.", errors()[0]);
-  }
-
-  // Parsing fails for 'unframed' when flag is enabled.
-  {
-    base::test::ScopedFeatureList feature_list;
-    feature_list.InitAndEnableFeature(blink::features::kUnframedIwa);
     auto& manifest = ParseManifest(R"({ "display": "unframed" })");
     EXPECT_EQ(manifest->display, blink::mojom::DisplayMode::kUndefined);
     EXPECT_EQ(1u, GetErrorCount());
@@ -1165,6 +1202,15 @@ TEST_F(ManifestParserTest, DisplayParseRules) {
     EXPECT_EQ(manifest->display, blink::mojom::DisplayMode::kUndefined);
     EXPECT_EQ(1u, GetErrorCount());
     EXPECT_EQ("inapplicable 'display' value ignored.", errors()[0]);
+  }
+
+  // Do not accept 'picture-in-picture' as a display mode (CSS media feature
+  // only).
+  {
+    auto& manifest = ParseManifest(R"({ "display": "picture-in-picture" })");
+    EXPECT_EQ(manifest->display, blink::mojom::DisplayMode::kUndefined);
+    EXPECT_EQ(1u, GetErrorCount());
+    EXPECT_EQ("unknown 'display' value ignored.", errors()[0]);
   }
 }
 
@@ -1296,20 +1342,9 @@ TEST_F(ManifestParserTest, DisplayOverrideParseRules) {
     EXPECT_EQ(0u, GetErrorCount());
   }
 
-
-  // Reject 'unframed' when flag is disabled.
+  // Accept 'unframed' in an isolated context.
   {
-    base::test::ScopedFeatureList feature_list;
-    feature_list.InitAndDisableFeature(blink::features::kUnframedIwa);
-    auto& manifest = ParseManifest(R"({ "display_override": [ "unframed" ] })");
-    EXPECT_TRUE(manifest->display_override.empty());
-    EXPECT_EQ(0u, GetErrorCount());
-  }
-
-  // Accept 'unframed' when flag is enabled.
-  {
-    base::test::ScopedFeatureList feature_list;
-    feature_list.InitAndEnableFeature(blink::features::kUnframedIwa);
+    ScopedIsolatedContext isolated_context(*this);
     auto& manifest = ParseManifest(R"({ "display_override": [ "unframed" ] })");
     EXPECT_THAT(manifest->display_override,
                 ElementsAre(DisplayOverrideItemIs(
@@ -1335,9 +1370,9 @@ TEST_F(ManifestParserTest, DisplayOverrideParseRules) {
     EXPECT_EQ(0u, GetErrorCount());
   }
 
-  // Accept 'unframed' with url_patterns when flag is enabled.
+  // Accept 'unframed' with url_patterns in an isolated context.
   {
-    base::test::ScopedFeatureList feature_list(blink::features::kUnframedIwa);
+    ScopedIsolatedContext isolated_context(*this);
     auto& manifest = ParseManifest(R"({
       "display_override": [
         {
@@ -1359,7 +1394,6 @@ TEST_F(ManifestParserTest, DisplayOverrideParseRules) {
                             .pathname = {"/bar"}})})));
     EXPECT_EQ(0u, GetErrorCount());
   }
-
 
   // Ignore object without 'display' field.
   {
@@ -1389,9 +1423,9 @@ TEST_F(ManifestParserTest, DisplayOverrideParseRules) {
         errors()[0]);
   }
 
-  // Accept mixed strings and objects.
+  // Accept mixed strings and objects in an isolated context.
   {
-    base::test::ScopedFeatureList feature_list(blink::features::kUnframedIwa);
+    ScopedIsolatedContext isolated_context(*this);
     auto& manifest = ParseManifest(R"({
       "display_override": [
         "minimal-ui",
@@ -1416,7 +1450,7 @@ TEST_F(ManifestParserTest, DisplayOverrideParseRules) {
 
   // Invalid property type in url_patterns reports 'url_patterns' as member.
   {
-    base::test::ScopedFeatureList feature_list(blink::features::kUnframedIwa);
+    ScopedIsolatedContext isolated_context(*this);
     auto& manifest = ParseManifest(R"({
       "display_override": [
         {
@@ -1436,10 +1470,43 @@ TEST_F(ManifestParserTest, DisplayOverrideParseRules) {
         "property 'protocol' of 'url_patterns' ignored, type string expected.",
         errors()[0]);
   }
+
+  // Ignore 'picture-in-picture' in string and object forms (including when
+  // url_patterns are present) and fall through to valid fallback modes.
+  {
+    auto& manifest = ParseManifest(R"({
+      "display_override": [
+        "picture-in-picture",
+        { "display": "picture-in-picture" },
+        {
+          "display": "picture-in-picture",
+          "url_patterns": [ { "pathname": "/foo" } ]
+        }
+      ]
+    })");
+    EXPECT_TRUE(manifest->display_override.empty());
+    EXPECT_EQ(0u, GetErrorCount());
+  }
+  {
+    auto& manifest = ParseManifest(R"({
+      "display_override": [
+        "picture-in-picture",
+        { "display": "PICTURE-IN-PICTURE" },
+        "minimal-ui",
+        { "display": "browser" }
+      ]
+    })");
+    EXPECT_THAT(
+        manifest->display_override,
+        ElementsAre(
+            DisplayOverrideItemIs(blink::mojom::DisplayMode::kMinimalUi),
+            DisplayOverrideItemIs(blink::mojom::DisplayMode::kBrowser)));
+    EXPECT_EQ(0u, GetErrorCount());
+  }
 }
 
 TEST_F(ManifestParserTest, DisplayOverrideAcceptsOutOfScopeUrlPatterns) {
-  base::test::ScopedFeatureList feature_list(blink::features::kUnframedIwa);
+  ScopedIsolatedContext isolated_context(*this);
   // The manifest parser does not validate that URL patterns are same-origin or
   // in-scope. Consumers should verify the pattern is within the app scope
   // before applying the display mode.
@@ -1465,6 +1532,73 @@ TEST_F(ManifestParserTest, DisplayOverrideAcceptsOutOfScopeUrlPatterns) {
                           .pathname = {"/bar"}}),
            PatternDataEq({.protocol = {"http"}, .hostname = {"bar.com"}})})));
   EXPECT_EQ(0u, GetErrorCount());
+}
+
+TEST_F(ManifestParserTest, DisplayOverrideIgnoresUnframedInNonIsolatedContext) {
+  NavigateToNonOpaqueOriginIfNeeded();
+  Agent::ResetIsIsolatedContextForTest();
+  ASSERT_FALSE(GetDocument().GetExecutionContext()->IsIsolatedContext());
+
+  // Ignore 'unframed' string and fall through to subsequent overrides.
+  {
+    auto& manifest = ParseManifest(
+        R"({ "display_override": [ "unframed", "window-controls-overlay" ] })");
+    EXPECT_THAT(manifest->display_override,
+                ElementsAre(DisplayOverrideItemIs(
+                    mojom::blink::DisplayMode::kWindowControlsOverlay)));
+    EXPECT_EQ(0u, GetErrorCount());
+    EXPECT_FALSE(GetDocument().Loader()->GetUseCounter().IsCounted(
+        WebFeature::kUnframedIwa));
+  }
+
+  // Ignore 'unframed' object with url_patterns without error and fall through.
+  {
+    auto& manifest = ParseManifest(R"({
+      "display_override": [
+        {
+          "display": "unframed",
+          "url_patterns": [ {"pathname": "/bar"} ]
+        },
+        "minimal-ui"
+      ]
+    })");
+    EXPECT_THAT(manifest->display_override,
+                ElementsAre(DisplayOverrideItemIs(
+                    mojom::blink::DisplayMode::kMinimalUi)));
+    EXPECT_EQ(0u, GetErrorCount());
+    EXPECT_FALSE(GetDocument().Loader()->GetUseCounter().IsCounted(
+        WebFeature::kUnframedIwa));
+  }
+}
+
+TEST_F(ManifestParserTest,
+       DisplayOverrideIgnoresUnframedInOpaqueOriginEvenIfAgentIsolated) {
+  ASSERT_TRUE(
+      GetDocument().GetExecutionContext()->GetSecurityOrigin()->IsOpaque());
+  ScopedAgentIsolatedContext agent_isolated_context;
+  ASSERT_FALSE(GetDocument().GetExecutionContext()->IsIsolatedContext());
+
+  auto& manifest = ParseManifest(
+      R"({ "display_override": [ "unframed", "window-controls-overlay" ] })");
+  EXPECT_THAT(manifest->display_override,
+              ElementsAre(DisplayOverrideItemIs(
+                  mojom::blink::DisplayMode::kWindowControlsOverlay)));
+  EXPECT_EQ(0u, GetErrorCount());
+  EXPECT_FALSE(GetDocument().Loader()->GetUseCounter().IsCounted(
+      WebFeature::kUnframedIwa));
+}
+
+TEST_F(ManifestParserTest, UnframedUseCounterInIsolatedContext) {
+  ScopedIsolatedContext isolated_context(*this);
+  ASSERT_FALSE(GetDocument().Loader()->GetUseCounter().IsCounted(
+      WebFeature::kUnframedIwa));
+  auto& manifest = ParseManifest(R"({ "display_override": [ "unframed" ] })");
+  EXPECT_THAT(
+      manifest->display_override,
+      ElementsAre(DisplayOverrideItemIs(mojom::blink::DisplayMode::kUnframed)));
+  EXPECT_EQ(0u, GetErrorCount());
+  EXPECT_TRUE(GetDocument().Loader()->GetUseCounter().IsCounted(
+      WebFeature::kUnframedIwa));
 }
 
 TEST_F(ManifestParserTest, OrientationParseRules) {
@@ -4173,87 +4307,6 @@ TEST_F(ManifestParserTest, ScopeExtensionsBySiteParseRules) {
     ASSERT_TRUE(blink::SecurityOrigin::CreateFromString("https://glitch.me")
                     ->IsSameOriginWith(scope_extensions[0]->origin.get()));
     ASSERT_TRUE(scope_extensions[0]->has_origin_wildcard);
-  }
-}
-
-TEST_F(ManifestParserTest, LockScreenParseRules) {
-  KURL manifest_url = KURL("https://foo.com/manifest.json");
-  KURL document_url = KURL("https://foo.com/index.html");
-
-  {
-    // Manifest does not contain a 'lock_screen' field.
-    auto& manifest = ParseManifest("{ }");
-    ASSERT_EQ(0u, GetErrorCount());
-    EXPECT_TRUE(manifest->lock_screen.is_null());
-  }
-
-  {
-    // 'lock_screen' is not an object.
-    auto& manifest = ParseManifest(R"( { "lock_screen": [ ] } )");
-    EXPECT_EQ(1u, GetErrorCount());
-    EXPECT_EQ("property 'lock_screen' ignored, type object expected.",
-              errors()[0]);
-    EXPECT_TRUE(manifest->lock_screen.is_null());
-  }
-
-  {
-    // Contains 'lock_screen' field but no start_url entry.
-    auto& manifest = ParseManifest(R"( { "lock_screen": { } } )");
-    ASSERT_EQ(0u, GetErrorCount());
-    ASSERT_FALSE(manifest->lock_screen.is_null());
-    EXPECT_TRUE(manifest->lock_screen->start_url.IsEmpty());
-  }
-
-  {
-    // 'start_url' entries must be valid URLs.
-    auto& manifest =
-        ParseManifest(R"({ "lock_screen": { "start_url": {} } } )");
-    ASSERT_EQ(1u, GetErrorCount());
-    EXPECT_EQ("property 'start_url' ignored, type string expected.",
-              errors()[0]);
-    ASSERT_FALSE(manifest->lock_screen.is_null());
-    EXPECT_TRUE(manifest->lock_screen->start_url.IsEmpty());
-  }
-
-  {
-    // 'start_url' entries must be within scope.
-    auto& manifest = ParseManifest(
-        R"({ "lock_screen": { "start_url": "https://bar.com" } } )");
-    ASSERT_EQ(1u, GetErrorCount());
-    EXPECT_EQ(
-        "property 'start_url' ignored, should be within scope of the manifest.",
-        errors()[0]);
-    ASSERT_FALSE(manifest->lock_screen.is_null());
-    EXPECT_TRUE(manifest->lock_screen->start_url.IsEmpty());
-  }
-
-  {
-    // A valid lock_screen start_url entry.
-    auto& manifest = ParseManifestWithURLs(
-        R"({
-          "lock_screen": {
-            "start_url": "https://foo.com"
-          }
-        })",
-        manifest_url, document_url);
-    ASSERT_EQ(0u, GetErrorCount());
-    ASSERT_FALSE(manifest->lock_screen.is_null());
-    EXPECT_EQ("https://foo.com/", manifest->lock_screen->start_url.GetString());
-  }
-
-  {
-    // A valid lock_screen start_url entry, parsed relative to manifest URL.
-    auto& manifest = ParseManifestWithURLs(
-        R"({
-          "lock_screen": {
-            "start_url": "new_note"
-          }
-        })",
-        manifest_url, document_url);
-    ASSERT_EQ(0u, GetErrorCount());
-    ASSERT_FALSE(manifest->lock_screen.is_null());
-    EXPECT_EQ("https://foo.com/new_note",
-              manifest->lock_screen->start_url.GetString());
   }
 }
 

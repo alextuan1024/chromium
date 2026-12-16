@@ -20,6 +20,10 @@
 @protocol CRWResponderInputView;
 @class UIViewController;
 
+namespace url {
+class Origin;
+}  // namespace url
+
 namespace web {
 
 struct ContextMenuParams;
@@ -86,7 +90,11 @@ class WebStateDelegate {
       WebState* source);
 
   // Called when web resource requests the user's permission to access
-  // `web::Permission`.
+  // `web::Permission`. `origin` is the top-level document origin that WebKit
+  // attributes the request to, including for requests from iframes (see
+  // `UIDelegate::UIClient::decidePolicyForUserMediaPermissionRequest` in
+  // WebKit). It may differ from the origin of the last committed URL of
+  // `source` (e.g. while a popup's initial navigation is still pending).
   //
   // The delegate should use the `handler` function to answer to the request to
   // grant, deny media permissions or show the default prompt that asks for
@@ -94,6 +102,7 @@ class WebStateDelegate {
   virtual void HandlePermissionsDecisionRequest(
       WebState* source,
       NSArray<NSNumber*>* permissions,
+      const url::Origin& origin,
       WebStatePermissionDecisionHandler handler);
 
   // Called when a web resource from `origin` requests the user's permission to
@@ -138,11 +147,15 @@ class WebStateDelegate {
   // credentials. `failure_response` is the response that caused the challenge
   // to be issued, or nil if no response was received. Clients must call
   // `callback` with `username` and `password` on success, with `error` to
-  // cancel navigation with a specific error, or with nil parameters to cancel
-  // authentication. By default, forwards the challenge to `OnAuthRequired` to
-  // maintain backwards compatibility for embedders that rely on
-  // `OnAuthRequired` for handling proxy auth challenges. Available in iOS 18.1
-  // and later.
+  // cancel the challenge and fail the navigation with `error`, or with nil
+  // parameters to reject the protection space, which lets iOS handle the
+  // challenge, e.g. by prompting for credentials. An `NSURLErrorCancelled`
+  // error only cancels the challenge, without being used as the navigation
+  // error. Credentials given to `callback` aren't persisted, so this is called
+  // for every proxy challenge, typically once per new proxy connection. By
+  // default, forwards the challenge to `OnAuthRequired` to maintain
+  // backwards compatibility for embedders that rely on `OnAuthRequired` for
+  // handling proxy auth challenges. Available in iOS 18.1 and later.
   using ProxyAuthCallback = base::OnceCallback<
       void(NSString* username, NSString* password, NSError* error)>;
   virtual void OnProxyAuthChallenge(WebState* source,
@@ -189,6 +202,7 @@ class WebStateDelegate {
   virtual ~WebStateDelegate();
 
  private:
+  friend class FakeWebState;
   friend class WebStateImpl;
 #if BUILDFLAG(USE_BLINK)
   friend class ContentWebState;

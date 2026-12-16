@@ -14,6 +14,7 @@
 #import "base/strings/string_split.h"
 #import "base/strings/string_util.h"
 #import "base/system/sys_info.h"
+#import "base/time/time.h"
 #import "components/segmentation_platform/public/features.h"
 #import "components/sync/base/features.h"
 #import "components/sync_preferences/features.h"
@@ -25,6 +26,7 @@
 #import "ios/chrome/browser/ntp/shared/metrics/feed_metrics_constants.h"
 #import "ios/chrome/browser/shared/model/application_context/application_context.h"
 #import "ios/chrome/common/channel_info.h"
+#import "ios/web/common/features.h"
 #import "ui/base/device_form_factor.h"
 
 BASE_FEATURE(kTestFeature, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -66,9 +68,6 @@ BASE_FEATURE(kLensOverlayEnableLandscapeCompatibility,
 BASE_FEATURE(kLensOverlayNavigationHistory, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kLensOverlayCustomBottomSheet, base::FEATURE_DISABLED_BY_DEFAULT);
-
-BASE_FEATURE(kEnableTraitCollectionWorkAround,
-             base::FEATURE_ENABLED_BY_DEFAULT);
 
 BASE_FEATURE(kRemoveExcessNTPs, base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -399,35 +398,6 @@ bool IsIOSExpandedTipsEnabled() {
   return base::FeatureList::IsEnabled(kIOSExpandedTips);
 }
 
-const char kFullscreenTransitionSlower[] = "SlowFullscreenTransitionSpeed";
-const char kFullscreenTransitionDefaultSpeed[] =
-    "MediumFullscreenTransitionSpeed";
-const char kFullscreenTransitionFaster[] = "FastFullscreenTransitionSpeed";
-const char kFullscreenTransitionSpeedParam[] = "FullscreenTransitionSpeed";
-
-BASE_FEATURE_PARAM(int,
-                   kFullscreenTransitionSpeedFeatureParam,
-                   &kFullscreenTransitionSpeed,
-                   kFullscreenTransitionSpeedParam,
-                   1);
-
-bool IsFullscreenTransitionSpeedSet() {
-  return base::FeatureList::IsEnabled(kFullscreenTransitionSpeed);
-}
-
-FullscreenTransitionSpeed FullscreenTransitionSpeedParam() {
-  return static_cast<FullscreenTransitionSpeed>(
-      kFullscreenTransitionSpeedFeatureParam.Get());
-}
-
-BASE_FEATURE(kFullscreenTransitionSpeed, base::FEATURE_DISABLED_BY_DEFAULT);
-
-BASE_FEATURE(kRefactorToolbarsSize, base::FEATURE_DISABLED_BY_DEFAULT);
-
-bool IsRefactorToolbarsSize() {
-  return base::FeatureList::IsEnabled(kRefactorToolbarsSize);
-}
-
 BASE_FEATURE(kIPHAblation, base::FEATURE_DISABLED_BY_DEFAULT);
 
 bool IsIPHAblationEnabled() {
@@ -481,51 +451,6 @@ bool IsIPHGestureRecognitionImprovementEnabled() {
       kIPHGestureRecognitionAblation, kIPHGestureRecognitionImprovement, false);
 }
 
-BASE_FEATURE(kIOSOneTapMiniMapRestrictions, base::FEATURE_ENABLED_BY_DEFAULT);
-
-const char kIOSOneTapMiniMapRestrictionCrossValidateParamName[] =
-    "ios-one-tap-minimap-cross-validate";
-constexpr base::FeatureParam<bool>
-    kIOSOneTapMiniMapRestrictionCrossValidateParam{
-        &kIOSOneTapMiniMapRestrictions,
-        /*name=*/kIOSOneTapMiniMapRestrictionCrossValidateParamName,
-        /*default_value=*/false};
-const char kIOSOneTapMiniMapRestrictionThreshholdParamName[] =
-    "ios-one-tap-minimap-threshhold";
-constexpr base::FeatureParam<double>
-    kIOSOneTapMiniMapRestrictionThreshholdParam{
-        &kIOSOneTapMiniMapRestrictions,
-        /*name=*/kIOSOneTapMiniMapRestrictionThreshholdParamName,
-        /*default_value=*/0};
-const char kIOSOneTapMiniMapRestrictionMinCharsParamName[] =
-    "ios-one-tap-minimap-min-chars";
-BASE_FEATURE_PARAM(int,
-                   kIOSOneTapMiniMapRestrictionMinCharsParam,
-                   &kIOSOneTapMiniMapRestrictions,
-                   kIOSOneTapMiniMapRestrictionMinCharsParamName,
-                   14);
-const char kIOSOneTapMiniMapRestrictionMaxSectionsParamName[] =
-    "ios-one-tap-minimap-max-section";
-BASE_FEATURE_PARAM(int,
-                   kIOSOneTapMiniMapRestrictionMaxSectionsParam,
-                   &kIOSOneTapMiniMapRestrictions,
-                   kIOSOneTapMiniMapRestrictionMaxSectionsParamName,
-                   0);
-const char kIOSOneTapMiniMapRestrictionLongestWordMinCharsParamName[] =
-    "ios-one-tap-minimap-longest-word-min-chars";
-BASE_FEATURE_PARAM(int,
-                   kIOSOneTapMiniMapRestrictionLongestWordMinCharsParam,
-                   &kIOSOneTapMiniMapRestrictions,
-                   kIOSOneTapMiniMapRestrictionLongestWordMinCharsParamName,
-                   0);
-const char kIOSOneTapMiniMapRestrictionMinAlphanumProportionParamName[] =
-    "ios-one-tap-minimap-min-alphanum-proportion";
-constexpr base::FeatureParam<double>
-    kIOSOneTapMiniMapRestrictionMinAlphanumProportionParam{
-        &kIOSOneTapMiniMapRestrictions,
-        /*name=*/kIOSOneTapMiniMapRestrictionMinAlphanumProportionParamName,
-        /*default_value=*/0.8};
-
 namespace {
 
 // Country codes where Mini Map Universal Links are excluded.
@@ -553,8 +478,6 @@ bool IsInExcludedCountry() {
 bool IsMiniMapUniversalLinkEnabled() {
   return !IsInExcludedCountry();
 }
-
-BASE_FEATURE(kIOSMiniMapLinkifiedAddress, base::FEATURE_ENABLED_BY_DEFAULT);
 
 bool IsNotificationCollisionManagementEnabled() {
   return base::FeatureList::IsEnabled(kNotificationCollisionManagement);
@@ -751,10 +674,6 @@ bool IsLocationBarBadgeMigrationEnabled() {
   return base::FeatureList::IsEnabled(kLocationBarBadgeMigration);
 }
 
-bool IsComposeboxIOSEnabled() {
-  return true;
-}
-
 BASE_FEATURE(kContextMenuPreviewDownsampleImage,
              base::FEATURE_ENABLED_BY_DEFAULT);
 
@@ -762,38 +681,6 @@ BASE_FEATURE(kOmniboxCrashFixKillSwitch, base::FEATURE_DISABLED_BY_DEFAULT);
 
 bool IsOmniboxCrashFixKillSwitchEnabled() {
   return base::FeatureList::IsEnabled(kOmniboxCrashFixKillSwitch);
-}
-
-BASE_FEATURE(kAIMEligibilityServiceStartWithProfile,
-             base::FEATURE_ENABLED_BY_DEFAULT);
-
-bool IsAIMEligibilityServiceStartWithProfileEnabled() {
-  return base::FeatureList::IsEnabled(kAIMEligibilityServiceStartWithProfile);
-}
-
-BASE_FEATURE(kAIMNTPEntrypointTablet, base::FEATURE_ENABLED_BY_DEFAULT);
-
-bool IsAIMNTPEntrypointTabletEnabled() {
-  return base::FeatureList::IsEnabled(kAIMNTPEntrypointTablet);
-}
-
-BASE_FEATURE(kAIMEligibilityRefreshNTPModules,
-             base::FEATURE_ENABLED_BY_DEFAULT);
-
-bool IsAIMEligibilityRefreshNTPModulesEnabled() {
-  return base::FeatureList::IsEnabled(kAIMEligibilityRefreshNTPModules);
-}
-
-BASE_FEATURE(kIOSWebContextMenuNewTitle, base::FEATURE_ENABLED_BY_DEFAULT);
-
-bool IsIOSWebContextMenuNewTitleEnabled() {
-  return base::FeatureList::IsEnabled(kIOSWebContextMenuNewTitle);
-}
-
-BASE_FEATURE(kAtMemoryContextMenuEntryPoint, base::FEATURE_DISABLED_BY_DEFAULT);
-
-bool IsAtMemoryContextMenuEntryPointEnabled() {
-  return base::FeatureList::IsEnabled(kAtMemoryContextMenuEntryPoint);
 }
 
 BASE_FEATURE(kAssistantContainer, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -845,7 +732,7 @@ bool IsComposeboxPlusButtonLargeCarousel() {
   return base::FeatureList::IsEnabled(kComposeboxPlusButtonLargeCarousel);
 }
 
-BASE_FEATURE(kChromeNextIa, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kChromeNextIa, base::FEATURE_ENABLED_BY_DEFAULT);
 
 bool IsChromeNextIaEnabled() {
   return base::FeatureList::IsEnabled(kChromeNextIa);
@@ -889,25 +776,10 @@ void ResetEnableNewStartupFlowEnabledForTesting() {
   startup_flow_status = NewStartupFlowStatus::kUnspecified;
 }
 
-BASE_FEATURE(kUseSceneViewController, base::FEATURE_DISABLED_BY_DEFAULT);
-
-bool IsUseSceneViewControllerEnabled() {
-  if (IsChromeNextIaEnabled() || IsAssistantSidePanelEnabled()) {
-    return true;
-  }
-  return base::FeatureList::IsEnabled(kUseSceneViewController);
-}
-
 BASE_FEATURE(kDisplayTracing, base::FEATURE_ENABLED_BY_DEFAULT);
 
 bool IsDisplayTracingEnabled() {
   return base::FeatureList::IsEnabled(kDisplayTracing);
-}
-
-BASE_FEATURE(kDisableComposeboxFromAIMNTP, base::FEATURE_ENABLED_BY_DEFAULT);
-
-bool IsDisableComposeboxFromAIMNTPEnabled() {
-  return base::FeatureList::IsEnabled(kDisableComposeboxFromAIMNTP);
 }
 
 BASE_FEATURE(kRecordRecentActiveDays, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -967,24 +839,10 @@ bool IsIncludeSystemLogInFeedbackEnabled() {
   return base::FeatureList::IsEnabled(kIncludeSystemLogInFeedback);
 }
 
-BASE_FEATURE(kFullscreenRefactoring, base::FEATURE_DISABLED_BY_DEFAULT);
-
-bool IsFullscreenRefactoringEnabled() {
-  return IsChromeNextIaEnabled() ||
-         base::FeatureList::IsEnabled(kFullscreenRefactoring);
-}
-
 BASE_FEATURE(kFullscreenEasedTransitions, base::FEATURE_DISABLED_BY_DEFAULT);
 
 bool IsFullscreenEasedTransitionsEnabled() {
-  return IsFullscreenRefactoringEnabled() &&
-         base::FeatureList::IsEnabled(kFullscreenEasedTransitions);
-}
-
-BASE_FEATURE(kPageToolsFeatureUnavailability, base::FEATURE_ENABLED_BY_DEFAULT);
-
-bool IsPageToolsFeatureUnavailabilityEnabled() {
-  return base::FeatureList::IsEnabled(kPageToolsFeatureUnavailability);
+  return base::FeatureList::IsEnabled(kFullscreenEasedTransitions);
 }
 
 BASE_FEATURE(kAskAboutThisPage, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -1005,7 +863,7 @@ BASE_FEATURE(kAssistantSidePanel, base::FEATURE_DISABLED_BY_DEFAULT);
 
 bool IsAssistantSidePanelEnabled() {
   return base::FeatureList::IsEnabled(kAssistantSidePanel) &&
-         IsChromeNextIaEnabled() && IsFullscreenRefactoringEnabled();
+         IsChromeNextIaEnabled();
 }
 
 bool IsUpdateTabGroupColorsEnabled() {
@@ -1064,19 +922,6 @@ bool IsAssistantAimMinimizedStateEnabled() {
   return base::FeatureList::IsEnabled(kAssistantAimMinimizedState);
 }
 
-BASE_FEATURE(kIOSBackendPromoServiceIntegration,
-             base::FEATURE_DISABLED_BY_DEFAULT);
-
-bool IsIOSBackendPromoServiceIntegrationEnabled() {
-  return base::FeatureList::IsEnabled(kIOSBackendPromoServiceIntegration);
-}
-
-BASE_FEATURE(kIOSBackendPromoCustomUI, base::FEATURE_DISABLED_BY_DEFAULT);
-
-bool IsIOSBackendPromoCustomUIEnabled() {
-  return base::FeatureList::IsEnabled(kIOSBackendPromoCustomUI);
-}
-
 BASE_FEATURE(kUseUIGraphicsImageRendererForFallbackIcons,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
@@ -1086,7 +931,7 @@ bool IsIOSDarkModeDetectionEnabled() {
   return base::FeatureList::IsEnabled(kIOSDarkModeDetection);
 }
 
-BASE_FEATURE(kAiSubscriptionAvatarRingIOS, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kAiSubscriptionAvatarRingIOS, base::FEATURE_ENABLED_BY_DEFAULT);
 
 bool IsAiSubscriptionAvatarRingIOSEnabled() {
   return base::FeatureList::IsEnabled(kAiSubscriptionAvatarRingIOS);
@@ -1096,7 +941,8 @@ BASE_FEATURE(kAiSubscriptionAvatarRingFollowupIOS,
              base::FEATURE_DISABLED_BY_DEFAULT);
 
 bool IsAiSubscriptionAvatarRingFollowupIOSEnabled() {
-  return base::FeatureList::IsEnabled(kAiSubscriptionAvatarRingFollowupIOS);
+  return IsAiSubscriptionAvatarRingIOSEnabled() &&
+         base::FeatureList::IsEnabled(kAiSubscriptionAvatarRingFollowupIOS);
 }
 
 BASE_FEATURE(kInfobarBannerRevamp, base::FEATURE_ENABLED_BY_DEFAULT);
@@ -1110,12 +956,6 @@ BASE_FEATURE(kIOSPhishGuardPasteShortcutDetection,
 
 bool IsIOSPhishGuardPasteShortcutDetectionEnabled() {
   return base::FeatureList::IsEnabled(kIOSPhishGuardPasteShortcutDetection);
-}
-
-BASE_FEATURE(kSupportGoogleOneDeepLink, base::FEATURE_ENABLED_BY_DEFAULT);
-
-bool IsGoogleOneDeepLinkEnabled() {
-  return base::FeatureList::IsEnabled(kSupportGoogleOneDeepLink);
 }
 
 BASE_FEATURE(kEnableDiscoverBackgroundRefresh,
@@ -1155,15 +995,6 @@ bool IsGlassToolbarEnabled() {
   return false;
 }
 
-BASE_FEATURE(kNextOldDesign, base::FEATURE_DISABLED_BY_DEFAULT);
-
-bool IsNextOldDesignEnabled() {
-  if (!IsChromeNextIaEnabled()) {
-    return false;
-  }
-  return base::FeatureList::IsEnabled(kNextOldDesign);
-}
-
 BASE_FEATURE(kRecoverTabsOfLastClosedWindow, base::FEATURE_DISABLED_BY_DEFAULT);
 
 BASE_FEATURE(kDomainLevelSitePermissions, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -1193,22 +1024,10 @@ bool IsAimCobrowseWebSelectionSearchEnabled() {
          base::FeatureList::IsEnabled(kAimCobrowseWebSelectionSearch);
 }
 
-BASE_FEATURE(kAppBarAssistantCustomization, base::FEATURE_DISABLED_BY_DEFAULT);
-
-bool IsAppBarAssistantCustomizationEnabled() {
-  return base::FeatureList::IsEnabled(kAppBarAssistantCustomization);
-}
-
 BASE_FEATURE(kGreyImageCIFilter, base::FEATURE_DISABLED_BY_DEFAULT);
 
 bool IsGreyImageCIFilterEnabled() {
   return base::FeatureList::IsEnabled(kGreyImageCIFilter);
-}
-
-BASE_FEATURE(kLightAppBar, base::FEATURE_DISABLED_BY_DEFAULT);
-
-bool IsLightAppBarEnabled() {
-  return base::FeatureList::IsEnabled(kLightAppBar);
 }
 
 BASE_FEATURE(kAssistantAimThreads, base::FEATURE_DISABLED_BY_DEFAULT);
@@ -1223,13 +1042,31 @@ bool IsVoiceSearchEvolutionPhase1Enabled() {
   return base::FeatureList::IsEnabled(kVoiceSearchEvolutionPhase1);
 }
 
-BASE_FEATURE(kFiveButtonAppBarLayout, base::FEATURE_DISABLED_BY_DEFAULT);
+BASE_FEATURE(kVoiceSearchRemoveTextToSpeech, base::FEATURE_ENABLED_BY_DEFAULT);
 
-bool IsFiveButtonAppBarLayoutEnabled() {
-  if (!IsNextOldDesignEnabled()) {
-    return false;
+bool IsVoiceSearchTextToSpeechRemoved() {
+  return base::FeatureList::IsEnabled(kVoiceSearchRemoveTextToSpeech);
+}
+
+const base::FeatureParam<base::TimeDelta>
+    kVoiceSearchAutoSubmitEndpointingGracePeriod{
+        &kVoiceSearchEvolutionPhase1, "auto_submit_endpointing_grace_period",
+        base::Milliseconds(750)};
+
+base::TimeDelta GetVoiceSearchAutoSubmitEndpointingGracePeriod() {
+  base::TimeDelta grace = kVoiceSearchAutoSubmitEndpointingGracePeriod.Get();
+  if (grace.is_negative() || grace.is_inf() || grace > base::Seconds(30)) {
+    return kVoiceSearchAutoSubmitEndpointingGracePeriod.default_value;
   }
-  return base::FeatureList::IsEnabled(kFiveButtonAppBarLayout);
+  return grace;
+}
+
+BASE_FEATURE(kVoiceSearchServerSideEndpointing,
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
+bool IsVoiceSearchServerSideEndpointingEnabled() {
+  return IsVoiceSearchEvolutionPhase1Enabled() &&
+         base::FeatureList::IsEnabled(kVoiceSearchServerSideEndpointing);
 }
 
 BASE_FEATURE(kClearRootViewControllerAfterSceneDisconnect,
@@ -1280,4 +1117,64 @@ BASE_FEATURE(kIOSSupportMediaCapturePolicies,
 
 bool IsIOSSupportMediaCapturePoliciesEnabled() {
   return base::FeatureList::IsEnabled(kIOSSupportMediaCapturePolicies);
+}
+
+BASE_FEATURE(kAssistantAimLargeState, base::FEATURE_DISABLED_BY_DEFAULT);
+
+bool IsAssistantAimLargeStateEnabled() {
+  return base::FeatureList::IsEnabled(kAssistantAimLargeState);
+}
+
+BASE_FEATURE(kIOSGeolocationSitePermissions, base::FEATURE_DISABLED_BY_DEFAULT);
+
+bool IsIOSGeolocationSitePermissionsEnabled() {
+  if (@available(iOS 27.0, *)) {
+    return base::FeatureList::IsEnabled(kIOSGeolocationSitePermissions) &&
+           base::FeatureList::IsEnabled(
+               web::features::kNewGeolocationPermissionDelegate);
+  }
+  return false;
+}
+
+BASE_FEATURE(kMagicStackSurfaceAwareRanking, base::FEATURE_DISABLED_BY_DEFAULT);
+
+BASE_FEATURE_PARAM(double,
+                   kMagicStackStartSurfaceResumeBoost,
+                   &kMagicStackSurfaceAwareRanking,
+                   5.0);
+
+BASE_FEATURE_PARAM(double,
+                   kMagicStackStartSurfaceCrossDeviceBoost,
+                   &kMagicStackSurfaceAwareRanking,
+                   0.0);
+
+BASE_FEATURE_PARAM(double,
+                   kMagicStackNTPAccelerateBoost,
+                   &kMagicStackSurfaceAwareRanking,
+                   5.0);
+
+bool IsMagicStackSurfaceAwareRankingEnabled() {
+  return base::FeatureList::IsEnabled(kMagicStackSurfaceAwareRanking);
+}
+
+BASE_FEATURE(kBackToOpener, base::FEATURE_DISABLED_BY_DEFAULT);
+
+bool IsBackToOpenerEnabled() {
+  return base::FeatureList::IsEnabled(kBackToOpener);
+}
+
+BASE_FEATURE(kConsistencySigninFormSheet, base::FEATURE_DISABLED_BY_DEFAULT);
+
+constexpr base::FeatureParam<bool>
+    kConsistencySigninFormSheetAllowSwipeToDismiss{
+        &kConsistencySigninFormSheet,
+        kConsistencySigninFormSheetAllowSwipeToDismissParam, false};
+
+bool IsConsistencySigninFormSheetEnabled() {
+  return base::FeatureList::IsEnabled(kConsistencySigninFormSheet);
+}
+
+bool IsConsistencySigninFormSheetSwipeToDismissAllowed() {
+  return IsConsistencySigninFormSheetEnabled() &&
+         kConsistencySigninFormSheetAllowSwipeToDismiss.Get();
 }

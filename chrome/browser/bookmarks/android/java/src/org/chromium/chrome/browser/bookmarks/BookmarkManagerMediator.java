@@ -19,6 +19,7 @@ import android.view.View;
 import androidx.annotation.DrawableRes;
 import androidx.annotation.StringRes;
 import androidx.annotation.VisibleForTesting;
+import androidx.core.view.OneShotPreDrawListener;
 import androidx.lifecycle.LifecycleOwner;
 import androidx.recyclerview.widget.RecyclerView;
 import androidx.recyclerview.widget.RecyclerView.OnScrollListener;
@@ -29,6 +30,7 @@ import org.chromium.base.ObserverList;
 import org.chromium.base.metrics.RecordUserAction;
 import org.chromium.base.supplier.OneshotSupplierImpl;
 import org.chromium.base.supplier.SettableNonNullObservableSupplier;
+import org.chromium.base.task.DebouncedTask;
 import org.chromium.base.task.PostTask;
 import org.chromium.base.task.TaskTraits;
 import org.chromium.build.annotations.Initializer;
@@ -146,7 +148,7 @@ class BookmarkManagerMediator
                 @Override
                 public void bookmarkNodeChildrenReordered(BookmarkItem node) {
                     if (!mIsBookmarkModelReorderingInProgress) {
-                        mPendingRefresh.post();
+                        mPendingRefresh.trigger();
                     }
                 }
 
@@ -159,42 +161,66 @@ class BookmarkManagerMediator
                     clearHighlight();
 
                     BookmarkId id = node.getId();
-                    if (isSearching()) {
+                    boolean anyTrackedBookmarkRemoved;
+                    if (node.isFolder()) {
+                        anyTrackedBookmarkRemoved =
+                                mPriceTrackedBookmarks.removeIf(
+                                        trackedId ->
+                                                mBookmarkModel.getBookmarkById(trackedId) == null);
+                    } else {
+                        anyTrackedBookmarkRemoved = mPriceTrackedBookmarks.remove(id);
+                    }
+
+                    // If the current folder (or an ancestor) is removed in folder mode (including
+                    // during tablet inline search), synchronously exit the deleted subtree to the
+                    // parent folder or fall back to the default folder view location.
+                    BookmarkId currentFolderId = getCurrentFolderId();
+                    if (getCurrentUiMode() == BookmarkUiMode.FOLDER
+                            && (Objects.equals(id, currentFolderId)
+                                    || (currentFolderId != null
+                                            && !mBookmarkModel.doesBookmarkExist(
+                                                    currentFolderId)))) {
+                        if (Objects.equals(parent.getId(), mBookmarkModel.getRootFolderId())
+                                || mBookmarkModel.getTopLevelFolderIds().contains(id)) {
+                            BookmarkId defaultFolder =
+                                    mBookmarkModel.getDefaultFolderViewLocation();
+                            assumeNonNull(defaultFolder);
+                            openFolder(defaultFolder);
+                        } else {
+                            openFolder(parent.getId());
+                        }
+                    } else if (isSearching()) {
                         // We cannot rely on removing the specific list item that corresponds to the
                         // removed node because the node might be a parent with children also shown
                         // in the list.
-                        mPendingRefresh.post();
+                        mPendingRefresh.trigger();
                     } else if (getCurrentUiMode() == BookmarkUiMode.FOLDER) {
-                        // If the folder is removed in folder mode, show the parent folder or falls
-                        // back to all bookmarks mode.
-                        if (Objects.equals(id, getCurrentFolderId())) {
-                            if (mBookmarkModel.getTopLevelFolderIds().contains(id)) {
-                                BookmarkId defaultFolder =
-                                        mBookmarkModel.getDefaultFolderViewLocation();
-                                assumeNonNull(defaultFolder);
-                                openFolder(defaultFolder);
-                            } else {
-                                openFolder(parent.getId());
-                            }
+                        int position = getPositionForBookmark(id);
+                        // If the position couldn't be found, then do a full refresh. Otherwise
+                        // be smart and remove only the index of the removed bookmark.
+                        if (position == -1) {
+                            mPendingRefresh.trigger();
                         } else {
-                            int position = getPositionForBookmark(id);
-                            // If the position couldn't be found, then do a full refresh. Otherwise
-                            // be smart and remove only the index of the removed bookmark.
-                            if (position == -1) {
-                                mPendingRefresh.post();
-                            } else {
-                                mModelList.removeAt(position);
-                                updateAllLocations();
+                            mModelList.removeAt(position);
+                            updateAllLocations();
 
-                                // If the deleted node was selection, unselect it.
-                                if (mSelectionDelegate.isItemSelected(id)) {
-                                    mSelectionDelegate.toggleSelectionForItem(id);
+                            // If the deleted node was selection, unselect it.
+                            if (mSelectionDelegate.isItemSelected(id)) {
+                                mSelectionDelegate.toggleSelectionForItem(id);
+                            }
+                            // Update the batch upload card (in case of refresh() is not called)
+                            // to reflect the right number of the
+                            // local bookmarks.
+                            mBatchUploadCardCoordinator
+                                    .immediatelyHideBatchUploadCardAndUpdateItsVisibility();
+                            // Re-evaluate chip visibility in case that was the last tracked
+                            // item in this folder.
+                            if (anyTrackedBookmarkRemoved) {
+                                PropertyModel searchBoxModel = getSearchBoxPropertyModel();
+                                if (searchBoxModel != null) {
+                                    updateSearchBoxShoppingFilterVisibility(
+                                            searchBoxModel, /* refreshIfCleared= */ true);
                                 }
-                                // Update the batch upload card (in case of refresh() is not called)
-                                // to reflect the right number of the
-                                // local bookmarks.
-                                mBatchUploadCardCoordinator
-                                        .immediatelyHideBatchUploadCardAndUpdateItsVisibility();
                             }
                         }
                     }
@@ -211,7 +237,7 @@ class BookmarkManagerMediator
 
                     if (getCurrentUiMode() == BookmarkUiMode.FOLDER
                             && Objects.equals(id, getCurrentFolderId())) {
-                        mPendingRefresh.post();
+                        mPendingRefresh.trigger();
                     } else {
                         super.bookmarkNodeChanged(item);
                     }
@@ -220,7 +246,8 @@ class BookmarkManagerMediator
                 @Override
                 public void bookmarkModelChanged() {
                     clearHighlight();
-                    mPendingRefresh.post();
+                    mPendingShoppingFilterUpdate.trigger();
+                    mPendingRefresh.trigger();
                 }
             };
 
@@ -260,6 +287,10 @@ class BookmarkManagerMediator
                     onBackPressStateChanged();
 
                     BookmarkId currentId = assumeNonNull(getCurrentFolderId());
+                    if (mCurrentPowerFilter.contains(PowerBookmarkType.SHOPPING)
+                            && !shouldShowShoppingFilter()) {
+                        clearShoppingFilterWithoutRefresh();
+                    }
                     mBookmarkModel.notifyBookmarkFolderViewed(currentId);
                     setBookmarks(
                             mBookmarkQueryHandler.buildBookmarkListForParent(
@@ -336,18 +367,24 @@ class BookmarkManagerMediator
             new SubscriptionsObserver() {
                 @Override
                 public void onSubscribe(CommerceSubscription subscription, boolean succeeded) {
+                    if (succeeded) {
+                        updateShoppingFilterVisibility();
+                    }
                     // Bookmark updates are pushed prior to subscriptions being updated, so we can
                     // safely check the folder for product items before initiating a full refresh of
                     // the list. The same applies for the unsubscribe event below.
                     if (hasShoppingItems(mModelList)) {
-                        mPendingRefresh.post();
+                        mPendingRefresh.trigger();
                     }
                 }
 
                 @Override
                 public void onUnsubscribe(CommerceSubscription subscription, boolean succeeded) {
+                    if (succeeded) {
+                        updateShoppingFilterVisibility();
+                    }
                     if (hasShoppingItems(mModelList)) {
-                        mPendingRefresh.post();
+                        mPendingRefresh.trigger();
                     }
                 }
 
@@ -417,11 +454,19 @@ class BookmarkManagerMediator
     private final BooleanSupplier mCanShowSigninPromo;
     private final ImprovedBookmarkRowCoordinator mImprovedBookmarkRowCoordinator;
     private final Set<PowerBookmarkType> mCurrentPowerFilter = new HashSet<>();
+    private final Set<BookmarkId> mPriceTrackedBookmarks = new HashSet<>();
     private final CallbackController mCallbackController = new CallbackController();
     private final Callback<Boolean> mBackPressSupplierObserver = (x) -> onBackPressStateChanged();
-    private final PendingRunnable mPendingRefresh =
-            new PendingRunnable(
-                    TaskTraits.UI_DEFAULT, mCallbackController.makeCancelable(this::refresh));
+    private final DebouncedTask mPendingRefresh =
+            new DebouncedTask(
+                    TaskTraits.UI_DEFAULT,
+                    /* delayMs= */ 0,
+                    mCallbackController.makeCancelable(this::refresh));
+    private final DebouncedTask mPendingShoppingFilterUpdate =
+            new DebouncedTask(
+                    TaskTraits.UI_DEFAULT,
+                    /* delayMs= */ 0,
+                    mCallbackController.makeCancelable(this::updateShoppingFilterVisibility));
     private final BookmarkManagerOpener mBookmarkManagerOpener;
     private final PriceDropNotificationManager mPriceDropNotificationManager;
     private final BatchUploadCardCoordinator mBatchUploadCardCoordinator;
@@ -441,8 +486,6 @@ class BookmarkManagerMediator
     private boolean mIsSelectionEnabled;
     // Track if we're the source of bookmark model reordering so the event can be ignored.
     private boolean mIsBookmarkModelReorderingInProgress;
-    // Whether the shopping feature is available and there are price-tracked bookmarks.
-    private boolean mShoppingFilterAvailable;
     private boolean mSearchBoxInline;
 
     BookmarkManagerMediator(
@@ -561,7 +604,7 @@ class BookmarkManagerMediator
     void onBookmarkModelLoaded() {
         mDragStateDelegate.onBookmarkDelegateInitialized(this);
 
-        updateShoppingFilterVisible();
+        updateShoppingFilterVisibility();
         mBookmarkModel.notifyBookmarkManagerOpened();
 
         // TODO(https://crbug.com/40255666): This logic is here to keep the same execution order
@@ -585,6 +628,7 @@ class BookmarkManagerMediator
 
         mBookmarkUndoController.destroy();
         mBookmarkQueryHandler.destroy();
+        mPendingShoppingFilterUpdate.cancel();
         mCallbackController.destroy();
         mBatchUploadCardCoordinator.destroy();
 
@@ -642,9 +686,10 @@ class BookmarkManagerMediator
         }
 
         if (!mStateStack.isEmpty()) {
-            mStateStack.removeLast();
+            BookmarkUiState previousState = mStateStack.removeLast();
             if (!mStateStack.isEmpty()) {
                 setState(mStateStack.removeLast());
+                maybeRestoreClosedFolderFocus(previousState, getCurrentUiState());
                 return true;
             }
         }
@@ -685,14 +730,12 @@ class BookmarkManagerMediator
 
     /** See BookmarkManager(Coordinator)#updateForUrl */
     void updateForUrl(String url) {
-        // Bookmark model is null if the manager has been destroyed.
-        if (mBookmarkModel == null) return;
-
         if (mBookmarkModel.isBookmarkModelLoaded()) {
             if (getCurrentUiState() != null && TextUtils.equals(url, getCurrentUiState().mUrl)) {
                 return;
             }
 
+            BookmarkUiState previousState = getCurrentUiState();
             String searchQuery =
                     url != null ? Uri.parse(url).getQueryParameter(QUERY_PARAM_SEARCH) : null;
 
@@ -707,6 +750,8 @@ class BookmarkManagerMediator
                 search(searchQuery);
             } else if (searchState != null) {
                 setState(searchState);
+            } else {
+                maybeRestoreClosedFolderFocus(previousState, getCurrentUiState());
             }
         } else {
             mInitialUrl = url;
@@ -810,8 +855,51 @@ class BookmarkManagerMediator
     @Override
     public void openFolder(BookmarkId folder) {
         RecordUserAction.record("MobileBookmarkManagerOpenFolder");
+        BookmarkUiState previousState = getCurrentUiState();
         setState(BookmarkUiState.createFolderState(folder, mBookmarkModel));
         mRecyclerView.scrollToPosition(0);
+        maybeRestoreClosedFolderFocus(previousState, getCurrentUiState());
+    }
+
+    private void maybeRestoreClosedFolderFocus(
+            @Nullable BookmarkUiState previousState, @Nullable BookmarkUiState newState) {
+        if (mRecyclerView.isInTouchMode()
+                || previousState == null
+                || newState == null
+                || previousState.mUiMode != BookmarkUiMode.FOLDER
+                || newState.mUiMode != BookmarkUiMode.FOLDER
+                || previousState.mFolder == null
+                || newState.mFolder == null) {
+            return;
+        }
+        BookmarkItem previousFolder = mBookmarkModel.getBookmarkById(previousState.mFolder);
+        if (previousFolder != null && newState.mFolder.equals(previousFolder.getParentId())) {
+            restoreFolderFocus(previousFolder.getId(), newState.mFolder);
+        }
+    }
+
+    private void restoreFolderFocus(BookmarkId folder, BookmarkId parent) {
+        int position = getPositionForBookmark(folder);
+        if (position < 0) return;
+
+        mRecyclerView.scrollToPosition(position);
+        OneShotPreDrawListener.add(
+                mRecyclerView,
+                mCallbackController.makeCancelable(
+                        () -> focusRestoredFolder(folder, parent, position)));
+    }
+
+    private void focusRestoredFolder(BookmarkId folder, BookmarkId parent, int position) {
+        if (mRecyclerView.isInTouchMode()
+                || getCurrentUiMode() != BookmarkUiMode.FOLDER
+                || !parent.equals(getCurrentFolderId())
+                || position != getPositionForBookmark(folder)) {
+            return;
+        }
+        RecyclerView.ViewHolder holder = mRecyclerView.findViewHolderForAdapterPosition(position);
+        if (holder != null) {
+            holder.itemView.requestFocus();
+        }
     }
 
     @Override
@@ -959,10 +1047,10 @@ class BookmarkManagerMediator
      * This is the ultimate internal method that updates UI and controls backstack. And it is the
      * only method that pushes states to {@link #mStateStack}.
      *
-     * <p>If the given state is not valid, all_bookmark state will be shown. Afterwards, this method
-     * checks the current state: if currently in loading state, it pops it out and adds the new
-     * state to the back stack. It also notifies the {@link #mNativePage} (if any) that the url has
-     * changed.
+     * <p>If the given state is not valid, the default folder state ({@link
+     * BookmarkModel#getDefaultFolderViewLocation()}) will be shown. Afterwards, this method checks
+     * the current state: if currently in loading state, it pops it out and adds the new state to
+     * the back stack. It also notifies the {@link #mNativePage} (if any) that the url has changed.
      *
      * <p>Also note that even if we store states to {@link #mStateStack}, on tablet the back
      * navigation and back button are not controlled by the manager: the tab handles back key and
@@ -1012,6 +1100,14 @@ class BookmarkManagerMediator
             mStateStack.removeLast();
         }
 
+        // Pop any invalid states from the top of the stack (e.g. when navigating away from a
+        // deleted folder whose parent is not already in the stack).
+        if (state.mUiMode == BookmarkUiMode.FOLDER) {
+            while (!mStateStack.isEmpty() && !mStateStack.peekLast().isValid(mBookmarkModel)) {
+                mStateStack.removeLast();
+            }
+        }
+
         // If the state is already in the stack, this is a back-navigation.
         // Pop the forward history to keep our stack synced with tab history.
         if (mStateStack.contains(state)) {
@@ -1028,8 +1124,7 @@ class BookmarkManagerMediator
         if (state.mUiMode == BookmarkUiMode.FOLDER) {
             // Loading and searching states may be pushed to the stack but should never be stored in
             // preferences.
-            BookmarkUtils.setLastUsedUrl(state.mUrl);
-            // If a loading state is replaced by another loading state, do not notify this change.
+            BookmarkUtils.setLastUsedUrl(mProfile, state.mUrl);
             if (mNativePage != null) {
                 boolean replaceLastUrl = isOriginalBookmarksUrl(mNativePage.getUrl());
                 if (replaceLastUrl) {
@@ -1151,16 +1246,18 @@ class BookmarkManagerMediator
         int index = 0;
 
         // Don't replace if it already exists. The text box is stateful.
+        PropertyModel searchBoxModel;
         if (!isSearchBoxInline()) {
-            getOrCreateSearchBoxPropertyModel();
+            searchBoxModel = getOrCreateSearchBoxPropertyModel();
         } else {
             if (getCurrentSearchBoxIndex() < 0) {
                 updateOrAdd(index, buildSearchBoxRow());
-            } else {
-                // Update the filter visibility if the search box is already built.
-                updateSearchBoxShoppingFilterVisibility(assumeNonNull(getSearchBoxPropertyModel()));
             }
+            searchBoxModel = assumeNonNull(getSearchBoxPropertyModel());
             index++;
+        }
+        if (updateSearchBoxShoppingFilterVisibility(searchBoxModel, /* refreshIfCleared= */ true)) {
+            return;
         }
 
         // Restore the header, if it exists, then update it.
@@ -1309,22 +1406,26 @@ class BookmarkManagerMediator
         assert !mIsDestroyed;
         if (mStateStack.isEmpty()) return;
 
-        // On tablets, a refresh during a search should re-run the search.
-        if (isTabletSearch()) {
-            setBookmarks(
-                    mBookmarkQueryHandler.buildBookmarkListForSearch(
-                            assumeNonNull(getCurrentSearchText()), mCurrentPowerFilter));
-            return;
-        }
-
-        // Pop any invalid states from the top of the stack (e.g. if an account bookmark folder was
-        // removed upon sign out). If the stack is now empty, fall back to the default folder.
+        // Pop any invalid states from the top of the stack (e.g. if the current folder or an
+        // ancestor was removed, including during tablet inline search). If the stack is now empty,
+        // fall back to the default folder.
+        boolean poppedInvalidState = false;
         while (!mStateStack.isEmpty() && !mStateStack.peekLast().isValid(mBookmarkModel)) {
             mStateStack.removeLast();
+            poppedInvalidState = true;
         }
         if (mStateStack.isEmpty()) {
             BookmarkId defaultFolder = assumeNonNull(mBookmarkModel.getDefaultFolderViewLocation());
             setState(BookmarkUiState.createFolderState(defaultFolder, mBookmarkModel));
+            return;
+        }
+
+        // On tablets, a refresh during a search should re-run the search unless the current folder
+        // itself became invalid and observers need the updated folder state.
+        if (isTabletSearch() && !poppedInvalidState) {
+            setBookmarks(
+                    mBookmarkQueryHandler.buildBookmarkListForSearch(
+                            assumeNonNull(getCurrentSearchText()), mCurrentPowerFilter));
             return;
         }
 
@@ -1532,9 +1633,8 @@ class BookmarkManagerMediator
                                     BookmarkSearchBoxRowProperties.SHOPPING_CHIP_TOGGLE_CALLBACK,
                                     this::onShoppingFilterToggle)
                             .build();
-            updateSearchBoxShoppingFilterVisibility(mSearchBoxPropertyModel);
-        } else {
-            updateSearchBoxShoppingFilterVisibility(mSearchBoxPropertyModel);
+            updateSearchBoxShoppingFilterVisibility(
+                    mSearchBoxPropertyModel, /* refreshIfCleared= */ false);
         }
         return mSearchBoxPropertyModel;
     }
@@ -1567,7 +1667,8 @@ class BookmarkManagerMediator
             if (searchBoxIndex < 0) {
                 boolean isScrollPositionAtTop = !mRecyclerView.canScrollVertically(-1);
                 mModelList.add(0, buildSearchBoxRow());
-                updateSearchBoxShoppingFilterVisibility(assumeNonNull(getSearchBoxPropertyModel()));
+                updateSearchBoxShoppingFilterVisibility(
+                        assumeNonNull(getSearchBoxPropertyModel()), /* refreshIfCleared= */ true);
                 if (isScrollPositionAtTop) {
                     mRecyclerView.scrollToPosition(0);
                 }
@@ -1628,7 +1729,8 @@ class BookmarkManagerMediator
     }
 
     private void finishLoadingBookmarkModel() {
-        mBookmarkModel.finishLoadingBookmarkModel(this::onBookmarkModelLoaded);
+        mBookmarkModel.finishLoadingBookmarkModel(
+                mCallbackController.makeCancelable(this::onBookmarkModelLoaded));
     }
 
     /* package */ BatchUploadCardCoordinator getBatchUploadCardCoordinatorForTesting() {
@@ -1877,16 +1979,20 @@ class BookmarkManagerMediator
     }
 
     void setPriceTrackingEnabled(PropertyModel model, boolean enabled) {
+        if (mIsDestroyed) return;
         BookmarkListEntry entry = model.get(BookmarkManagerProperties.BOOKMARK_LIST_ENTRY);
 
         Callback<Boolean> callback =
-                success -> {
-                    if (!success) return;
-                    ShoppingAccessoryCoordinator shoppingAccessoryCoordinator =
-                            model.get(ImprovedBookmarkRowProperties.SHOPPING_ACCESSORY_COORDINATOR);
-                    shoppingAccessoryCoordinator.setPriceTrackingEnabled(enabled);
-                    updateShoppingFilterVisible();
-                };
+                mCallbackController.makeCancelable(
+                        success -> {
+                            if (!success) return;
+                            ShoppingAccessoryCoordinator shoppingAccessoryCoordinator =
+                                    model.get(
+                                            ImprovedBookmarkRowProperties
+                                                    .SHOPPING_ACCESSORY_COORDINATOR);
+                            shoppingAccessoryCoordinator.setPriceTrackingEnabled(enabled);
+                            updateShoppingFilterVisibility();
+                        });
 
         PowerBookmarkUtils.setPriceTrackingEnabledWithSnackbars(
                 assumeNonNull(entry.getBookmarkItem()).getId(),
@@ -2152,44 +2258,94 @@ class BookmarkManagerMediator
         }
     }
 
-    // The shopping filter should only be visible if the shopping feature is enabled and
-    // there's at least one price-tracked bookmark available.
+    // The shopping filter should only be visible if the shopping feature is enabled and there is
+    // at least one price-tracked bookmark in the active scope (current folder subtree, or globally
+    // while searching).
     @VisibleForTesting
-    void updateShoppingFilterVisible() {
+    void updateShoppingFilterVisibility() {
         if (!CommerceFeatureUtils.isShoppingListEligible(mShoppingService)) {
-            updateFilterAvailability(false);
+            updatePriceTrackedBookmarks(Collections.emptyList());
             return;
         }
 
         mShoppingService.getAllPriceTrackedBookmarks(
-                (List<BookmarkId> bookmarks) -> updateFilterAvailability(!bookmarks.isEmpty()));
+                mCallbackController.makeCancelable(this::updatePriceTrackedBookmarks));
     }
 
-    private void updateFilterAvailability(boolean shoppingFilterAvailable) {
-        mShoppingFilterAvailable = shoppingFilterAvailable;
+    private void updatePriceTrackedBookmarks(List<BookmarkId> priceTrackedBookmarks) {
+        mPriceTrackedBookmarks.clear();
+        mPriceTrackedBookmarks.addAll(priceTrackedBookmarks);
         PropertyModel searchBoxPropertyModel = getSearchBoxPropertyModel();
-        // If the search box has already been built the it needs updating.
+        // If the search box has already been built then it needs updating.
         if (searchBoxPropertyModel != null) {
-            updateSearchBoxShoppingFilterVisibility(searchBoxPropertyModel);
+            updateSearchBoxShoppingFilterVisibility(
+                    searchBoxPropertyModel, /* refreshIfCleared= */ true);
         }
     }
 
-    private void updateSearchBoxShoppingFilterVisibility(PropertyModel searchBoxPropertyModel) {
+    private boolean shouldShowShoppingFilter() {
+        if (mPriceTrackedBookmarks.isEmpty()) {
+            return false;
+        }
+        BookmarkId currentFolderId = getCurrentFolderId();
         // We purposefully hide the shopping filter in reading list even though search is
         // global to avoid confusing users.
-        boolean filterVisible =
-                mShoppingFilterAvailable
-                        && !mBookmarkModel.isReadingListFolder(getCurrentFolderId());
+        if (mBookmarkModel.isReadingListFolder(currentFolderId)) {
+            return false;
+        }
+        if (isSearching()) {
+            String searchText = getCurrentSearchText();
+            return (searchText != null && !searchText.trim().isEmpty())
+                    || mCurrentPowerFilter.contains(PowerBookmarkType.SHOPPING);
+        }
+        return hasPriceTrackedBookmarkInFolder(currentFolderId);
+    }
+
+    private boolean hasPriceTrackedBookmarkInFolder(@Nullable BookmarkId folderId) {
+        if (folderId == null) {
+            return false;
+        }
+        for (BookmarkId trackedId : mPriceTrackedBookmarks) {
+            BookmarkItem item = mBookmarkModel.getBookmarkById(trackedId);
+            while (item != null) {
+                BookmarkId ancestorId = item.getParentId();
+                if (folderId.equals(ancestorId)) {
+                    return true;
+                }
+                item = mBookmarkModel.getBookmarkById(ancestorId);
+            }
+        }
+        return false;
+    }
+
+    private void clearShoppingFilterWithoutRefresh() {
+        mCurrentPowerFilter.remove(PowerBookmarkType.SHOPPING);
+        PropertyModel searchBoxPropertyModel = getSearchBoxPropertyModel();
+        if (searchBoxPropertyModel != null) {
+            searchBoxPropertyModel.set(
+                    BookmarkSearchBoxRowProperties.SHOPPING_CHIP_SELECTED, /* value= */ false);
+        }
+    }
+
+    private boolean updateSearchBoxShoppingFilterVisibility(
+            PropertyModel searchBoxPropertyModel, boolean refreshIfCleared) {
+        boolean wasVisible =
+                searchBoxPropertyModel.get(BookmarkSearchBoxRowProperties.SHOPPING_CHIP_VISIBILITY);
+        boolean filterVisible = shouldShowShoppingFilter();
         searchBoxPropertyModel.set(
                 BookmarkSearchBoxRowProperties.SHOPPING_CHIP_VISIBILITY, filterVisible);
-        Set<PowerBookmarkType> powerFilter = mCurrentPowerFilter;
-        if (!filterVisible && powerFilter.contains(PowerBookmarkType.SHOPPING)) {
-            onShoppingFilterToggle(false);
+        if (!filterVisible && mCurrentPowerFilter.contains(PowerBookmarkType.SHOPPING)) {
+            clearShoppingFilterWithoutRefresh();
+            if (refreshIfCleared) {
+                refresh();
+                return true;
+            }
         }
 
-        if (filterVisible) {
+        if (filterVisible && !wasVisible) {
             BookmarkMetrics.reportBookmarkManagerFilterShown(BookmarkManagerFilter.SHOPPING);
         }
+        return false;
     }
 
     // Testing methods.

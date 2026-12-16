@@ -48,10 +48,6 @@ GetReplacements() {
                 ::kAutofillCountFormSubmissionInRenderer)
         ? @"true"
         : @"false",
-    @"gCrWebPlaceholderAutofillTrackPasswordFieldsIos" :
-            base::FeatureList::IsEnabled(::kAutofillTrackPasswordFieldsIos)
-        ? @"true"
-        : @"false",
     @"gCrWebPlaceholderAutofillSupportContentEditable" :
             base::FeatureList::IsEnabled(::kAutofillSupportContentEditableIos)
         ? @"true"
@@ -59,6 +55,20 @@ GetReplacements() {
     @"gCrWebPlaceholderAutofillIgnoreTabIndexForFocusability" :
             base::FeatureList::IsEnabled(
                 ::kAutofillIgnoreTabIndexForFocusabilityIos)
+        ? @"true"
+        : @"false",
+    @"gCrWebPlaceholderAutofillScopeFormActivityToFocusedField" :
+            base::FeatureList::IsEnabled(
+                ::kAutofillScopeFormActivityToFocusedFieldIos)
+        ? @"true"
+        : @"false",
+    @"gCrWebPlaceholderAutofillReportHiddenForms" :
+            base::FeatureList::IsEnabled(::kAutofillReportHiddenFormsIos)
+        ? @"true"
+        : @"false",
+    @"gCrWebPlaceholderAutofillSubmissionDetectionIframes" :
+            base::FeatureList::IsEnabled(
+                ::kAutofillSubmissionDetectionIframesIos)
         ? @"true"
         : @"false",
   };

@@ -1462,5 +1462,185 @@ TEST_F(InlineLayoutAlgorithmTest, TextBoxTrimOnInlineBox) {
   }
 }
 
+TEST_F(InlineLayoutAlgorithmTest, LeadingFloatWithRuby) {
+  SetBodyInnerHTML(R"HTML(
+    <div id="container">
+      <div id="f0" style="float: left; width: 20px; height: 20px"></div><ruby><div id="f" style="float: left; width: 50px; height: 50px"></div><rt></rt></ruby><div id="h" style="float: left; width: 100px; height: 100px"></div>text
+    </div>
+  )HTML");
+  const LayoutBox* f0 = GetLayoutBoxByElementId("f0");
+  const LayoutBox* f = GetLayoutBoxByElementId("f");
+  const LayoutBox* h = GetLayoutBoxByElementId("h");
+  ASSERT_TRUE(f0);
+  ASSERT_TRUE(f);
+  ASSERT_TRUE(h);
+  EXPECT_EQ(f0->StitchedSize(), PhysicalSize(20, 20));
+  EXPECT_EQ(f->StitchedSize(), PhysicalSize(50, 50));
+  EXPECT_EQ(h->StitchedSize(), PhysicalSize(100, 100));
+
+  // Test `f0` and `h` are placed in the `container` IFC.
+  const LayoutBlockFlow* container =
+      To<LayoutBlockFlow>(GetLayoutObjectByElementId("container"));
+  for (const LayoutBox* target : {f0, h}) {
+    InlineCursor cursor(*container);
+    cursor.MoveTo(*target);
+    EXPECT_TRUE(cursor);
+  }
+}
+
+// Regression test for crbug.com/591937784: breaking inside a ::first-line
+// length-expanding text-transform must not skip subsequent inline-block, OOF,
+// or float children and leave their descendants permanently dirty.
+TEST_F(InlineLayoutAlgorithmTest,
+       FirstLineTextTransformExpansionRelayoutChild) {
+  LoadAhem();
+  const struct TestCase {
+    const char* child_style;
+    const char* text;
+    const char* tail;
+    const char* narrow_width;
+  } kCases[] = {
+      {"display:inline-block; width:20px", "&#xfb03;", "", "50px"},
+      {"display:inline-block; width:20px", "&#xfb03;", "xy", "50px"},
+      {"position:absolute; width:20px", "&#xfb03;", "xy", "50px"},
+      {"float:left; clear:left; width:20px", "&#xfb03;", "xy", "50px"},
+      {"display:inline-block; width:20px", "&#xdf;&#xfb04;", "", "90px"},
+  };
+
+  for (const auto& test_case : kCases) {
+    SCOPED_TRACE(test_case.child_style);
+    SetBodyInnerHTML(
+        StrCat({R"HTML(
+      <style>
+        #container {
+          font: 20px/20px Ahem;
+          width: 200px;
+          word-break: break-all;
+        }
+        #container::first-line {
+          text-transform: uppercase;
+        }
+        #q {
+          container-type: inline-size;
+          height: 10px;
+        }
+      </style>
+      <div id="container">)HTML",
+                test_case.text, "<div style='", test_case.child_style,
+                "'><div id='q'></div></div>", test_case.tail, "</div>"}));
+
+    Element* container = GetElementById("container");
+    Element* q = GetElementById("q");
+    ASSERT_TRUE(container);
+    ASSERT_TRUE(q);
+
+    container->SetInlineStyleProperty(CSSPropertyID::kWidth,
+                                      test_case.narrow_width);
+    UpdateAllLifecyclePhasesForTest();
+
+    q->SetInlineStyleProperty(CSSPropertyID::kWidth, "8px");
+    UpdateAllLifecyclePhasesForTest();
+    EXPECT_FALSE(q->GetLayoutBox()->NeedsLayout());
+    EXPECT_EQ(q->GetLayoutBox()->StitchedSize().width, LayoutUnit(8));
+
+    q->SetInlineStyleProperty(CSSPropertyID::kWidth, "9px");
+    UpdateAllLifecyclePhasesForTest();
+    EXPECT_FALSE(q->GetLayoutBox()->NeedsLayout());
+    EXPECT_EQ(q->GetLayoutBox()->StitchedSize().width, LayoutUnit(9));
+  }
+}
+
+// Regression test for crbug.com/591937784: breaking after a ::first-line
+// contracting text-transform (Lithuanian "i\u0307" -> "I") must not skip an
+// intervening out-of-flow or floating box and leave its descendants dirty.
+TEST_F(InlineLayoutAlgorithmTest,
+       FirstLineTextTransformContractionRelayoutChild) {
+  LoadAhem();
+  for (const char* child_style : {"position:absolute; width:20px",
+                                  "float:left; clear:left; width:20px"}) {
+    SCOPED_TRACE(child_style);
+    SetBodyInnerHTML(StrCat(
+        {R"HTML(
+      <style>
+        #container {
+          font: 20px/20px Ahem;
+          width: 200px;
+          word-break: break-all;
+        }
+        #container::first-line {
+          text-transform: uppercase;
+        }
+        #q {
+          container-type: inline-size;
+          height: 10px;
+        }
+      </style>
+      <div id="container" lang="lt">i<div style=")HTML",
+         child_style, R"HTML("><div id="q"></div></div>&#x0307;</div>)HTML"}));
+
+    Element* container = GetElementById("container");
+    Element* q = GetElementById("q");
+    ASSERT_TRUE(container);
+    ASSERT_TRUE(q);
+
+    container->SetInlineStyleProperty(CSSPropertyID::kWidth, "10px");
+    UpdateAllLifecyclePhasesForTest();
+
+    q->SetInlineStyleProperty(CSSPropertyID::kWidth, "8px");
+    UpdateAllLifecyclePhasesForTest();
+    EXPECT_FALSE(q->GetLayoutBox()->NeedsLayout());
+    EXPECT_EQ(q->GetLayoutBox()->StitchedSize().width, LayoutUnit(8));
+
+    q->SetInlineStyleProperty(CSSPropertyID::kWidth, "9px");
+    UpdateAllLifecyclePhasesForTest();
+    EXPECT_FALSE(q->GetLayoutBox()->NeedsLayout());
+    EXPECT_EQ(q->GetLayoutBox()->StitchedSize().width, LayoutUnit(9));
+  }
+}
+
+// FragmentItemsBuilder::AddPreviousItems must validate line 1's break token
+// (which is in base InlineItemsData coordinates when IsPastFirstFormattedLine)
+// against ItemsData(false) so line 1 can be cleanly reused.
+TEST_F(InlineLayoutAlgorithmTest, FirstLineTextTransformLineReuse) {
+  LoadAhem();
+  SetBodyInnerHTML(R"HTML(
+    <style>
+      #container {
+        font: 20px/20px Ahem;
+        width: 200px;
+      }
+      #container::first-line {
+        text-transform: uppercase;
+      }
+      #tail {
+        display: inline-block;
+        width: 10px;
+        height: 10px;
+      }
+    </style>
+    <div id="container">&#xfb03;<br>second<br><div id="tail"></div></div>
+  )HTML");
+  auto* block_flow =
+      To<LayoutBlockFlow>(GetLayoutObjectByElementId("container"));
+  ASSERT_TRUE(block_flow);
+
+  InlineCursor before_cursor(*block_flow);
+  before_cursor.MoveToFirstLine();
+  ASSERT_TRUE(before_cursor);
+  const PhysicalLineBoxFragment* first_line_before =
+      before_cursor.Current()->LineBoxFragment();
+  ASSERT_TRUE(first_line_before);
+
+  Element* tail = GetElementById("tail");
+  ASSERT_TRUE(tail);
+  tail->SetInlineStyleProperty(CSSPropertyID::kWidth, "20px");
+  UpdateAllLifecyclePhasesForTest();
+
+  InlineCursor after_cursor(*block_flow);
+  after_cursor.MoveToFirstLine();
+  ASSERT_TRUE(after_cursor);
+  EXPECT_EQ(after_cursor.Current()->LineBoxFragment(), first_line_before);
+}
+
 }  // namespace
 }  // namespace blink

@@ -93,6 +93,7 @@
 
 #if BUILDFLAG(IS_WIN)
 #include "base/file_version_info_win.h"
+#include "base/process/process_handle.h"
 #include "base/win/elevation_util.h"
 #include "base/win/registry.h"
 #include "chrome/updater/util/win_util.h"
@@ -478,48 +479,6 @@ json::ValueMatcher HasTrueOrLacksKey(std::string key, bool value) {
 
 }  // namespace
 
-AppUpdateExpectation::AppUpdateExpectation(
-    const std::string& args,
-    const std::string& app_id,
-    const base::Version& from_version,
-    const base::Version& to_version,
-    bool is_install,
-    bool should_update,
-    bool allow_rollback,
-    const std::string& target_version_prefix,
-    const std::string& target_channel,
-    const base::FilePath& crx_relative_path,
-    bool always_serve_crx,
-    const UpdateService::ErrorCategory error_category,
-    const int error_code,
-    const int event_type,
-    const std::string& custom_app_response,
-    const std::string& response_status,
-    bool update_disabled)
-    : args(args),
-      app_id(app_id),
-      from_version(from_version),
-      to_version(to_version),
-      is_install(is_install),
-      should_update(should_update),
-      allow_rollback(allow_rollback),
-      target_version_prefix(target_version_prefix),
-      target_channel(target_channel),
-      crx_relative_path(crx_relative_path),
-      always_serve_crx(always_serve_crx),
-      error_category(error_category),
-      error_code(error_code),
-      event_type(event_type),
-      custom_app_response(custom_app_response),
-      response_status(response_status.empty() ? "ok" : response_status),
-      update_disabled(update_disabled) {
-  CHECK(!update_disabled || !should_update)
-      << "An app with updates disabled cannot update: " << app_id;
-}
-AppUpdateExpectation::AppUpdateExpectation(const AppUpdateExpectation&) =
-    default;
-AppUpdateExpectation::~AppUpdateExpectation() = default;
-
 void ExitTestMode(UpdaterScope scope) {
   DeleteFileAndEmptyParentDirectories(GetOverrideFilePath(scope));
 }
@@ -570,7 +529,6 @@ void EnterTestMode(const GURL& update_url,
                    const GURL& event_logging_url,
                    base::TimeDelta idle_timeout,
                    base::TimeDelta server_keep_alive_time,
-                   base::TimeDelta ceca_connection_timeout,
                    std::optional<EventLoggingPermissionProvider>
                        event_logging_permission_provider) {
   ASSERT_TRUE(
@@ -589,7 +547,7 @@ void EnterTestMode(const GURL& update_url,
           .SetCrxPublicKeyHash(std::nullopt)
           .SetOverinstallTimeout(GetOverinstallTimeoutForEnterTestMode())
           .SetIdleCheckPeriod(idle_timeout)
-          .SetCecaConnectionTimeout(ceca_connection_timeout)
+          .SetCecaConnectionTimeout(TestTimeouts::action_timeout())
           .Modify());
 }
 
@@ -644,7 +602,6 @@ void InstallUpdaterAndApp(UpdaterScope scope,
                           const std::string& child_window_text_to_find,
                           const bool always_launch_cmd,
                           const bool verify_app_logo_loaded,
-                          const bool expect_success,
                           const bool wait_for_the_installer,
                           const int expected_exit_code,
                           const base::ListValue& additional_switches,
@@ -675,7 +632,13 @@ void InstallUpdaterAndApp(UpdaterScope scope,
   } else {
 #if BUILDFLAG(IS_WIN)
     ASSERT_TRUE(wait_for_the_installer);
-    Run(scope, command_line, nullptr);
+    base::Process process;
+    ASSERT_NO_FATAL_FAILURE(
+        Run(scope, command_line, /*exit_code=*/nullptr,
+            [&process](const base::CommandLine& command_line) {
+              process = base::LaunchProcess(command_line, {});
+              return process.Duplicate();
+            }));
 
     std::u16string bundle_name;
     std::wstring lang;
@@ -686,9 +649,16 @@ void InstallUpdaterAndApp(UpdaterScope scope,
       bundle_name = base::UTF8ToUTF16(tag_args.bundle_name);
       lang = base::UTF8ToWide(tag_args.language);
     }
-    CloseInstallCompleteDialog(bundle_name, lang,
-                               base::UTF8ToWide(child_window_text_to_find),
-                               verify_app_logo_loaded);
+    ASSERT_NO_FATAL_FAILURE(CloseInstallCompleteDialog(
+        bundle_name, lang, base::UTF8ToWide(child_window_text_to_find),
+        verify_app_logo_loaded));
+
+    // The same timeout as `Run()` uses when it waits for the install.
+    const base::TimeDelta timeout = 2 * TestTimeouts::action_max_timeout();
+    int exit_code = -1;
+    ASSERT_TRUE(process.WaitForExitWithTimeout(timeout, &exit_code))
+        << "Process " << process.Pid() << " did not exit within " << timeout;
+    ASSERT_EQ(exit_code, expected_exit_code);
 #else
     ADD_FAILURE();
 #endif
@@ -841,7 +811,20 @@ void ExpectAppsUpdateSequence(UpdaterScope scope,
   }
   std::vector<ScopedServer::ResponseBodyProvider> app_response_providers;
   for (const AppUpdateExpectation& app : apps) {
+    ASSERT_TRUE(!app.update_disabled || !app.should_update)
+        << "An app with updates disabled cannot update: " << app.app_id;
+    ASSERT_FALSE(app.app_id.empty());
+    ASSERT_FALSE(app.response_status.empty()) << app.app_id;
     ASSERT_TRUE(app.from_version.IsValid()) << app.app_id;
+    if (app.custom_app_response.empty() || app.should_update ||
+        app.always_serve_crx) {
+      ASSERT_TRUE(app.to_version.IsValid()) << app.app_id;
+    }
+    if (app.custom_app_response.empty() ||
+        ((app.should_update || app.always_serve_crx) &&
+         app.from_version != app.to_version)) {
+      ASSERT_FALSE(app.crx_relative_path.empty()) << app.app_id;
+    }
     content_matchers.push_back(json::HasApp(
         app.app_id,
         testing::AllOf(
@@ -1453,7 +1436,8 @@ void ExpectCliResult(base::CommandLine command_line,
 
 std::vector<TestUpdaterVersion> GetRealUpdaterVersions() {
   std::vector<TestUpdaterVersion> v = GetRealUpdaterLowerVersions();
-  v.push_back({GetSetupExecutablePath(), base::Version(kUpdaterVersion)});
+  v.push_back({.updater_setup_path = GetSetupExecutablePath(),
+               .version = base::Version(kUpdaterVersion)});
   return v;
 }
 
@@ -1893,14 +1877,13 @@ bool VersionProcessFilter::Includes(const base::ProcessEntry& entry) const {
     return false;
   }
 
-  wchar_t path[MAX_PATH] = {};
-  DWORD path_len = std::size(path);
-  if (!::QueryFullProcessImageName(process.Handle(), 0, path, &path_len)) {
+  const base::FilePath path = base::GetProcessExecutablePath(process.Handle());
+  if (path.empty()) {
     return false;
   }
 
   const std::unique_ptr<FileVersionInfoWin> version_info =
-      FileVersionInfoWin::CreateFileVersionInfoWin(base::FilePath(path));
+      FileVersionInfoWin::CreateFileVersionInfoWin(path);
   if (!version_info) {
     return false;
   }
@@ -1966,8 +1949,7 @@ void RunMockOfflineMetaInstall(UpdaterScope scope,
                                const std::string& platform,
                                const std::string& installer_text,
                                const bool always_launch_cmd,
-                               const int expected_exit_code,
-                               bool expect_success) {
+                               const int expected_exit_code) {
   ADD_FAILURE();
 }
 #endif  // !BUILDFLAG(IS_WIN)
@@ -1981,19 +1963,22 @@ void DMPushEnrollmentToken(const std::string& enrollment_token) {
 }
 
 void DMDeregisterDevice(UpdaterScope scope) {
-  if (!IsSystemInstall(GetUpdaterScopeForTesting())) {
-    return;
-  }
-  EXPECT_TRUE(
-      device_management_storage::GetDefaultDMStorage()->InvalidateDMToken());
-}
-
-void DMCleanup(UpdaterScope scope) {
-  if (!IsSystemInstall(GetUpdaterScopeForTesting())) {
+  if (!IsSystemInstall(scope)) {
     return;
   }
   scoped_refptr<device_management_storage::DMStorage> storage =
       device_management_storage::GetDefaultDMStorage();
+  ASSERT_NE(storage, nullptr);
+  EXPECT_TRUE(storage->InvalidateDMToken());
+}
+
+void DMCleanup(UpdaterScope scope) {
+  if (!IsSystemInstall(scope)) {
+    return;
+  }
+  scoped_refptr<device_management_storage::DMStorage> storage =
+      device_management_storage::GetDefaultDMStorage();
+  ASSERT_NE(storage, nullptr);
   EXPECT_TRUE(storage->DeleteEnrollmentToken());
   EXPECT_TRUE(storage->DeleteDMToken());
   EXPECT_TRUE(base::DeletePathRecursively(storage->policy_cache_folder()));
@@ -2004,6 +1989,26 @@ void DMCleanup(UpdaterScope scope) {
   RegDeleteKey(HKEY_LOCAL_MACHINE, UPDATER_POLICIES_KEY);
   RegDeleteKey(HKEY_LOCAL_MACHINE, COMPANY_POLICIES_KEY);
 #endif
+}
+
+void ExpectDMClean(UpdaterScope scope) {
+  if (!IsSystemInstall(scope)) {
+    return;
+  }
+  scoped_refptr<device_management_storage::DMStorage> storage =
+      device_management_storage::GetDefaultDMStorage();
+  ASSERT_NE(storage, nullptr);
+#if !BUILDFLAG(IS_MAC)
+  // On macOS, `GetEnrollmentToken()` also reads read-only MDM-forced
+  // `CFPreferences` that test cleanup cannot remove.
+  EXPECT_EQ(storage->GetEnrollmentToken(), "");
+#endif
+  // Check `IsValidDMToken()` rather than `GetDmToken().empty()` because
+  // `IntegrationTest::SetUp()` calls `DMDeregisterDevice()` (storing an
+  // invalid token) before `TearDown()` invokes `ExpectClean()`.
+  EXPECT_FALSE(storage->IsValidDMToken()) << storage->GetDmToken();
+  EXPECT_FALSE(base::PathExists(storage->policy_cache_folder()))
+      << storage->policy_cache_folder();
 }
 
 void InstallEnterpriseCompanionApp() {

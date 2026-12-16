@@ -132,7 +132,6 @@ export class HistoryAppElement extends HistoryAppElementBase {
   static override get properties() {
     return {
       // <if expr="not is_chromeos">
-      unoPhase2FollowUpEnabled_: {type: Boolean},
       shouldShowHistorySyncPromo_: {type: Boolean},
       // </if>
       // <if expr="not is_chromeos and not is_android">
@@ -150,7 +149,6 @@ export class HistoryAppElement extends HistoryAppElementBase {
       // True if the window is narrow enough for the page to have a drawer.
       hasDrawer_: {type: Boolean},
       footerInfo: {type: Object},
-      historyClustersEnabled_: {type: Boolean},
       historyClustersVisible_: {type: Boolean},
       lastSelectedTab_: {type: Number},
       showHistoryClusters_: {
@@ -168,13 +166,13 @@ export class HistoryAppElement extends HistoryAppElementBase {
       includeActorVisits_: {type: Boolean},
       includeUserVisits_: {type: Boolean},
       clientIds_: {type: Array},
-      isGlicWebActuationAvailable_: {type: Boolean},
-      isBrowsingHistoryFilterByDeviceEnabled_: {type: Boolean},
-      isBrowsingHistoryFilterByDomainEnabled_: {type: Boolean},
-      isBrowsingHistoryFilterByTimePeriodEnabled_: {type: Boolean},
       timePeriodOptions_: {type: Array},
       selectedTimePeriodOptionId_: {type: Number},
-      historyPageRefreshEnabled_: {type: Boolean},
+      historyPageRefreshEnabled_: {
+        type: Boolean,
+        reflect: true,
+        attribute: 'history-page-refresh-enabled',
+      },
     };
   }
 
@@ -184,15 +182,13 @@ export class HistoryAppElement extends HistoryAppElementBase {
     geminiAppsActivity: loadTimeData.getBoolean('isGlicEnabled'),
   };
   // <if expr="not is_chromeos">
-  private accessor unoPhase2FollowUpEnabled_: boolean =
-      loadTimeData.getBoolean('unoPhase2FollowUp');
   private accessor shouldShowHistorySyncPromo_: boolean = false;
   // </if>
   // <if expr="not is_chromeos and not is_android">
   protected accessor shouldShowHistoryCrossDeviceSigninPromo_: boolean = false;
   // </if>
   protected accessor hasDrawer_: boolean = false;
-  protected accessor historyClustersEnabled_: boolean =
+  protected readonly historyClustersEnabled_: boolean =
       loadTimeData.getBoolean('isHistoryClustersEnabled');
   protected accessor historyClustersVisible_: boolean =
       loadTimeData.getBoolean('isHistoryClustersVisible');
@@ -245,13 +241,13 @@ export class HistoryAppElement extends HistoryAppElementBase {
   protected accessor includeActorVisits_: boolean = true;
   protected accessor includeUserVisits_: boolean = true;
   protected accessor clientIds_: string[] = [];
-  private accessor isGlicWebActuationAvailable_: boolean =
+  private readonly isGlicWebActuationAvailable_: boolean =
       loadTimeData.getBoolean('isGlicWebActuationAvailable');
-  private accessor isBrowsingHistoryFilterByDeviceEnabled_: boolean =
+  private readonly isBrowsingHistoryFilterByDeviceEnabled_: boolean =
       loadTimeData.getBoolean('isBrowsingHistoryFilterByDeviceEnabled');
-  private accessor isBrowsingHistoryFilterByDomainEnabled_: boolean =
+  private readonly isBrowsingHistoryFilterByDomainEnabled_: boolean =
       loadTimeData.getBoolean('isBrowsingHistoryFilterByDomainEnabled');
-  private accessor isBrowsingHistoryFilterByTimePeriodEnabled_: boolean =
+  private readonly isBrowsingHistoryFilterByTimePeriodEnabled_: boolean =
       loadTimeData.getBoolean('isBrowsingHistoryFilterByTimePeriodEnabled');
   protected accessor timePeriodOptions_: TimePeriodOption[] = [];
   protected accessor selectedTimePeriodOptionId_: TimePeriodOptionId =
@@ -337,10 +333,9 @@ export class HistoryAppElement extends HistoryAppElementBase {
     // <if expr="not is_chromeos">
     BrowserProxyImpl.getInstance()
         .handler.shouldShowHistoryPageHistorySyncPromo()
-        .then(
-            ({shouldShow}) =>
-                this.handleShouldShowHistoryPageHistorySyncPromoChanged_(
-                    shouldShow));
+        .then(({shouldShow}) => {
+          this.handleShouldShowHistoryPageHistorySyncPromoChanged_(shouldShow);
+        });
     // </if>
   }
 
@@ -371,8 +366,7 @@ export class HistoryAppElement extends HistoryAppElementBase {
     super.willUpdate(changedProperties);
     const changedPrivateProperties =
         changedProperties as Map<PropertyKey, unknown>;
-    if (changedPrivateProperties.has('historyClustersEnabled_') ||
-        changedPrivateProperties.has('historyClustersVisible_')) {
+    if (changedPrivateProperties.has('historyClustersVisible_')) {
       this.showHistoryClusters_ =
           this.historyClustersEnabled_ && this.historyClustersVisible_;
     }
@@ -798,12 +792,11 @@ export class HistoryAppElement extends HistoryAppElementBase {
 
   // <if expr="not is_chromeos">
   // History sync promo is shown based on the following conditions:
-  // 1. UNO phase 2 follow up feature flag is enabled.
-  // 2. Should be shown based on user prefs (the promo was closed < 5 times)
-  // 3. History sync is not disabled.
-  // 4. User is not already signed in and syncing history.
+  // 1. Should be shown based on user prefs (e.g., shown < 5 times).
+  // 2. History sync is not disabled.
+  // 3. User is not already signed in and syncing history.
   protected shouldShowHistoryPageHistorySyncPromo_(): boolean {
-    return this.unoPhase2FollowUpEnabled_ && this.shouldShowHistorySyncPromo_ &&
+    return this.shouldShowHistorySyncPromo_ &&
         this.identityState_.historySync !== SyncState.kDisabled &&
         !(this.identityState_.signIn === HistorySignInState.kSignedIn &&
           this.identityState_.historySync === SyncState.kTurnedOn);
@@ -846,9 +839,20 @@ export class HistoryAppElement extends HistoryAppElementBase {
     this.historyClustersVisible_ = e.detail.value;
   }
 
-  protected onDomainFilterSelected_(e: CustomEvent<{domain: string}>) {
+  protected async onDomainFilterSelected_(e: CustomEvent<{domain: string}>) {
     this.domain_ = e.detail.domain;
     this.fireChangeQuery_();
+
+    // Move focus to the search field, otherwise it is lost: selecting a domain
+    // triggers a re-query, which replaces the focused history entry.
+    // While history entries are selected, the toolbar is hidden behind the
+    // selection overlay and cannot take focus, so clear the selection first.
+    if (this.$.toolbar.count > 0) {
+      this.unselectAll();
+      await this.$.toolbar.updateComplete;
+    }
+    // `showAndFocus()` focuses asynchronously, after the entry menu closes.
+    this.$.toolbar.searchField.showAndFocus();
   }
 
   protected onFilterChanged_(e: CustomEvent<{

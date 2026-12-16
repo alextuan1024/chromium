@@ -37,6 +37,8 @@
 
 namespace blink {
 
+namespace {
+
 class WebRtcMediaStreamTrackAdapterTest : public ::testing::Test {
  public:
   void SetUp() override {
@@ -91,7 +93,8 @@ class WebRtcMediaStreamTrackAdapterTest : public ::testing::Test {
       webrtc::MediaStreamTrackInterface* webrtc_track) {
     track_adapter_ =
         blink::WebRtcMediaStreamTrackAdapter::CreateRemoteTrackAdapter(
-            dependency_factory_.Get(), main_thread_, webrtc_track);
+            dependency_factory_.Get(), main_thread_,
+            dependency_factory_->GetWebRtcSignalingTaskRunner(), webrtc_track);
   }
 
   void HoldOntoAdapterReference(
@@ -132,6 +135,8 @@ class WebRtcMediaStreamTrackAdapterTest : public ::testing::Test {
   scoped_refptr<base::SingleThreadTaskRunner> main_thread_;
   scoped_refptr<blink::WebRtcMediaStreamTrackAdapter> track_adapter_;
 };
+
+}  // namespace
 
 TEST_F(WebRtcMediaStreamTrackAdapterTest, LocalAudioTrack) {
   track_adapter_ =

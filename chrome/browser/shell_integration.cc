@@ -20,6 +20,7 @@
 #include "base/threading/scoped_blocking_call.h"
 #include "build/branding_buildflags.h"
 #include "build/build_config.h"
+#include "build/config/linux/dbus/buildflags.h"
 #include "chrome/browser/policy/policy_path_parser.h"
 #include "chrome/common/chrome_paths.h"
 #include "chrome/common/chrome_switches.h"
@@ -43,6 +44,16 @@
 #include "chrome/common/channel_info.h"
 #include "chrome/grit/branded_strings.h"
 #include "ui/base/l10n/l10n_util.h"
+#endif
+
+#if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
+#include <optional>
+#include <string>
+
+#include "base/feature_list.h"
+#include "base/nix/xdg_util.h"
+#include "chrome/browser/external_protocol/features.h"
+#include "chrome/browser/platform_util.h"
 #endif
 
 using content::BrowserThread;
@@ -93,6 +104,34 @@ DefaultWebClientSetPermission GetDefaultWebClientSetPermission(
   return internal::GetPlatformSpecificDefaultWebClientSetPermission(method);
 #endif
 }
+
+#if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
+using SchemeClientValueCompleteCallback =
+    base::OnceCallback<void(std::u16string,
+                            DefaultSchemeHandlerWorkerCallback)>;
+
+void OnSchemeSupportedByPortalResult(
+    std::u16string fallback_name,
+    SchemeClientValueCompleteCallback finish,
+    DefaultSchemeHandlerWorkerCallback callback,
+    std::optional<bool> supported) {
+  if (supported.has_value() && !*supported) {
+    fallback_name.clear();
+  }
+  std::move(finish).Run(std::move(fallback_name), std::move(callback));
+}
+
+void CheckSandboxSchemeHandlerOnUI(
+    std::string scheme,
+    std::u16string fallback_name,
+    SchemeClientValueCompleteCallback finish,
+    DefaultSchemeHandlerWorkerCallback callback) {
+  platform_util::CheckSchemeSupportedByPortal(
+      scheme,
+      base::BindOnce(&OnSchemeSupportedByPortalResult, std::move(fallback_name),
+                     std::move(finish), std::move(callback)));
+}
+#endif
 
 }  // namespace
 
@@ -349,6 +388,15 @@ void DefaultSchemeClientWorker::StartCheckIsDefaultAndGetDefaultClientName(
 }
 
 #if BUILDFLAG(IS_WIN)
+void DefaultSchemeClientWorker::StartCheckDefaultSchemeHandlerInfo(
+    DefaultSchemeHandlerInfoCallback callback) {
+  CHECK(callback);
+  g_sequenced_task_runner.Get()->PostTask(
+      FROM_HERE,
+      base::BindOnce(&DefaultSchemeClientWorker::CheckDefaultSchemeHandlerInfo,
+                     this, std::move(callback)));
+}
+
 void DefaultSchemeClientWorker::StartCheckIsDefaultAndGetDefaultClientProgId(
     DefaultSchemeHandlerWorkerCallback callback) {
   g_sequenced_task_runner.Get()->PostTask(
@@ -357,7 +405,7 @@ void DefaultSchemeClientWorker::StartCheckIsDefaultAndGetDefaultClientProgId(
           &DefaultSchemeClientWorker::CheckIsDefaultAndGetDefaultClientProgId,
           this, std::move(callback)));
 }
-#endif
+#endif  // BUILDFLAG(IS_WIN)
 
 ///////////////////////////////////////////////////////////////////////////////
 // DefaultSchemeClientWorker, protected:
@@ -387,6 +435,22 @@ void DefaultSchemeClientWorker::CheckIsDefaultAndGetDefaultClientName(
 
   DefaultWebClientState state = CheckIsDefaultImpl();
   std::u16string program_name = GetDefaultClientNameImpl();
+#if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
+  if (state != IS_DEFAULT && program_name == u"xdg-open" &&
+      base::nix::GetAppSandbox() != base::nix::AppSandbox::kNone &&
+      base::FeatureList::IsEnabled(features::kXdgRequireSchemeHandler) &&
+      url_.has_scheme() && !url_.SchemeIsFile()) {
+    auto finish =
+        base::BindOnce(&DefaultSchemeClientWorker::
+                           OnCheckIsDefaultAndGetDefaultClientValueComplete,
+                       base::WrapRefCounted(this), state);
+    content::GetUIThreadTaskRunner({})->PostTask(
+        FROM_HERE, base::BindOnce(&CheckSandboxSchemeHandlerOnUI,
+                                  url_.GetScheme(), std::move(program_name),
+                                  std::move(finish), std::move(callback)));
+    return;
+  }
+#endif
   content::GetUIThreadTaskRunner({})->PostTask(
       FROM_HERE,
       base::BindOnce(&DefaultSchemeClientWorker::
@@ -395,6 +459,33 @@ void DefaultSchemeClientWorker::CheckIsDefaultAndGetDefaultClientName(
 }
 
 #if BUILDFLAG(IS_WIN)
+void DefaultSchemeClientWorker::OnCheckDefaultSchemeHandlerInfoComplete(
+    DefaultSchemeHandlerInfo info,
+    DefaultSchemeHandlerInfoCallback callback) {
+  CHECK_CURRENTLY_ON(BrowserThread::UI);
+
+  std::move(callback).Run(std::move(info));
+}
+
+void DefaultSchemeClientWorker::CheckDefaultSchemeHandlerInfo(
+    DefaultSchemeHandlerInfoCallback callback) {
+  CHECK(!url_.is_empty());
+  base::ScopedBlockingCall scoped_blocking_call(FROM_HERE,
+                                                base::BlockingType::MAY_BLOCK);
+
+  content::GetUIThreadTaskRunner({})->PostTask(
+      FROM_HERE,
+      base::BindOnce(
+          &DefaultSchemeClientWorker::OnCheckDefaultSchemeHandlerInfoComplete,
+          this,
+          DefaultSchemeHandlerInfo{
+              .state = CheckIsDefaultImpl(),
+              .client_name = GetDefaultClientNameImpl(),
+              .local_only_state = GetLocalOnlyAppProtocolStateImpl(),
+          },
+          std::move(callback)));
+}
+
 void DefaultSchemeClientWorker::CheckIsDefaultAndGetDefaultClientProgId(
     DefaultSchemeHandlerWorkerCallback callback) {
   CHECK(!url_.is_empty(), base::NotFatalUntil::M162);
@@ -409,7 +500,7 @@ void DefaultSchemeClientWorker::CheckIsDefaultAndGetDefaultClientProgId(
                          OnCheckIsDefaultAndGetDefaultClientValueComplete,
                      this, state, program_id, std::move(callback)));
 }
-#endif
+#endif  // BUILDFLAG(IS_WIN)
 
 DefaultWebClientState DefaultSchemeClientWorker::CheckIsDefaultImpl() {
   return IsDefaultClientForScheme(scheme_);
@@ -420,10 +511,15 @@ std::u16string DefaultSchemeClientWorker::GetDefaultClientNameImpl() {
 }
 
 #if BUILDFLAG(IS_WIN)
+LocalOnlyAppProtocolState
+DefaultSchemeClientWorker::GetLocalOnlyAppProtocolStateImpl() {
+  return win::GetLocalOnlyAppProtocolState(scheme_);
+}
+
 std::u16string DefaultSchemeClientWorker::GetDefaultClientProgIdImpl() {
   return GetProgIdForScheme(url_);
 }
-#endif
+#endif  // BUILDFLAG(IS_WIN)
 
 void DefaultSchemeClientWorker::SetAsDefaultImpl(
     base::OnceClosure on_finished_callback) {

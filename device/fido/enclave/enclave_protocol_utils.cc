@@ -62,7 +62,10 @@ const size_t kCredentialIdSize = 16;
 const char kRequestDataKey[] = "request";
 const char kRequestClientDataJSONHashKey[] = "client_data_json_hash";
 const char kRequestClaimedPINKey[] = "claimed_pin";
+
+// JSON keys for MakeCredential request fields.
 const char kRequestUserPresentKey[] = "up";
+const char kRequestSupportedAlgorithmsKey[] = "supported_algorithms";
 
 // JSON keys for GetAssertion request fields.
 const char kGetAssertionRequestProtobufKey[] = "protobuf";
@@ -124,11 +127,6 @@ const std::vector<uint8_t>* cborFindBytestring(const cbor::Value::MapValue& map
   return &value_it->second.GetBytestring();
 }
 
-// Killswitch for the `NOTREACHED()` in `toCbor` below. Remove in or after
-// M156.
-BASE_FEATURE(kWebAuthnEnclaveAssertNoJsonNull,
-             base::FEATURE_ENABLED_BY_DEFAULT);
-
 cbor::Value toCbor(const base::Value& json) {
   switch (json.type()) {
     case base::Value::Type::NONE:
@@ -136,14 +134,7 @@ cbor::Value toCbor(const base::Value& json) {
       // represent: its CBOR parser has no null, and rejecting the simple
       // value aborts the entire request. Nothing that reaches this function
       // produces a null today, so crash instead.
-      //
-      // TODO(crbug.com/454485901): Remove the fallback once the crash has
-      // ridden the trains. Until then, keep emitting the empty byte string
-      // that `cbor::Writer` used to encode `Type::NONE` as.
-      if (base::FeatureList::IsEnabled(kWebAuthnEnclaveAssertNoJsonNull)) {
-        NOTREACHED();
-      }
-      return cbor::Value(cbor::Value::BinaryValue());
+      NOTREACHED();
     case base::Value::Type::BOOLEAN:
       return cbor::Value(json.GetBool());
     case base::Value::Type::INTEGER:
@@ -154,7 +145,7 @@ cbor::Value toCbor(const base::Value& json) {
       // http://crrev.com/c/8249404/comment/2632dca4_e363144e/.
       NOTREACHED();
     case base::Value::Type::STRING:
-      return cbor::Value(json.GetString());
+      return cbor::Value(json.GetStr());
     case base::Value::Type::BINARY:
       return cbor::Value(json.GetBlob());
     case base::Value::Type::DICT: {
@@ -406,7 +397,8 @@ ParseGetAssertionResponse(cbor::Value response_value,
     const std::vector<uint8_t>* sig =
         cborFindBytestring(*cmtg_map, kResponseCmtgSignature);
     if (key && sig) {
-      response->cmtg_key.emplace(*key, *sig);
+      response->cmtg_keys.emplace();
+      response->cmtg_keys->emplace_back(*key, *sig);
     }
   }
 
@@ -573,9 +565,8 @@ ParseMakeCredentialResponse(cbor::Value response_value,
   response.large_blob_type =
       large_blob_supported ? std::make_optional(LargeBlobSupportType::kBespoke)
                            : std::nullopt;
-  response.transports.emplace();
-  response.transports->insert(FidoTransportProtocol::kInternal);
-  response.transports->insert(FidoTransportProtocol::kHybrid);
+  response.transports = {FidoTransportProtocol::kInternal,
+                         FidoTransportProtocol::kHybrid};
   response.prf_enabled = prf_enabled;
   response.prf_results = std::move(prf_results);
 
@@ -586,7 +577,8 @@ ParseMakeCredentialResponse(cbor::Value response_value,
     const std::vector<uint8_t>* sig =
         cborFindBytestring(*cmtg_map, kResponseCmtgSignature);
     if (key && sig) {
-      response.cmtg_key.emplace(*key, *sig);
+      response.cmtg_keys.emplace();
+      response.cmtg_keys->emplace_back(*key, *sig);
     }
   }
 
@@ -688,6 +680,15 @@ cbor::Value BuildMakeCredentialCommand(
     entry_map.emplace(
         cbor::Value(kRequestUserPresentKey),
         cbor::Value(up_and_uv_bits != UserPresentAndVerifiedBits::kNeither));
+    if (base::FeatureList::IsEnabled(device::kWebAuthnGpmPasskeysP384Create)) {
+      cbor::Value::ArrayValue supported_algorithms;
+      supported_algorithms.emplace_back(
+          static_cast<int64_t>(CoseAlgorithmIdentifier::kEs256));
+      supported_algorithms.emplace_back(
+          static_cast<int64_t>(CoseAlgorithmIdentifier::kEs384));
+      entry_map.emplace(cbor::Value(kRequestSupportedAlgorithmsKey),
+                        cbor::Value(std::move(supported_algorithms)));
+    }
   }
 
   if (wrapped_secret.has_value()) {

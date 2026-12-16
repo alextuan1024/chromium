@@ -68,6 +68,7 @@
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
 #include "third_party/blink/renderer/core/html/html_frame_owner_element.h"
+#include "third_party/blink/renderer/core/inspector/ad_tagging_utils.h"
 #include "third_party/blink/renderer/core/inspector/identifiers_factory.h"
 #include "third_party/blink/renderer/core/inspector/inspected_frames.h"
 #include "third_party/blink/renderer/core/inspector/network_resources_data.h"
@@ -101,6 +102,7 @@
 #include "third_party/blink/renderer/platform/loader/fetch/unique_identifier.h"
 #include "third_party/blink/renderer/platform/loader/fetch/url_loader/url_loader_client.h"
 #include "third_party/blink/renderer/platform/network/http_header_map.h"
+#include "third_party/blink/renderer/platform/network/http_names.h"
 #include "third_party/blink/renderer/platform/network/network_state_notifier.h"
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 #include "third_party/blink/renderer/platform/scheduler/public/main_thread.h"
@@ -828,10 +830,9 @@ InspectorNetworkAgent::URLPatternMatcher::Create(const String& pattern,
 void InspectorNetworkAgent::Init(CoreProbeSink* instrumenting_agents,
                                  protocol::UberDispatcher* dispatcher,
                                  InspectorSessionState* session_state,
-                                 V8SessionHolder v8_session,
-                                 ClientIsTrusted client_is_trusted) {
+                                 V8SessionHolder v8_session) {
   InspectorBaseAgent::Init(instrumenting_agents, dispatcher, session_state,
-                           v8_session, client_is_trusted);
+                           v8_session);
   extra_request_headers_.clear();
   const auto* reattach_state = session_state->ReattachState();
   if (reattach_state && reattach_state->browser_originating_session_state) {
@@ -967,10 +968,10 @@ static std::unique_ptr<protocol::Network::SecurityDetails> BuildSecurityDetails(
                 .setTimestamp(sct.sct->timestamp.InMillisecondsSinceUnixEpoch())
                 .setHashAlgorithm(
                     StringFromASCII(net::ct::HashAlgorithmToString(
-                        sct.sct->signature.hash_algorithm)))
+                        sct.sct->signature.signature_scheme)))
                 .setSignatureAlgorithm(
                     StringFromASCII(net::ct::SignatureAlgorithmToString(
-                        sct.sct->signature.signature_algorithm)))
+                        sct.sct->signature.signature_scheme)))
                 .setSignatureData(StringFromASCII(
                     base::HexEncode(sct.sct->signature.signature_data)))
                 .build();
@@ -1050,7 +1051,8 @@ static std::unique_ptr<protocol::Network::SecurityDetails> BuildSecurityDetails(
 static std::unique_ptr<protocol::Network::Request>
 BuildObjectForResourceRequest(const ResourceRequest& request,
                               scoped_refptr<EncodedFormData> post_data,
-                              size_t max_body_size) {
+                              size_t max_body_size,
+                              AdTracker* ad_tracker) {
   String data_string;
   auto data_entries =
       std::make_unique<protocol::Array<protocol::Network::PostDataEntry>>();
@@ -1065,6 +1067,12 @@ BuildObjectForResourceRequest(const ResourceRequest& request,
   // The request's referrer must be generated at this point.
   DCHECK_NE(request.ReferrerString(), Referrer::ClientReferrerString());
   headers.Set(http_names::kReferer, AtomicString(request.ReferrerString()));
+  // The context User-Agent is not a header, but the network service sends it
+  // unless the request has a User-Agent header.
+  if (!request.ContentUserAgent().IsNull() &&
+      !headers.Contains(http_names::kUserAgent)) {
+    headers.Set(http_names::kUserAgent, request.ContentUserAgent());
+  }
 
   std::unique_ptr<protocol::Network::Request> result =
       protocol::Network::Request::create()
@@ -1090,8 +1098,11 @@ BuildObjectForResourceRequest(const ResourceRequest& request,
     result->setTrustTokenParams(
         BuildTrustTokenParams(*request.TrustTokenParams()));
   }
-  if (request.IsAdResource()) {
+  if (const std::optional<AdProvenance>& ad_provenance =
+          request.GetAdProvenance()) {
     result->setIsAdRelated(true);
+    result->setAdProvenance(
+        CreateAdProvenanceProtocolObject(ad_tracker, *ad_provenance));
   }
   return result;
 }
@@ -1426,9 +1437,13 @@ void InspectorNetworkAgent::WillSendRequestInternal(
                                        : nullptr,
           options.initiator_info, std::numeric_limits<int>::max());
 
+  AdTracker* ad_tracker =
+      loader && loader->GetFrame()
+          ? loader->GetFrame()->GetAdTracker()
+          : AdTracker::FromExecutionContext(GetTargetExecutionContext());
   std::unique_ptr<protocol::Network::Request> request_info(
       BuildObjectForResourceRequest(request, post_data,
-                                    max_post_data_size_.Get()));
+                                    max_post_data_size_.Get(), ad_tracker));
 
   // |loader| is null while inspecting worker.
   // TODO(horo): Refactor MixedContentChecker and set mixed content type even if
@@ -1567,6 +1582,16 @@ void InspectorNetworkAgent::PrepareRequest(DocumentLoader* loader,
         }
         request.SetReferrerString(value);
         request.SetReferrerPolicy(network::mojom::ReferrerPolicy::kAlways);
+      } else if (client_is_trusted_ &&
+                 RuntimeEnabledFeatures::
+                     AllowUserAgentHeaderFromScriptEnabled() &&
+                 EqualIgnoringAsciiCase(header_name, http_names::kUserAgent)) {
+        // A User-Agent from a trusted client replaces the context User-Agent
+        // rather than adding a header, so that a CORS preflight sends it too.
+        // Clear any User-Agent already on the request, as storing it as a
+        // header below would.
+        request.ClearHttpHeaderField(http_names::kUserAgent);
+        request.SetContentUserAgent(AtomicString(value));
       } else {
         // No-cors requests skip the CORS preflight that would let the target
         // origin reject headers from untrusted clients.
@@ -2051,11 +2076,6 @@ String InspectorNetworkAgent::GetProtocolAsString(
   return protocol;
 }
 
-void InspectorNetworkAgent::WillCreateP2PSocketUdp(
-    std::optional<base::UnguessableToken>* devtools_throttling_token) {
-  *devtools_throttling_token = devtools_throttling_token_;
-}
-
 void InspectorNetworkAgent::WillCreateWebSocket(
     ExecutionContext* execution_context,
     uint64_t identifier,
@@ -2189,11 +2209,6 @@ void InspectorNetworkAgent::DidReceiveWebSocketMessageError(
   GetFrontend()->webSocketFrameError(
       IdentifiersFactory::SubresourceRequestId(identifier),
       base::TimeTicks::Now().since_origin().InSecondsF(), error_message);
-}
-
-void InspectorNetworkAgent::WillCreateWebTransport(
-    std::optional<base::UnguessableToken>* devtools_throttling_token) {
-  *devtools_throttling_token = devtools_throttling_token_;
 }
 
 void InspectorNetworkAgent::WebTransportCreated(
@@ -2649,6 +2664,7 @@ protocol::Response InspectorNetworkAgent::emulateNetworkConditionsByRule(
     std::optional<bool> emulate_offline_service_worker,
     std::unique_ptr<protocol::Array<protocol::Network::NetworkConditions>>
         matched_network_conditions,
+    std::optional<bool> block_p2p,
     std::unique_ptr<protocol::Array<String>>* rule_ids_result) {
   *rule_ids_result = std::make_unique<protocol::Array<String>>();
   return protocol::Response::Success();
@@ -2960,6 +2976,14 @@ ExecutionContext* InspectorNetworkAgent::GetTargetExecutionContext() const {
 void InspectorNetworkAgent::IsCacheDisabled(bool* is_cache_disabled) const {
   if (cache_disabled_.Get())
     *is_cache_disabled = true;
+}
+
+void InspectorNetworkAgent::ShouldUpgradeResourceRequestForLoader(
+    bool* should_upgrade) const {
+  if (cache_disabled_.Get() || bypass_service_worker_.Get() ||
+      !extra_request_headers_.empty()) {
+    *should_upgrade = true;
+  }
 }
 
 void InspectorNetworkAgent::ShouldApplyDevtoolsCookieSettingOverrides(

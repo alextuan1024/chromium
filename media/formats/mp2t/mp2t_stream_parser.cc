@@ -133,6 +133,7 @@ class PidState {
   void Enable();
   void Disable();
   bool IsEnabled() const;
+  bool HasUnparsedSectionData() const;
 
   PidType pid_type() const { return pid_type_; }
 
@@ -205,6 +206,10 @@ void PidState::Disable() {
 
 bool PidState::IsEnabled() const {
   return enable_;
+}
+
+bool PidState::HasUnparsedSectionData() const {
+  return enable_ && section_parser_->HasUnparsedSectionData();
 }
 
 void PidState::ResetState() {
@@ -314,7 +319,7 @@ void Mp2tStreamParser::Flush() {
   timestamp_unroller_.Reset();
 }
 
-void Mp2tStreamParser::MarkEndOfStream() {
+bool Mp2tStreamParser::MarkEndOfStream() {
   DVLOG(1) << "Mp2tStreamParser::MarkEndOfStream";
 
   // Flush the packet/ES adapters to force emission of trapped frames
@@ -324,10 +329,22 @@ void Mp2tStreamParser::MarkEndOfStream() {
   }
 
   // Deliver the remaining buffers to the SourceBufferState
-  EmitRemainingBuffers();
+  return EmitRemainingBuffers();
 }
 
 bool Mp2tStreamParser::GetGenerateTimestampsFlag() const {
+  return false;
+}
+
+bool Mp2tStreamParser::HasUnparsedData() const {
+  if (!ts_byte_queue_.Data().empty()) {
+    return true;
+  }
+  for (const auto& [_, pid_state] : pids_) {
+    if (pid_state->HasUnparsedSectionData()) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -899,6 +916,9 @@ bool Mp2tStreamParser::EmitRemainingBuffers() {
       std::unique_ptr<MediaTracks> media_tracks = GenerateMediaTrackInfo(
           queue_with_config.audio_config, queue_with_config.video_config);
       if (!config_cb_.Run(std::move(media_tracks))) {
+        buffer_queue_chain_.clear();
+        buffer_queue_chain_.emplace_back(false, last_audio_config,
+                                         last_video_config);
         return false;
       }
       queue_with_config.is_config_sent = true;
@@ -906,17 +926,26 @@ bool Mp2tStreamParser::EmitRemainingBuffers() {
 
     // Add buffers.
     BufferQueueMap buffer_queue_map;
-    if (!queue_with_config.audio_queue.empty())
-      buffer_queue_map.insert(
-          std::make_pair(kMp2tAudioTrackId, queue_with_config.audio_queue));
-    if (!queue_with_config.video_queue.empty())
-      buffer_queue_map.insert(
-          std::make_pair(kMp2tVideoTrackId, queue_with_config.video_queue));
-
-    if (!buffer_queue_map.empty() && !new_buffers_cb_.Run(buffer_queue_map))
-      return false;
+    if (!queue_with_config.audio_queue.empty()) {
+      buffer_queue_map.emplace(kMp2tAudioTrackId,
+                               std::move(queue_with_config.audio_queue));
+    }
+    if (!queue_with_config.video_queue.empty()) {
+      buffer_queue_map.emplace(kMp2tVideoTrackId,
+                               std::move(queue_with_config.video_queue));
+    }
 
     buffer_queue_chain_.pop_front();
+
+    if (!buffer_queue_map.empty() && !new_buffers_cb_.Run(buffer_queue_map)) {
+      const bool is_last_config_sent =
+          buffer_queue_chain_.empty() ||
+          buffer_queue_chain_.back().is_config_sent;
+      buffer_queue_chain_.clear();
+      buffer_queue_chain_.emplace_back(is_last_config_sent, last_audio_config,
+                                       last_video_config);
+      return false;
+    }
   }
 
   // Push an empty queue with the last audio/video config

@@ -86,7 +86,7 @@ export class SimplifiedTextLayerElement extends CrLitElement implements
   private eventTracker_: EventTracker = new EventTracker();
   // The bounds of the parent element. This is updated by the parent to avoid
   // this class needing to call getBoundingClientRect()
-  private selectionOverlayRect: DOMRect;
+  selectionOverlayRect: DOMRect = new DOMRect();
   private listenerIds: number[] = [];
   // Whether the user is in the middle of selecting a new region.
   private isSelectingRegion: boolean = false;
@@ -110,7 +110,7 @@ export class SimplifiedTextLayerElement extends CrLitElement implements
     timeoutElapsedOrCleared: false,
   };
   // A callback provided by the parent for copying the text on the overlay.
-  private copyTextFunction: TextCopyCallback;
+  private copyTextFunction: TextCopyCallback|null = null;
   // Timeout for using the full image text response in response to a translate
   // context menu action.
   private translateTimeout: Timeout = {
@@ -416,6 +416,7 @@ export class SimplifiedTextLayerElement extends CrLitElement implements
       this.copyTextTimeout.timeoutElapsedOrCleared = true;
       clearTimeout(this.copyTextTimeout.timeoutId);
       this.copyTextTimeout.timeoutId = -1;
+      assert(this.copyTextFunction);
       this.onCopyDetectedText(
           0, this.regionTextResponse.receivedWords.length - 1,
           this.copyTextFunction);

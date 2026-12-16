@@ -170,6 +170,9 @@ class COMPONENT_EXPORT(BACKGROUND_TRACING_CPP) BackgroundTracingManager
 
   bool HasActiveScenario();
   void DeleteTracesInDateRange(base::Time start, base::Time end);
+  // Aborts any active non-local background tracing scenario and purges all
+  // pending and stored traces (e.g. when UMA metrics reporting is disabled).
+  void AbortAndPurgeTraces();
 
   // TracingScenario::Delegate implementation:
   bool OnScenarioActive(TracingScenario* scenario) override;
@@ -291,6 +294,7 @@ class COMPONENT_EXPORT(BACKGROUND_TRACING_CPP) BackgroundTracingManager
       std::optional<tracing::BaseTraceReport> trace_to_upload,
       bool success);
   void OnTraceDatabaseUpdated(ScenarioCountMap scenario_saved_counts);
+  void OnTracesPurged();
   void OnTraceSaved(const std::string& scenario_name,
                     std::optional<tracing::BaseTraceReport> trace_to_upload,
                     bool success);
@@ -307,8 +311,7 @@ class COMPONENT_EXPORT(BACKGROUND_TRACING_CPP) BackgroundTracingManager
 
   // Note, these sets are not mutated during iteration so it is okay to not use
   // base::ObserverList.
-  std::set<raw_ptr<EnabledStateTestObserver, SetExperimental>>
-      background_tracing_observers_;
+  std::set<raw_ptr<EnabledStateTestObserver>> background_tracing_observers_;
 
   ScenarioCountMap scenario_saved_counts_;
 

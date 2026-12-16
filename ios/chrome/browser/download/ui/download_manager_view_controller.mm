@@ -16,9 +16,6 @@
 #import "ios/chrome/browser/download/ui/radial_progress_view.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent.h"
 #import "ios/chrome/browser/fullscreen/model/fullscreen_browser_agent_observer_bridge.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_animator.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_ui_element.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_ui_updater.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/symbols/symbols.h"
 #import "ios/chrome/browser/shared/ui/util/file_size_util.h"
@@ -145,8 +142,7 @@ UIImageView* CreateProgressIcon(Symbol symbol) {
 
 }  // namespace
 
-@interface DownloadManagerViewController () <FullscreenBrowserAgentObserving,
-                                             FullscreenUIElement> {
+@interface DownloadManagerViewController () <FullscreenBrowserAgentObserving> {
   NSString* _fileName;
   NSString* _originatingHost;
   int64_t _countOfBytesReceived;
@@ -202,12 +198,6 @@ UIImageView* CreateProgressIcon(Symbol symbol) {
 @end
 
 @implementation DownloadManagerViewController {
-  // A FullscreenController to hide the UI along the toolbar.
-  raw_ptr<FullscreenController> _fullscreenController;
-
-  // Bridge to observe `_fullscreenController`.
-  std::unique_ptr<FullscreenUIUpdater> _fullscreenUIUpdater;
-
   // A FullscreenBrowserAgent to hide the UI during fullscreen.
   raw_ptr<FullscreenBrowserAgent> _fullscreenBrowserAgent;
 
@@ -267,35 +257,14 @@ UIImageView* CreateProgressIcon(Symbol symbol) {
   }
 
   [self updateActionButtonLayout];
-  // `self.view`, bottom margin, download controls row constraints.
+  [self addBottomMarginGuideConstraints];
+
+  // Download controls row constraints.
   UIView* view = self.view;
-  UILayoutGuide* bottomMarginGuide = self.bottomMarginGuide;
   UIView* downloadRow = self.downloadControlsRow;
-  UIView* secondaryToolbar =
-      [self.layoutGuideCenter referencedViewUnderName:kSecondaryToolbarGuide];
-
-  if (IsChromeNextIaEnabled() && IsFullscreenRefactoringEnabled()) {
-    [NSLayoutConstraint activateConstraints:@[
-      [bottomMarginGuide.bottomAnchor
-          constraintEqualToAnchor:view.bottomAnchor],
-      [bottomMarginGuide.topAnchor
-          constraintEqualToAnchor:secondaryToolbar.topAnchor],
-    ]];
-  } else {
-    [NSLayoutConstraint activateConstraints:@[
-      [bottomMarginGuide.bottomAnchor
-          constraintEqualToAnchor:view.bottomAnchor],
-      [bottomMarginGuide.heightAnchor
-          constraintGreaterThanOrEqualToAnchor:secondaryToolbar.heightAnchor],
-      [bottomMarginGuide.topAnchor
-          constraintLessThanOrEqualToAnchor:view.safeAreaLayoutGuide
-                                                .bottomAnchor],
-    ]];
-  }
-
   [NSLayoutConstraint activateConstraints:@[
     [downloadRow.bottomAnchor
-        constraintEqualToAnchor:bottomMarginGuide.topAnchor
+        constraintEqualToAnchor:self.bottomMarginGuide.topAnchor
                        constant:-kRowVerticalMargins],
     [downloadRow.topAnchor constraintEqualToAnchor:view.topAnchor
                                           constant:kRowVerticalMargins],
@@ -308,7 +277,7 @@ UIImageView* CreateProgressIcon(Symbol symbol) {
         constraintGreaterThanOrEqualToConstant:kRowHeight],
   ]];
 
-  // Leading icon contraints.
+  // Leading icon constraints.
   UIView* leadingIcon = self.leadingIcon;
   UIView* leadingIconNotStarted = self.leadingIconNotStarted;
   [NSLayoutConstraint activateConstraints:@[
@@ -320,7 +289,7 @@ UIImageView* CreateProgressIcon(Symbol symbol) {
         constraintEqualToConstant:kLeadingIconSize],
   ]];
 
-  // Add a constraint on the detail label so it take as few lines as possible.
+  // Add a constraint on the detail label so it takes as few lines as possible.
   NSLayoutConstraint* widthConstraint = [self.detailLabel.widthAnchor
       constraintEqualToAnchor:self.textStack.widthAnchor];
   widthConstraint.priority = UILayoutPriorityDefaultHigh;
@@ -457,19 +426,6 @@ UIImageView* CreateProgressIcon(Symbol symbol) {
 
 - (UIView*)openInSourceView {
   return self.openInButton;
-}
-
-- (void)setFullscreenController:(FullscreenController*)fullscreenController {
-  if (_fullscreenController) {
-    _fullscreenUIUpdater.reset();
-    self.view.alpha = 1;
-  }
-  _fullscreenController = fullscreenController;
-  if (_fullscreenController) {
-    _fullscreenUIUpdater =
-        std::make_unique<FullscreenUIUpdater>(_fullscreenController, self);
-    [self updateForFullscreenProgress:_fullscreenController->GetProgress()];
-  }
 }
 
 - (void)setFullscreenBrowserAgent:
@@ -1029,27 +985,6 @@ UIImageView* CreateProgressIcon(Symbol symbol) {
   }
 }
 
-#pragma mark - FullscreenUIElement
-
-- (void)updateForFullscreenProgress:(CGFloat)progress {
-  CGFloat alphaValue = fmax((progress - 0.85) / 0.15, 0);
-  self.view.alpha = alphaValue;
-}
-
-- (void)updateForFullscreenEnabled:(BOOL)enabled {
-  if (!enabled) {
-    [self updateForFullscreenProgress:1];
-  }
-}
-
-- (void)animateFullscreenWithAnimator:(FullscreenAnimator*)animator {
-  __weak __typeof(self) weakSelf = self;
-  CGFloat finalProgress = animator.finalProgress;
-  [animator addAnimations:^{
-    [weakSelf updateForFullscreenProgress:finalProgress];
-  }];
-}
-
 #pragma mark - FullscreenBrowserAgentObserving
 
 - (void)fullscreenDidUpdateState:(FullscreenBrowserAgent*)agent {
@@ -1215,6 +1150,50 @@ UIImageView* CreateProgressIcon(Symbol symbol) {
 }
 
 #pragma mark - Private
+
+// Fades the view out as the bottom toolbar collapses for fullscreen.
+- (void)updateForFullscreenProgress:(CGFloat)progress {
+  CGFloat alphaValue = fmax((progress - 0.85) / 0.15, 0);
+  self.view.alpha = alphaValue;
+}
+
+// Adds constraints to position `self.bottomMarginGuide` above the bottom safe
+// area and secondary toolbar.
+- (void)addBottomMarginGuideConstraints {
+  UIView* view = self.view;
+  UILayoutGuide* bottomMarginGuide = self.bottomMarginGuide;
+  UIView* secondaryToolbar =
+      [self.layoutGuideCenter referencedViewUnderName:kSecondaryToolbarGuide];
+
+  NSLayoutConstraint* zeroHeightConstraint =
+      [bottomMarginGuide.heightAnchor constraintEqualToConstant:0];
+  zeroHeightConstraint.priority = UILayoutPriorityDefaultLow;
+
+  [NSLayoutConstraint activateConstraints:@[
+    [bottomMarginGuide.bottomAnchor constraintEqualToAnchor:view.bottomAnchor],
+    [bottomMarginGuide.topAnchor
+        constraintLessThanOrEqualToAnchor:view.safeAreaLayoutGuide
+                                              .bottomAnchor],
+    zeroHeightConstraint,
+  ]];
+
+  if (!secondaryToolbar) {
+    return;
+  }
+
+  if (IsChromeNextIaEnabled()) {
+    // Lower priority avoids conflicts when `VerticalAnimationContainer`
+    // slides `view` offscreen.
+    NSLayoutConstraint* toolbarTopConstraint = [bottomMarginGuide.topAnchor
+        constraintLessThanOrEqualToAnchor:secondaryToolbar.topAnchor];
+    toolbarTopConstraint.priority = UILayoutPriorityDefaultHigh - 1;
+    toolbarTopConstraint.active = YES;
+  } else {
+    [bottomMarginGuide.heightAnchor
+        constraintGreaterThanOrEqualToAnchor:secondaryToolbar.heightAnchor]
+        .active = YES;
+  }
+}
 
 // Returns a localized string with the file name as well as its size if it is
 // available. If `period` is YES, then a period is appended at the end.

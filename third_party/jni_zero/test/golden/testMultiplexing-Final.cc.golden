@@ -13,11 +13,10 @@ extern const int64_t kJniZeroHashPriority = 0LL;
 namespace jni_zero::internal {
 
 // Class Index Definitions.
-extern const uint16_t kClassIdx_org_jni_1zero_SampleForAnnotationProcessor = 0;
-extern const uint16_t kClassIdx_org_jni_1zero_SampleForAnnotationProcessor_00024MultiLine = 1;
-extern const uint16_t kClassIdx_org_jni_1zero_SampleForTests = 2;
-extern const uint16_t kClassIdx_org_jni_1zero_SampleForTests_00024InnerStructA = 3;
-extern const uint16_t kClassIdx_org_jni_1zero_SampleForTests_00024InnerStructB = 4;
+extern const uint16_t kClassIdx_org_jni_1zero_SampleForAnnotationProcessor_00024MultiLine = 0;
+extern const uint16_t kClassIdx_org_jni_1zero_SampleForTests = 1;
+extern const uint16_t kClassIdx_org_jni_1zero_SampleForTests_00024InnerStructA = 2;
+extern const uint16_t kClassIdx_org_jni_1zero_SampleForTests_00024InnerStructB = 3;
 
 // CalledByNative Table and Indices.
 extern const uint16_t kCbnIdx_org_jni_1zero_SampleForAnnotationProcessor_00024MultiLine_foo = 0;
@@ -44,46 +43,44 @@ extern const uint16_t kCbnIdx_org_jni_1zero_SampleForTests_00024InnerStructA_cre
 extern const uint16_t kCbnIdx_org_jni_1zero_SampleForTests_00024InnerStructB_getKey = 21;
 extern const uint16_t kCbnIdx_org_jni_1zero_SampleForTests_00024InnerStructB_getValue = 22;
 
-std::atomic<jclass> cached_jclasses[5];
+std::atomic<jclass> cached_jclasses[4];
 std::atomic<jmethodID> cached_method_ids[23];
 
 extern const char kClassNameStringPool[] =
-    "org.jni_zero.SampleForAnnotationProcessor\0"
     "org.jni_zero.SampleForAnnotationProcessor$MultiLine\0"
     "org.jni_zero.SampleForTests\0"
     "org.jni_zero.SampleForTests$InnerStructA\0"
     "org.jni_zero.SampleForTests$InnerStructB\0";
-extern const uint16_t kClassNameOffsets[5] = {
+extern const uint16_t kClassNameOffsets[4] = {
     0,
-    42,
-    94,
-    122,
-    163,};
+    52,
+    80,
+    121,};
 
 extern const CalledByNativeDescriptor kCbnDescriptors[23] = {
-  CalledByNativeDescriptor{1, 25, 114},
-  CalledByNativeDescriptor{2, 0, 177},
-  CalledByNativeDescriptor{2, 7, 455},
-  CalledByNativeDescriptor{2, 29, 258},
-  CalledByNativeDescriptor{2, 38, 606},
-  CalledByNativeDescriptor{2, 91, 295},
-  CalledByNativeDescriptor{2, 113, 114},
-  CalledByNativeDescriptor{2, 135, 171},
-  CalledByNativeDescriptor{2, 146, 183},
-  CalledByNativeDescriptor{2, 188, 114},
-  CalledByNativeDescriptor{2, 214, 118},
-  CalledByNativeDescriptor{2, 250, 414},
-  CalledByNativeDescriptor{2, 274, 114},
-  CalledByNativeDescriptor{2, 53, 25},
-  CalledByNativeDescriptor{2, 53, 122},
-  CalledByNativeDescriptor{2, 66, 67},
-  CalledByNativeDescriptor{2, 169, 340},
-  CalledByNativeDescriptor{2, 179, 381},
-  CalledByNativeDescriptor{2, 299, 587},
-  CalledByNativeDescriptor{2, 315, 118},
-  CalledByNativeDescriptor{3, 18, 193},
-  CalledByNativeDescriptor{4, 84, 0},
-  CalledByNativeDescriptor{4, 104, 4},
+  CalledByNativeDescriptor{0, 25, 114},
+  CalledByNativeDescriptor{1, 0, 177},
+  CalledByNativeDescriptor{1, 7, 455},
+  CalledByNativeDescriptor{1, 29, 258},
+  CalledByNativeDescriptor{1, 38, 606},
+  CalledByNativeDescriptor{1, 91, 295},
+  CalledByNativeDescriptor{1, 113, 114},
+  CalledByNativeDescriptor{1, 135, 171},
+  CalledByNativeDescriptor{1, 146, 183},
+  CalledByNativeDescriptor{1, 188, 114},
+  CalledByNativeDescriptor{1, 214, 118},
+  CalledByNativeDescriptor{1, 250, 414},
+  CalledByNativeDescriptor{1, 274, 114},
+  CalledByNativeDescriptor{1, 53, 25},
+  CalledByNativeDescriptor{1, 53, 122},
+  CalledByNativeDescriptor{1, 66, 67},
+  CalledByNativeDescriptor{1, 169, 340},
+  CalledByNativeDescriptor{1, 179, 381},
+  CalledByNativeDescriptor{1, 299, 587},
+  CalledByNativeDescriptor{1, 315, 118},
+  CalledByNativeDescriptor{2, 18, 193},
+  CalledByNativeDescriptor{3, 84, 0},
+  CalledByNativeDescriptor{3, 104, 4},
 };
 
 extern const char kMethodNameStringPool[] =
@@ -139,9 +136,11 @@ JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_Constructor_
     JNIEnv* env,
     int32_t foo,
     int32_t bar) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_INSTANCE>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_Constructor__int__int);
-  return env->NewObject(call_context.clazz(), call_context.method_id(), foo, bar);
+  return ::jni_zero::internal::CallStaticMethodMuxed<true, ::jni_zero::MethodID::TYPE_INSTANCE, &JNIEnv::NewObjectV>(
+      env,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_Constructor__int__int,
+      foo,
+      bar);
 }
 
 JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_addStructA__SampleForTests_InnerStructA__ImportsTinySample(
@@ -149,18 +148,23 @@ JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_addStructA__
     jobject obj,
     jobject a,
     jobject b) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_INSTANCE>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_addStructA__SampleForTests_InnerStructA__ImportsTinySample);
-  return env->CallObjectMethod(obj, call_context.method_id(), a, b);
+  return ::jni_zero::internal::CallInstanceMethodMuxed<true, &JNIEnv::CallObjectMethodV>(
+      env,
+      obj,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_addStructA__SampleForTests_InnerStructA__ImportsTinySample,
+      a,
+      b);
 }
 
 JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_getClass__Class(
     JNIEnv* env,
     jobject obj,
     jobject arg0) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_INSTANCE>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_getClass__Class);
-  return env->CallObjectMethod(obj, call_context.method_id(), arg0);
+  return ::jni_zero::internal::CallInstanceMethodMuxed<true, &JNIEnv::CallObjectMethodV>(
+      env,
+      obj,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_getClass__Class,
+      arg0);
 }
 
 JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_getFirstString__StringArray__String(
@@ -168,26 +172,32 @@ JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_getFirstStri
     jobject obj,
     jobject array,
     jobject finalArg) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_INSTANCE>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_getFirstString__StringArray__String);
-  return env->CallObjectMethod(obj, call_context.method_id(), array, finalArg);
+  return ::jni_zero::internal::CallInstanceMethodMuxed<true, &JNIEnv::CallObjectMethodV>(
+      env,
+      obj,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_getFirstString__StringArray__String,
+      array,
+      finalArg);
 }
 
 JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_getThrowable__Throwable(
     JNIEnv* env,
     jobject obj,
     jobject arg0) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_INSTANCE>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_getThrowable__Throwable);
-  return env->CallObjectMethod(obj, call_context.method_id(), arg0);
+  return ::jni_zero::internal::CallInstanceMethodMuxed<true, &JNIEnv::CallObjectMethodV>(
+      env,
+      obj,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_getThrowable__Throwable,
+      arg0);
 }
 
 JNI_ZERO_ALWAYS_INLINE void JniWeak_org_jni_1zero_SampleForTests_iterateAndDoSomething(
     JNIEnv* env,
     jobject obj) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_INSTANCE>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_iterateAndDoSomething);
-  env->CallVoidMethod(obj, call_context.method_id());
+  ::jni_zero::internal::CallInstanceMethodMuxed<true, &JNIEnv::CallVoidMethodV>(
+      env,
+      obj,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_iterateAndDoSomething);
 }
 
 JNI_ZERO_ALWAYS_INLINE int32_t JniWeak_org_jni_1zero_SampleForTests_javaMethod__int__int(
@@ -195,9 +205,12 @@ JNI_ZERO_ALWAYS_INLINE int32_t JniWeak_org_jni_1zero_SampleForTests_javaMethod__
     jobject obj,
     int32_t _jcaller,
     int32_t ret) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_INSTANCE>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_javaMethod__int__int);
-  return env->CallIntMethod(obj, call_context.method_id(), _jcaller, ret);
+  return ::jni_zero::internal::CallInstanceMethodMuxed<true, &JNIEnv::CallIntMethodV>(
+      env,
+      obj,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_javaMethod__int__int,
+      _jcaller,
+      ret);
 }
 
 JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_jniTypesAndAnnotations__int__intArray__int__long(
@@ -207,25 +220,32 @@ JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_jniTypesAndA
     jobject bar,
     int32_t baz,
     int64_t bat) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_INSTANCE>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_jniTypesAndAnnotations__int__intArray__int__long);
-  return env->CallObjectMethod(obj, call_context.method_id(), foo, bar, baz, bat);
+  return ::jni_zero::internal::CallInstanceMethodMuxed<true, &JNIEnv::CallObjectMethodV>(
+      env,
+      obj,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_jniTypesAndAnnotations__int__intArray__int__long,
+      foo,
+      bar,
+      baz,
+      bat);
 }
 
 JNI_ZERO_ALWAYS_INLINE void JniWeak_org_jni_1zero_SampleForTests_methodThatThrowsException(
     JNIEnv* env,
     jobject obj) {
-  ::jni_zero::internal::JniJavaCallContext<false> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_INSTANCE>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_methodThatThrowsException);
-  env->CallVoidMethod(obj, call_context.method_id());
+  ::jni_zero::internal::CallInstanceMethodMuxed<false, &JNIEnv::CallVoidMethodV>(
+      env,
+      obj,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_methodThatThrowsException);
 }
 
 JNI_ZERO_ALWAYS_INLINE bool JniWeak_org_jni_1zero_SampleForTests_methodWithAnnotationParamAssignment(
     JNIEnv* env,
     jobject obj) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_INSTANCE>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_methodWithAnnotationParamAssignment);
-  return env->CallBooleanMethod(obj, call_context.method_id());
+  return ::jni_zero::internal::CallInstanceMethodMuxed<true, &JNIEnv::CallBooleanMethodV>(
+      env,
+      obj,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_methodWithAnnotationParamAssignment);
 }
 
 JNI_ZERO_ALWAYS_INLINE void JniWeak_org_jni_1zero_SampleForTests_methodWithGenericParams__Map__LinkedList(
@@ -233,53 +253,60 @@ JNI_ZERO_ALWAYS_INLINE void JniWeak_org_jni_1zero_SampleForTests_methodWithGener
     jobject obj,
     jobject _env,
     jobject bar) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_INSTANCE>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_methodWithGenericParams__Map__LinkedList);
-  env->CallVoidMethod(obj, call_context.method_id(), _env, bar);
+  ::jni_zero::internal::CallInstanceMethodMuxed<true, &JNIEnv::CallVoidMethodV>(
+      env,
+      obj,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_methodWithGenericParams__Map__LinkedList,
+      _env,
+      bar);
 }
 
 JNI_ZERO_ALWAYS_INLINE void JniWeak_org_jni_1zero_SampleForTests_packagePrivateJavaMethod(
     JNIEnv* env,
     jobject obj) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_INSTANCE>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_packagePrivateJavaMethod);
-  env->CallVoidMethod(obj, call_context.method_id());
+  ::jni_zero::internal::CallInstanceMethodMuxed<true, &JNIEnv::CallVoidMethodV>(
+      env,
+      obj,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_packagePrivateJavaMethod);
 }
 
 JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_getInnerEnum(JNIEnv* env) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_STATIC>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_getInnerEnum);
-  return env->CallStaticObjectMethod(call_context.clazz(), call_context.method_id());
+  return ::jni_zero::internal::CallStaticMethodMuxed<true, ::jni_zero::MethodID::TYPE_STATIC, &JNIEnv::CallStaticObjectMethodV>(
+      env,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_getInnerEnum);
 }
 
 JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_getInnerEnum__int(
     JNIEnv* env,
     int32_t a) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_STATIC>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_getInnerEnum__int);
-  return env->CallStaticObjectMethod(call_context.clazz(), call_context.method_id(), a);
+  return ::jni_zero::internal::CallStaticMethodMuxed<true, ::jni_zero::MethodID::TYPE_STATIC, &JNIEnv::CallStaticObjectMethodV>(
+      env,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_getInnerEnum__int,
+      a);
 }
 
 JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_getInnerInterface(JNIEnv* env) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_STATIC>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_getInnerInterface);
-  return env->CallStaticObjectMethod(call_context.clazz(), call_context.method_id());
+  return ::jni_zero::internal::CallStaticMethodMuxed<true, ::jni_zero::MethodID::TYPE_STATIC, &JNIEnv::CallStaticObjectMethodV>(
+      env,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_getInnerInterface);
 }
 
 JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_listTest1__List(
     JNIEnv* env,
     jobject items) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_STATIC>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_listTest1__List);
-  return env->CallStaticObjectMethod(call_context.clazz(), call_context.method_id(), items);
+  return ::jni_zero::internal::CallStaticMethodMuxed<true, ::jni_zero::MethodID::TYPE_STATIC, &JNIEnv::CallStaticObjectMethodV>(
+      env,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_listTest1__List,
+      items);
 }
 
 JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_mapTest1__Map(
     JNIEnv* env,
     jobject arg0) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_STATIC>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_mapTest1__Map);
-  return env->CallStaticObjectMethod(call_context.clazz(), call_context.method_id(), arg0);
+  return ::jni_zero::internal::CallStaticMethodMuxed<true, ::jni_zero::MethodID::TYPE_STATIC, &JNIEnv::CallStaticObjectMethodV>(
+      env,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_mapTest1__Map,
+      arg0);
 }
 
 JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_primitiveArrays__byteArray__charArray__shortArray__intArray__longArray__floatArray__doubleArray(
@@ -291,11 +318,9 @@ JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_primitiveArr
     jobject l,
     jobject f,
     jobject d) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_STATIC>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_primitiveArrays__byteArray__charArray__shortArray__intArray__longArray__floatArray__doubleArray);
-  return env->CallStaticObjectMethod(
-      call_context.clazz(),
-      call_context.method_id(),
+  return ::jni_zero::internal::CallStaticMethodMuxed<true, ::jni_zero::MethodID::TYPE_STATIC, &JNIEnv::CallStaticObjectMethodV>(
+      env,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_primitiveArrays__byteArray__charArray__shortArray__intArray__longArray__floatArray__doubleArray,
       b,
       c,
       s,
@@ -306,9 +331,9 @@ JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_primitiveArr
 }
 
 JNI_ZERO_ALWAYS_INLINE bool JniWeak_org_jni_1zero_SampleForTests_staticJavaMethod(JNIEnv* env) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_STATIC>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_staticJavaMethod);
-  return env->CallStaticBooleanMethod(call_context.clazz(), call_context.method_id());
+  return ::jni_zero::internal::CallStaticMethodMuxed<true, ::jni_zero::MethodID::TYPE_STATIC, &JNIEnv::CallStaticBooleanMethodV>(
+      env,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_staticJavaMethod);
 }
 
 JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_00024InnerStructA_create__long__int__String(
@@ -316,25 +341,30 @@ JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_00024InnerSt
     int64_t l,
     int32_t i,
     jobject s) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_STATIC>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_00024InnerStructA_create__long__int__String);
-  return env->CallStaticObjectMethod(call_context.clazz(), call_context.method_id(), l, i, s);
+  return ::jni_zero::internal::CallStaticMethodMuxed<true, ::jni_zero::MethodID::TYPE_STATIC, &JNIEnv::CallStaticObjectMethodV>(
+      env,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_00024InnerStructA_create__long__int__String,
+      l,
+      i,
+      s);
 }
 
 JNI_ZERO_ALWAYS_INLINE int64_t JniWeak_org_jni_1zero_SampleForTests_00024InnerStructB_getKey(
     JNIEnv* env,
     jobject obj) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_INSTANCE>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_00024InnerStructB_getKey);
-  return env->CallLongMethod(obj, call_context.method_id());
+  return ::jni_zero::internal::CallInstanceMethodMuxed<true, &JNIEnv::CallLongMethodV>(
+      env,
+      obj,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_00024InnerStructB_getKey);
 }
 
 JNI_ZERO_ALWAYS_INLINE jobject JniWeak_org_jni_1zero_SampleForTests_00024InnerStructB_getValue(
     JNIEnv* env,
     jobject obj) {
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.InitMuxed<::jni_zero::MethodID::TYPE_INSTANCE>(env, ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_00024InnerStructB_getValue);
-  return env->CallObjectMethod(obj, call_context.method_id());
+  return ::jni_zero::internal::CallInstanceMethodMuxed<true, &JNIEnv::CallObjectMethodV>(
+      env,
+      obj,
+      ::jni_zero::internal::kCbnIdx_org_jni_1zero_SampleForTests_00024InnerStructB_getValue);
 }
 
 

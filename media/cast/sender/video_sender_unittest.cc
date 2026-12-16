@@ -104,7 +104,6 @@ class VideoSenderTest : public ::testing::Test, public WithCastEnvironment {
     vea_factory_ = std::make_unique<FakeVideoEncodeAcceleratorFactory>(
         accelerator_task_runner_);
 
-    vea_factory_->SetAutoRespond(true);
     last_pixel_value_ = kPixelValue;
   }
 
@@ -209,11 +208,7 @@ class VideoSenderTest : public ::testing::Test, public WithCastEnvironment {
       video_encoder = VideoEncoder::Create(
           cast_environment(), video_config,
           std::make_unique<MockVideoEncoderMetricsProvider>(),
-
           base::BindRepeating(&SaveOperationalStatus, &status_changes_),
-          base::BindRepeating(
-              &FakeVideoEncodeAcceleratorFactory::CreateVideoEncodeAccelerator,
-              base::Unretained(vea_factory_.get())),
           mock_gpu_factories_.get());
     }
 
@@ -1009,6 +1004,17 @@ TEST_F(VideoSenderTest,
           CastStreamingFrameDropReason::kInFlightDurationTooHighAfterEncoding),
       0);
   EXPECT_EQ(result.key_frame_requests, 1);
+}
+
+TEST_F(VideoSenderTest, SetMaxFrameRateUpdatesFrameSenderAndEncoder) {
+  FrameSenderConfig config = GetDefaultVideoSenderConfig();
+  config.max_frame_rate = 60.0;
+  CreateSender(EncoderType::kMock, config);
+
+  EXPECT_DOUBLE_EQ(video_sender().GetMaxFrameRate(), 60.0);
+  EXPECT_CALL(mock_encoder(), SetMaxFrameRate(30.0));
+  video_sender().SetMaxFrameRate(30.0);
+  EXPECT_DOUBLE_EQ(video_sender().GetMaxFrameRate(), 30.0);
 }
 
 }  // namespace media::cast

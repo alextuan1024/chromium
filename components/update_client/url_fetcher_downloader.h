@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "base/files/file_path.h"
@@ -18,6 +19,8 @@
 #include "base/time/time.h"
 #include "components/update_client/cancellation.h"
 #include "components/update_client/crx_downloader.h"
+
+class GURL;
 
 namespace update_client {
 
@@ -30,7 +33,9 @@ class UrlFetcherDownloader : public CrxDownloader {
   UrlFetcherDownloader(
       scoped_refptr<CrxDownloader> successor,
       scoped_refptr<NetworkFetcherFactory> network_fetcher_factory,
-      const std::string& prod_id);
+      const std::string& app_id,
+      const std::string& prod_id,
+      std::optional<base::FilePath> download_cache_root);
   UrlFetcherDownloader(const UrlFetcherDownloader&) = delete;
   UrlFetcherDownloader& operator=(const UrlFetcherDownloader&) = delete;
 
@@ -38,13 +43,18 @@ class UrlFetcherDownloader : public CrxDownloader {
   FRIEND_TEST_ALL_PREFIXES(UrlFetcherDownloaderTest,
                            CancelBeforeDownloadDirCreated);
   FRIEND_TEST_ALL_PREFIXES(UrlFetcherDownloaderTest, CancelTwice);
+  FRIEND_TEST_ALL_PREFIXES(UrlFetcherDownloaderTest, NoNetworkFetcher);
+  FRIEND_TEST_ALL_PREFIXES(
+      UrlFetcherDownloaderTest,
+      SynchronousFetcherCompletionDefersDeletionAndIgnoresCancel);
 
   // Overrides for CrxDownloader.
   ~UrlFetcherDownloader() override;
   CancelCallback DoStartDownload(const GURL& url) override;
 
-  void CreateDownloadDir();
-  void StartURLFetch(const GURL& url);
+  // Starts fetching `url` into `download_dir`, or completes with an error if
+  // cancelled or `download_dir` is empty.
+  void StartUrlFetch(const GURL& url, base::FilePath download_dir);
   void OnNetworkFetcherComplete(int net_error, int64_t content_size);
   void OnResponseStarted(int response_code, int64_t content_length);
   void OnDownloadProgress(int64_t content_length);
@@ -53,7 +63,11 @@ class UrlFetcherDownloader : public CrxDownloader {
   SEQUENCE_CHECKER(sequence_checker_);
 
   scoped_refptr<NetworkFetcherFactory> network_fetcher_factory_;
+  // TODO(crbug.com/584520346): Read `app_id_` and `download_cache_root_` for
+  // resumable partial downloads in crrev.com/c/8864611.
+  const std::string app_id_;
   const base::FilePath::StringType prod_id_;
+  const std::optional<base::FilePath> download_cache_root_;
   std::unique_ptr<NetworkFetcher> network_fetcher_;
 
   // Contains a temporary download directory for the downloaded file.

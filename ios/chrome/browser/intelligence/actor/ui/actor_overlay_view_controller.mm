@@ -4,8 +4,11 @@
 
 #import "ios/chrome/browser/intelligence/actor/ui/actor_overlay_view_controller.h"
 
+#import <algorithm>
+
 #import "base/check.h"
 #import "ios/chrome/browser/app_bar/ui/app_bar_constants.h"
+#import "ios/chrome/browser/intelligence/actor/ui/actor_overlay_constants.h"
 #import "ios/chrome/browser/intelligence/actor/ui/actor_overlay_glow_view.h"
 #import "ios/chrome/browser/intelligence/actor/ui/actor_overlay_glow_view_data.h"
 #import "ios/chrome/browser/intelligence/actor/ui/actor_overlay_scrim_view.h"
@@ -16,6 +19,7 @@
 #import "ios/chrome/browser/shared/ui/util/uikit_ui_util.h"
 #import "ios/chrome/browser/shared/ui/util/util_swift.h"
 #import "ios/chrome/common/ui/util/constraints_ui_util.h"
+#import "ios/chrome/common/ui/util/ui_util.h"
 #import "ui/base/device_form_factor.h"
 
 // Container view that passes through touches when no interactive subview is
@@ -76,6 +80,7 @@
     _scrimColor = scrimColor;
     _glowColor = glowColor;
     _scrimVisible = YES;
+    _fullscreenProgress = 1.0;
   }
   return self;
 }
@@ -100,13 +105,33 @@
   _scrimView.hidden = !_scrimVisible;
 }
 
+- (void)setFullscreenProgress:(CGFloat)fullscreenProgress {
+  CGFloat clampedProgress = std::clamp<CGFloat>(fullscreenProgress, 0.0, 1.0);
+  if (_fullscreenProgress == clampedProgress) {
+    return;
+  }
+  _fullscreenProgress = clampedProgress;
+  SceneLayoutState* layoutState = self.layoutState;
+  if (!self.isViewLoaded || !layoutState ||
+      layoutState.appBarPosition != AppBarPosition::kBottom) {
+    return;
+  }
+  [self updateGlowConstraintsAndCornerRadii];
+  // Force an immediate layout pass so `_glowView` tracks each scroll or
+  // display-link frame synchronously instead of batching across frames.
+  [self.view layoutIfNeeded];
+}
+
 #pragma mark - UIViewController
 
 - (void)loadView {
   _scrimView = [[ActorOverlayScrimView alloc] initWithScrimColor:_scrimColor];
+  _scrimView.accessibilityIdentifier =
+      kActorOverlayScrimAccessibilityIdentifier;
   _scrimView.translatesAutoresizingMaskIntoConstraints = NO;
   _scrimView.hidden = !self.scrimVisible;
   _glowView = [[ActorOverlayGlowView alloc] initWithGlowColor:_glowColor];
+  _glowView.accessibilityIdentifier = kActorOverlayGlowAccessibilityIdentifier;
   _glowView.translatesAutoresizingMaskIntoConstraints = NO;
   UIView* view = [[ActorOverlayContainerView alloc] initWithFrame:CGRectZero];
   view.translatesAutoresizingMaskIntoConstraints = NO;
@@ -258,25 +283,34 @@
 
   [self updateTopConstraints];
 
-  CornerRadii radii(DeviceCornerRadius());
+  const CGFloat deviceRadius = DeviceCornerRadius();
+  CornerRadii radii(deviceRadius);
 
   if ([self shouldPinBelowPrimaryToolbar]) {
     radii.topLeft = 0.0;
     radii.topRight = 0.0;
   }
 
+  SceneLayoutState* layoutState = self.layoutState;
   AppBarPosition position =
-      _layoutState ? _layoutState.appBarPosition : AppBarPosition::kNone;
+      layoutState ? layoutState.appBarPosition : AppBarPosition::kNone;
   CGFloat bottomConstant = 0.0;
   CGFloat leadingConstant = 0.0;
   CGFloat trailingConstant = 0.0;
 
   switch (position) {
-    case AppBarPosition::kBottom:
-      bottomConstant = -CurrentAppBarHeightPortrait(YES, YES);
-      radii.bottomLeft = kAppBarCornerRadius;
-      radii.bottomRight = kAppBarCornerRadius;
+    case AppBarPosition::kBottom: {
+      CGFloat appBarHeight = AppBarHeightPortrait();
+      CGFloat progress = self.fullscreenProgress;
+      CGFloat extraOffset =
+          AlignValueToLowerPixel((1.0 - progress) * appBarHeight);
+      bottomConstant = -std::max<CGFloat>(0.0, appBarHeight - extraOffset);
+      CGFloat bottomCornerRadius =
+          deviceRadius + (kAppBarCornerRadius - deviceRadius) * progress;
+      radii.bottomLeft = bottomCornerRadius;
+      radii.bottomRight = bottomCornerRadius;
       break;
+    }
     case AppBarPosition::kLeft:
       leadingConstant = AppBarHeightLandscape();
       radii.topLeft = kAppBarCornerRadius;
@@ -302,11 +336,6 @@
 
 - (void)layoutState:(SceneLayoutState*)layoutState
     didChangeAppBarPosition:(AppBarPosition)appBarPosition {
-  [self updateGlowConstraintsAndCornerRadii];
-}
-
-- (void)layoutState:(SceneLayoutState*)layoutState
-    didChangeAssistantContainerInvoked:(BOOL)assistantContainerInvoked {
   [self updateGlowConstraintsAndCornerRadii];
 }
 

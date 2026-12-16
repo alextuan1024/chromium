@@ -5,9 +5,12 @@
 #include "chrome/renderer/accessibility/read_anything/read_anything_app_controller.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -15,6 +18,7 @@
 #include "base/check_deref.h"
 #include "base/containers/fixed_flat_map.h"
 #include "base/feature_list.h"
+#include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/i18n/language_tag.h"
 #include "base/i18n/tag_converters.h"
@@ -34,7 +38,6 @@
 #include "chrome/common/read_anything/read_anything.mojom-shared.h"
 #include "chrome/common/read_anything/read_anything_util.h"
 #include "chrome/renderer/accessibility/ax_tree_distiller.h"
-#include "chrome/renderer/accessibility/phrase_segmentation/dependency_parser_model.h"
 #include "chrome/renderer/accessibility/read_anything/read_anything_app_model.h"
 #include "chrome/renderer/accessibility/read_anything/read_anything_distiller.h"
 #include "chrome/renderer/accessibility/read_anything/read_anything_distiller_factory.h"
@@ -48,6 +51,7 @@
 #include "gin/converter.h"
 #include "gin/dictionary.h"
 #include "gin/object_template_builder.h"
+#include "gin/persistent.h"
 #include "services/metrics/public/cpp/mojo_ukm_recorder.h"
 #include "services/metrics/public/cpp/ukm_builders.h"
 #include "third_party/blink/public/platform/browser_interface_broker_proxy.h"
@@ -62,7 +66,6 @@
 #include "ui/accessibility/ax_node.h"
 #include "ui/accessibility/ax_node_id_forward.h"
 #include "ui/accessibility/ax_selection.h"
-#include "ui/accessibility/ax_serializable_tree.h"
 #include "ui/accessibility/ax_tree.h"
 #include "ui/accessibility/ax_tree_id.h"
 #include "ui/accessibility/ax_tree_serializer.h"
@@ -85,7 +88,7 @@ using ReadabilityDistillationReason =
 // the distillation failed, or the distillation is still processing.
 constexpr int kDistillationLoggingDelayMs = 5000;
 
-constexpr char kUndeterminedLocale[] = "und";
+constexpr char16_t kUndeterminedLocale[] = u"und";
 
 // The number of seconds to wait before distilling after a user has stopped
 // entering text into a richly editable text field.
@@ -106,6 +109,18 @@ std::optional<T> ToEnum(int value) {
     return static_cast<T>(value);
   }
   return std::nullopt;
+}
+
+template <typename T>
+  requires(std::is_enum_v<T> &&
+           requires(T enum_value) {
+             read_anything::mojom::IsKnownEnumValue(enum_value);
+           })
+std::optional<T> ToMojomEnum(int value) {
+  const auto enum_value = static_cast<T>(value);
+  return read_anything::mojom::IsKnownEnumValue(enum_value)
+             ? std::make_optional(enum_value)
+             : std::nullopt;
 }
 
 }  // namespace
@@ -149,7 +164,10 @@ ReadAnythingAppController* ReadAnythingAppController::Install(
 
 ReadAnythingAppController::ReadAnythingAppController(
     content::RenderFrame* render_frame)
-    : content::RenderFrameObserver(render_frame) {
+    : content::RenderFrameObserver(render_frame),
+      text_analyzer_(base::BindRepeating(
+          &ReadAnythingAppController::RequestDependencyParserModel,
+          base::Unretained(this))) {
   post_user_entry_draw_timer_ = std::make_unique<base::RetainingOneShotTimer>(
       FROM_HERE, base::Seconds(kPostInputDistillSeconds),
       base::BindRepeating(
@@ -341,9 +359,8 @@ bool ReadAnythingAppController::IsUpdateProcessingPaused(
     return true;
   }
 
-  if (model_.active_presentation_state() ==
-      read_anything::mojom::ReadAnythingPresentationState::
-          kInImmersiveOverlay) {
+  if (model_.web_ui_owner() ==
+      read_anything::mojom::ReadAnythingWebUiOwner::kImmersiveOverlay) {
     // We only want to block the processing/distillation pipeline if there is
     // already a good distillation on IRM. If a distillation or selection is
     // pending, or if the current distillation is empty, we don't want to
@@ -669,7 +686,6 @@ void ReadAnythingAppController::DistillNewTree() {
   // success or failures. Logging this via a timer reduces duplicate
   // distillation / failures being logged. While Reading Mode is hidden,
   // Distill() or OnReadingModeShown() starts the timer once it's shown.
-  distillations_completed_ = 0;
   distillation_attempts_ = 0;
   has_logged_distillation_status_ = false;
   distillation_status_logging_delay_timer_.Stop();
@@ -698,7 +714,7 @@ void ReadAnythingAppController::MaybeStartDistillationStatusTimer() {
       FROM_HERE, base::Milliseconds(kDistillationLoggingDelayMs),
       base::BindOnce(
           &ReadAnythingAppController::RecordScreen2xDistillationStatus,
-          base::Unretained(this)));
+          gin::WrapWeakPersistent(this)));
 }
 
 void ReadAnythingAppController::RecordScreen2xDistillationStatus() {
@@ -723,7 +739,6 @@ void ReadAnythingAppController::RecordScreen2xDistillationStatus() {
   }
 
   RecordDistillationStatus(distillation_status);
-  distillations_completed_ = 0;
 }
 
 void ReadAnythingAppController::RecordDistillationStatus(
@@ -843,7 +858,7 @@ void ReadAnythingAppController::Distill() {
 
   model_.set_requires_distillation(false);
 
-  ui::AXSerializableTree* tree = model_.GetActiveTree();
+  ui::AXTree* tree = model_.GetActiveTree();
   if (tree->GetAXTreeID() == ui::AXTreeIDUnknown()) {
     VLOG(1)
         << "Active tree's ID has not been populated yet, skipping distillation";
@@ -866,6 +881,14 @@ void ReadAnythingAppController::Distill() {
   model_.set_screen2x_distiller_running(true);
   SetDistillationState(read_anything::mojom::ReadAnythingDistillationState::
                            kDistillationInProgress);
+  // A translated PDF is only translated in reading mode's DOM, so the content
+  // drawn from this distillation won't be translated. Keep it behind the
+  // loading screen until the browser translates it again, once the content is
+  // reported (see ContentTranslateDriver::MaybeRetranslatePdf()), and reports
+  // that it's translated.
+  if (IsPdf() && IsTranslatePdfEnabled() && model_.is_content_translated()) {
+    SetTranslationState(ReadAnythingAppModel::TranslationState::kAwaiting);
+  }
   VLOG(1) << "Distilling tree with ID: " << tree->GetAXTreeID();
 
   if (features::IsReadAnythingDistillerRefactorEnabled()) {
@@ -876,7 +899,7 @@ void ReadAnythingAppController::Distill() {
   } else {
     std::unique_ptr<
         ui::AXTreeSource<const ui::AXNode*, ui::AXTreeData*, ui::AXNodeData>>
-        tree_source(tree->CreateTreeSource());
+        tree_source = ui::CreateAXTreeSource(tree);
     ui::AXTreeSerializer<const ui::AXNode*, std::vector<const ui::AXNode*>,
                          ui::AXTreeUpdate*, ui::AXTreeData*, ui::AXNodeData>
         serializer(tree_source.get());
@@ -893,6 +916,12 @@ void ReadAnythingAppController::RequestReadabilityDistillation(
     read_anything::mojom::UntrustedPageHandler::
         RequestReadabilityDistillationCallback callback) {
   page_handler_->RequestReadabilityDistillation(reason, std::move(callback));
+}
+
+void ReadAnythingAppController::RequestDependencyParserModel(
+    read_anything::mojom::UntrustedPageHandler::GetDependencyParserModelCallback
+        callback) {
+  page_handler_->GetDependencyParserModel(std::move(callback));
 }
 
 void ReadAnythingAppController::OnDistillationComplete(
@@ -978,8 +1007,6 @@ void ReadAnythingAppController::OnAXTreeDistilled(
     if (!pdf_draw_debouncer_->IsRunning()) {
       model_.ComputeDisplayNodeIdsForDistilledTree();
     }
-
-    distillations_completed_++;
   }
 
   // If there's no distillable content on the active tree, allow child tree
@@ -1347,44 +1374,12 @@ gin::ObjectTemplateBuilder ReadAnythingAppController::GetObjectTemplateBuilder(
       .SetProperty<&ReadAnythingAppController::ImagesEnabled>("imagesEnabled")
       .SetProperty<&ReadAnythingAppController::LetterSpacing>("letterSpacing")
       .SetProperty<&ReadAnythingAppController::LineSpacing>("lineSpacing")
-      .SetProperty<&ReadAnythingAppController::StandardLineSpacing>(
-          "standardLineSpacing")
-      .SetProperty<&ReadAnythingAppController::LooseLineSpacing>(
-          "looseLineSpacing")
-      .SetProperty<&ReadAnythingAppController::VeryLooseLineSpacing>(
-          "veryLooseLineSpacing")
-      .SetProperty<&ReadAnythingAppController::StandardLetterSpacing>(
-          "standardLetterSpacing")
-      .SetProperty<&ReadAnythingAppController::WideLetterSpacing>(
-          "wideLetterSpacing")
-      .SetProperty<&ReadAnythingAppController::VeryWideLetterSpacing>(
-          "veryWideLetterSpacing")
       .SetProperty<&ReadAnythingAppController::ColorTheme>("colorTheme")
       .SetProperty<&ReadAnythingAppController::HighlightGranularity>(
           "highlightGranularity")
       .SetProperty<&ReadAnythingAppController::LastNonDisabledLineFocus>(
           "lastNonDisabledLineFocus")
       .SetProperty<&ReadAnythingAppController::IsLineFocusOn>("isLineFocusOn")
-      .SetProperty<&ReadAnythingAppController::DefaultTheme>("defaultTheme")
-      .SetProperty<&ReadAnythingAppController::LightTheme>("lightTheme")
-      .SetProperty<&ReadAnythingAppController::DarkTheme>("darkTheme")
-      .SetProperty<&ReadAnythingAppController::YellowTheme>("yellowTheme")
-      .SetProperty<&ReadAnythingAppController::BlueTheme>("blueTheme")
-      .SetProperty<&ReadAnythingAppController::HighContrastTheme>(
-          "highContrastTheme")
-      .SetProperty<&ReadAnythingAppController::LowContrastLightTheme>(
-          "lowContrastLightTheme")
-      .SetProperty<&ReadAnythingAppController::LowContrastDarkTheme>(
-          "lowContrastDarkTheme")
-      .SetProperty<&ReadAnythingAppController::AutoHighlighting>(
-          "autoHighlighting")
-      .SetProperty<&ReadAnythingAppController::WordHighlighting>(
-          "wordHighlighting")
-      .SetProperty<&ReadAnythingAppController::PhraseHighlighting>(
-          "phraseHighlighting")
-      .SetProperty<&ReadAnythingAppController::SentenceHighlighting>(
-          "sentenceHighlighting")
-      .SetProperty<&ReadAnythingAppController::NoHighlighting>("noHighlighting")
       .SetProperty<&ReadAnythingAppController::PauseButtonStopSource>(
           "pauseButtonStopSource")
       .SetProperty<&ReadAnythingAppController::KeyboardShortcutStopSource>(
@@ -1398,33 +1393,8 @@ gin::ObjectTemplateBuilder ReadAnythingAppController::GetObjectTemplateBuilder(
       .SetProperty<
           &ReadAnythingAppController::UnexpectedUpdateContentStopSource>(
           "unexpectedUpdateContentStopSource")
-      .SetProperty<&ReadAnythingAppController::LineFocusOff>("lineFocusOff")
-      .SetProperty<&ReadAnythingAppController::LineFocusSmallStaticWindow>(
-          "lineFocusSmallStaticWindow")
-      .SetProperty<&ReadAnythingAppController::LineFocusMediumStaticWindow>(
-          "lineFocusMediumStaticWindow")
-      .SetProperty<&ReadAnythingAppController::LineFocusLargeStaticWindow>(
-          "lineFocusLargeStaticWindow")
-      .SetProperty<&ReadAnythingAppController::LineFocusSmallCursorWindow>(
-          "lineFocusSmallCursorWindow")
-      .SetProperty<&ReadAnythingAppController::LineFocusMediumCursorWindow>(
-          "lineFocusMediumCursorWindow")
-      .SetProperty<&ReadAnythingAppController::LineFocusLargeCursorWindow>(
-          "lineFocusLargeCursorWindow")
-      .SetProperty<&ReadAnythingAppController::LineFocusStaticLine>(
-          "lineFocusStaticLine")
-      .SetProperty<&ReadAnythingAppController::LineFocusCursorLine>(
-          "lineFocusCursorLine")
       .SetProperty<&ReadAnythingAppController::MaxLineWidth>("maxLineWidth")
-      .SetProperty<&ReadAnythingAppController::ActivePresentationState>(
-          "activePresentationState")
-      .SetProperty<&ReadAnythingAppController::InHiddenPresentationState>(
-          "inHiddenPresentationState")
-      .SetProperty<&ReadAnythingAppController::InSidePanelPresentationState>(
-          "inSidePanelPresentationState")
-      .SetProperty<
-          &ReadAnythingAppController::InImmersiveOverlayPresentationState>(
-          "inImmersiveOverlayPresentationState")
+      .SetProperty<&ReadAnythingAppController::WebUiOwner>("webUiOwner")
       .SetProperty<&ReadAnythingAppController::SpeechRate>("speechRate")
       .SetProperty<&ReadAnythingAppController::IsGoogleDocs>("isGoogleDocs")
       .SetProperty<&ReadAnythingAppController::IsPdf>("isPdf")
@@ -1437,8 +1407,8 @@ gin::ObjectTemplateBuilder ReadAnythingAppController::GetObjectTemplateBuilder(
       .SetProperty<&ReadAnythingAppController::IsReadAnythingImprovedUiEnabled>(
           "isReadAnythingImprovedUiEnabled")
       .SetProperty<
-          &ReadAnythingAppController::IsReadAnythingTranslateEntryPointEnabled>(
-          "isReadAnythingTranslateEntryPointEnabled")
+          &ReadAnythingAppController::IsReadAnythingTranslationEnabled>(
+          "isReadAnythingTranslationEnabled")
       .SetProperty<
           &ReadAnythingAppController::IsReadAnythingSendFeedbackEnabled>(
           "isReadAnythingSendFeedbackEnabled")
@@ -1501,6 +1471,8 @@ gin::ObjectTemplateBuilder ReadAnythingAppController::GetObjectTemplateBuilder(
           "onLinksEnabledToggled")
       .SetMethod<&ReadAnythingAppController::OnTranslationRequested>(
           "onTranslationRequested")
+      .SetMethod<&ReadAnythingAppController::RequestCanTranslate>(
+          "requestCanTranslate")
       .SetMethod<&ReadAnythingAppController::OnSendFeedback>("onSendFeedback")
       .SetMethod<&ReadAnythingAppController::OnScroll>("onScroll")
       .SetMethod<&ReadAnythingAppController::OnLinkClicked>("onLinkClicked")
@@ -1547,6 +1519,8 @@ gin::ObjectTemplateBuilder ReadAnythingAppController::GetObjectTemplateBuilder(
           "onIsAudioCurrentlyPlayingChanged")
       .SetMethod<&ReadAnythingAppController::OnAiPlaybackStateChanged>(
           "onAiPlaybackStateChanged")
+      .SetMethod<&ReadAnythingAppController::SendAiPlaybackFeedback>(
+          "sendAiPlaybackFeedback")
       .SetMethod<&ReadAnythingAppController::RequestImageData>(
           "requestImageData")
       .SetMethod<&ReadAnythingAppController::GetImageBitmap>("getImageBitmap")
@@ -1595,7 +1569,7 @@ gin::ObjectTemplateBuilder ReadAnythingAppController::GetObjectTemplateBuilder(
 }
 
 ui::AXNodeID ReadAnythingAppController::RootId() const {
-  ui::AXSerializableTree* tree = model_.GetActiveTree();
+  ui::AXTree* tree = model_.GetActiveTree();
   // Fail gracefully if RootId() is ever called with an invalid active tree.
   DUMP_WILL_BE_CHECK(tree);
   if (!tree) {
@@ -1698,85 +1672,8 @@ bool ReadAnythingAppController::IsLineFocusOn() const {
   return model_.line_focus_enabled();
 }
 
-int ReadAnythingAppController::StandardLineSpacing() const {
-  return std::to_underlying(read_anything::mojom::LineSpacing::kStandard);
-}
-
-int ReadAnythingAppController::LooseLineSpacing() const {
-  return std::to_underlying(read_anything::mojom::LineSpacing::kLoose);
-}
-
-int ReadAnythingAppController::VeryLooseLineSpacing() const {
-  return std::to_underlying(read_anything::mojom::LineSpacing::kVeryLoose);
-}
-
-int ReadAnythingAppController::StandardLetterSpacing() const {
-  return std::to_underlying(read_anything::mojom::LetterSpacing::kStandard);
-}
-
-int ReadAnythingAppController::WideLetterSpacing() const {
-  return std::to_underlying(read_anything::mojom::LetterSpacing::kWide);
-}
-
-int ReadAnythingAppController::VeryWideLetterSpacing() const {
-  return std::to_underlying(read_anything::mojom::LetterSpacing::kVeryWide);
-}
-
-int ReadAnythingAppController::DefaultTheme() const {
-  return std::to_underlying(read_anything::mojom::Colors::kDefault);
-}
-
-int ReadAnythingAppController::LightTheme() const {
-  return std::to_underlying(read_anything::mojom::Colors::kLight);
-}
-
-int ReadAnythingAppController::DarkTheme() const {
-  return std::to_underlying(read_anything::mojom::Colors::kDark);
-}
-
-int ReadAnythingAppController::YellowTheme() const {
-  return std::to_underlying(read_anything::mojom::Colors::kYellow);
-}
-
-int ReadAnythingAppController::BlueTheme() const {
-  return std::to_underlying(read_anything::mojom::Colors::kBlue);
-}
-
-int ReadAnythingAppController::HighContrastTheme() const {
-  return std::to_underlying(read_anything::mojom::Colors::kHighContrast);
-}
-
-int ReadAnythingAppController::LowContrastLightTheme() const {
-  return std::to_underlying(read_anything::mojom::Colors::kLowContrastLight);
-}
-
-int ReadAnythingAppController::LowContrastDarkTheme() const {
-  return std::to_underlying(read_anything::mojom::Colors::kLowContrastDark);
-}
-
 bool ReadAnythingAppController::IsHighlightOn() {
   return read_aloud_model_.IsHighlightOn();
-}
-
-int ReadAnythingAppController::AutoHighlighting() const {
-  return static_cast<int>(read_anything::mojom::HighlightGranularity::kOn);
-}
-
-int ReadAnythingAppController::WordHighlighting() const {
-  return static_cast<int>(read_anything::mojom::HighlightGranularity::kWord);
-}
-
-int ReadAnythingAppController::PhraseHighlighting() const {
-  return static_cast<int>(read_anything::mojom::HighlightGranularity::kPhrase);
-}
-
-int ReadAnythingAppController::SentenceHighlighting() const {
-  return static_cast<int>(
-      read_anything::mojom::HighlightGranularity::kSentence);
-}
-
-int ReadAnythingAppController::NoHighlighting() const {
-  return static_cast<int>(read_anything::mojom::HighlightGranularity::kOff);
 }
 
 int ReadAnythingAppController::PauseButtonStopSource() const {
@@ -1808,69 +1705,14 @@ int ReadAnythingAppController::UnexpectedUpdateContentStopSource() const {
       ReadAloudAppModel::ReadAloudStopSource::kUnexpectedUpdateContent);
 }
 
-int ReadAnythingAppController::LineFocusOff() const {
-  return std::to_underlying(read_anything::mojom::LineFocus::kOff);
-}
-
-int ReadAnythingAppController::LineFocusSmallStaticWindow() const {
-  return std::to_underlying(
-      read_anything::mojom::LineFocus::kSmallStaticWindow);
-}
-
-int ReadAnythingAppController::LineFocusMediumStaticWindow() const {
-  return std::to_underlying(
-      read_anything::mojom::LineFocus::kMediumStaticWindow);
-}
-
-int ReadAnythingAppController::LineFocusLargeStaticWindow() const {
-  return std::to_underlying(
-      read_anything::mojom::LineFocus::kLargeStaticWindow);
-}
-
-int ReadAnythingAppController::LineFocusSmallCursorWindow() const {
-  return std::to_underlying(
-      read_anything::mojom::LineFocus::kSmallCursorWindow);
-}
-
-int ReadAnythingAppController::LineFocusMediumCursorWindow() const {
-  return std::to_underlying(
-      read_anything::mojom::LineFocus::kMediumCursorWindow);
-}
-
-int ReadAnythingAppController::LineFocusLargeCursorWindow() const {
-  return std::to_underlying(
-      read_anything::mojom::LineFocus::kLargeCursorWindow);
-}
-
-int ReadAnythingAppController::LineFocusStaticLine() const {
-  return std::to_underlying(read_anything::mojom::LineFocus::kLineStatic);
-}
-
-int ReadAnythingAppController::LineFocusCursorLine() const {
-  return std::to_underlying(read_anything::mojom::LineFocus::kLineCursor);
-}
-
 int ReadAnythingAppController::MaxLineWidth() const {
   return a11y::kMaxLineWidth;
 }
 
-int ReadAnythingAppController::ActivePresentationState() const {
-  return std::to_underlying(model_.active_presentation_state());
-}
-
-int ReadAnythingAppController::InHiddenPresentationState() const {
-  return std::to_underlying(
-      read_anything::mojom::ReadAnythingPresentationState::kInactive);
-}
-
-int ReadAnythingAppController::InSidePanelPresentationState() const {
-  return std::to_underlying(
-      read_anything::mojom::ReadAnythingPresentationState::kInSidePanel);
-}
-
-int ReadAnythingAppController::InImmersiveOverlayPresentationState() const {
-  return std::to_underlying(
-      read_anything::mojom::ReadAnythingPresentationState::kInImmersiveOverlay);
+int ReadAnythingAppController::WebUiOwner() const {
+  return model_.web_ui_owner().has_value()
+             ? std::to_underlying(*model_.web_ui_owner())
+             : 0;
 }
 
 int ReadAnythingAppController::DistillationTypeScreen2x() const {
@@ -1988,7 +1830,7 @@ std::string ReadAnythingAppController::GetDocumentUrl() const {
   if (!model_.ContainsTree(model_.active_tree_id())) {
     return "";
   }
-  ui::AXSerializableTree* tree = model_.GetActiveTree();
+  ui::AXTree* tree = model_.GetActiveTree();
   if (!tree) {
     return "";
   }
@@ -2013,12 +1855,17 @@ std::string ReadAnythingAppController::GetHtmlId(
   return ax_node->GetStringAttribute(ax::mojom::StringAttribute::kHtmlId);
 }
 
-void ReadAnythingAppController::ApplyPresentationState(
-    read_anything::mojom::ReadAnythingPresentationState presentation_state) {
-  model_.set_active_presentation_state(presentation_state);
-  ExecuteJavaScript("chrome.readingMode.onPresentationStateReceived(" +
-                    base::ToString(static_cast<int>(presentation_state)) +
-                    ");");
+void ReadAnythingAppController::ApplyWebUiOwner(
+    read_anything::mojom::ReadAnythingWebUiOwner web_ui_owner) {
+  model_.set_web_ui_owner(web_ui_owner);
+  ExecuteJavaScript("chrome.readingMode.onWebUiOwnerReceived(" +
+                    base::ToString(static_cast<int>(web_ui_owner)) + ");");
+}
+
+void ReadAnythingAppController::SetAndSendIsShown(bool is_shown) {
+  model_.set_is_shown(is_shown);
+  ExecuteJavaScript("chrome.readingMode.setIsShown?.(" +
+                    base::ToString(is_shown) + ");");
 }
 
 void ReadAnythingAppController::SendPinStateRequest() {
@@ -2144,9 +1991,8 @@ bool ReadAnythingAppController::
   return features::IsReadAnythingReadAloudExperimentalPlaybackUiEnabled();
 }
 
-bool ReadAnythingAppController::IsReadAnythingTranslateEntryPointEnabled()
-    const {
-  return features::IsReadAnythingTranslateEntryPointEnabled();
+bool ReadAnythingAppController::IsReadAnythingTranslationEnabled() const {
+  return features::IsReadAnythingTranslationEnabled();
 }
 
 bool ReadAnythingAppController::IsReadAnythingSendFeedbackEnabled() const {
@@ -2291,32 +2137,34 @@ v8::Local<v8::Value> ReadAnythingAppController::GetImageBitmap(
   return v8::Undefined(isolate);
 }
 
-const std::string ReadAnythingAppController::GetDisplayNameForLocale(
+std::u16string ReadAnythingAppController::GetDisplayNameForLocale(
     const std::string& locale,
     const std::string& display_locale) const {
   bool found_valid_result = false;
-  std::string locale_result;
+  std::u16string locale_result;
   if (base::i18n::LanguageTagConverter::GetInstance()
           .FromString(locale)
           .has_value() &&
       base::i18n::LanguageTagConverter::GetInstance()
           .FromString(display_locale)
           .has_value()) {
-    locale_result = base::UTF16ToUTF8(l10n_util::GetDisplayNameForLocale(
-        locale, display_locale, /*is_for_ui=*/true));
+    locale_result = l10n_util::GetDisplayNameForLocale(locale, display_locale,
+                                                       /*is_for_ui=*/true);
     // Check for valid locales before getting the display name.
     // The ICU Locale class returns "und" for undetermined locales, and
     // returns the locale string directly if it has no translation.
-    // Treat these cases as invalid results.
-    found_valid_result =
-        locale_result != kUndeterminedLocale && locale_result != locale;
+    // Treat these cases and empty results as invalid. `locale` is ASCII since
+    // it's a valid BCP 47 tag.
+    found_valid_result = !locale_result.empty() &&
+                         locale_result != kUndeterminedLocale &&
+                         locale_result != base::ASCIIToUTF16(locale);
   }
 
   // Return an empty string to communicate there's no display name.
   if (!found_valid_result) {
-    locale_result = std::string();
+    locale_result = std::u16string();
   } else {
-    locale_result[0] = std::toupper(locale_result[0]);
+    locale_result[0] = base::ToUpperASCII(locale_result[0]);
   }
 
   return locale_result;
@@ -2357,30 +2205,10 @@ void ReadAnythingAppController::OnConnected() {
       page_handler_.BindNewPipeAndPassReceiver());
   render_frame()->GetBrowserInterfaceBroker().GetInterface(
       std::move(page_handler_factory_receiver));
+  text_analyzer_.Initialize();
 
-  // Asynchronously check the availability of the sequence-bound dependency
-  // parser model used by phrase-based highlighting.
-  if (features::IsReadAnythingReadAloudPhraseHighlightingEnabled()) {
-    read_aloud_model_.GetDependencyParserModel()
-        .AsyncCall(&DependencyParserModel::IsAvailable)
-        .Then(base::BindOnce(&ReadAnythingAppController::
-                                 OnDependencyParserModelAvailabilityChecked,
-                             weak_ptr_factory_.GetWeakPtr()));
-  }
   SetDistillationState(
       read_anything::mojom::ReadAnythingDistillationState::kNotAttempted);
-}
-
-void ReadAnythingAppController::OnDependencyParserModelAvailabilityChecked(
-    bool is_available) {
-  if (!features::IsReadAnythingReadAloudPhraseHighlightingEnabled() ||
-      is_available) {
-    return;
-  }
-
-  page_handler_->GetDependencyParserModel(
-      base::BindOnce(&ReadAnythingAppController::UpdateDependencyParserModel,
-                     weak_ptr_factory_.GetWeakPtr()));
 }
 
 void ReadAnythingAppController::OnCopy() const {
@@ -2454,10 +2282,25 @@ void ReadAnythingAppController::OnLinksEnabledToggled() {
 }
 
 void ReadAnythingAppController::OnTranslationRequested() {
-  if (!IsReadAnythingTranslateEntryPointEnabled()) {
+  if (!IsReadAnythingTranslationEnabled()) {
     return;
   }
   page_handler_->OnTranslationRequested();
+}
+
+void ReadAnythingAppController::RequestCanTranslate() {
+  if (!IsReadAnythingTranslationEnabled()) {
+    return;
+  }
+  page_handler_->CanManuallyTranslate(
+      base::BindOnce(&ReadAnythingAppController::OnCanTranslateReceived,
+                     weak_ptr_factory_.GetWeakPtr()));
+}
+
+void ReadAnythingAppController::OnCanTranslateReceived(bool can_translate) {
+  CHECK(IsReadAnythingTranslationEnabled());
+  ExecuteJavaScript("chrome.readingMode.onCanTranslateChanged?.(" +
+                    base::ToString(can_translate) + ");");
 }
 
 void ReadAnythingAppController::OnSendFeedback() {
@@ -2490,7 +2333,7 @@ void ReadAnythingAppController::OnLinkClicked(ui::AXNodeID ax_node_id) const {
 
 void ReadAnythingAppController::OnLetterSpacingChange(int value) {
   if (const auto maybe_enum =
-          ToEnum<read_anything::mojom::LetterSpacing>(value)) {
+          ToMojomEnum<read_anything::mojom::LetterSpacing>(value)) {
     page_handler_->OnLetterSpaceChange(maybe_enum.value());
     model_.set_letter_spacing(maybe_enum.value());
   }
@@ -2498,14 +2341,15 @@ void ReadAnythingAppController::OnLetterSpacingChange(int value) {
 
 void ReadAnythingAppController::OnLineSpacingChange(int value) {
   if (const auto maybe_enum =
-          ToEnum<read_anything::mojom::LineSpacing>(value)) {
+          ToMojomEnum<read_anything::mojom::LineSpacing>(value)) {
     page_handler_->OnLineSpaceChange(maybe_enum.value());
     model_.set_line_spacing(maybe_enum.value());
   }
 }
 
 void ReadAnythingAppController::OnThemeChange(int value) {
-  if (const auto maybe_enum = ToEnum<read_anything::mojom::Colors>(value)) {
+  if (const auto maybe_enum =
+          ToMojomEnum<read_anything::mojom::Colors>(value)) {
     page_handler_->OnColorChange(maybe_enum.value());
     model_.set_color_theme(maybe_enum.value());
   }
@@ -2546,18 +2390,21 @@ void ReadAnythingAppController::OnLanguagePrefChange(const std::string& lang,
 
 void ReadAnythingAppController::OnHighlightGranularityChanged(
     const int granularity) {
-  page_handler_->OnHighlightGranularityChanged(
-      static_cast<read_anything::mojom::HighlightGranularity>(granularity));
-  read_aloud_model_.set_highlight_granularity(granularity);
+  if (const auto maybe_enum =
+          ToMojomEnum<read_anything::mojom::HighlightGranularity>(
+              granularity)) {
+    page_handler_->OnHighlightGranularityChanged(maybe_enum.value());
+    read_aloud_model_.set_highlight_granularity(granularity);
+  }
 }
 
 void ReadAnythingAppController::OnLineFocusChanged(
     int current_line_focus,
     int last_non_disabled_line_focus) {
   const auto maybe_current =
-      ToEnum<read_anything::mojom::LineFocus>(current_line_focus);
-  const auto maybe_last =
-      ToEnum<read_anything::mojom::LineFocus>(last_non_disabled_line_focus);
+      ToMojomEnum<read_anything::mojom::LineFocus>(current_line_focus);
+  const auto maybe_last = ToMojomEnum<read_anything::mojom::LineFocus>(
+      last_non_disabled_line_focus);
   if (maybe_current && maybe_last) {
     page_handler_->OnLineFocusChanged(maybe_current.value(),
                                       maybe_last.value());
@@ -2579,8 +2426,8 @@ double ReadAnythingAppController::GetLineSpacingValue(int line_spacing) const {
           {LineSpacing::kLoose, 1.5},
           {LineSpacing::kVeryLoose, 2.0},
       });
-  return kEnumToValue.at(
-      ToEnum<LineSpacing>(line_spacing).value_or(LineSpacing::kDefaultValue));
+  return kEnumToValue.at(ToMojomEnum<LineSpacing>(line_spacing)
+                             .value_or(LineSpacing::kDefaultValue));
 }
 
 double ReadAnythingAppController::GetLetterSpacingValue(
@@ -2593,7 +2440,7 @@ double ReadAnythingAppController::GetLetterSpacingValue(
           {LetterSpacing::kWide, 0.05},
           {LetterSpacing::kVeryWide, 0.1},
       });
-  return kEnumToValue.at(ToEnum<LetterSpacing>(letter_spacing)
+  return kEnumToValue.at(ToMojomEnum<LetterSpacing>(letter_spacing)
                              .value_or(LetterSpacing::kDefaultValue));
 }
 
@@ -2749,14 +2596,14 @@ void ReadAnythingAppController::OnTtsEngineInstalled() {
 
 void ReadAnythingAppController::OnReadingModeHidden(
     bool tab_active,
-    read_anything::mojom::ReadAnythingPresentationState presentation_state) {
+    read_anything::mojom::ReadAnythingWebUiOwner web_ui_owner) {
   page_handler_->AckReadingModeHidden();
   // Record the session's metrics, unless Reading Mode was never shown (e.g.
   // closed while its host was still loading). Then mark it hidden before
   // ReadingModeWillClose() stops speech, so that the speech-stop callback
   // doesn't distill or process queued updates while Reading Mode closes.
   RecordSessionMetricsIfShown();
-  model_.set_is_shown(false);
+  SetAndSendIsShown(false);
 
   // If the tab is not active but RM is hidden, then the tab was switched and
   // speech was not stopped. If the tab is still active and RM is hidden, then
@@ -2773,16 +2620,16 @@ void ReadAnythingAppController::OnReadingModeHidden(
     }
   }
 
-  // Apply the new state last, so that the session metrics above still see the
-  // host that was hidden (e.g. for PageDuration's view mode).
-  ApplyPresentationState(presentation_state);
+  // Apply the new owner last, so that the session metrics above still see the
+  // previous owner (e.g. for PageDuration's view mode).
+  ApplyWebUiOwner(web_ui_owner);
 }
 
 void ReadAnythingAppController::OnReadingModeShown(
     read_anything::mojom::ReadAnythingOpenTrigger open_trigger,
-    read_anything::mojom::ReadAnythingPresentationState presentation_state) {
-  ApplyPresentationState(presentation_state);
-  model_.set_is_shown(true);
+    read_anything::mojom::ReadAnythingWebUiOwner web_ui_owner) {
+  ApplyWebUiOwner(web_ui_owner);
+  SetAndSendIsShown(true);
 
   // Readability's content can be drawn while Reading Mode is hidden (see
   // UpdateContent()), so record its status now.
@@ -2807,8 +2654,8 @@ void ReadAnythingAppController::OnReadingModeShown(
   // the immersive overlay, a pending selection is processed even if there's
   // content.
   ProcessPendingUpdatesIfAllowed(
-      /*allow_selection_updates=*/model_.active_presentation_state() ==
-      read_anything::mojom::ReadAnythingPresentationState::kInImmersiveOverlay);
+      /*allow_selection_updates=*/model_.web_ui_owner() ==
+      read_anything::mojom::ReadAnythingWebUiOwner::kImmersiveOverlay);
 
   // A Screen2x page that hasn't distilled yet (e.g. it's still loading)
   // starts its status delay now, rather than when it distills. There's no
@@ -2840,17 +2687,17 @@ void ReadAnythingAppController::OnReadingModeShown(
 
 void ReadAnythingAppController::OnPresentationTransitioned(
     read_anything::mojom::ReadAnythingOpenTrigger open_trigger,
-    read_anything::mojom::ReadAnythingPresentationState presentation_state) {
+    read_anything::mojom::ReadAnythingWebUiOwner web_ui_owner) {
   // The session continues in the other presentation, so record the page
   // duration so far for the presentation it leaves, and keep timing for the
-  // new one. LogPageDuration() reads the presentation, so do this before
+  // new one. LogPageDuration() reads the WebUI owner, so do this before
   // applying the new one.
   if (model_.page_start_time().has_value() &&
-      model_.active_presentation_state() != presentation_state) {
+      model_.web_ui_owner() != web_ui_owner) {
     LogPageDuration();
     model_.set_page_start_time(base::TimeTicks::Now());
   }
-  ApplyPresentationState(presentation_state);
+  ApplyWebUiOwner(web_ui_owner);
   ApplyOpenTrigger(open_trigger);
   // The overlay pauses updates while it has content and the side panel
   // doesn't, so moving to the side panel processes the updates the overlay
@@ -2890,17 +2737,16 @@ void ReadAnythingAppController::OnTabWillDetach() {
   // detaches, so this only records metrics for an immersive overlay that's
   // still shown (e.g. a tab dragged to a new window).
   RecordSessionMetricsIfShown();
-  model_.set_is_shown(false);
+  SetAndSendIsShown(false);
   if (read_aloud_model_.speech_playing()) {
     read_aloud_model_.LogSpeechStop(
         ReadAloudAppModel::ReadAloudStopSource::kCloseTabOrWindow);
     ReadingModeWillClose();
   }
 
-  // The browser doesn't send a presentation state when the tab detaches, so
-  // mark Reading Mode inactive after recording the session metrics above.
-  ApplyPresentationState(
-      read_anything::mojom::ReadAnythingPresentationState::kInactive);
+  // The browser doesn't send an owner update when the tab detaches, so reset
+  // the WebUI owner to kController after recording the session metrics above.
+  ApplyWebUiOwner(read_anything::mojom::ReadAnythingWebUiOwner::kController);
 }
 
 void ReadAnythingAppController::ReadingModeWillClose() {
@@ -2924,8 +2770,16 @@ void ReadAnythingAppController::OnTranslationStateChanged(bool is_translated) {
   // The browser only sends the translation state when PDF translation is
   // enabled. See ReadAnythingTranslateObserver::ObserveTranslationState().
   CHECK(IsTranslatePdfEnabled());
+  const bool was_translated = model_.is_content_translated();
   model_.set_is_content_translated(is_translated);
-  if (is_translated) {
+  // Stop awaiting once translated, or when an already-translated page is
+  // reverted while awaiting (e.g. "Show original" while redistilling or
+  // re-translating). A failed translation is reported before the page is
+  // marked untranslated, so a failure shown already is kept. A `false` report
+  // on a page that wasn't translated yet keeps awaiting.
+  const bool is_awaiting = model_.translation_state() ==
+                           ReadAnythingAppModel::TranslationState::kAwaiting;
+  if (is_translated || (was_translated && is_awaiting)) {
     model_.set_translation_state(ReadAnythingAppModel::TranslationState::kNone);
   }
   // Notify once, after both are updated, so the WebUI always reads a
@@ -2986,9 +2840,8 @@ void ReadAnythingAppController::OnIsSpeechActiveChanged(bool is_speech_active) {
   }
   if (is_speech_active) {
     read_aloud_model_.LogPlaybackContext(
-        model_.active_presentation_state() ==
-                read_anything::mojom::ReadAnythingPresentationState::
-                    kInImmersiveOverlay
+        model_.web_ui_owner() ==
+                read_anything::mojom::ReadAnythingWebUiOwner::kImmersiveOverlay
             ? ReadAloudAppModel::ReadAnythingPlaybackContext::kImmersive
             : ReadAloudAppModel::ReadAnythingPlaybackContext::kSidePanel);
   }
@@ -3013,6 +2866,47 @@ void ReadAnythingAppController::OnIsAudioCurrentlyPlayingChanged(
 
 void ReadAnythingAppController::OnAiPlaybackStateChanged(bool enabled) {
   page_handler_->OnAiPlaybackStateChanged(enabled);
+}
+
+void ReadAnythingAppController::SendAiPlaybackFeedback(
+    bool is_positive,
+    const std::vector<std::string>& reasons,
+    const std::u16string& other_text) {
+  if (!IsReadAnythingReadAloudExperimentalPlaybackUiEnabled()) {
+    return;
+  }
+  if (is_positive) {
+    page_handler_->OnAiPlaybackFeedback(
+        read_anything::mojom::AiPlaybackFeedback::NewPositive({}));
+    return;
+  }
+  std::optional<std::string> sanitized_other_text;
+  if (features::IsReadAnythingAiPlaybackFeedbackOtherEnabled()) {
+    std::string utf8_other_text = base::UTF16ToUTF8(other_text);
+    std::ignore = CanonicalizeAiPlaybackFeedbackOtherText(utf8_other_text);
+    if (!utf8_other_text.empty()) {
+      sanitized_other_text = std::move(utf8_other_text);
+    }
+  }
+  // LINT.IfChange(AiPlaybackNegativeFeedbackReason)
+  using MojoReasons = read_anything::mojom::AiPlaybackNegativeFeedbackReasons;
+  auto mojo_reasons =
+      MojoReasons::New(std::ranges::contains(reasons, "not-factually-correct"),
+                       std::ranges::contains(reasons, "bad-voice"),
+                       std::ranges::contains(reasons, "not-engaging"),
+                       std::ranges::contains(reasons, "offensive-content"),
+                       std::ranges::contains(reasons, "technical-issue"),
+                       std::move(sanitized_other_text));
+  // LINT.ThenChange(
+  //     //chrome/browser/resources/side_panel/read_anything/read_aloud/ai_playback_types.ts:AiNegativeFeedbackReason,
+  //     //chrome/common/read_anything/read_anything.mojom:AiPlaybackNegativeFeedbackReasons
+  // )
+  if (*mojo_reasons == MojoReasons()) {
+    return;
+  }
+  page_handler_->OnAiPlaybackFeedback(
+      read_anything::mojom::AiPlaybackFeedback::NewNegative(
+          std::move(mojo_reasons)));
 }
 
 void ReadAnythingAppController::IncrementMetricCount(
@@ -3092,8 +2986,8 @@ void ReadAnythingAppController::LogPageDuration() {
   model_.set_page_start_time(std::nullopt);
   std::string page_type = IsPdf() ? "Pdf" : "WebPage";
   std::string view_mode =
-      (model_.active_presentation_state() ==
-       read_anything::mojom::ReadAnythingPresentationState::kInImmersiveOverlay)
+      (model_.web_ui_owner() ==
+       read_anything::mojom::ReadAnythingWebUiOwner::kImmersiveOverlay)
           ? "FullPage"
           : "SidePanel";
   std::string histogram_name =
@@ -3127,29 +3021,17 @@ void ReadAnythingAppController::OnUrlInformationSet() {
                         : ReadAloudAppModel::ReadAloudStopSource::kChangePage);
 }
 
-void ReadAnythingAppController::UpdateDependencyParserModel(
-    base::File model_file) {
-  read_aloud_model_.GetDependencyParserModel()
-      .AsyncCall(&DependencyParserModel::UpdateWithFile)
-      .WithArgs(std::move(model_file));
-}
-
 void ReadAnythingAppController::RequestPhraseBoundaries(
     int request_id,
     const std::vector<std::u16string>& sentences) {
-  if (!features::IsReadAnythingReadAloudPhraseHighlightingEnabled() ||
-      sentences.empty()) {
+  if (!features::IsReadAnythingReadAloudPhraseHighlightingEnabled()) {
     return;
   }
 
-  // If the model isn't available yet, this returns an empty list of
-  // boundaries for each sentence.
-  read_aloud_model_.GetDependencyParserModel()
-      .AsyncCall(&DependencyParserModel::GetPhraseBoundariesForSentences)
-      .WithArgs(sentences)
-      .Then(
-          base::BindOnce(&ReadAnythingAppController::OnPhraseBoundariesComputed,
-                         weak_ptr_factory_.GetWeakPtr(), request_id));
+  text_analyzer_.RequestPhraseBoundaries(
+      sentences,
+      base::BindOnce(&ReadAnythingAppController::OnPhraseBoundariesComputed,
+                     weak_ptr_factory_.GetWeakPtr(), request_id));
 }
 
 void ReadAnythingAppController::OnPhraseBoundariesComputed(
@@ -3172,11 +3054,6 @@ void ReadAnythingAppController::OnPhraseBoundariesComputed(
   }
   ExecuteJavaScript("chrome.readingMode.onPhraseBoundariesReady(" +
                     base::NumberToString(request_id) + ", " + *json + ");");
-}
-
-base::SequenceBound<DependencyParserModel>&
-ReadAnythingAppController::GetDependencyParserModelForTesting() {
-  return read_aloud_model_.GetDependencyParserModel();
 }
 
 void ReadAnythingAppController::OnTreeAdded(ui::AXTree* tree) {
@@ -3218,7 +3095,7 @@ v8::Local<v8::Value> ReadAnythingAppController::GetReadabilityAnchors() const {
   }
 
   v8::Local<v8::Object> result_obj = v8::Object::New(isolate);
-  auto anchors = model_.ax_tree_anchors();
+  const auto& anchors = model_.ax_tree_anchors();
 
   for (const auto& [url, link_data_list] : anchors) {
     v8::Local<v8::Array> v8_array =
@@ -3227,6 +3104,8 @@ v8::Local<v8::Value> ReadAnythingAppController::GetReadabilityAnchors() const {
       const auto& data = link_data_list[i];
       v8::Local<v8::Object> link_obj = v8::Object::New(isolate);
       gin::Dictionary link_dict(isolate, link_obj);
+      // GetReadabilityAnchors_ReturnsCorrectMapping checks the exact key set.
+      // LINT.IfChange(AxTreeAnchorMetadata)
       link_dict.Set("axId", data.id);
 
       if (!data.html_id.empty()) {
@@ -3239,7 +3118,7 @@ v8::Local<v8::Value> ReadAnythingAppController::GetReadabilityAnchors() const {
         link_dict.Set("title", data.title);
       }
       if (!data.name.empty()) {
-        link_dict.Set("text", data.name);
+        link_dict.Set("name", data.name);
       }
       if (!data.text_before.empty()) {
         link_dict.Set("textBefore", data.text_before);
@@ -3247,6 +3126,7 @@ v8::Local<v8::Value> ReadAnythingAppController::GetReadabilityAnchors() const {
       if (!data.text_after.empty()) {
         link_dict.Set("textAfter", data.text_after);
       }
+      // LINT.ThenChange(//chrome/browser/resources/side_panel/read_anything/app/read_anything.d.ts:AxTreeAnchorMetadata)
 
       v8_array->Set(context, static_cast<uint32_t>(i), link_obj).Check();
     }
@@ -3431,7 +3311,7 @@ void ReadAnythingAppController::MaybeMapRenderedTextToTree() {
     return;
   }
 
-  const ui::AXSerializableTree* tree = model_.GetValidActiveTree();
+  const ui::AXTree* tree = model_.GetValidActiveTree();
   if (!tree) {
     return;
   }

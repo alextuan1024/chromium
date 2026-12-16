@@ -12,7 +12,6 @@
 #import "base/strings/sys_string_conversions.h"
 #import "components/bookmarks/browser/bookmark_model.h"
 #import "components/bookmarks/browser/bookmark_node.h"
-#import "components/bookmarks/browser/bookmark_utils.h"
 #import "components/bookmarks/common/bookmark_features.h"
 #import "ios/chrome/browser/bookmarks/folder_chooser/ui/bookmarks_folder_chooser_consumer.h"
 #import "ios/chrome/browser/bookmarks/model/bookmark_ios_unit_test_support.h"
@@ -37,6 +36,15 @@ using bookmarks::BookmarkNode;
 
 @implementation FakeBookmarksFolderChooserParentDataSource {
   std::set<raw_ptr<const BookmarkNode>> _movedNodes;
+  raw_ptr<const BookmarkNode> _bookmarkNodeDeletedArg;
+}
+
+- (const BookmarkNode*)bookmarkNodeDeletedArg {
+  return _bookmarkNodeDeletedArg.get();
+}
+
+- (void)setBookmarkNodeDeletedArg:(const BookmarkNode*)bookmarkNodeDeletedArg {
+  _bookmarkNodeDeletedArg = bookmarkNodeDeletedArg;
 }
 
 - (instancetype)initWithNodes:
@@ -139,8 +147,7 @@ class BookmarksFolderChooserSubDataSourceImplTest
   }
 
   const BookmarkNode* GetNodeByID(int64_t nodeId) {
-    const BookmarkNode* node =
-        bookmarks::GetBookmarkNodeByID(bookmark_model_, nodeId);
+    const BookmarkNode* node = bookmark_model_->GetNodeById(nodeId);
     EXPECT_NE(node, nullptr);
     return node;
   }

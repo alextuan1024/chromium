@@ -28,14 +28,17 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "base/auto_reset.h"
+#include "base/check_op.h"
 #include "base/feature_list.h"
 #include "base/functional/callback.h"
 #include "base/functional/function_ref.h"
 #include "base/memory/ptr_util.h"
 #include "base/metrics/field_trial_params.h"
+#include "base/numerics/checked_math.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/timer/lap_timer.h"
 #include "base/trace_event/typed_macros.h"
@@ -136,6 +139,7 @@
 #include "third_party/blink/renderer/core/layout/layout_view.h"
 #include "third_party/blink/renderer/core/layout/pagination_utils.h"
 #include "third_party/blink/renderer/core/layout/physical_box_fragment.h"
+#include "third_party/blink/renderer/core/layout/svg/layout_svg_resource_container.h"
 #include "third_party/blink/renderer/core/layout/svg/layout_svg_root.h"
 #include "third_party/blink/renderer/core/layout/traced_layout_object.h"
 #include "third_party/blink/renderer/core/loader/document_loader.h"
@@ -157,6 +161,7 @@
 #include "third_party/blink/renderer/core/page/spatial_navigation_controller.h"
 #include "third_party/blink/renderer/core/page/validation_message_client.h"
 #include "third_party/blink/renderer/core/paint/cull_rect_updater.h"
+#include "third_party/blink/renderer/core/paint/frame_paint_security_origin.h"
 #include "third_party/blink/renderer/core/paint/frame_painter.h"
 #include "third_party/blink/renderer/core/paint/paint_info.h"
 #include "third_party/blink/renderer/core/paint/paint_layer.h"
@@ -245,7 +250,13 @@ std::optional<cc::PaintRecord> GetCanvasSnapshot(DOMNodeId id) {
       DCHECK(!snapshot->IsTextureBacked());
       PaintRecordBuilder builder;
       gfx::RectF dest_rect(nested_layout_obj->ReplacedContentRect());
-      gfx::RectF src_rect(gfx::SizeF(nested_canvas->Size()));
+      // For `bitmaprenderer`, `transferFromImageBitmap()` replaces the output
+      // bitmap without changing `nested_canvas->Size()`, and `DrawImage()`
+      // expects `src_rect` in raw coded pixel coordinates when applying
+      // `snapshot`'s orientation.
+      gfx::RectF src_rect(nested_canvas->IsImageBitmapRenderingContext()
+                              ? gfx::SizeF(snapshot->Size())
+                              : gfx::SizeF(nested_canvas->Size()));
       {
         DrawingRecorder recorder(
             builder.Context(), *nested_canvas->GetLayoutObject(),
@@ -404,6 +415,7 @@ void LocalFrameView::Trace(Visitor* visitor) const {
   visitor->Trace(animating_scrollable_areas_);
   visitor->Trace(scrollable_areas_);
   visitor->Trace(scrollable_areas_with_scroll_node_);
+  visitor->Trace(needs_scroll_offset_clamp_list_);
   visitor->Trace(background_attachment_fixed_objects_);
   visitor->Trace(auto_size_info_);
   visitor->Trace(pagination_state_);
@@ -431,6 +443,30 @@ void LocalFrameView::Trace(Visitor* visitor) const {
   visitor->Trace(pending_scroll_marker_selection_updates_);
 }
 
+void LocalFrameView::ForAllPlugins(
+    base::FunctionRef<void(WebPluginContainerImpl&)> function) {
+  if (plugins_.empty()) {
+    return;
+  }
+  if (RuntimeEnabledFeatures::LocalFrameViewCheckPluginsIterationEnabled()) {
+    base::AutoReset<int> iterating_plugins(
+        &plugins_iteration_count_,
+        base::CheckAdd(plugins_iteration_count_, 1).ValueOrDie());
+    for (const auto& plugin : plugins_) {
+      function(*plugin);
+    }
+    return;
+  }
+  // Kill-switch fallback: iterate a snapshot so mutating `plugins_` does not
+  // invalidate active iterators.
+  HeapVector<Member<WebPluginContainerImpl>, 4> plugins(plugins_);
+  for (const auto& plugin : plugins) {
+    if (plugins_.Contains(plugin)) {
+      function(*plugin);
+    }
+  }
+}
+
 void LocalFrameView::ForAllChildViewsAndPlugins(
     base::FunctionRef<void(EmbeddedContentView&)> function) {
 #if DCHECK_IS_ON()
@@ -450,9 +486,8 @@ void LocalFrameView::ForAllChildViewsAndPlugins(
 #endif
   }
 
-  for (const auto& plugin : plugins_) {
-    function(*plugin);
-  }
+  ForAllPlugins(
+      [&function](WebPluginContainerImpl& plugin) { function(plugin); });
 }
 
 void LocalFrameView::ForAllChildLocalFrameViews(
@@ -532,14 +567,20 @@ void LocalFrameView::Dispose() {
   // LocalFrameView. Figure out what's going on and fix LocalFrameView to be
   // disposed with the correct timing.
 
-  // We need to clear the RootFrameViewport's animator since it gets called
-  // from non-GC'd objects and RootFrameViewport will still have a pointer to
-  // this class.
   if (viewport_scrollable_area_) {
     DCHECK(frame_->IsMainFrame());
     DCHECK(frame_->GetPage());
 
-    viewport_scrollable_area_->ClearScrollableArea();
+    // Ensure animations detach and callbacks are flushed.
+    frame_->GetPage()->GetVisualViewport().ResetAnimators();
+
+    // TODO(crbug.com/592731112): Ideally we'd fix how popups use a frame but
+    // this is currently necessary because WebPagePopups attach an initial
+    // document, then destroy it (disposing this LocalFrameView), then _reuse_
+    // this LocalFrameView. To ensure the viewport_scrollable_area_ gets
+    // recreated (since its layout viewport was disposed as part of disposing
+    // the initial document), we must clear this pointer here so it gets
+    // recreated when installing the new document calls InitializeRootScroller.
     viewport_scrollable_area_.Clear();
     frame_->GetPage()->GlobalRootScrollerController().Reset();
   }
@@ -610,9 +651,14 @@ void LocalFrameView::InvalidateAllCustomScrollbarsOnActiveChanged() {
     frame_view.InvalidateAllCustomScrollbarsOnActiveChanged();
   });
 
+  if (!uses_window_inactive_selector) {
+    return;
+  }
+
   for (const auto& scrollbar : scrollbars_) {
-    if (uses_window_inactive_selector && scrollbar->IsCustomScrollbar())
-      scrollbar->StyleChanged();
+    if (scrollbar->IsCustomScrollbar()) {
+      scrollbar->SetNeedsStyleUpdate();
+    }
   }
 }
 
@@ -777,17 +823,24 @@ void LocalFrameView::PerformLayout() {
 
   base::AutoReset<bool> change_scheduling_enabled(&layout_scheduling_enabled_,
                                                   false);
+  Document* document = GetFrame().GetDocument();
   // If the layout view was marked as needing layout after we added items in
   // the subtree roots we need to clear the roots and do the layout from the
-  // layoutView.
-  if (GetLayoutView()->NeedsLayout())
+  // LayoutView. Also clear when style recalc was skipped for a size container
+  // and there are multiple subtree roots, because a root may have been added
+  // inside a skipped container subtree (e.g. by UpdateCounters(), quote
+  // updates, or SVG resource invalidation) and deepest-first layout would lay
+  // it out before its ancestor container resumes style recalc.
+  if (GetLayoutView()->NeedsLayout() ||
+      (layout_subtree_root_list_.size() > 1 &&
+       document->GetStyleEngine().SkippedContainerRecalc())) {
     ClearLayoutSubtreeRootsAndMarkContainingBlocks();
+  }
   GetLayoutView()->ClearHitTestCache();
 
   const bool has_subtree_layout_roots = HasSubtreeLayoutRoots();
 
-  Document* document = GetFrame().GetDocument();
-  SlotAssignmentRecalcForbiddenScope forbid_slot_recalc(*document);
+  SlotAssignmentRecalcForbiddenScope forbid_slot_recalc;
   if (!has_subtree_layout_roots) {
     Node* body = document->body();
     if (IsA<HTMLFrameSetElement>(body) && body->GetLayoutObject()) {
@@ -1081,6 +1134,13 @@ bool LocalFrameView::InvalidationDisallowed() const {
   return GetFrame().LocalFrameRoot().View()->invalidation_disallowed_;
 }
 
+bool LocalFrameView::IsComputingIntersections() const {
+  if (LocalFrameView* root_view = GetFrame().LocalFrameRoot().View()) {
+    return root_view->computing_intersections_;
+  }
+  return false;
+}
+
 void LocalFrameView::WillCommit() {
   bool needs_post_lifecycle_steps_before_commit = false;
   if (RuntimeEnabledFeatures::CanvasDrawElementEnabled(
@@ -1113,18 +1173,22 @@ void LocalFrameView::DidBeginMainFrame() {
 }
 
 void LocalFrameView::RunPostLifecycleSteps() {
+  CHECK(!IsComputingIntersections());
   {
     InvalidationDisallowedScope invalidation_disallowed(*this);
     AllowThrottlingScope allow_throttling(*this);
-    RunAccessibilitySteps();
-    RunIntersectionObserverSteps();
-    if (mobile_friendliness_checker_) {
-      mobile_friendliness_checker_->MaybeRecompute();
-    }
+    {
+      SlotAssignmentRecalcForbiddenScope forbid_slot_recalc;
+      RunAccessibilitySteps();
+      RunIntersectionObserverSteps();
+      if (mobile_friendliness_checker_) {
+        mobile_friendliness_checker_->MaybeRecompute();
+      }
 
-    ForAllRemoteFrameViews([](RemoteFrameView& frame_view) {
-      frame_view.UpdateCompositingScaleFactor();
-    });
+      ForAllRemoteFrameViews([](RemoteFrameView& frame_view) {
+        frame_view.UpdateCompositingScaleFactor();
+      });
+    }
 
     NotifyPostLifecycleObservers();
   }
@@ -1252,9 +1316,11 @@ void LocalFrameView::RunIntersectionObserverSteps() {
       GetMetricsAggregator(),
       LocalFrameMetricsAggregator::kIntersectionObservation);
 
-  ComputeIntersectionsContext context;
-  UpdateViewportIntersectionsForSubtree(
-      {IntersectionObservation::kUpdateTracking}, context);
+  {
+    ComputeIntersectionsContext context(*this);
+    UpdateViewportIntersectionsForSubtree(
+        {IntersectionObservation::kUpdateTracking}, context);
+  }
 
 #if DCHECK_IS_ON()
   DCHECK(was_dirty || !NeedsLayout());
@@ -1269,7 +1335,10 @@ void LocalFrameView::ForceUpdateViewportIntersections() {
   DisallowThrottlingScope disallow_throttling(*this);
   UpdateAllLifecyclePhasesExceptPaint(
       DocumentUpdateReason::kIntersectionObservation);
-  ComputeIntersectionsContext context;
+  if (!GetFrame().GetDocument()->IsActive()) {
+    return;
+  }
+  ComputeIntersectionsContext context(*this);
   UpdateViewportIntersectionsForSubtree(
       {IntersectionObservation::kImplicitRootObserversNeedUpdate,
        IntersectionObservation::kIgnoreDelay},
@@ -1293,12 +1362,25 @@ LayoutSVGRoot* LocalFrameView::EmbeddedReplacedContent() const {
 LocalFrameView::NaturalSizeLayoutScope::NaturalSizeLayoutScope(
     LocalFrameView* view) {
   const gfx::Size layout_size = view->GetLayoutSize();
-  if (!view->layout_size_for_natural_size_) {
-    // If this is the first time, save the height and return. This will be the
+  const Document* document = view->GetFrame().GetDocument();
+  // Use `LayoutZoomFactor()` rather than `LayoutView::Style().EffectiveZoom()`:
+  // this scope is constructed before child style recalc, after parent layout
+  // has already updated `layout_size` and `LayoutZoomFactor()`, so
+  // `LayoutView::Style()` may still hold the previous zoom.
+  const float zoom =
+      RuntimeEnabledFeatures::ResponsiveIframesUnscaledNaturalSizeEnabled() &&
+              document && !document->Printing()
+          ? view->GetFrame().LayoutZoomFactor()
+          : 1.0f;
+  if (!view->unscaled_layout_size_for_natural_size_) {
+    // If this is the first time, save the size and return. This will be the
     // "consistent ICB" size.
-    view->layout_size_for_natural_size_ = layout_size;
+    view->unscaled_layout_size_for_natural_size_ =
+        gfx::SizeF(layout_size.width() / zoom, layout_size.height() / zoom);
     return;
   }
+  const gfx::Size locked_size = gfx::ToRoundedSize(
+      gfx::ScaleSize(*view->unscaled_layout_size_for_natural_size_, zoom));
   gfx::Size target_size;
   if (RuntimeEnabledFeatures::ResponsiveIframesSingleAxisIcbEnabled()) {
     target_size = layout_size;
@@ -1307,15 +1389,15 @@ LocalFrameView::NaturalSizeLayoutScope::NaturalSizeLayoutScope(
         case mojom::blink::FrameResponsiveSizing::kNone:
           break;
         case mojom::blink::FrameResponsiveSizing::kWidth:
-          target_size.set_width(view->layout_size_for_natural_size_->width());
+          target_size.set_width(locked_size.width());
           break;
         case mojom::blink::FrameResponsiveSizing::kHeight:
-          target_size.set_height(view->layout_size_for_natural_size_->height());
+          target_size.set_height(locked_size.height());
           break;
       }
     }
   } else {
-    target_size = *view->layout_size_for_natural_size_;
+    target_size = locked_size;
   }
   if (target_size == layout_size) {
     return;
@@ -1345,10 +1427,19 @@ bool LocalFrameView::RecordNaturalDimensions() {
       RuntimeEnabledFeatures::ResponsiveIframesShrinkEnabled()
           ? layout_overflow_size_without_padding_box_
           : layout_overflow_size_;
-  if (natural_size_ == size) {
+  gfx::SizeF recorded_size(size);
+  if (RuntimeEnabledFeatures::ResponsiveIframesUnscaledNaturalSizeEnabled()) {
+    const LayoutView* layout_view = GetLayoutView();
+    if (!layout_view) {
+      return false;
+    }
+    recorded_size =
+        absolute_zoom::AdjustSize(recorded_size, layout_view->Style());
+  }
+  if (unscaled_natural_size_ == recorded_size) {
     return false;
   }
-  natural_size_ = size;
+  unscaled_natural_size_ = recorded_size;
   return true;
 }
 
@@ -1475,19 +1566,27 @@ std::optional<NaturalSizingInfo> LocalFrameView::GetNaturalDimensions() const {
   if (LayoutSVGRoot* content_layout_object = EmbeddedReplacedContent()) {
     return content_layout_object->UnscaledNaturalSizingInfo();
   }
-  if (!natural_size_) {
+  if (!unscaled_natural_size_) {
     return std::nullopt;
+  }
+  if (RuntimeEnabledFeatures::ResponsiveIframesUnscaledNaturalSizeEnabled()) {
+    return NaturalSizingInfo::MakeSize(*unscaled_natural_size_);
   }
   const LayoutView* layout_view = GetLayoutView();
   DCHECK(layout_view);
-  const gfx::SizeF unscaled_natural_size = AdjustForAbsoluteZoom::AdjustSize(
-      gfx::SizeF{*natural_size_}, layout_view->Style());
+  const gfx::SizeF unscaled_natural_size =
+      absolute_zoom::AdjustSize(*unscaled_natural_size_, layout_view->Style());
   return NaturalSizingInfo::MakeSize(unscaled_natural_size);
 }
 
 void LocalFrameView::ClearNaturalDimensions() {
-  natural_size_.reset();
+  unscaled_natural_size_.reset();
   needs_responsive_iframe_resize_ = false;
+}
+
+bool LocalFrameView::ContainsSVGDocument() const {
+  const Document* document = frame_->GetDocument();
+  return document && document->IsSVGDocument();
 }
 
 void LocalFrameView::UpdateGeometry() {
@@ -1618,7 +1717,7 @@ void LocalFrameView::ViewportSizeChanged() {
         if (auto_size_info_ &&
             RuntimeEnabledFeatures::
                 AutoSizeUsesScrollWidthForOverflowEnabled() &&
-            ClampScope::ClampingIsDelayed()) {
+            ClampScope::ClampingIsDelayed(*scrollable_area)) {
           ClampScope::SetNeedsClamp(scrollable_area);
         } else {
           scrollable_area->ClampScrollOffsetAfterOverflowChange();
@@ -1807,8 +1906,10 @@ bool LocalFrameView::RunPostLayoutIntersectionObserverSteps() {
   DCHECK(frame_->IsLocalRoot());
   DCHECK(Lifecycle().GetState() >= DocumentLifecycle::kPrePaintClean);
 
-  ComputeIntersectionsContext context;
-  ComputePostLayoutIntersections({}, context);
+  {
+    ComputeIntersectionsContext context(*this);
+    ComputePostLayoutIntersections({}, context);
+  }
 
   bool needs_more_lifecycle_steps = false;
   ForAllNonThrottledLocalFrameViews(
@@ -1816,14 +1917,9 @@ bool LocalFrameView::RunPostLayoutIntersectionObserverSteps() {
         if (auto* controller = frame_view.GetFrame()
                                    .GetDocument()
                                    ->GetIntersectionObserverController()) {
-          controller->DeliverNotifications(
+          needs_more_lifecycle_steps |= controller->DeliverNotifications(
               IntersectionObserver::kDeliverDuringPostLayoutSteps);
         }
-        // If the lifecycle state changed as a result of the notifications, we
-        // should run the lifecycle again.
-        needs_more_lifecycle_steps |= frame_view.Lifecycle().GetState() <
-                                          DocumentLifecycle::kPrePaintClean ||
-                                      frame_view.NeedsLayout();
       });
 
   return needs_more_lifecycle_steps;
@@ -1920,7 +2016,6 @@ void LocalFrameView::ScheduleRelayoutOfSubtree(LayoutObject& relayout_root) {
 }
 
 bool LocalFrameView::LayoutPending() const {
-  // FIXME: This should check Document::lifecycle instead.
   return has_pending_layout_;
 }
 
@@ -2186,7 +2281,7 @@ void LocalFrameView::UpdateDocumentDraggableRegions() const {
 
   Vector<DraggableRegionValue> new_regions;
   {
-    SlotAssignmentRecalcForbiddenScope forbid_slot_recalc(*document);
+    SlotAssignmentRecalcForbiddenScope forbid_slot_recalc;
     CollectDraggableRegions(*layout_view, new_regions);
   }
   if (new_regions == document->DraggableRegions()) {
@@ -2367,9 +2462,16 @@ bool LocalFrameView::UpdateAllLifecyclePhases(DocumentUpdateReason reason) {
                 DocumentLifecycle::kPaintClean);
     });
 
-    // A required intersection observation should run throttled frames through
-    // kPrePaintClean.
     ForAllThrottledLocalFrameViews([](LocalFrameView& frame_view) {
+      // A display-lock-throttled frame skips lifecycle updates, so its child
+      // frames can't be updated either and must be display-lock throttled too.
+      if (frame_view.IsDisplayLockThrottled()) {
+        frame_view.ForAllChildLocalFrameViews([](LocalFrameView& child_view) {
+          DCHECK(child_view.IsDisplayLockThrottled());
+        });
+      }
+      // A required intersection observation should run throttled frames
+      // through kPrePaintClean.
       DCHECK(frame_view.intersection_observation_state_ != kRequired ||
              frame_view.IsDisplayLockThrottled() ||
              frame_view.Lifecycle().GetState() >=
@@ -2425,6 +2527,7 @@ void LocalFrameView::DryRunPaintingForPrerender() {
     // unlikely to reach here, just to avoid race conditions.
     return;
   }
+  BlinkLifecycleScopeWillBeScriptForbidden forbid_script;
   std::optional<PaintController> paint_controller;
   PaintTree(PaintBenchmarkMode::kNormal, paint_controller);
   return;
@@ -2502,6 +2605,9 @@ bool LocalFrameView::NotifyResizeObservers() {
 
   size_t min_depth = resize_controller->GatherObservations();
 
+  const bool is_script_forbidden =
+      ScriptForbiddenScope::IsScriptForbidden() ||
+      ScriptForbiddenScope::WillBeScriptForbidden();
   bool needs_to_repeat_lifecycle = false;
   if (min_depth != ResizeObserverController::kDepthBottom) {
     resize_controller->DeliverObservations();
@@ -2512,7 +2618,9 @@ bool LocalFrameView::NotifyResizeObservers() {
   } else if (resize_controller->SkippedObservations()) {
     // Observation depth limit reached.
     resize_controller->ClearObservations();
-    if (!resize_controller->IsLoopLimitErrorDispatched()) {
+    if (is_script_forbidden) {
+      ScheduleAnimation();
+    } else if (!resize_controller->IsLoopLimitErrorDispatched()) {
       ErrorEvent* error = ErrorEvent::Create(
           "ResizeObserver loop completed with undelivered notifications.",
           CaptureSourceLocation(frame_->DomWindow()), nullptr);
@@ -2528,6 +2636,9 @@ bool LocalFrameView::NotifyResizeObservers() {
       // re-run the lifecycle.
       needs_to_repeat_lifecycle = true;
     }
+  } else if (is_script_forbidden &&
+             resize_controller->HasPendingScriptObservations()) {
+    ScheduleAnimation();
   }
 
   return needs_to_repeat_lifecycle;
@@ -2569,11 +2680,20 @@ void LocalFrameView::PrepareForLifecycleUpdateRecursive() {
   }
 }
 
+void LocalFrameView::SetWasThrottledDuringLastLifecycleRecursive(
+    bool throttled) {
+  was_throttled_during_last_lifecycle_ = throttled;
+  ForAllChildLocalFrameViews([throttled](LocalFrameView& child) {
+    child.SetWasThrottledDuringLastLifecycleRecursive(throttled);
+  });
+}
+
 // TODO(leviw): We don't assert lifecycle information from documents in child
 // WebPluginContainerImpls.
 bool LocalFrameView::UpdateLifecyclePhases(
     DocumentLifecycle::LifecycleState target_state,
     DocumentUpdateReason reason) {
+  CHECK(!IsComputingIntersections());
   // If the lifecycle is postponed, which can happen if the inspector requests
   // it, then we shouldn't update any lifecycle phases.
   if (frame_->GetDocument() &&
@@ -2608,6 +2728,13 @@ bool LocalFrameView::UpdateLifecyclePhases(
   // states.
   if (!frame_->GetDocument()->IsActive())
     return false;
+
+  if (target_state >= DocumentLifecycle::kPrePaintClean &&
+      !throttle_child_frames_) {
+    // Assume every frame in this local root was throttled until it actually
+    // completes pre-paint below.
+    SetWasThrottledDuringLastLifecycleRecursive(true);
+  }
 
   // If we're throttling and we aren't required to run the IntersectionObserver
   // steps, then we don't need to update lifecycle phases. The throttling status
@@ -2716,9 +2843,10 @@ cc::PropertyChangeForcesCommitCriteria LocalFrameView::ForceCommitCriteria()
 void LocalFrameView::UpdateLifecyclePhasesInternal(
     DocumentLifecycle::LifecycleState target_state,
     DocumentUpdateReason reason) {
-  // TODO(https://crbug.com/1196853): Switch to ScriptForbiddenScope once
+  // TODO(crbug.com/40055486): Switch to ScriptForbiddenScope once
   // failures are fixed.
-  BlinkLifecycleScopeWillBeScriptForbidden forbid_script;
+  std::optional<BlinkLifecycleScopeWillBeScriptForbidden> forbid_script(
+      std::in_place);
 
   // RunPostLayoutSnapshotClientSteps must not run more than once.
   bool should_run_post_layout_snapshot_client_steps = true;
@@ -2727,6 +2855,44 @@ void LocalFrameView::UpdateLifecyclePhasesInternal(
   bool should_run_container_query_list_steps = true;
 
   auto old_force_commit_criteria = ForceCommitCriteria();
+
+  // Runs `func` on every non-throttled local frame view, pausing this
+  // function's script-forbidden scope while preserving any outer
+  // script-forbidden scope. Returns true if `func` returned true for any of
+  // them, meaning the lifecycle needs to be repeated.
+  auto run_with_script_allowed = [this, &forbid_script](auto func) -> bool {
+    const bool should_preserve =
+        RuntimeEnabledFeatures::PreserveScriptForbiddenInLifecycleEnabled();
+    std::optional<ScriptForbiddenScope::AllowUserAgentScript> allow_script;
+    if (should_preserve) {
+      forbid_script.reset();
+    } else {
+      allow_script.emplace();
+    }
+    absl::Cleanup reenter = [&] {
+      if (should_preserve) {
+        forbid_script.emplace();
+      }
+    };
+    base::AutoReset<DocumentLifecycle::LifecycleState> saved_target_state(
+        &target_state_, DocumentLifecycle::kUninitialized);
+    bool result = false;
+    ForAllNonThrottledLocalFrameViews(
+        [&func, &result](LocalFrameView& frame_view) {
+          // Allow synchronous style and layout updates from script running
+          // inside the callback while keeping throttling enabled during the
+          // frame traversal itself (see AllowThrottlingScope).
+          std::optional<DisallowThrottlingScope> disallow_throttling;
+          if (RuntimeEnabledFeatures::
+                  DisallowThrottlingDuringLifecycleScriptEnabled()) {
+            disallow_throttling.emplace(frame_view);
+          }
+          if (func(frame_view)) {
+            result = true;
+          }
+        });
+    return result;
+  };
 
   // Run style, layout, compositing, and prepaint lifecycle phases, followed by
   // post-layout steps (such as post-layout intersection observations, resize
@@ -2810,9 +2976,9 @@ void LocalFrameView::UpdateLifecyclePhasesInternal(
     // error event was dispatched (requiring another pass to update any dirtied
     // state, gather deeper observations, or check for skipped observations), or
     // if anchor position fallback updates invalidated layout;
-    // RunPostLayoutIntersectionObserverSteps will return true if any
-    // observations led to content-visibility intersection changing visibility
-    // state synchronously (which happens on the first intersection
+    // RunPostLayoutIntersectionObserverSteps returns true if any post-layout
+    // intersection notifications were delivered (e.g., content-visibility
+    // intersection changing visibility state synchronously on the first
     // observation of a context).
     //
     // Note that we run the content-visibility intersection observation first.
@@ -2830,20 +2996,27 @@ void LocalFrameView::UpdateLifecyclePhasesInternal(
     if (needs_to_repeat_lifecycle)
       continue;
 
-    {
-      ScriptForbiddenScope::AllowUserAgentScript allow_script;
-      base::AutoReset<DocumentLifecycle::LifecycleState> saved_target_state(
-          &target_state_, DocumentLifecycle::kUninitialized);
-
-      ForAllNonThrottledLocalFrameViews(
-          [&needs_to_repeat_lifecycle,
-           &target_state](LocalFrameView& frame_view) {
-            bool result = frame_view.RunResizeObserverSteps(target_state);
-            needs_to_repeat_lifecycle = needs_to_repeat_lifecycle || result;
-          });
+    // Clear privacy-sensitive state (such as autofill previews on form controls
+    // and the installed state on <install> elements) of elements that entered a
+    // canvas subtree. That updates their user-agent shadow trees, which can
+    // mutate the DOM, move focus, and run script, so it can't be done during
+    // style recalc. It must happen before paint, so that sensitive state is
+    // never painted into a canvas. See
+    // Document::ScheduleClearSensitiveStateForCanvas().
+    if (run_with_script_allowed([](LocalFrameView& frame_view) {
+          return frame_view.frame_->GetDocument()
+              ->ClearScheduledSensitiveStateForCanvas();
+        })) {
+      if (RuntimeEnabledFeatures::RunSnapshotPostLayoutStateStepsEnabled()) {
+        should_run_post_layout_snapshot_client_steps = true;
+      }
+      continue;
     }
+
     // Only run the rest of the steps here if resize observer is done.
-    if (needs_to_repeat_lifecycle) {
+    if (run_with_script_allowed([target_state](LocalFrameView& frame_view) {
+          return frame_view.RunResizeObserverSteps(target_state);
+        })) {
       if (RuntimeEnabledFeatures::RunSnapshotPostLayoutStateStepsEnabled()) {
         should_run_post_layout_snapshot_client_steps = true;
       }
@@ -2859,25 +3032,19 @@ void LocalFrameView::UpdateLifecyclePhasesInternal(
     if (should_run_container_query_list_steps &&
         RuntimeEnabledFeatures::ElementMatchContainerEnabled()) {
       should_run_container_query_list_steps = false;
-      ScriptForbiddenScope::AllowUserAgentScript allow_script;
-      base::AutoReset<DocumentLifecycle::LifecycleState> saved_target_state(
-          &target_state_, DocumentLifecycle::kUninitialized);
-      ForAllNonThrottledLocalFrameViews(
-          [&needs_to_repeat_lifecycle](LocalFrameView& frame_view) {
-            bool result = frame_view.RunContainerQueryListSteps();
-            needs_to_repeat_lifecycle = needs_to_repeat_lifecycle || result;
-          });
-    }
-    if (needs_to_repeat_lifecycle) {
-      if (RuntimeEnabledFeatures::RunSnapshotPostLayoutStateStepsEnabled()) {
-        should_run_post_layout_snapshot_client_steps = true;
+      if (run_with_script_allowed([](LocalFrameView& frame_view) {
+            return frame_view.RunContainerQueryListSteps();
+          })) {
+        if (RuntimeEnabledFeatures::RunSnapshotPostLayoutStateStepsEnabled()) {
+          should_run_post_layout_snapshot_client_steps = true;
+        }
+        continue;
       }
-      continue;
     }
 
     // ViewTransition mutates the tree and mirrors post layout transform for
-    // transitioning elements to UA created elements. This may dirty
-    // style/layout requiring another lifecycle update.
+    // transitioning elements to UA created elements. This may dirty style,
+    // layout, or paint properties requiring another lifecycle update.
     needs_to_repeat_lifecycle = RunViewTransitionSteps(target_state);
     if (!needs_to_repeat_lifecycle)
       break;
@@ -2988,31 +3155,32 @@ bool LocalFrameView::RunViewTransitionSteps(
   bool re_run_lifecycle = false;
   ForAllNonThrottledLocalFrameViews(
       [&re_run_lifecycle, target_state](LocalFrameView& frame_view) {
-        const auto* document = frame_view.GetFrame().GetDocument();
-        if (!document)
+        if (re_run_lifecycle) {
+          // If a view transition invalidated style/layout (possibly in another
+          // frame), rerun the lifecycle before processing any more frames or
+          // transitions.
           return;
+        }
+        const auto* document = frame_view.GetFrame().GetDocument();
+        if (!document) {
+          return;
+        }
 
         DCHECK_GE(document->Lifecycle().GetState(),
                   DocumentLifecycle::kPrePaintClean);
-        bool frame_is_dirty = false;
         ViewTransitionUtils::ForEachTransition(
             *document, [&](ViewTransition& transition) {
-              if (frame_is_dirty) {
-                // If a view transition invalidated style/layout, we need to
-                // rerun the lifecycle before processing any more transitions
-                // in this document.
+              if (re_run_lifecycle) {
                 return;
               }
               if (target_state == DocumentLifecycle::kPaintClean) {
-                transition.RunViewTransitionStepsDuringMainFrame();
+                re_run_lifecycle =
+                    transition.RunViewTransitionStepsDuringMainFrame();
               } else {
-                transition.RunViewTransitionStepsOutsideMainFrame();
+                re_run_lifecycle =
+                    transition.RunViewTransitionStepsOutsideMainFrame();
               }
-              frame_is_dirty = document->Lifecycle().GetState() <
-                                   DocumentLifecycle::kPrePaintClean ||
-                               frame_view.NeedsLayout();
             });
-        re_run_lifecycle |= frame_is_dirty;
       });
 
   return re_run_lifecycle;
@@ -3046,6 +3214,13 @@ bool LocalFrameView::RunContainerQueryListSteps() {
   if (ContainerQueryListController* controller =
           ContainerQueryListController::FromIfExists(
               *GetFrame().GetDocument())) {
+    if (ScriptForbiddenScope::IsScriptForbidden() ||
+        ScriptForbiddenScope::WillBeScriptForbidden()) {
+      if (controller->HasPendingChanges()) {
+        ScheduleAnimation();
+      }
+      return false;
+    }
     return controller->NotifyChanges();
   }
   return false;
@@ -3107,17 +3282,14 @@ bool LocalFrameView::RunStyleAndLayoutLifecyclePhases(
     return false;
 
   // Now we can run post layout steps in preparation for further phases.
-  ForAllNonThrottledLocalFrameViews([](LocalFrameView& frame_view) {
-    frame_view.PerformScrollAnchoringAdjustments();
-  });
-
   {
-    SlotAssignmentRecalcForbiddenScope forbid_slot_recalc(
-        *frame_->GetDocument());
+    SlotAssignmentRecalcForbiddenScope forbid_slot_recalc;
+    ForAllNonThrottledLocalFrameViews([](LocalFrameView& frame_view) {
+      frame_view.PerformScrollAnchoringAdjustments();
+    });
     ExecutePendingSnapUpdates();
+    ExecutePendingScrollMarkerSelectionUpdates();
   }
-
-  ExecutePendingScrollMarkerSelectionUpdates();
 
   ProcessDeferredScrollEvents();
 
@@ -3152,6 +3324,7 @@ bool LocalFrameView::RunCompositingInputsLifecyclePhase(
   // TODO(pdr): This descendant dependent treewalk should be integrated into
   // the prepaint tree walk.
   {
+    SlotAssignmentRecalcForbiddenScope forbid_slot_recalc;
 #if DCHECK_IS_ON()
     SetIsUpdatingDescendantDependentFlags(true);
 #endif
@@ -3191,6 +3364,10 @@ bool LocalFrameView::RunPrePaintLifecyclePhase(
     DocumentLifecycle::LifecycleState target_state) {
   TRACE_EVENT0("blink,benchmark", "LocalFrameView::RunPrePaintLifecyclePhase");
 
+  if (!throttle_child_frames_) {
+    SetWasThrottledDuringLastLifecycleRecursive(true);
+  }
+
   ForAllNonThrottledLocalFrameViews(
       [](LocalFrameView& frame_view) {
         frame_view.Lifecycle().AdvanceTo(DocumentLifecycle::kInPrePaint);
@@ -3206,10 +3383,9 @@ bool LocalFrameView::RunPrePaintLifecyclePhase(
             if (layout_view->ShouldCheckForPaintInvalidation()) {
               owner->SetShouldCheckForPaintInvalidation();
             }
-            PrePaintSubtreeWalkReasons reasons =
-                CrossFramePrePaintSubtreeWalkReasons(base::Union(
-                    layout_view->GetPrePaintSubtreeWalkReasons(),
-                    layout_view->GetDescendantPrePaintSubtreeWalkReasons()));
+            PrePaintSubtreeWalkReasons reasons = base::Union(
+                layout_view->GetPrePaintSubtreeWalkReasons(),
+                layout_view->GetDescendantPrePaintSubtreeWalkReasons());
             if (!reasons.empty()) {
               owner->SetDescendantNeedsPrePaintSubtreeWalk(reasons);
             }
@@ -3220,6 +3396,7 @@ bool LocalFrameView::RunPrePaintLifecyclePhase(
       kPostOrder);
 
   {
+    SlotAssignmentRecalcForbiddenScope forbid_slot_recalc;
     SCOPED_UMA_AND_UKM_TIMER(GetMetricsAggregator(),
                              LocalFrameMetricsAggregator::kPrePaint);
 
@@ -3237,6 +3414,7 @@ bool LocalFrameView::RunPrePaintLifecyclePhase(
   }
 
   ForAllNonThrottledLocalFrameViews([](LocalFrameView& frame_view) {
+    frame_view.was_throttled_during_last_lifecycle_ = false;
     frame_view.Lifecycle().AdvanceTo(DocumentLifecycle::kPrePaintClean);
   });
 
@@ -3254,6 +3432,7 @@ bool LocalFrameView::AnyFrameIsPrintingOrPaintingPreview() {
 }
 
 void LocalFrameView::RunPaintLifecyclePhase(PaintBenchmarkMode benchmark_mode) {
+  CHECK(!IsComputingIntersections());
   DCHECK(ScriptForbiddenScope::WillBeScriptForbidden());
   DCHECK(LocalFrameTreeAllowsThrottling());
   TRACE_EVENT0("blink,benchmark", "LocalFrameView::RunPaintLifecyclePhase");
@@ -3265,6 +3444,7 @@ void LocalFrameView::RunPaintLifecyclePhase(PaintBenchmarkMode benchmark_mode) {
 
   bool needed_full_update = false;
   {
+    SlotAssignmentRecalcForbiddenScope forbid_slot_recalc;
     // paint_controller will be constructed when PaintTree repaints, and will
     // be destructed after PushPaintArtifactToCompositor.
     std::optional<PaintController> paint_controller;
@@ -3503,6 +3683,10 @@ void LocalFrameView::PaintTree(
 
     // Draw the WebXR DOM overlay if present.
     if (PaintLayer* full_screen_layer = GetXROverlayLayer()) {
+      PaintController::ScopedFrameOrigin xr_frame_origin(
+          *paint_controller,
+          PaintFrameSecurityOriginForFrame(
+              *full_screen_layer->GetLayoutObject().GetFrame()));
       PaintLayerPainter(*full_screen_layer).Paint(graphics_context);
     } else {
       PaintFrame(graphics_context);
@@ -3565,17 +3749,11 @@ const cc::Layer* LocalFrameView::RootCcLayer() const {
 
 void LocalFrameView::PushPaintArtifactToCompositor(bool repainted) {
   TRACE_EVENT0("blink", "LocalFrameView::pushPaintArtifactToCompositor");
-  if (!frame_->GetSettings()->GetAcceleratedCompositingEnabled()) {
-    if (paint_artifact_compositor_) {
-      paint_artifact_compositor_->WillBeRemovedFromFrame();
-      paint_artifact_compositor_ = nullptr;
-    }
+  Page* page = GetFrame().GetPage();
+  if (!page || !page->DoesComposite()) {
+    CHECK(!paint_artifact_compositor_);
     return;
   }
-
-  Page* page = GetFrame().GetPage();
-  if (!page)
-    return;
 
   if (!paint_artifact_compositor_) {
     paint_artifact_compositor_ = MakeGarbageCollected<PaintArtifactCompositor>(
@@ -3704,9 +3882,9 @@ void LocalFrameView::UpdateStyleAndLayoutIfNeededRecursive() {
   // TODO(rendering-core) This currently runs the entire lifecycle on plugin
   // WebViews. We should have a way to only run these other Documents to the
   // same lifecycle stage as this frame.
-  for (const auto& plugin : plugins_) {
-    plugin->UpdateAllLifecyclePhases();
-  }
+  ForAllPlugins([](WebPluginContainerImpl& plugin) {
+    plugin.UpdateAllLifecyclePhases();
+  });
   CheckDoesNotNeedLayout();
 
   // FIXME: Calling layout() shouldn't trigger script execution or have any
@@ -3772,7 +3950,7 @@ void LocalFrameView::UpdateStyleAndLayout() {
       delay_scroll_offset_clamp_scope;
   if (auto_size_info_ &&
       RuntimeEnabledFeatures::AutoSizeUsesScrollWidthForOverflowEnabled()) {
-    delay_scroll_offset_clamp_scope.emplace();
+    delay_scroll_offset_clamp_scope.emplace(*this);
   }
 
   gfx::Size visual_viewport_size =
@@ -3780,9 +3958,10 @@ void LocalFrameView::UpdateStyleAndLayout() {
 
   bool did_layout = false;
   {
-    // Script is allowed during the initial style and layout as we will rerun
-    // at least once more if anything was invalidated.
-    ScriptForbiddenScope::AllowUserAgentScript allow_script;
+    std::optional<ScriptForbiddenScope::AllowUserAgentScript> allow_script;
+    if (!RuntimeEnabledFeatures::PreserveScriptForbiddenInLifecycleEnabled()) {
+      allow_script.emplace();
+    }
     did_layout = UpdateStyleAndLayoutInternal();
   }
 
@@ -3861,23 +4040,33 @@ void LocalFrameView::UpdateStyleAndLayout() {
 }
 
 bool LocalFrameView::UpdateStyleAndLayoutInternal() {
-  PostStyleUpdateScope post_style_update_scope(*frame_->GetDocument());
+  Document& document = *frame_->GetDocument();
+  PostStyleUpdateScope post_style_update_scope(document);
+  // Layout can attach boxes whose containment eligibility was deferred until
+  // layout (such as ::scroll-marker pseudo-elements).
+  DisplayLockDocumentState::ValidationLoopScope post_layout_validation(
+      document);
 
   bool layout_updated = false;
 
   do {
     {
-      frame_->GetDocument()->UpdateStyleAndLayoutTreeForThisDocument();
+      document.UpdateStyleAndLayoutTreeForThisDocument();
 
       // Update style for all embedded SVG documents underneath this frame, so
       // that intrinsic size computation for any embedded objects has up-to-date
-      // information before layout.
-      ForAllChildLocalFrameViews([](LocalFrameView& view) {
-        Document& document = *view.GetFrame().GetDocument();
-        if (document.IsSVGDocument()) {
-          document.UpdateStyleAndLayoutTreeForThisDocument();
-        }
-      });
+      // information before layout. Skip on containment validation retries so
+      // child SVG documents are not re-styled while their pass-1 pending
+      // animation updates are still queued in `post_style_update_scope`.
+      if (!document.GetDisplayLockDocumentState()
+               .InContainmentValidationRetry()) {
+        ForAllChildLocalFrameViews([](LocalFrameView& view) {
+          Document& child_document = *view.GetFrame().GetDocument();
+          if (child_document.IsSVGDocument()) {
+            child_document.UpdateStyleAndLayoutTreeForThisDocument();
+          }
+        });
+      }
     }
 
     UpdateCanCompositeBackgroundAttachmentFixed();
@@ -3888,7 +4077,12 @@ bool LocalFrameView::UpdateStyleAndLayoutInternal() {
       UpdateLayout();
       layout_updated = true;
     }
-  } while (post_style_update_scope.Apply());
+    // Intentionally short-circuit `post_style_update_scope.Apply()` while
+    // post-layout containment validation needs another pass: `Apply()` commits
+    // animations on the final styles and latches `ApplyPseudo()` so subsequent
+    // pending `::backdrop` updates would be dropped.
+  } while (post_layout_validation.ValidateAndContinue() ||
+           post_style_update_scope.Apply());
 
   return layout_updated;
 }
@@ -4306,6 +4500,30 @@ void LocalFrameView::RemoveScrollableAreaWithScrollNode(
   scrollable_areas_with_scroll_node_.erase(&scrollable_area);
 }
 
+void LocalFrameView::BeginDelayScrollOffsetClamp() {
+  CHECK(delay_scroll_offset_clamp_count_ > 0 ||
+        needs_scroll_offset_clamp_list_.empty())
+      << "Scrollable areas are waiting to be clamped while no "
+         "DelayScrollOffsetClampScope is alive, so nothing will clamp them";
+  ++delay_scroll_offset_clamp_count_;
+}
+
+HeapVector<Member<PaintLayerScrollableArea>>
+LocalFrameView::EndDelayScrollOffsetClamp() {
+  CHECK_GT(delay_scroll_offset_clamp_count_, 0);
+  HeapVector<Member<PaintLayerScrollableArea>> areas_to_clamp;
+  --delay_scroll_offset_clamp_count_;
+  if (delay_scroll_offset_clamp_count_ == 0) {
+    areas_to_clamp.swap(needs_scroll_offset_clamp_list_);
+  }
+  return areas_to_clamp;
+}
+
+void LocalFrameView::AddNeedsScrollOffsetClamp(
+    PaintLayerScrollableArea& scrollable_area) {
+  needs_scroll_offset_clamp_list_.push_back(&scrollable_area);
+}
+
 void LocalFrameView::AttachToLayout() {
   CHECK(!IsAttached());
 #if DCHECK_IS_ON()
@@ -4349,6 +4567,7 @@ void LocalFrameView::DetachFromLayout() {
   CHECK(IsAttached());
   SetParentVisible(false);
   SetAttached(false);
+  GetFrame().SetIsInCanvasSubtree(false);
 
   // We may need update paint properties in detached frame subtree for printing.
   // See UpdateLifecyclePhasesForPrinting().
@@ -4359,6 +4578,12 @@ void LocalFrameView::DetachFromLayout() {
 }
 
 void LocalFrameView::AddPlugin(WebPluginContainerImpl* plugin) {
+  // Mutating `plugins_` while iterating it (e.g., via lazy slot assignment
+  // recalc detaching a plugin during lifecycle updates) can rehash the set and
+  // invalidate active iterators.
+  if (RuntimeEnabledFeatures::LocalFrameViewCheckPluginsIterationEnabled()) {
+    CHECK_EQ(plugins_iteration_count_, 0);
+  }
   DCHECK(!plugins_.Contains(plugin));
   plugins_.insert(plugin);
   plugin->UpdateRenderThrottlingStatus(
@@ -4366,6 +4591,10 @@ void LocalFrameView::AddPlugin(WebPluginContainerImpl* plugin) {
 }
 
 void LocalFrameView::RemovePlugin(WebPluginContainerImpl* plugin) {
+  // See comment in `AddPlugin()`.
+  if (RuntimeEnabledFeatures::LocalFrameViewCheckPluginsIterationEnabled()) {
+    CHECK_EQ(plugins_iteration_count_, 0);
+  }
   DCHECK(plugins_.Contains(plugin));
   plugins_.erase(plugin);
 }
@@ -4454,7 +4683,7 @@ void LocalFrameView::PropagateFrameRectsInternal() {
 
 void LocalFrameView::PropagateFrameRectsRecursively() {
   CHECK(RuntimeEnabledFeatures::AvoidEmbeddedContentViewLocationEnabled());
-  SlotAssignmentRecalcForbiddenScope forbid_slot_recalc(*frame_->GetDocument());
+  SlotAssignmentRecalcForbiddenScope forbid_slot_recalc;
   if (NeedsFrameRectPropagation()) {
     PropagateFrameRects();
   }
@@ -4734,6 +4963,8 @@ void LocalFrameView::PaintOutsideOfLifecycle(GraphicsContext& context,
 
   UpdateAllLifecyclePhasesExceptPaint(DocumentUpdateReason::kPrinting);
 
+  BlinkLifecycleScopeWillBeScriptForbidden forbid_script;
+
   SCOPED_UMA_AND_UKM_TIMER(GetMetricsAggregator(),
                            LocalFrameMetricsAggregator::kPaint);
 
@@ -4931,12 +5162,12 @@ void LocalFrameView::Hide() {
 
 int LocalFrameView::ViewportWidth() const {
   int viewport_width = GetLayoutSize().width();
-  return AdjustForAbsoluteZoom::AdjustInt(viewport_width, GetLayoutView());
+  return absolute_zoom::AdjustInt(viewport_width, *GetLayoutView());
 }
 
 int LocalFrameView::ViewportHeight() const {
   int viewport_height = GetLayoutSize().height();
-  return AdjustForAbsoluteZoom::AdjustInt(viewport_height, GetLayoutView());
+  return absolute_zoom::AdjustInt(viewport_height, *GetLayoutView());
 }
 
 ScrollableArea* LocalFrameView::GetScrollableArea() {
@@ -5104,6 +5335,20 @@ void LocalFrameView::CrossOriginToNearestMainFrameChanged() {
 }
 
 void LocalFrameView::CrossOriginToParentFrameChanged() {
+  if (RuntimeEnabledFeatures::
+          SvgResourceSubtreePreventSvgFilterPaintEnabled()) {
+    // Invalidate any enclosing SVG resources (such as `<feImage>`) across local
+    // frame boundaries so cached SVG filter records are rebuilt with the
+    // updated cross-origin status.
+    LayoutEmbeddedContent* owner = GetFrame().OwnerLayoutObject();
+    while (owner) {
+      LayoutSVGResourceContainer::InvalidateAncestorChainResources(
+          *owner, /*needs_layout=*/false);
+      LocalFrame* frame = owner->GetFrame();
+      owner = frame ? frame->OwnerLayoutObject() : nullptr;
+    }
+  }
+
   auto invalidate_subtree = [](auto& self, LocalFrameView& view) -> void {
     if (auto* owner = view.GetFrame().OwnerLayoutObject()) {
       if (PaintLayer* owner_layer = owner->Layer()) {
@@ -5122,11 +5367,8 @@ void LocalFrameView::CrossOriginToParentFrameChanged() {
       }
       view.ScheduleVisualUpdateForPaintInvalidationIfNeeded();
     }
-    view.ForAllChildLocalFrameViews([&self](LocalFrameView& child_view) {
-      if (HasSameOriginLocalParentFrame(child_view.GetFrame())) {
-        self(self, child_view);
-      }
-    });
+    view.ForAllChildLocalFrameViews(
+        [&self](LocalFrameView& child_view) { self(self, child_view); });
   };
   invalidate_subtree(invalidate_subtree, *this);
 }
@@ -5269,6 +5511,9 @@ LocalFrameView::GetIntersectionObservationFlags(
       // which is hidden in the parent document, thus not running lifecycle
       // updates. It applies to the entire frame tree.
       IntersectionObservation::kIgnoreDelay,
+      // If an ancestor frame is detached from layout, descendant frames are
+      // also detached from layout.
+      IntersectionObservation::kAncestorFrameIsDetachedFromLayout,
   };
   auto flags = base::Intersection(parent_flags, kInheritedFlags);
 
@@ -5284,13 +5529,10 @@ LocalFrameView::GetIntersectionObservationFlags(
     flags.Put(IntersectionObservation::kAncestorFrameIsDetachedFromLayout);
   }
 
-  // If this is true, then we skipped lifecycle update work and we should not
-  // try to do any geometry computation, but should still queue degenerate
-  // "not intersecting" notifications for any observations that were previously
-  // intersecting.
-  if (RuntimeEnabledFeatures::
-          StaleIntersectionGeometryForThrottledFramesEnabled() &&
-      intersection_observation_state_ != kRequired && CanThrottleRendering()) {
+  // If this frame skipped the last lifecycle update because it (or an
+  // ancestor) was throttled, do not compute geometry; instead queue degenerate
+  // "not intersecting" notifications for previously intersecting observations.
+  if (was_throttled_during_last_lifecycle_) {
     flags.Put(IntersectionObservation::kStaleGeometry);
   }
 
@@ -5375,14 +5617,21 @@ void LocalFrameView::UpdateRenderThrottlingStatus(bool hidden_for_throttling,
   if (was_throttled != CanThrottleRendering())
     RenderThrottlingStatusChanged();
 
+  if (was_display_locked != IsDisplayLockThrottled()) {
+    auto lifecycle_observers = lifecycle_observers_;
+    for (const auto& observer : lifecycle_observers) {
+      observer.key->DisplayLockedStateChanged(*this);
+    }
+  }
+
   if (was_hidden != IsHiddenForThrottling() ||
       was_subtree_throttled != IsSubtreeThrottled() ||
       was_display_locked != IsDisplayLockThrottled()) {
-    for (const auto& plugin : plugins_) {
-      plugin->UpdateRenderThrottlingStatus(IsHiddenForThrottling(),
-                                           IsSubtreeThrottled(),
-                                           IsDisplayLockThrottled());
-    }
+    ForAllPlugins([this](WebPluginContainerImpl& plugin) {
+      plugin.UpdateRenderThrottlingStatus(IsHiddenForThrottling(),
+                                          IsSubtreeThrottled(),
+                                          IsDisplayLockThrottled());
+    });
   }
 }
 
@@ -5434,22 +5683,34 @@ void LocalFrameView::BeginLifecycleUpdates() {
   // This is enabled only when the document loading is regular HTML served
   // over HTTP/HTTPs. And only defer commits once. This method gets called
   // multiple times, and we do not want to defer a second time if we have
-  // already done so once and resumed commits already.
-  if (WillDoPaintHoldingForFCP()) {
-    have_deferred_main_frame_commits_ = true;
-    int commit_delay_ms = kCommitDelayDefaultInMs;
-    if (base::FeatureList::IsEnabled(
-            blink::features::kInitialWebUISurfaceSync) &&
-        GetFrame().Client() && GetFrame().Client()->IsForInitialWebUI()) {
-      // Extend the standard deferral limit specifically for initial WebUI
-      // frames which is expected to take more time.
-      commit_delay_ms = static_cast<int>(
-          blink::features::kInitialWebUISurfaceSyncRendererCommitDelayInMs
-              .Get());
+  // already done so once and resumed commits already, or if a view transition
+  // took the place of paint holding for the first render.
+  if (!have_deferred_main_frame_commits_) {
+    if (WillDoPaintHoldingForFCP()) {
+      have_deferred_main_frame_commits_ = true;
+      int commit_delay_ms = kCommitDelayDefaultInMs;
+      if (base::FeatureList::IsEnabled(
+              blink::features::kInitialWebUISurfaceSync) &&
+          GetFrame().Client() && GetFrame().Client()->IsForInitialWebUI()) {
+        // Extend the standard deferral limit specifically for initial WebUI
+        // frames which is expected to take more time.
+        commit_delay_ms = static_cast<int>(
+            blink::features::kInitialWebUISurfaceSyncRendererCommitDelayInMs
+                .Get());
+      }
+      chrome_client.StartDeferringCommits(
+          GetFrame(), base::Milliseconds(commit_delay_ms),
+          cc::PaintHoldingReason::kFirstContentfulPaint);
+    } else if (GetFrame().IsOutermostMainFrame()) {
+      // If a view transition is active, it owns the first render (paint holding
+      // is disallowed meanwhile), so consume the one-shot paint holding
+      // opportunity. Otherwise a later call to this method would start
+      // deferring commits after the first render.
+      Document* document = GetFrame().GetDocument();
+      if (document && ViewTransitionUtils::GetTransition(*document)) {
+        have_deferred_main_frame_commits_ = true;
+      }
     }
-    chrome_client.StartDeferringCommits(
-        GetFrame(), base::Milliseconds(commit_delay_ms),
-        cc::PaintHoldingReason::kFirstContentfulPaint);
   }
 
   chrome_client.BeginLifecycleUpdates(GetFrame());
@@ -5550,10 +5811,6 @@ void LocalFrameView::ResetMetricsAggregatorForTesting() {
 }
 
 void LocalFrameView::MaybeStopDeferringCommitsWithoutContentfulPaint() {
-  if (!RuntimeEnabledFeatures::
-          ReleasePaintHoldingWithoutContentfulPaintEnabled()) {
-    return;
-  }
   if (!frame_->IsMainFrame()) {
     return;
   }
@@ -5931,28 +6188,52 @@ bool LocalFrameView::RemovePendingOpacityUpdate(const LayoutObject& object) {
 
 bool LocalFrameView::ExecuteAllPendingUpdates() {
   DCHECK(GetFrame().IsLocalRoot() || !IsAttached());
+  // Copy to a local weak set before iterating, since executing an update may
+  // detach layout objects and mutate the pending updates set.
+  auto take_as_weak_set = [](GCedHeapHashSet<Member<LayoutObject>>& updates) {
+    HeapHashSet<WeakMember<LayoutObject>> result;
+    result.ReserveCapacityForSize(updates.size());
+    for (LayoutObject* object : updates) {
+      result.insert(object);
+    }
+    updates.clear();
+    return result;
+  };
   bool updated = false;
-  ForAllNonThrottledLocalFrameViews([&updated](LocalFrameView& frame_view) {
+  ForAllNonThrottledLocalFrameViews([&updated, &take_as_weak_set](
+                                        LocalFrameView& frame_view) {
     if (frame_view.pending_opacity_updates_ &&
         !frame_view.pending_opacity_updates_->empty()) {
-      for (LayoutObject* object : *frame_view.pending_opacity_updates_) {
+      for (const WeakMember<LayoutObject>& weak_object :
+           take_as_weak_set(*frame_view.pending_opacity_updates_)) {
+        LayoutObject* object = LayoutObject::GetWeak(weak_object);
+        if (!object ||
+            !PaintPropertyTreeBuilder::CanDoDeferredOpacityNodeUpdate(
+                *object)) {
+          continue;
+        }
         DCHECK(
             !DisplayLockUtilities::LockedAncestorPreventingPrePaint(*object));
         PaintPropertyTreeBuilder::DirectlyUpdateOpacityValue(*object);
+        updated = true;
       }
-      updated = true;
-      frame_view.pending_opacity_updates_->clear();
     }
     if (frame_view.pending_transform_updates_ &&
         !frame_view.pending_transform_updates_->empty()) {
-      for (LayoutObject* object : *frame_view.pending_transform_updates_) {
+      for (const WeakMember<LayoutObject>& weak_object :
+           take_as_weak_set(*frame_view.pending_transform_updates_)) {
+        LayoutObject* object = LayoutObject::GetWeak(weak_object);
+        if (!object ||
+            !PaintPropertyTreeBuilder::CanDoDeferredTransformNodeUpdate(
+                *object)) {
+          continue;
+        }
         DCHECK(
             !DisplayLockUtilities::LockedAncestorPreventingPrePaint(*object));
         PaintPropertyTreeBuilder::DirectlyUpdateTransformMatrix(*object);
+        frame_view.SetIntersectionObservationState(kDesired);
+        updated = true;
       }
-      updated = true;
-      frame_view.SetIntersectionObservationState(kDesired);
-      frame_view.pending_transform_updates_->clear();
     }
   });
   return updated;
@@ -5997,15 +6278,22 @@ bool LocalFrameView::HasPendingStickyUpdate(
 }
 
 void LocalFrameView::ExecutePendingStickyUpdates() {
-  if (pending_sticky_updates_) {
+  if (pending_sticky_updates_ && !pending_sticky_updates_->empty()) {
     UseCounter::Count(frame_->GetDocument(), WebFeature::kPositionSticky);
+
+    // Move to a local set before iterating, since updating sticky constraints
+    // may detach layout objects and mutate `pending_sticky_updates_`.
+    HeapHashSet<Member<PaintLayerScrollableArea>> sticky_updates;
+    pending_sticky_updates_->swap(sticky_updates);
 
     // Iteration order of the scrollable-areas doesn't matter as
     // sticky-positioned objects are contained within each scrollable-area.
-    for (PaintLayerScrollableArea* scrollable_area : *pending_sticky_updates_) {
+    for (PaintLayerScrollableArea* scrollable_area : sticky_updates) {
+      if (!scrollable_area->GetLayoutBox()) {
+        continue;
+      }
       scrollable_area->UpdateAllStickyConstraints();
     }
-    pending_sticky_updates_->clear();
   }
 }
 
@@ -6097,13 +6385,21 @@ void LocalFrameView::RemovePendingScrollMarkerSelectionUpdate(
 }
 
 void LocalFrameView::ExecutePendingScrollMarkerSelectionUpdates() {
-  if (pending_scroll_marker_selection_updates_) {
-    for (const auto& update : *pending_scroll_marker_selection_updates_) {
+  if (pending_scroll_marker_selection_updates_ &&
+      !pending_scroll_marker_selection_updates_->empty()) {
+    // Move to a local map before iterating, since scrolling a marker into view
+    // may detach layout objects and mutate
+    // `pending_scroll_marker_selection_updates_`.
+    HeapHashMap<Member<ScrollMarkerGroupPseudoElement>, bool> selection_updates;
+    pending_scroll_marker_selection_updates_->swap(selection_updates);
+    for (const auto& update : selection_updates) {
       ScrollMarkerGroupPseudoElement* scroll_marker_group = update.key;
+      if (!scroll_marker_group->GetLayoutBox()) {
+        continue;
+      }
       scroll_marker_group->ScrollSelectedIntoView(
           /*apply_snap_alignment*/ update.value);
     }
-    pending_scroll_marker_selection_updates_->clear();
   }
 }
 

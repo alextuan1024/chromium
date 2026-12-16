@@ -6,6 +6,7 @@
 #define CONTENT_WEB_TEST_BROWSER_WEB_TEST_SHELL_PLATFORM_DELEGATE_H_
 
 #include "base/memory/raw_ptr.h"
+#include "base/memory/scoped_refptr.h"
 #include "build/build_config.h"
 #include "content/shell/browser/shell_platform_delegate.h"
 
@@ -39,6 +40,9 @@ class WebTestShellPlatformDelegate : public ShellPlatformDelegate {
                                 bool user_gesture,
                                 bool last_unlocked_by_target) override;
   bool ShouldAllowRunningInsecureContent(Shell* shell) override;
+  void RunFileChooser(RenderFrameHost* render_frame_host,
+                      scoped_refptr<FileSelectListener> listener,
+                      const blink::mojom::FileChooserParams& params) override;
   bool DestroyShell(Shell* shell) override;
   void ResizeWebContent(Shell* shell, const gfx::Size& content_size) override;
 #if BUILDFLAG(IS_MAC)
@@ -60,7 +64,7 @@ class WebTestShellPlatformDelegate : public ShellPlatformDelegate {
   struct WebTestShellData;
 
   // Holds an instance of WebTestShellData for each Shell.
-  base::flat_map<Shell*, WebTestShellData> web_test_shell_data_map_;
+  base::flat_map<raw_ptr<Shell>, WebTestShellData> web_test_shell_data_map_;
 
   // Data held in ShellPlatformDelegate that is shared between all Shells. This
   // is created in Initialize(), and is defined for each platform

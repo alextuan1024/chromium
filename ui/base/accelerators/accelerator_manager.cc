@@ -5,10 +5,16 @@
 #include "ui/base/accelerators/accelerator_manager.h"
 
 #include <algorithm>
+#include <iterator>
 #include <ostream>
 
 #include "base/check.h"
 #include "base/logging.h"
+#include "build/build_config.h"
+
+#if BUILDFLAG(IS_CHROMEOS)
+#include "ui/base/ui_base_features.h"
+#endif
 
 namespace ui {
 
@@ -89,7 +95,9 @@ bool AcceleratorManager::IsRegistered(const Accelerator& accelerator) const {
   return target_info != nullptr;
 }
 
-bool AcceleratorManager::Process(const Accelerator& accelerator) {
+bool AcceleratorManager::Process(
+    const Accelerator& accelerator,
+    std::optional<HandlerPriority> priority_filter) {
   const AcceleratorTargetInfo* target_info = accelerators_.Find(accelerator);
   if (!target_info)
     return false;
@@ -100,7 +108,7 @@ bool AcceleratorManager::Process(const Accelerator& accelerator) {
   // We have to copy the target list here, because processing the accelerator
   // event handler may modify the list.
   AcceleratorTargetInfo target_info_copy(*target_info);
-  return target_info_copy.TryProcess(accelerator);
+  return target_info_copy.TryProcess(accelerator, priority_filter);
 }
 
 bool AcceleratorManager::HasPriorityHandler(
@@ -108,6 +116,14 @@ bool AcceleratorManager::HasPriorityHandler(
   const AcceleratorTargetInfo* target_info = accelerators_.Find(accelerator);
   return target_info && target_info->HasPriorityHandler();
 }
+
+#if BUILDFLAG(IS_CHROMEOS)
+void AcceleratorManager::SetUsePositionalLookup(bool use_positional_lookup) {
+  CHECK(::features::IsImprovedKeyboardShortcutsEnabled(),
+        base::NotFatalUntil::M163);
+  accelerators_.set_use_positional_lookup(use_positional_lookup);
+}
+#endif  // BUILDFLAG(IS_CHROMEOS)
 
 AcceleratorManager::AcceleratorTargetInfo::AcceleratorTargetInfo() = default;
 
@@ -168,10 +184,21 @@ bool AcceleratorManager::AcceleratorTargetInfo::Unregister(
 }
 
 bool AcceleratorManager::AcceleratorTargetInfo::TryProcess(
-    const Accelerator& accelerator) {
+    const Accelerator& accelerator,
+    std::optional<HandlerPriority> priority_filter) {
   CHECK(!targets_.empty(), base::NotFatalUntil::M163);
 
-  for (AcceleratorTarget* target : targets_) {
+  if (priority_filter == kHighPriority) {
+    return HasPriorityHandler() &&
+           targets_.front()->AcceleratorPressed(accelerator);
+  }
+
+  const auto begin =
+      (priority_filter == kNormalPriority && has_priority_handler_)
+          ? std::next(targets_.begin())
+          : targets_.begin();
+  for (auto iter = begin; iter != targets_.end(); ++iter) {
+    AcceleratorTarget* target = *iter;
     if (target->CanHandleAccelerators() &&
         target->AcceleratorPressed(accelerator)) {
       return true;

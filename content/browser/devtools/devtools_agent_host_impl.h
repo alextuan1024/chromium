@@ -67,6 +67,7 @@ class CONTENT_EXPORT DevToolsAgentHostImpl : public DevToolsAgentHost {
   void DisconnectWebContents() override;
   void ConnectWebContents(WebContents* wc) override;
   RenderProcessHost* GetProcessHost() override;
+  StoragePartition* GetStoragePartition() override;
 
   struct NetworkLoaderFactoryParamsAndInfo {
     NetworkLoaderFactoryParamsAndInfo();
@@ -118,6 +119,16 @@ class CONTENT_EXPORT DevToolsAgentHostImpl : public DevToolsAgentHost {
 
   virtual protocol::TargetAutoAttacher* auto_attacher();
   virtual std::string GetSubtype();
+
+  // Loads an unloaded target without focusing it. Returns true if the target
+  // type supports loading (including when it is already loaded, is loading,
+  // or crashed), and false otherwise.
+  virtual bool Load();
+
+  // Returns true if sessions attached to this host are forwarded to an
+  // external agent (see DevToolsSession::TurnIntoExternalProxy()). Such hosts
+  // cannot be attached as flattened child sessions.
+  virtual bool IsExternalProxy() const;
 
   base::ProcessId GetProcessId() const { return process_id_; }
 
@@ -172,6 +183,7 @@ class CONTENT_EXPORT DevToolsAgentHostImpl : public DevToolsAgentHost {
   friend class DevToolsAgentHost;  // for static methods
   friend class DevToolsSession;
   friend class DevToolsRendererChannel;
+  friend class DevToolsAgentHostImplTestPeer;
 
   bool AttachInternal(std::unique_ptr<DevToolsSession> session);
   void DetachInternal(DevToolsSession* session);
@@ -182,7 +194,8 @@ class CONTENT_EXPORT DevToolsAgentHostImpl : public DevToolsAgentHost {
 
   const std::string id_;
   std::vector<raw_ptr<DevToolsSession, DanglingUntriaged>> sessions_;
-  base::flat_map<DevToolsAgentHostClient*, std::unique_ptr<DevToolsSession>>
+  base::flat_map<raw_ptr<DevToolsAgentHostClient>,
+                 std::unique_ptr<DevToolsSession>>
       session_by_client_;
   DevToolsIOContext io_context_;
   DevToolsRendererChannel renderer_channel_;

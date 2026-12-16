@@ -8,7 +8,7 @@ import {PromiseResolver} from 'chrome-untrusted://resources/js/promise_resolver.
 import {getTrustedScriptURL} from 'chrome-untrusted://resources/js/static_types.js';
 
 import {DrivePickerError} from './drive_picker_result_handler.mojom-webui.js';
-import {DRIVE_THUMBNAIL_BASE_URL, DRIVE_THUMBNAIL_ID_PARAM_PREFIX, DRIVE_THUMBNAIL_SIZE_PARAM, DrivePickerSanitizer, SanitizationError} from './sanitizer.js';
+import {DrivePickerSanitizer, SanitizationError} from './sanitizer.js';
 import type {SanitizedDriveFile} from './sanitizer.js';
 
 /**
@@ -31,7 +31,7 @@ export interface GooglePicker {
   DocsViewMode: {GRID: string, LIST: string};
   ViewId: {DOCS: string};
   Feature: {MULTISELECT_ENABLED: string};
-  Action: {PICKED: string, CANCEL: string};
+  Action: {PICKED: string, CANCEL: string, LOADED: string};
   Response: {ACTION: string, DOCUMENTS: string};
   Document: {
     ID: string,
@@ -39,6 +39,7 @@ export interface GooglePicker {
     NAME: string,
     TYPE: string,
     ICON_URL: string,
+    DURATION: string,
   };
   Type: {
     DOCUMENT: string,
@@ -79,10 +80,14 @@ export interface GooglePickerResponse {
   [key: string]: unknown;
 }
 
+// Not part of `google.picker.Feature`. See its use in `showPicker()`.
+const DARK_MODE_FEATURE = 'darkMode';
+
 export interface DrivePickerApiProxy {
+  // `onLoaded` is invoked when the picker reports that it has rendered.
   showPicker(
-      oauthToken: string, apiKey: string, appId: string,
-      isGlic?: boolean): Promise<SanitizedDriveFile[]|'CANCEL'>;
+      oauthToken: string, apiKey: string, appId: string, isGlic?: boolean,
+      onLoaded?: () => void): Promise<SanitizedDriveFile[]|'CANCEL'>;
 }
 
 export class DrivePickerApiProxyImpl implements DrivePickerApiProxy {
@@ -139,8 +144,8 @@ export class DrivePickerApiProxyImpl implements DrivePickerApiProxy {
   }
 
   async showPicker(
-      oauthToken: string, apiKey: string, appId: string,
-      isGlic = false): Promise<SanitizedDriveFile[]|'CANCEL'> {
+      oauthToken: string, apiKey: string, appId: string, isGlic = false,
+      onLoaded?: () => void): Promise<SanitizedDriveFile[]|'CANCEL'> {
     if (this.pickerActive_) {
       throw DrivePickerError.kAlreadyActive;
     }
@@ -186,11 +191,19 @@ export class DrivePickerApiProxyImpl implements DrivePickerApiProxy {
       } else {
         builder.addView(docsView());
       }
+      // The picker is light unless asked otherwise; it doesn't follow
+      // `prefers-color-scheme`. The Picker API has no public dark mode setter,
+      // but `enableFeature(name)` adds `name=true` to the picker URL, and the
+      // picker renders its dark theme for `darkMode=true`.
+      if (isGlic && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+        builder.enableFeature(DARK_MODE_FEATURE);
+      }
       builder.setOAuthToken(oauthToken).setDeveloperKey(apiKey);
       // When invoked from Glic, appId is empty so setAppId is skipped.
       if (appId) {
         builder.setAppId(appId);
       }
+      let settled = false;
       const picker =
           builder
               // The origin is set to chrome://drive-picker-host to
@@ -201,15 +214,25 @@ export class DrivePickerApiProxyImpl implements DrivePickerApiProxy {
               .setSize(window.innerWidth, window.innerHeight)
               .enableFeature(google.picker.Feature.MULTISELECT_ENABLED)
               .setCallback((data: GooglePickerResponse) => {
+                if (settled) {
+                  return;
+                }
                 const action = data[google.picker.Response.ACTION];
 
+                if (action === google.picker.Action.LOADED) {
+                  onLoaded?.();
+                  return;
+                }
+
                 if (action === google.picker.Action.CANCEL) {
+                  settled = true;
                   this.pickerActive_ = false;
                   resolve('CANCEL');
                   return;
                 }
 
                 if (action === google.picker.Action.PICKED) {
+                  settled = true;
                   this.pickerActive_ = false;
                   try {
                     resolve(this.handleSelection_(data, isGlic));
@@ -239,6 +262,7 @@ export class DrivePickerApiProxyImpl implements DrivePickerApiProxy {
       SIZE_BYTES: 'sizeBytes',
       RESOURCE_KEY: 'resourceKey',
       ICON_URL: google.picker.Document.ICON_URL,
+      DURATION: google.picker.Document.DURATION,
     };
     // Note: 'file' is used as a string literal instead of
     // google.picker.Type.FILE, because FILE is not defined on
@@ -253,19 +277,8 @@ export class DrivePickerApiProxyImpl implements DrivePickerApiProxy {
     let lastError: DrivePickerError = DrivePickerError.kInvalidResponse;
     for (const doc of documents) {
       try {
-        const docObj = doc as Record<string, unknown>;
-        const id = docObj['id'] as string;
-        const type = docObj['type'] as string;
-        // The `thumbnailUrl` field is not returned for photos or videos that
-        // are owned in the user's Google Drive. Therefore, we need to create
-        // our own `thumbnailUrl` by constructing it from the file ID.
-        const thumbnailUrl = (type === 'photo' || type === 'video') ?
-            `${DRIVE_THUMBNAIL_BASE_URL}?${DRIVE_THUMBNAIL_SIZE_PARAM}${
-                DRIVE_THUMBNAIL_ID_PARAM_PREFIX}${id}` :
-            null;
-
         const sanitized = DrivePickerSanitizer.sanitizeDocument(
-            docObj, pickerKeys, thumbnailUrl, allowedTypes);
+            doc as Record<string, unknown>, pickerKeys, allowedTypes);
         sanitizedFiles.push(sanitized);
       } catch (e) {
         if (e instanceof Error) {
@@ -292,7 +305,8 @@ export class DrivePickerApiProxyImpl implements DrivePickerApiProxy {
     return sanitizedFiles;
   }
 
-  private mapSanitizationError_(error: SanitizationError): DrivePickerError {
+  private mapSanitizationError_(error: SanitizationError|number):
+      DrivePickerError {
     switch (error) {
       case SanitizationError.INVALID_FILE_ID:
         return DrivePickerError.kInvalidFileId;

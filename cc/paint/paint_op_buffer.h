@@ -80,6 +80,8 @@ struct CC_PAINT_EXPORT PlaybackParams {
       ImageProvider* image_provider = nullptr,
       const SkM44& original_ctm = SkM44(),
       const PlaybackCallbacks& callbacks = PlaybackCallbacks());
+  PlaybackParams(const PlaybackParams&);
+  PlaybackParams& operator=(const PlaybackParams&);
   ~PlaybackParams();
 
   ImageProvider* image_provider = nullptr;
@@ -91,6 +93,12 @@ struct CC_PAINT_EXPORT PlaybackParams {
 
   // The HDR headroom to tone map to.
   float destination_hdr_headroom = 0.f;
+
+  // When true (e.g. non-MSAA Ganesh), DrawLineOp skips allocating a temporary
+  // SkPath::Line for anti-aliased stroked lines when draw_as_path is set,
+  // since Ganesh cannot batch AA stroked paths without MSAA and simplifies the
+  // line back to drawStrokedLine anyway.
+  bool avoid_draw_line_as_path = false;
 };
 
 class CC_PAINT_EXPORT SharedImageProvider {
@@ -244,6 +252,11 @@ class CC_PAINT_EXPORT PaintOpBuffer : public SkRefCnt {
   bool has_read_back_disallowed_content() const {
     return has_read_back_disallowed_content_;
   }
+  // True when any op, sub-record, or nested display list carries a deferred
+  // property key.
+  bool has_deferred_property_keys() const {
+    return has_deferred_property_keys_;
+  }
   const gfx::ContentColorVolume& content_color_volume() const {
     return content_color_volume_;
   }
@@ -252,6 +265,11 @@ class CC_PAINT_EXPORT PaintOpBuffer : public SkRefCnt {
 
   // Resize the PaintOpBuffer to exactly fit the current amount of used space.
   void ShrinkToFit();
+
+  // Like ShrinkToFit(), but keeps a power-of-two size of at least
+  // kInitialBufferSize, so that reusing the buffer doesn't have to reallocate
+  // right away.
+  void ReleaseExcessCapacity();
 
   // Takes the contents of this as a PaintRecord. The result is shrunk to fit.
   // If the shrinking-to-fit allocates a new data buffer, this PaintOpBuffer
@@ -329,6 +347,8 @@ class CC_PAINT_EXPORT PaintOpBuffer : public SkRefCnt {
           op->HasReadBackDisallowedContentIgnoringFlags() ||
           op->HasReadBackDisallowedContentFromFlags();
     }
+    has_deferred_property_keys_ |=
+        op->HasDeferredPropertyKeys() || op->HasDeferredPropertyKeysFromFlags();
 
     op->UnionColorVolumeInto(content_color_volume_);
     op->UnionColorVolumeFromFlagsInto(content_color_volume_);
@@ -434,6 +454,7 @@ class CC_PAINT_EXPORT PaintOpBuffer : public SkRefCnt {
   bool has_discardable_images_ : 1 = false;
   bool is_read_back_disallowed_ : 1 = false;
   bool has_read_back_disallowed_content_ : 1 = false;
+  bool has_deferred_property_keys_ : 1 = false;
   gfx::ContentColorVolume content_color_volume_;
 };
 

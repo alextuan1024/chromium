@@ -4,7 +4,9 @@
 
 #include "chrome/browser/ash/arc/arc_support_host.h"
 
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -14,6 +16,7 @@
 #include "ash/webui/settings/public/constants/routes.mojom.h"
 #include "base/check_deref.h"
 #include "base/functional/bind.h"
+#include "base/i18n/language_tag.h"
 #include "base/i18n/timezone.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
@@ -667,10 +670,10 @@ bool ArcSupportHost::Initialize() {
   const std::string& country_code = base::CountryCodeForCurrentTimezone();
   loadtime_data.Set("countryCode", country_code);
 
-  std::string_view app_locale =
-      application_locale_storage_->GetTag().tag_string();
-  webui::SetLoadTimeDataDefaults(std::string(app_locale), &loadtime_data);
-  loadtime_data.Set("locale", app_locale);
+  const base::i18n::LanguageTag app_locale =
+      application_locale_storage_->GetTag();
+  webui::SetLoadTimeDataDefaults(app_locale, &loadtime_data);
+  loadtime_data.Set("locale", app_locale.tag_string());
 
   base::DictValue message;
   message.Set(kAction, kActionInitialize);
@@ -704,7 +707,7 @@ void ArcSupportHost::SetWindowBound(const display::Display& display) {
 }
 
 void ArcSupportHost::OnMessage(const base::DictValue& message) {
-  const std::string* event = message.FindString(kEvent);
+  std::optional<std::string_view> event = message.FindStr(kEvent);
   if (!event) {
     NOTREACHED();
   }
@@ -733,7 +736,7 @@ void ArcSupportHost::OnMessage(const base::DictValue& message) {
     std::optional<bool> is_location_service_managed =
         message.FindBool(kIsLocationServiceManaged);
 
-    const std::string* tos_content = message.FindString(kTosContent);
+    std::optional<std::string_view> tos_content = message.FindStr(kTosContent);
     if (!tos_content || !tos_shown.has_value() ||
         !is_metrics_enabled.has_value() ||
         !is_backup_restore_enabled.has_value() ||

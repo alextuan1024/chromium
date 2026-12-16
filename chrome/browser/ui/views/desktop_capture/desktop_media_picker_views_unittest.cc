@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +31,7 @@
 #include "chrome/browser/ui/views/desktop_capture/desktop_media_list_view.h"
 #include "chrome/browser/ui/views/desktop_capture/desktop_media_picker_views_test_api.h"
 #include "chrome/browser/ui/views/desktop_capture/desktop_media_source_view.h"
+#include "chrome/browser/ui/views/desktop_capture/share_audio_view.h"
 #include "chrome/grit/generated_resources.h"
 #include "chrome/test/views/chrome_test_views_delegate.h"
 #include "components/enterprise/buildflags/buildflags.h"
@@ -45,7 +48,7 @@
 #include "ui/views/bubble/bubble_frame_view.h"
 #include "ui/views/controls/button/md_text_button.h"
 #include "ui/views/test/button_test_api.h"
-#include "ui/views/test/scoped_views_test_helper.h"
+#include "ui/views/test/views_test_helper.h"
 #include "ui/views/test/widget_test.h"
 #include "ui/views/widget/any_widget_observer.h"
 #include "ui/views/widget/widget.h"
@@ -184,7 +187,9 @@ class DesktopMediaPickerViewsTestBase
           blink::mojom::PreferredDisplaySurface::NO_PREFERENCE,
       DesktopMediaPicker::Params::RequestSource request_source =
           DesktopMediaPicker::Params::RequestSource::kUnknown,
-      bool audio_selection_preferred = false) {
+      bool audio_selection_preferred = false,
+      bool suppress_local_audio_playback = false,
+      bool restrict_own_audio = false) {
     if (picker_views_ && GetPickerDialogView()) {
       GetPickerDialogView()->GetWidget()->CloseNow();
       if (widget_destroyed_waiter_) {
@@ -203,7 +208,7 @@ class DesktopMediaPickerViewsTestBase
 
     const std::u16string kAppName = u"foo";
     DesktopMediaPicker::Params picker_params{request_source};
-    picker_params.context = test_helper_.GetContext();
+    picker_params.context = test_helper_->GetContext();
     picker_params.app_name = kAppName;
     picker_params.target_name = kAppName;
     picker_params.request_audio = request_audio;
@@ -211,6 +216,8 @@ class DesktopMediaPickerViewsTestBase
     picker_params.window_audio_preference = window_audio_preference;
     picker_params.preferred_display_surface = preferred_display_surface;
     picker_params.audio_selection_preferred = audio_selection_preferred;
+    picker_params.suppress_local_audio_playback = suppress_local_audio_playback;
+    picker_params.restrict_own_audio = restrict_own_audio;
 
     std::vector<std::unique_ptr<DesktopMediaList>> source_lists;
     for (const DesktopMediaList::Type type : source_types_) {
@@ -259,8 +266,9 @@ class DesktopMediaPickerViewsTestBase
 
  protected:
   content::BrowserTaskEnvironment task_environment_;
-  views::ScopedViewsTestHelper test_helper_{
-      std::make_unique<ChromeTestViewsDelegate<>>()};
+  std::unique_ptr<views::ViewsTestHelper> test_helper_ =
+      views::ViewsTestHelper::Create(
+          std::make_unique<ChromeTestViewsDelegate<>>());
   std::map<DesktopMediaList::Type,
            raw_ptr<FakeDesktopMediaList, DanglingUntriaged>>
       media_lists_;
@@ -436,6 +444,144 @@ TEST_P(DesktopMediaPickerDefaultAudioOnTest,
 INSTANTIATE_TEST_SUITE_P(All,
                          DesktopMediaPickerDefaultAudioOnTest,
                          /*system_audio_on_by_default=*/testing::Bool());
+
+namespace {
+
+struct SystemAudioLabelTestCase {
+  const char* name;
+  bool suppress_local_audio_playback;
+  bool restrict_own_audio;
+  int expected_legacy_label_id;
+  int expected_audio_selection_label_id;
+};
+
+class DesktopMediaPickerSystemAudioLabelTest
+    : public DesktopMediaPickerViewsTestBase,
+      public testing::WithParamInterface<SystemAudioLabelTestCase> {
+ public:
+  void TearDown() override {
+    DesktopMediaPickerController::SetSystemAudioCaptureSupportedForTesting(
+        std::nullopt);
+    DesktopMediaPickerViewsTestBase::TearDown();
+  }
+
+  void MaybeCreatePickerViews() override {}
+
+ protected:
+  void VerifyLabel(bool audio_selection_enabled,
+                   DesktopMediaPicker::Params::RequestSource request_source,
+                   int expected_label_id) {
+    feature_list_.InitWithFeatureState(
+        blink::features::kGetDisplayMediaAudioSelection,
+        audio_selection_enabled);
+    DesktopMediaPickerController::SetSystemAudioCaptureSupportedForTesting(
+        true);
+    const SystemAudioLabelTestCase& test_case = GetParam();
+    CreatePickerViews(
+        /*request_audio=*/true,
+        /*screen_exclude_system_audio=*/false,
+        blink::mojom::WindowAudioPreference::kSystem,
+        blink::mojom::PreferredDisplaySurface::NO_PREFERENCE, request_source,
+        /*audio_selection_preferred=*/false,
+        test_case.suppress_local_audio_playback, test_case.restrict_own_audio);
+
+    const std::u16string expected =
+        l10n_util::GetStringUTF16(expected_label_id);
+    test_api_.SelectTabForSourceType(DesktopMediaList::Type::kScreen);
+    EXPECT_EQ(test_api_.GetAudioLabelText(), expected);
+    test_api_.SelectTabForSourceType(DesktopMediaList::Type::kWindow);
+    EXPECT_EQ(test_api_.GetAudioLabelText(), expected);
+  }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+};
+
+TEST_P(DesktopMediaPickerSystemAudioLabelTest, FeatureOff) {
+  VerifyLabel(/*audio_selection_enabled=*/false,
+              DesktopMediaPicker::Params::RequestSource::kGetDisplayMedia,
+              GetParam().expected_legacy_label_id);
+}
+
+TEST_P(DesktopMediaPickerSystemAudioLabelTest, FeatureOn) {
+  VerifyLabel(/*audio_selection_enabled=*/true,
+              DesktopMediaPicker::Params::RequestSource::kGetDisplayMedia,
+              GetParam().expected_audio_selection_label_id);
+}
+
+// Non-getDisplayMedia callers (e.g. `chrome.desktopCapture`, which also sets
+// `suppress_local_audio_playback`) keep legacy labels even when the feature is
+// enabled.
+TEST_P(DesktopMediaPickerSystemAudioLabelTest, ExtensionAlwaysUsesLegacyLabel) {
+  VerifyLabel(/*audio_selection_enabled=*/true,
+              DesktopMediaPicker::Params::RequestSource::kExtension,
+              GetParam().expected_legacy_label_id);
+}
+
+// `restrict_own_audio` shares all audio outputs only on Windows. It takes
+// precedence over `suppress_local_audio_playback`.
+#if BUILDFLAG(IS_WIN)
+constexpr int kLegacyRestrictOwnAudioLabelId =
+    IDS_DESKTOP_MEDIA_PICKER_ALSO_SHARE_ALL_AUDIO_OUTPUT;
+constexpr int kAudioSelectionRestrictOwnAudioLabelId =
+    IDS_DESKTOP_MEDIA_PICKER_ALSO_SHARE_ALL_AUDIO_OUTPUT;
+#else
+constexpr int kLegacyRestrictOwnAudioLabelId =
+    IDS_DESKTOP_MEDIA_PICKER_ALSO_SHARE_SYSTEM_AUDIO;
+constexpr int kAudioSelectionRestrictOwnAudioLabelId =
+    IDS_DISPLAY_MEDIA_PICKER_SHARE_SYSTEM_AUDIO_CHECKBOX;
+#endif
+
+INSTANTIATE_TEST_SUITE_P(
+    All,
+    DesktopMediaPickerSystemAudioLabelTest,
+    testing::Values(
+        SystemAudioLabelTestCase{
+            .name = "Default",
+            .suppress_local_audio_playback = false,
+            .restrict_own_audio = false,
+            .expected_legacy_label_id =
+                IDS_DESKTOP_MEDIA_PICKER_ALSO_SHARE_SYSTEM_AUDIO,
+            .expected_audio_selection_label_id =
+                IDS_DISPLAY_MEDIA_PICKER_SHARE_SYSTEM_AUDIO_CHECKBOX},
+        SystemAudioLabelTestCase{
+            .name = "Restrict",
+            .suppress_local_audio_playback = false,
+            .restrict_own_audio = true,
+            .expected_legacy_label_id = kLegacyRestrictOwnAudioLabelId,
+            .expected_audio_selection_label_id =
+                kAudioSelectionRestrictOwnAudioLabelId},
+        SystemAudioLabelTestCase{
+            .name = "Suppress",
+            .suppress_local_audio_playback = true,
+            .restrict_own_audio = false,
+            .expected_legacy_label_id =
+                IDS_DESKTOP_MEDIA_PICKER_AUDIO_SHARE_SCREEN_WITH_MUTE_WARNING,
+            .expected_audio_selection_label_id =
+                IDS_DISPLAY_MEDIA_PICKER_SHARE_SYSTEM_AUDIO_WITH_MUTE_WARNING_CHECKBOX},
+        SystemAudioLabelTestCase{
+            .name = "SuppressAndRestrict",
+            .suppress_local_audio_playback = true,
+            .restrict_own_audio = true,
+            .expected_legacy_label_id = kLegacyRestrictOwnAudioLabelId,
+            .expected_audio_selection_label_id =
+                kAudioSelectionRestrictOwnAudioLabelId}),
+    [](const testing::TestParamInfo<SystemAudioLabelTestCase>& info) {
+      return info.param.name;
+    });
+
+}  // namespace
+
+TEST_F(DesktopMediaPickerViewsTest, ShareAudioViewWrapsLongLabel) {
+  ShareAudioView view(
+      l10n_util::GetStringUTF16(
+          IDS_DISPLAY_MEDIA_PICKER_SHARE_SYSTEM_AUDIO_WITH_MUTE_WARNING_CHECKBOX),
+      /*audio_offered=*/true, AudioSharingToggleStyle::kBoxed,
+      base::RepeatingClosure());
+  const gfx::Size preferred_size = view.GetPreferredSize({});
+  EXPECT_GT(view.GetHeightForWidth(preferred_size.width() / 2),
+            preferred_size.height());
+}
 
 TEST_F(DesktopMediaPickerViewsTest, DoneCallbackCalledWhenWindowClosed) {
   GetPickerDialogView()->GetWidget()->Close();
@@ -1462,6 +1608,20 @@ class DelegatedSourceListTest : public DesktopMediaPickerViewsTestBase {
   }
 };
 
+#if !BUILDFLAG(IS_MAC)
+// Covers the legacy preview-and-confirm mode when the
+// kDesktopMediaPickerPortalButton kill switch is disabled.
+class DelegatedSourceListLegacyTest : public DelegatedSourceListTest {
+ public:
+  DelegatedSourceListLegacyTest() {
+    feature_list_.InitAndDisableFeature(kDesktopMediaPickerPortalButton);
+  }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+};
+#endif
+
 // Ensures that Focus/Hide View events get plumbed correctly to the source lists
 // upon the view being selected or not.
 TEST_F(DelegatedSourceListTest, EnsureFocus) {
@@ -1514,7 +1674,7 @@ TEST_F(DelegatedSourceListTest, TestSelection) {
 
 // Ensures that the first (only) source from a delegated source list is selected
 // after being notified that it has made a selection.
-TEST_F(DelegatedSourceListTest, TestSelection) {
+TEST_F(DelegatedSourceListLegacyTest, TestSelection) {
   SetSourceTypes(
       {DesktopMediaList::Type::kWebContents},
       {DesktopMediaList::Type::kScreen, DesktopMediaList::Type::kWindow});
@@ -1550,6 +1710,7 @@ TEST_F(DelegatedSourceListTest, SinglePaneReject) {
                     /*screen_exclude_system_audio=*/true,
                     blink::mojom::WindowAudioPreference::kExclude);
 
+  test_api_.PressDelegatedButton();
   media_lists_[DesktopMediaList::Type::kScreen]
       ->OnDelegatedSourceListDismissed();
 
@@ -1570,6 +1731,7 @@ TEST_F(DelegatedSourceListTest, NoFallbackPaneReject) {
                     /*screen_exclude_system_audio=*/true,
                     blink::mojom::WindowAudioPreference::kExclude);
 
+  test_api_.PressDelegatedButton();
   media_lists_[DesktopMediaList::Type::kScreen]
       ->OnDelegatedSourceListDismissed();
   EXPECT_EQ(
@@ -1631,7 +1793,7 @@ TEST_F(DelegatedSourceListTest, ReselectButtonAbsent) {
 // Creates a picker with the default fallback pane and verifies that when it
 // gets notified that the delegated source list is dismissed that it switches
 // to that pane.
-TEST_F(DelegatedSourceListTest, SwitchToWebContents) {
+TEST_F(DelegatedSourceListLegacyTest, SwitchToWebContents) {
   // WebContents is the fallback type, so need to have a picker with it and
   // one other type.
   SetSourceTypes({DesktopMediaList::Type::kWebContents},
@@ -1653,7 +1815,7 @@ TEST_F(DelegatedSourceListTest, SwitchToWebContents) {
 // Creates a picker with the default fallback pane and verifies that when it
 // gets notified that the delegated source list is dismissed that it switches
 // to that pane and clears any previous selection.
-TEST_F(DelegatedSourceListTest, EnsureNoWebContentsSelected) {
+TEST_F(DelegatedSourceListLegacyTest, EnsureNoWebContentsSelected) {
   // Ensure that we have the (Fallback) WebContents type and a different type
   SetSourceTypes({DesktopMediaList::Type::kWebContents},
                  {DesktopMediaList::Type::kScreen});
@@ -1689,7 +1851,7 @@ TEST_F(DelegatedSourceListTest, EnsureNoWebContentsSelected) {
 
 // Verify that the reselect button is only present on the delegated source list
 // type panes.
-TEST_F(DelegatedSourceListTest, ReselectButtonEnabled) {
+TEST_F(DelegatedSourceListLegacyTest, ReselectButtonEnabled) {
   SetSourceTypes(
       {DesktopMediaList::Type::kWebContents},
       {DesktopMediaList::Type::kScreen, DesktopMediaList::Type::kWindow});
@@ -1722,7 +1884,7 @@ TEST_F(DelegatedSourceListTest, ReselectButtonEnabled) {
 // Verifies that the reselect button is disabled until a selection has been
 // made in the delegated source list, and then disables itself again after a
 // click.
-TEST_F(DelegatedSourceListTest, ReselectButtonEnabledState) {
+TEST_F(DelegatedSourceListLegacyTest, ReselectButtonEnabledState) {
   SetSourceTypes(
       {DesktopMediaList::Type::kWebContents},
       {DesktopMediaList::Type::kScreen, DesktopMediaList::Type::kWindow});
@@ -1762,7 +1924,7 @@ TEST_F(DelegatedSourceListTest, ReselectButtonEnabledState) {
 
 // Verifies that clicking the Reselect button will cause the delegated source
 // list to be triggered to show again.
-TEST_F(DelegatedSourceListTest, ReselectTriggersShowDelegatedSourceList) {
+TEST_F(DelegatedSourceListLegacyTest, ReselectTriggersShowDelegatedSourceList) {
   SetSourceTypes(
       {DesktopMediaList::Type::kWebContents},
       {DesktopMediaList::Type::kScreen, DesktopMediaList::Type::kWindow});
@@ -1795,13 +1957,10 @@ TEST_F(DelegatedSourceListTest, ReselectTriggersShowDelegatedSourceList) {
 }
 
 // Delegated source lists (such as the xdg-desktop-portal picker for PipeWire
-// capture) shown as a button that opens the system picker, as on macOS.
+// capture) shown as a button that opens the system picker by default, as on
+// macOS.
 class DelegatedSourceListButtonTest : public DelegatedSourceListTest {
  public:
-  DelegatedSourceListButtonTest() {
-    feature_list_.InitAndEnableFeature(kDesktopMediaPickerPortalButton);
-  }
-
   void SetUp() override {
     DelegatedSourceListTest::SetUp();
     SetSourceTypes(
@@ -1811,9 +1970,6 @@ class DelegatedSourceListButtonTest : public DelegatedSourceListTest {
                       /*screen_exclude_system_audio=*/true,
                       blink::mojom::WindowAudioPreference::kExclude);
   }
-
- private:
-  base::test::ScopedFeatureList feature_list_;
 };
 
 // Selecting a delegated pane shows a button instead of starting the source

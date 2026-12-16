@@ -49,6 +49,12 @@ class BookmarkParentFolderChildrenTest : public testing::Test {
   std::unique_ptr<BookmarkMergedSurfaceService> merged_service_;
 };
 
+TEST_F(BookmarkParentFolderChildrenTest, DefaultEmpty) {
+  BookmarkParentFolderChildren empty_children;
+  EXPECT_EQ(empty_children.size(), 0u);
+  EXPECT_EQ(empty_children.begin(), empty_children.end());
+}
+
 TEST_F(BookmarkParentFolderChildrenTest, FromNode) {
   const BookmarkNode* folder_node = bookmark_model().AddFolder(
       bookmark_model().bookmark_bar_node(), 0, u"folder");
@@ -62,7 +68,7 @@ TEST_F(BookmarkParentFolderChildrenTest, FromNode) {
   ASSERT_EQ(folder_node->children().size(), folder_node_children.size());
 
   for (size_t i = 0; i < folder_node_children.size(); i++) {
-    EXPECT_EQ(folder_node_children[i], folder_node->children()[i].get());
+    EXPECT_EQ(folder_node_children[i], folder_node->children()[i]);
   }
 }
 
@@ -84,7 +90,7 @@ TEST_F(BookmarkParentFolderChildrenTest, FromPermanentFolderOrderingTracker) {
   ASSERT_EQ(bookmark_bar_children.size(), bookmark_bar_node->children().size());
 
   for (size_t i = 0; i < bookmark_bar_children.size(); i++) {
-    EXPECT_EQ(bookmark_bar_children[i], bookmark_bar_node->children()[i].get());
+    EXPECT_EQ(bookmark_bar_children[i], bookmark_bar_node->children()[i]);
   }
 }
 
@@ -115,12 +121,12 @@ TEST_F(BookmarkParentFolderChildrenTest, Iterator) {
 
   size_t index = 0;
   for (const BookmarkNode* node : folder_node_1_children) {
-    EXPECT_EQ(node, folder_node_1->children()[index++].get());
+    EXPECT_EQ(node, folder_node_1->children()[index++]);
   }
 
   index = 0;
   for (const BookmarkNode* node : folder_node_2_children) {
-    EXPECT_EQ(node, folder_node_2->children()[index++].get());
+    EXPECT_EQ(node, folder_node_2->children()[index++]);
   }
 
   EXPECT_NE(folder_node_1_children.begin(), folder_node_1_children.end());

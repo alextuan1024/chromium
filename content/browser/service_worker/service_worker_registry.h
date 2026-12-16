@@ -12,6 +12,7 @@
 #include "base/containers/lru_cache.h"
 #include "base/containers/unique_ptr_adapters.h"
 #include "base/feature_list.h"
+#include "base/functional/callback_helpers.h"
 #include "base/gtest_prod_util.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
@@ -24,11 +25,8 @@
 #include "content/common/content_export.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "storage/browser/quota/storage_policy_observer.h"
+#include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "third_party/blink/public/mojom/service_worker/service_worker_ancestor_frame_type.mojom.h"
-
-namespace blink {
-class StorageKey;
-}  // namespace blink
 
 namespace storage {
 class QuotaManagerProxy;
@@ -46,6 +44,7 @@ FORWARD_DECLARE_TEST(ServiceWorkerRegistryTest, StoragePolicyChange);
 
 CONTENT_EXPORT BASE_DECLARE_FEATURE(
     kServiceWorkerMergeFindRegistrationForClientUrl);
+CONTENT_EXPORT BASE_DECLARE_FEATURE(kServiceWorkerValidateUserDataArguments);
 
 // Manages in-memory representation of service worker registrations
 // (i.e., ServiceWorkerRegistration) including installing and uninstalling
@@ -254,6 +253,12 @@ class CONTENT_EXPORT ServiceWorkerRegistry {
   void StoreUncommittedResourceId(int64_t resource_id,
                                   const blink::StorageKey& key);
   void DoomUncommittedResource(int64_t resource_id);
+
+  // Reads, writes, or clears custom metadata associated with service worker
+  // registrations. Passing `blink::mojom::kInvalidServiceWorkerRegistrationId`
+  // or empty keys/key prefixes fails asynchronously with
+  // `blink::ServiceWorkerStatusCode::kErrorFailed` without triggering storage
+  // error recovery.
   void GetUserData(int64_t registration_id,
                    const std::vector<std::string>& keys,
                    GetUserDataCallback callback);
@@ -283,6 +288,27 @@ class CONTENT_EXPORT ServiceWorkerRegistry {
   void GetUserDataForAllRegistrationsByKeyPrefix(
       const std::string& key_prefix,
       GetUserDataForAllRegistrationsCallback callback);
+
+  // Synthetic response entries hold the response head that a synthetic
+  // response is created from. `ServiceWorkerDatabase` stores at most one entry
+  // per `StorageKey`, independently of registrations.
+  // Stores `response_head`, captured for `scope`, as the entry of `key`, both
+  // in storage and in the in-memory copy that synthetic versions are hydrated
+  // from. Requires `response_head` and `response_head->headers` to be non-null,
+  // `key` to be first-party, and `scope` to be same-origin with `key`. Cookie
+  // headers (`Set-Cookie`, `Set-Cookie2`, `Clear-Site-Data`) and
+  // `parsed_headers` are stripped; calls while storage is disabled are ignored.
+  // The result of the write is not reported.
+  void StoreSyntheticResponseEntry(
+      const blink::StorageKey& key,
+      const GURL& scope,
+      network::mojom::URLResponseHeadPtr response_head);
+  // Deletes the entries of `keys` from storage and from the in-memory copy.
+  // `done_callback` runs when the deletion from storage finishes, also if it
+  // fails or is dropped.
+  void DeleteSyntheticResponseEntries(
+      const std::vector<blink::StorageKey>& keys,
+      base::OnceClosure done_callback = base::DoNothing());
 
   // Returns a set of storage keys which have at least one stored registration.
   // The set doesn't include installing/uninstalling/uninstalled registrations.
@@ -487,6 +513,24 @@ class CONTENT_EXPORT ServiceWorkerRegistry {
   void DidDisable();
   void DidApplyPolicyUpdates(
       storage::mojom::ServiceWorkerDatabaseStatus status);
+  // Hydrates a newly created synthetic `version` synchronously from
+  // `synthetic_response_entries_` (taking any unapplied startup snapshot
+  // first), deleting stale or mismatched entries. `parsed_headers` stays null
+  // on the hydrated head until `ServiceWorkerSyntheticResponseManager` parses
+  // it before dispatch.
+  void MaybeHydrateSyntheticVersionSync(ServiceWorkerVersion& version,
+                                        const blink::StorageKey& key,
+                                        const GURL& scope);
+  // Merges the startup snapshot `entries` into `synthetic_response_entries_`,
+  // without replacing the entries stored and without bringing back the keys
+  // deleted since `Start()`. Called once, while
+  // `synthetic_response_keys_deleted_before_snapshot_` is engaged.
+  void ApplyInitialSyntheticResponseEntries(
+      storage::ServiceWorkerStorage::StorageSharedBuffer::
+          SyntheticResponseEntryMap entries);
+  void DidGetAllSyntheticResponseEntriesOnStartup(
+      storage::ServiceWorkerStorage::StorageSharedBuffer::
+          SyntheticResponseEntryMap entries);
   void DidGetRegisteredStorageKeysOnStartup(
       base::TimeTicks start_time,
       const std::vector<blink::StorageKey>& storage_keys);
@@ -619,6 +663,22 @@ class CONTENT_EXPORT ServiceWorkerRegistry {
 
   base::flat_set<std::unique_ptr<InflightCall>, base::UniquePtrComparator>
       inflight_calls_;
+
+  // Origins with a persisted synthetic response entry tracked in
+  // `storage_policy_observer_`. Deleting the last registration of such an
+  // origin must not stop tracking it.
+  base::flat_set<url::Origin> synthetic_response_tracked_origins_;
+
+  // In-memory copy of the persisted synthetic response entries that synthetic
+  // versions are hydrated from. Filled from the startup snapshot requested in
+  // `Start()` and updated by every store and delete; holds at most
+  // `ServiceWorkerDatabase::kMaxSyntheticResponseEntries` entries.
+  storage::ServiceWorkerStorage::StorageSharedBuffer::SyntheticResponseEntryMap
+      synthetic_response_entries_;
+  // Engaged from `Start()` until the startup snapshot is applied. Holds the
+  // keys deleted in the meantime, which the snapshot must not bring back.
+  std::optional<base::flat_set<blink::StorageKey>>
+      synthetic_response_keys_deleted_before_snapshot_;
 
   base::WeakPtrFactory<ServiceWorkerRegistry> weak_factory_{this};
 };

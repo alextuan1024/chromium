@@ -30,7 +30,7 @@
 #include "remoting/base/errors.h"
 #include "remoting/base/file_path_util_linux.h"
 #include "remoting/base/loggable.h"
-#include "remoting/host/linux/secure_file_reader.h"
+#include "remoting/base/secure_file_reader.h"
 #include "remoting/signaling/signaling_id_util.h"
 
 namespace remoting {
@@ -105,7 +105,7 @@ SessionRoutingConfig::LoadAndValidate(const base::FilePath& path,
           base::StringPrintf("Field 'sessionUser' in '%s' must be a string.",
                              path.value().c_str())));
     }
-    session_user = session_user_value->GetString();
+    session_user = session_user_value->GetStr();
     if (session_user.empty() || !IsValidUsername(session_user)) {
       return base::unexpected(Loggable(
           FROM_HERE,

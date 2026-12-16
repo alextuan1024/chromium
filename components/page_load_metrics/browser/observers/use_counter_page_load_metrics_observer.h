@@ -6,13 +6,13 @@
 #define COMPONENTS_PAGE_LOAD_METRICS_BROWSER_OBSERVERS_USE_COUNTER_PAGE_LOAD_METRICS_OBSERVER_H_
 
 #include <bitset>
+#include <memory>
 #include <string>
 
-#include "base/containers/flat_set.h"
+#include "base/containers/span.h"
 #include "base/memory/raw_ptr.h"
 #include "base/metrics/histogram.h"
 #include "base/metrics/histogram_functions.h"
-#include "base/no_destructor.h"
 #include "components/page_load_metrics/browser/observers/use_counter/at_most_once_enum_uma_deferrer.h"
 #include "components/page_load_metrics/browser/page_load_metrics_observer.h"
 #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom.h"
@@ -23,8 +23,7 @@
 
 class UseCounterMetricsRecorder {
  public:
-  // If `is_in_fenced_frames_page` is true, only use counter UKMs are recorded.
-  explicit UseCounterMetricsRecorder(bool is_in_fenced_frames_page);
+  UseCounterMetricsRecorder();
 
   UseCounterMetricsRecorder(const UseCounterMetricsRecorder&) = delete;
   UseCounterMetricsRecorder& operator=(const UseCounterMetricsRecorder&) =
@@ -60,17 +59,15 @@ class UseCounterMetricsRecorder {
   // while ad script was running.
   void RecordPrivacySensitiveFeatures(ukm::SourceId ukm_source_id);
 
-  using UkmFeatureList = base::flat_set<blink::mojom::WebFeature>;
-
   // Allow test access to assert each user defined feature is mapped correctly
   // to an allowed WebFeature.
-  static const UkmFeatureList& GetAllowedUkmFeaturesForTesting() {
-    return GetAllowedUkmFeatures();
-  }
+  static bool IsAllowedUkmFeatureForTesting(blink::mojom::WebFeature feature);
 
  private:
+  using UkmFeatureList = base::span<const blink::mojom::WebFeature>;
+
   // Returns a list of opt-in UKM features for use counter.
-  static const UkmFeatureList& GetAllowedUkmFeatures();
+  static UkmFeatureList GetAllowedUkmFeatures();
 
   // Records a separate UKM metric for `WebFeature::kAutofillSyntheticSelect`
   // and `WebFeature::kAutofillMaybeSyntheticSelect`. These events are not
@@ -83,21 +80,16 @@ class UseCounterMetricsRecorder {
   AtMostOnceEnumUmaDeferrer<blink::mojom::WebFeature> uma_features_;
   AtMostOnceEnumUmaDeferrer<blink::mojom::WebFeature> uma_main_frame_features_;
   AtMostOnceEnumUmaDeferrer<blink::mojom::WebDXFeature> uma_webdx_features_;
-  std::unique_ptr<AtMostOnceEnumUmaDeferrer<blink::mojom::CSSSampleId>>
-      uma_css_properties_;
-  std::unique_ptr<AtMostOnceEnumUmaDeferrer<blink::mojom::CSSSampleId>>
+  AtMostOnceEnumUmaDeferrer<blink::mojom::CSSSampleId> uma_css_properties_;
+  AtMostOnceEnumUmaDeferrer<blink::mojom::CSSSampleId>
       uma_animated_css_properties_;
-  std::unique_ptr<
-      AtMostOnceEnumUmaDeferrer<network::mojom::PermissionsPolicyFeature>>
+  AtMostOnceEnumUmaDeferrer<network::mojom::PermissionsPolicyFeature>
       uma_permissions_policy_violation_enforce_;
-  std::unique_ptr<
-      AtMostOnceEnumUmaDeferrer<network::mojom::PermissionsPolicyFeature>>
+  AtMostOnceEnumUmaDeferrer<network::mojom::PermissionsPolicyFeature>
       uma_permissions_policy_allow2_;
-  std::unique_ptr<
-      AtMostOnceEnumUmaDeferrer<network::mojom::PermissionsPolicyFeature>>
+  AtMostOnceEnumUmaDeferrer<network::mojom::PermissionsPolicyFeature>
       uma_permissions_policy_header2_;
-  std::unique_ptr<
-      AtMostOnceEnumUmaDeferrer<network::mojom::PermissionsPolicyFeature>>
+  AtMostOnceEnumUmaDeferrer<network::mojom::PermissionsPolicyFeature>
       uma_permissions_policy_enabled_private_;
 
   // To keep tracks of which features have been measured.
@@ -106,7 +98,6 @@ class UseCounterMetricsRecorder {
 };
 
 // This class reports several use counters coming from Blink.
-// For FencedFrames, it reports the use counters with a "FencedFrames" prefix.
 class UseCounterPageLoadMetricsObserver
     : public page_load_metrics::PageLoadMetricsObserver {
  public:
@@ -123,9 +114,6 @@ class UseCounterPageLoadMetricsObserver
   ObservePolicy OnStart(content::NavigationHandle* navigation_handle,
                         const GURL& currently_committed_url,
                         bool started_in_foreground) override;
-  ObservePolicy OnFencedFramesStart(
-      content::NavigationHandle* navigation_handle,
-      const GURL& currently_committed_url) override;
   ObservePolicy OnPrerenderStart(content::NavigationHandle* navigation_handle,
                                  const GURL& currently_committed_url) override;
   ObservePolicy OnCommit(content::NavigationHandle* navigation_handle) override;

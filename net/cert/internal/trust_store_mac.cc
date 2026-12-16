@@ -15,6 +15,7 @@
 #include "base/apple/osstatus_logging.h"
 #include "base/apple/scoped_cftyperef.h"
 #include "base/callback_list.h"
+#include "base/check.h"
 #include "base/containers/flat_map.h"
 #include "base/containers/to_vector.h"
 #include "base/functional/bind.h"
@@ -456,11 +457,16 @@ class KeychainChangedNotifier {
 
   KeychainChangedNotifier() {
     DCHECK(GetNetworkNotificationThreadMac()->RunsTasksInCurrentSequence());
-    OSStatus status =
-        SecKeychainAddCallback(&KeychainChangedNotifier::KeychainCallback,
-                               event_mask, /*context=*/nullptr);
-    if (status != noErr)
+    OSStatus status;
+    {
+      base::AutoLock lock(crypto::apple::GetSecurityFrameworkLock());
+      status =
+          SecKeychainAddCallback(&KeychainChangedNotifier::KeychainCallback,
+                                 event_mask, /*context=*/nullptr);
+    }
+    if (status != noErr) {
       OSSTATUS_LOG(ERROR, status) << "SecKeychainAddCallback failed";
+    }
   }
 
 #pragma clang diagnostic pop
@@ -992,11 +998,6 @@ void TrustStoreMac::SyncGetIssuersOf(const bssl::ParsedCertificate* cert,
 bssl::CertificateTrust TrustStoreMac::GetTrust(
     const bssl::ParsedCertificate* cert) {
   return TrustStatusToCertificateTrust(trust_cache_->IsCertTrusted(cert));
-}
-
-std::shared_ptr<const bssl::MTCAnchor> TrustStoreMac::GetTrustedMTCIssuerOf(
-    const bssl::ParsedCertificate* cert) {
-  return nullptr;
 }
 
 std::vector<PlatformTrustStore::CertWithTrust>

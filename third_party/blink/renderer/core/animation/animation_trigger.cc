@@ -437,14 +437,16 @@ void AnimationTrigger::UpdateCompositorTrigger(
     return;
   }
 
-  if (BehaviorMap().empty()) {
+  if (CanUseCompositorTrigger()) {
+    if (!compositor_trigger_) {
+      // TODO(crbug.com/451238244): Currently, the code always creates cc
+      // triggers. So, we might be creating cc triggers that do not do
+      // anything. We should tie creating a cc trigger to whether there is at
+      // least one compositable animation attached, perhaps in addAnimation.
+      CreateCompositorTrigger();
+    }
+  } else {
     DestroyCompositorTrigger();
-  } else if (!compositor_trigger_) {
-    // TODO(crbug.com/451238244): Currently, the code always creates cc
-    // triggers. So, we might be creating cc triggers that do not do anything.
-    // We should tie creating a cc trigger to whether there is at least one
-    // compositable animation attached, perhaps in addAnimation.
-    CreateCompositorTrigger();
   }
 
   if (compositor_trigger_) {
@@ -454,10 +456,14 @@ void AnimationTrigger::UpdateCompositorTrigger(
   }
 }
 
+bool AnimationTrigger::CanUseCompositorTrigger() const {
+  return !BehaviorMap().empty();
+}
+
 bool AnimationTrigger::IsTriggeredOnCompositor(
     Animation* animation,
     const std::pair<Behavior, Behavior>& behaviors) {
-  if (!compositor_trigger_) {
+  if (!compositor_trigger_ || !animation->HasActiveAnimationsOnCompositor()) {
     return false;
   }
 

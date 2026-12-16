@@ -50,7 +50,7 @@ class TabModelJniBridge : public TabModel {
 
   ~TabModelJniBridge() override;
 
-  void AssociateWithBrowserWindow(int64_t native_android_browser_window);
+  void AssociateWithBrowserWindow(BrowserWindowInterface* browser_window);
   void DissociateWithBrowserWindow();
   void TabAddedToModel(TabAndroid* tab);
   TabAndroid* DuplicateTab(TabAndroid* tab);
@@ -63,6 +63,11 @@ class TabModelJniBridge : public TabModel {
   void SetMuteSetting(const std::vector<TabAndroid*>& tabs, bool mute);
   int32_t GetNativeSessionId();
   chrome::android::ActivityType GetActivityTypeForTesting();
+  // TODO(crbug.com/585322789): Remove once
+  // TabListInterface::SetSplitTabVisualData() is added.
+  void SetSplitTabVisualDataForTesting(
+      const split_tabs::SplitTabId& split_id,
+      const split_tabs::SplitTabVisualData& visual_data);
 
   // TabModel::
   void AddTabListInterfaceObserver(TabListInterfaceObserver* observer) override;

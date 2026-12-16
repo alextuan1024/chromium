@@ -6,15 +6,18 @@
 #include "base/test/scoped_feature_list.h"
 #include "build/build_config.h"
 #include "chrome/app/chrome_command_ids.h"
+#include "chrome/browser/devtools/devtools_ui_bindings.h"
 #include "chrome/browser/devtools/devtools_window_testing.h"
+#include "chrome/browser/extensions/chrome_test_extension_loader.h"
 #include "chrome/browser/glic/glic_selection_observer.h"
-#include "chrome/browser/glic/host/glic_no_webview_contents_manager.h"
+#include "chrome/browser/glic/host/glic_web_contents_manager_impl.h"
 #include "chrome/browser/glic/public/features.h"
 #include "chrome/browser/glic/public/glic_enabling.h"
 #include "chrome/browser/glic/public/glic_keyed_service.h"
 #include "chrome/browser/glic/public/glic_keyed_service_factory.h"
 #include "chrome/browser/glic/public/provider_features.h"
 #include "chrome/browser/glic/selection/selection_overlay_controller.h"
+#include "chrome/browser/glic/selection/selection_overlay_invocation_helper.h"
 #include "chrome/browser/glic/service/glic_instance_impl.h"
 #include "chrome/browser/glic/test_support/glic_browser_test.h"
 #include "chrome/browser/glic/test_support/scoped_glic_provider_override.h"
@@ -39,6 +42,9 @@
 #include "components/signin/public/identity_manager/identity_test_utils.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
+#include "extensions/common/constants.h"
+#include "extensions/common/extension.h"
+#include "extensions/test/test_extension_dir.h"
 #include "printing/buildflags/buildflags.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/input/web_mouse_event.h"
@@ -773,6 +779,32 @@ IN_PROC_BROWSER_TEST_F(GlicTextSelectionContextMenuBrowserTest,
                                        u"line1 line2 line3  line4"));
 }
 
+IN_PROC_BROWSER_TEST_F(GlicTextSelectionContextMenuBrowserTest,
+                       GlicInvokeTracksSelectedTextAndFrame) {
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetSimpleTestUrl()));
+  content::WebContents* web_contents =
+      browser()->tab_strip_model()->GetActiveWebContents();
+  auto* selection_observer =
+      GlicSelectionObserver::From(browser()->tab_strip_model()->GetActiveTab());
+  ASSERT_TRUE(selection_observer);
+  EXPECT_EQ(selection_observer->GetSelectedFrame(), nullptr);
+
+  content::ContextMenuParams params;
+  params.page_url = web_contents->GetVisibleURL();
+  params.selection_text = u"   valid text   ";
+  auto menu = std::make_unique<TestRenderViewContextMenu>(
+      *web_contents->GetPrimaryMainFrame(), params);
+  menu->Init();
+  ASSERT_TRUE(menu->IsItemPresent(IDC_CONTENT_CONTEXT_GLIC));
+
+  menu->ExecuteCommand(IDC_CONTENT_CONTEXT_GLIC, /*event_flags=*/0);
+  EXPECT_EQ(selection_observer->GetSelectedText(), u"valid text");
+  EXPECT_EQ(selection_observer->GetSelectedFrame(),
+            web_contents->GetPrimaryMainFrame());
+  EXPECT_TRUE(selection_observer->has_sent_selection_context());
+  ASSERT_OK(WaitForGlicOpen());
+}
+
 class GlicTextSelectionContextMenuGeicBrowserTest
     : public GlicContextMenuBrowserTestBase {
  public:
@@ -1024,36 +1056,18 @@ IN_PROC_BROWSER_TEST_F(GlicContextMenuBelowSearchBrowserTest,
   EXPECT_GT(glic_index->second, lens_index->second);
 }
 
-class GlicInternalContextMenuBrowserTest
-    : public GlicBrowserTest,
-      public testing::WithParamInterface<bool> {
+class GlicInternalContextMenuBrowserTest : public GlicBrowserTest {
  public:
   GlicInternalContextMenuBrowserTest() {
-    std::vector<base::test::FeatureRef> enabled_features = {
-        features::kGlic, features::kGlicArchiveConversation};
-    std::vector<base::test::FeatureRef> disabled_features;
-    if (IsNoWebview()) {
-      enabled_features.push_back(features::kGlicNoWebview);
-    } else {
-      disabled_features.push_back(features::kGlicNoWebview);
-    }
-    scoped_feature_list_.InitWithFeatures(enabled_features, disabled_features);
+    scoped_feature_list_.InitWithFeatures(
+        {features::kGlic, features::kGlicArchiveConversation}, {});
   }
-
-  bool IsNoWebview() const { return GetParam(); }
 
  private:
   base::test::ScopedFeatureList scoped_feature_list_;
 };
 
-INSTANTIATE_TEST_SUITE_P(All,
-                         GlicInternalContextMenuBrowserTest,
-                         testing::Bool(),
-                         [](const testing::TestParamInfo<bool>& info) {
-                           return info.param ? "NoWebview" : "Webview";
-                         });
-
-IN_PROC_BROWSER_TEST_P(GlicInternalContextMenuBrowserTest,
+IN_PROC_BROWSER_TEST_F(GlicInternalContextMenuBrowserTest,
                        GuestContextMenuShowsCustomItemsAndSuppressesPageItems) {
   ASSERT_OK_AND_ASSIGN(GlicInstanceImpl * instance, OpenGlicForActiveTab());
   ASSERT_OK(WaitForGlicClient(instance));
@@ -1082,7 +1096,7 @@ IN_PROC_BROWSER_TEST_P(GlicInternalContextMenuBrowserTest,
   EXPECT_FALSE(menu->IsItemPresent(IDC_CONTENT_CONTEXT_GLIC));
 }
 
-IN_PROC_BROWSER_TEST_P(GlicInternalContextMenuBrowserTest,
+IN_PROC_BROWSER_TEST_F(GlicInternalContextMenuBrowserTest,
                        GuestLinkContextMenuShowsCopyLinkOnly) {
   ASSERT_OK_AND_ASSIGN(GlicInstanceImpl * instance, OpenGlicForActiveTab());
   ASSERT_OK(WaitForGlicClient(instance));
@@ -1101,7 +1115,7 @@ IN_PROC_BROWSER_TEST_P(GlicInternalContextMenuBrowserTest,
   EXPECT_FALSE(menu->IsItemPresent(IDC_CONTENT_CONTEXT_OPENLINKNEWTAB));
 }
 
-IN_PROC_BROWSER_TEST_P(GlicInternalContextMenuBrowserTest,
+IN_PROC_BROWSER_TEST_F(GlicInternalContextMenuBrowserTest,
                        GuestContextMenuReloadReloadsContents) {
   ASSERT_OK_AND_ASSIGN(GlicInstanceImpl * instance, OpenGlicForActiveTab());
   ASSERT_OK(WaitForGlicClient(instance));
@@ -1122,13 +1136,13 @@ IN_PROC_BROWSER_TEST_P(GlicInternalContextMenuBrowserTest,
   ASSERT_OK(connection_observer.WaitForDisconnected());
   ASSERT_OK(connection_observer.WaitForConnected());
   EXPECT_OK(
-      WaitForWebUiContentsVisibility(instance, content::Visibility::VISIBLE));
+      WaitForActiveContentsVisibility(instance, content::Visibility::VISIBLE));
   EXPECT_NE(initial_guest_contents.get(),
             instance->host().web_client_contents());
 }
 
 #if BUILDFLAG(ENABLE_PRINT_PREVIEW)
-IN_PROC_BROWSER_TEST_P(GlicInternalContextMenuBrowserTest,
+IN_PROC_BROWSER_TEST_F(GlicInternalContextMenuBrowserTest,
                        GuestContextMenuPrintTriggersPrintPreview) {
   ASSERT_OK_AND_ASSIGN(GlicInstanceImpl * instance, OpenGlicForActiveTab());
   ASSERT_OK(WaitForGlicClient(instance));
@@ -1164,7 +1178,7 @@ IN_PROC_BROWSER_TEST_P(GlicInternalContextMenuBrowserTest,
 }
 #endif  // BUILDFLAG(ENABLE_PRINT_PREVIEW)
 
-IN_PROC_BROWSER_TEST_P(GlicInternalContextMenuBrowserTest,
+IN_PROC_BROWSER_TEST_F(GlicInternalContextMenuBrowserTest,
                        GuestContextMenuInspectElementOpensDevTools) {
   ASSERT_OK_AND_ASSIGN(GlicInstanceImpl * instance, OpenGlicForActiveTab());
   ASSERT_OK(WaitForGlicClient(instance));
@@ -1188,22 +1202,130 @@ IN_PROC_BROWSER_TEST_P(GlicInternalContextMenuBrowserTest,
   observer.CloseAllSync();
 }
 
-class GlicNoWebviewOverlayContextMenuBrowserTest : public GlicBrowserTest {
+IN_PROC_BROWSER_TEST_F(
+    GlicInternalContextMenuBrowserTest,
+    GuestContextMenuInspectElementDoesNotLoadDevToolsExtensions) {
+  extensions::TestExtensionDir extension_dir;
+  extension_dir.WriteManifest(R"({
+    "name": "DevTools Extension",
+    "version": "1",
+    "manifest_version": 3,
+    "devtools_page": "devtools.html"
+  })");
+  extension_dir.WriteFile(FILE_PATH_LITERAL("devtools.html"),
+                          "<!doctype html>");
+
+  extensions::ChromeTestExtensionLoader loader(GetProfile());
+  scoped_refptr<const extensions::Extension> extension =
+      loader.LoadExtension(extension_dir.UnpackedPath());
+  ASSERT_TRUE(extension);
+
+  auto has_extension_frame = [&](content::WebContents* devtools_contents) {
+    bool found = false;
+    devtools_contents->GetPrimaryMainFrame()->ForEachRenderFrameHost(
+        [&](content::RenderFrameHost* rfh) {
+          if (rfh->GetLastCommittedURL().SchemeIs(
+                  extensions::kExtensionScheme) &&
+              rfh->GetLastCommittedURL().host() == extension->id()) {
+            found = true;
+          }
+        });
+    return found;
+  };
+
+  // Inspect the Glic guest and verify the DevTools extension is never loaded.
+  ASSERT_OK_AND_ASSIGN(GlicInstanceImpl * instance, OpenGlicForActiveTab());
+  ASSERT_OK(WaitForGlicClient(instance));
+  content::WebContents* guest_contents = instance->host().web_client_contents();
+  ASSERT_TRUE(guest_contents);
+  ASSERT_TRUE(guest_contents->IsPrivileged());
+
+  content::ContextMenuParams params;
+  params.page_url = guest_contents->GetVisibleURL();
+  auto menu = std::make_unique<TestRenderViewContextMenu>(
+      *guest_contents->GetPrimaryMainFrame(), params);
+  menu->Init();
+  ASSERT_TRUE(menu->IsItemPresent(IDC_CONTENT_CONTEXT_INSPECTELEMENT));
+
+  DevToolsWindowCreationObserver observer;
+  menu->ExecuteCommand(IDC_CONTENT_CONTEXT_INSPECTELEMENT, 0);
+  observer.WaitForLoad();
+  DevToolsWindow* glic_devtools = observer.devtools_window();
+  ASSERT_TRUE(glic_devtools);
+
+  content::WebContents* glic_devtools_contents =
+      glic_devtools->GetDevToolsWebContents();
+  ASSERT_TRUE(glic_devtools_contents);
+  DevToolsUIBindings* glic_bindings =
+      DevToolsUIBindings::ForWebContents(glic_devtools_contents);
+  ASSERT_TRUE(glic_bindings);
+  EXPECT_TRUE(glic_bindings->GetDevToolsExtensionIdsForTesting().empty());
+  // Flush the DevTools frontend IPC queue and confirm no extension frame
+  // exists.
+  ASSERT_TRUE(content::ExecJs(glic_devtools_contents, "true"));
+  EXPECT_FALSE(has_extension_frame(glic_devtools_contents));
+  observer.CloseAllSync();
+
+  // Control: the same extension loads when DevTools inspects a normal tab.
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(PlatformBrowserTest::browser(),
+                                           GetSimpleTestUrl()));
+  content::WebContents* normal_tab =
+      PlatformBrowserTest::browser()->tab_strip_model()->GetActiveWebContents();
+  DevToolsWindow* normal_devtools =
+      DevToolsWindowTesting::OpenDevToolsWindowSync(normal_tab,
+                                                    /*is_docked=*/false);
+  ASSERT_TRUE(normal_devtools);
+  content::WebContents* normal_devtools_contents =
+      normal_devtools->GetDevToolsWebContents();
+  ASSERT_TRUE(normal_devtools_contents);
+  DevToolsUIBindings* normal_bindings =
+      DevToolsUIBindings::ForWebContents(normal_devtools_contents);
+  ASSERT_TRUE(normal_bindings);
+  EXPECT_TRUE(normal_bindings->GetDevToolsExtensionIdsForTesting().contains(
+      extension->id()));
+  EXPECT_TRUE(base::test::RunUntil(
+      [&]() { return has_extension_frame(normal_devtools_contents); }));
+  DevToolsWindowTesting::CloseDevToolsWindowSync(normal_devtools);
+}
+
+// Runs with the native loading placeholder disabled and enabled. With the
+// placeholder, the overlay only exists while it shows an error or another
+// state.
+class GlicOverlayContextMenuBrowserTest
+    : public GlicBrowserTest,
+      public testing::WithParamInterface<bool> {
  public:
-  GlicNoWebviewOverlayContextMenuBrowserTest() {
-    scoped_feature_list_.InitWithFeatures(
-        {features::kGlic, features::kGlicNoWebview}, {});
+  GlicOverlayContextMenuBrowserTest() {
+    scoped_feature_list_.InitWithFeatureStates(
+        {{features::kGlic, true},
+         {features::kGlicNativeLoadingPlaceholder, GetParam()},
+         {features::kGlicSsr, false}});
   }
 
  private:
   base::test::ScopedFeatureList scoped_feature_list_;
 };
 
-IN_PROC_BROWSER_TEST_F(GlicNoWebviewOverlayContextMenuBrowserTest,
+INSTANTIATE_TEST_SUITE_P(,
+                         GlicOverlayContextMenuBrowserTest,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "NativePlaceholder"
+                                             : "WebUiLoader";
+                         });
+
+IN_PROC_BROWSER_TEST_P(GlicOverlayContextMenuBrowserTest,
                        OverlayContextMenuShowsReloadAndSuppressesPageItems) {
-  GlicNoWebviewContentsManager manager(GetProfile(), &service()->enabling(),
-                                       /*initially_hidden=*/false);
+  GlicWebContentsManagerImpl manager(GetProfile(), &service()->enabling(),
+                                     /*initially_hidden=*/false);
   manager.SetVisibility(content::Visibility::VISIBLE);
+  if (GetParam()) {
+    // The native placeholder replaces the loading overlay, so show an error.
+    manager.SetErrorState(mojom::ErrorPanelType::kError,
+                          {.reason = ClientLoadErrorReason::kClientError});
+  }
+  ASSERT_EQ(manager.state(),
+            GlicWebContentsManagerImpl::DisplayState::kShowingOverlay);
   content::WebContents* overlay = manager.overlay_contents();
   ASSERT_TRUE(overlay);
 
@@ -1273,7 +1395,7 @@ IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
   content::RenderFrameHost* overlay_frame = controller->GetOverlayMainFrame();
   ASSERT_TRUE(overlay_frame);
   ASSERT_TRUE(base::test::RunUntil([&]() {
-    return content::EvalJs(overlay_frame, R"(
+    return content::EvalJs(overlay_frame, R"js(
       (() => {
         const app = document.querySelector('selection-overlay-app');
         const overlay =
@@ -1281,7 +1403,7 @@ IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
         return !!app?.getScreenshotForTesting() && !!overlay &&
                !overlay.hideHandles && !overlay.skipIntroAnimation;
       })();
-    )")
+    )js")
         .ExtractBool();
   }));
 }
@@ -1334,7 +1456,7 @@ IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
   content::RenderFrameHost* overlay_frame = controller->GetOverlayMainFrame();
   ASSERT_TRUE(overlay_frame);
   ASSERT_TRUE(base::test::RunUntil([&]() {
-    return content::EvalJs(overlay_frame, R"(
+    return content::EvalJs(overlay_frame, R"js(
       (() => {
         const app = document.querySelector('selection-overlay-app');
         const overlay =
@@ -1342,7 +1464,7 @@ IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
         return !!app?.getScreenshotForTesting() && !!overlay &&
                overlay.hideHandles && overlay.skipIntroAnimation;
       })();
-    )")
+    )js")
         .ExtractBool();
   }));
 }
@@ -1356,7 +1478,7 @@ IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
       SelectionOverlayController::FromTabWebContents(web_contents);
   ASSERT_TRUE(controller);
 
-  ASSERT_TRUE(content::EvalJs(web_contents, R"(
+  ASSERT_TRUE(content::EvalJs(web_contents, R"js(
     new Promise((resolve) => {
       const img = document.createElement('img');
       img.style.cssText =
@@ -1365,7 +1487,7 @@ IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
       img.src = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
       document.body.appendChild(img);
     })
-  )")
+  )js")
                   .ExtractBool());
   content::WaitForCopyableViewInWebContents(web_contents);
 
@@ -1385,7 +1507,7 @@ IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
   ASSERT_TRUE(base::test::RunUntil([&]() {
     return content::EvalJs(overlay_frame,
                            content::JsReplace(
-                               R"(
+                               R"js(
       (() => {
         const app = document.querySelector('selection-overlay-app');
         const overlay =
@@ -1404,7 +1526,7 @@ IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
                Math.abs(sel.width - expectedWidth) < 0.01 &&
                Math.abs(sel.height - expectedHeight) < 0.01;
       })();
-    )",
+    )js",
                                view_bounds.width(), view_bounds.height()))
         .ExtractBool();
   }));
@@ -1453,6 +1575,22 @@ IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
 IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
                        ItemPresentInEditableFieldWithSelection) {
   ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetSimpleTestUrl()));
+  content::WebContents* web_contents =
+      browser()->tab_strip_model()->GetActiveWebContents();
+  web_contents->Focus();
+  ASSERT_TRUE(content::ExecJs(web_contents, R"js(
+    const input = document.createElement('input');
+    input.value = 'selected text';
+    document.body.appendChild(input);
+    input.focus();
+    input.select();
+  )js"));
+  content::WaitForCopyableViewInWebContents(web_contents);
+  ASSERT_TRUE(base::test::RunUntil([web_contents]() {
+    std::optional<gfx::Rect> bounds = web_contents->GetTextSelectionBounds(
+        web_contents->GetPrimaryMainFrame());
+    return bounds.has_value() && !bounds->IsEmpty();
+  }));
 
   content::ContextMenuParams params;
   params.selection_text = u"selected text";
@@ -1475,6 +1613,8 @@ IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
       GlicSelectionObserver::From(browser()->tab_strip_model()->GetActiveTab());
   ASSERT_TRUE(selection_observer);
   EXPECT_EQ(selection_observer->GetSelectedText(), u"selected text");
+  EXPECT_EQ(selection_observer->GetSelectedFrame(),
+            web_contents->GetPrimaryMainFrame());
 
   // Password fields with a selection should not show the item.
   content::ContextMenuParams password_params;
@@ -1484,6 +1624,133 @@ IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
       blink::mojom::FormControlType::kInputPassword;
   EXPECT_FALSE(CreateContextMenuWithParams(password_params)
                    ->IsItemPresent(IDC_CONTENT_CONTEXT_GLIC_SMART_SUGGESTION));
+}
+
+IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
+                       ExecWithOffscreenSelectionOpensEmptyOverlay) {
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetSimpleTestUrl()));
+  tabs::TabInterface* tab = browser()->tab_strip_model()->GetActiveTab();
+  ASSERT_TRUE(tab);
+  content::WebContents* web_contents = tab->GetContents();
+  auto* controller =
+      SelectionOverlayController::FromTabWebContents(web_contents);
+  ASSERT_TRUE(controller);
+  auto* selection_observer = GlicSelectionObserver::From(tab);
+  ASSERT_TRUE(selection_observer);
+
+  // Editable selections are not auto-tracked by GlicSelectionObserver, so this
+  // also verifies HandleSmartSuggestionClick() skips updating it offscreen.
+  web_contents->Focus();
+  ASSERT_TRUE(content::ExecJs(web_contents, R"js(
+    document.body.style.margin = '0';
+    const input = document.createElement('input');
+    input.value = 'Selected text';
+    input.style.marginTop = '40px';
+    document.body.appendChild(input);
+    const spacer = document.createElement('div');
+    spacer.style.height = '3000px';
+    document.body.appendChild(spacer);
+    input.focus();
+    input.select();
+  )js"));
+  content::WaitForCopyableViewInWebContents(web_contents);
+  ASSERT_TRUE(base::test::RunUntil([web_contents]() {
+    std::optional<gfx::Rect> bounds = web_contents->GetTextSelectionBounds(
+        web_contents->GetPrimaryMainFrame());
+    return bounds.has_value() && !bounds->IsEmpty();
+  }));
+  EXPECT_TRUE(selection_observer->GetSelectedText().empty());
+
+  ASSERT_TRUE(content::ExecJs(web_contents, "window.scrollTo(0, 2000);"));
+  ASSERT_TRUE(base::test::RunUntil([web_contents]() {
+    return !web_contents
+                ->GetTextSelectionBounds(web_contents->GetPrimaryMainFrame())
+                .has_value();
+  }));
+
+  content::ContextMenuParams params;
+  params.selection_text = u"Selected text";
+  params.is_editable = true;
+  params.form_control_type = blink::mojom::FormControlType::kInputText;
+  auto menu = CreateContextMenuWithParams(params);
+  ASSERT_TRUE(menu->IsItemPresent(IDC_CONTENT_CONTEXT_GLIC_SMART_SUGGESTION));
+  menu->ExecuteCommand(IDC_CONTENT_CONTEXT_GLIC_SMART_SUGGESTION,
+                       /*event_flags=*/0);
+  ASSERT_OK(RunUntilEqual([controller]() { return controller->state(); },
+                          SelectionOverlayController::State::kOverlay,
+                          "Timed out waiting for the selection overlay."));
+  EXPECT_EQ(controller->GetSelectedRegionCount(), 0u);
+  EXPECT_TRUE(selection_observer->GetSelectedText().empty());
+  content::RenderFrameHost* overlay_frame = controller->GetOverlayMainFrame();
+  ASSERT_TRUE(overlay_frame);
+  ASSERT_TRUE(base::test::RunUntil([overlay_frame]() {
+    return content::EvalJs(overlay_frame, R"js(
+      (() => {
+        const app = document.querySelector('selection-overlay-app');
+        const overlay =
+            app?.shadowRoot?.querySelector('glic-selection-overlay');
+        return !!app?.getScreenshotForTesting() && !!overlay &&
+               !overlay.hideHandles && !overlay.skipIntroAnimation;
+      })();
+    )js")
+        .ExtractBool();
+  }));
+  controller->Close();
+  EXPECT_EQ(controller->state(), SelectionOverlayController::State::kOff);
+}
+
+IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
+                       ContextMenuSelectionPreservesBoundsForSubsequentInvoke) {
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GetSimpleTestUrl()));
+  tabs::TabInterface* tab = browser()->tab_strip_model()->GetActiveTab();
+  ASSERT_TRUE(tab);
+  content::WebContents* web_contents = tab->GetContents();
+  auto* controller =
+      SelectionOverlayController::FromTabWebContents(web_contents);
+  ASSERT_TRUE(controller);
+  auto* selection_observer = GlicSelectionObserver::From(tab);
+  ASSERT_TRUE(selection_observer);
+
+  // Select text inside an <input>: Blink reports selection bounds to
+  // WebContents, while GlicSelectionObserver ignores automatic editable
+  // selections until the user explicitly invokes the context menu.
+  web_contents->Focus();
+  ASSERT_TRUE(content::ExecJs(web_contents, R"js(
+    const input = document.createElement('input');
+    input.value = 'pressure';
+    document.body.appendChild(input);
+    input.focus();
+    input.select();
+  )js"));
+  content::WaitForCopyableViewInWebContents(web_contents);
+  ASSERT_TRUE(base::test::RunUntil([web_contents]() {
+    std::optional<gfx::Rect> bounds = web_contents->GetTextSelectionBounds(
+        web_contents->GetPrimaryMainFrame());
+    return bounds.has_value() && !bounds->IsEmpty();
+  }));
+  EXPECT_FALSE(selection_observer->GetCurrentSelectionBounds().has_value());
+
+  content::ContextMenuParams params;
+  params.selection_text = u"pressure";
+  params.is_editable = true;
+  params.form_control_type = blink::mojom::FormControlType::kInputText;
+  auto menu = CreateContextMenuWithParams(params);
+  ASSERT_TRUE(menu->IsItemPresent(IDC_CONTENT_CONTEXT_GLIC_SMART_SUGGESTION));
+  menu->ExecuteCommand(IDC_CONTENT_CONTEXT_GLIC_SMART_SUGGESTION,
+                       /*event_flags=*/0);
+  ASSERT_OK(RunUntilEqual([controller]() { return controller->state(); },
+                          SelectionOverlayController::State::kOverlay,
+                          "Timed out waiting for the selection overlay."));
+
+  // Dismiss the context-menu overlay (matching user clicking Cancel) and invoke
+  // from the toolbar button: the observer must still resolve selection bounds.
+  controller->Close();
+  EXPECT_EQ(controller->state(), SelectionOverlayController::State::kOff);
+  EXPECT_TRUE(selection_observer->GetCurrentSelectionBounds().has_value());
+
+  InvokeSelectionOverlay(*tab, ::selection::EntryPoint::kToolbarButton);
+  EXPECT_EQ(controller->GetSelectedRegionCount(), 1u);
+  controller->Close();
 }
 
 IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
@@ -1607,7 +1874,7 @@ IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
       SelectionOverlayController::FromTabWebContents(web_contents);
   ASSERT_TRUE(controller);
 
-  ASSERT_TRUE(content::ExecJs(web_contents, R"(
+  ASSERT_TRUE(content::ExecJs(web_contents, R"js(
     const a = document.createElement('a');
     a.href = 'https://example.com';
     a.style.cssText =
@@ -1615,7 +1882,7 @@ IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
     a.innerHTML =
         '<svg width="100" height="80"><rect width="100" height="80" fill="blue"/></svg>';
     document.body.appendChild(a);
-  )"));
+  )js"));
   content::WaitForCopyableViewInWebContents(web_contents);
 
   ContextMenuNotificationObserver menu_observer(
@@ -1634,7 +1901,7 @@ IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
   ASSERT_TRUE(base::test::RunUntil([&]() {
     return content::EvalJs(overlay_frame,
                            content::JsReplace(
-                               R"(
+                               R"js(
       (() => {
         const app = document.querySelector('selection-overlay-app');
         const overlay =
@@ -1653,7 +1920,7 @@ IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
                Math.abs(sel.width - expectedWidth) < 0.01 &&
                Math.abs(sel.height - expectedHeight) < 0.01;
       })();
-    )",
+    )js",
                                view_bounds.width(), view_bounds.height()))
         .ExtractBool();
   }));
@@ -1668,13 +1935,13 @@ IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
       SelectionOverlayController::FromTabWebContents(web_contents);
   ASSERT_TRUE(controller);
 
-  ASSERT_TRUE(content::ExecJs(web_contents, R"(
+  ASSERT_TRUE(content::ExecJs(web_contents, R"js(
     const input = document.createElement('input');
     input.type = 'text';
     input.style.cssText =
         'position: fixed; left: 20px; top: 30px; width: 100px; height: 40px; box-sizing: border-box;';
     document.body.appendChild(input);
-  )"));
+  )js"));
   content::WaitForCopyableViewInWebContents(web_contents);
 
   ContextMenuNotificationObserver menu_observer(
@@ -1693,7 +1960,7 @@ IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
   ASSERT_TRUE(base::test::RunUntil([&]() {
     return content::EvalJs(overlay_frame,
                            content::JsReplace(
-                               R"(
+                               R"js(
       (() => {
         const app = document.querySelector('selection-overlay-app');
         const overlay =
@@ -1712,7 +1979,7 @@ IN_PROC_BROWSER_TEST_F(GlicSmartSuggestionContextMenuBrowserTest,
                Math.abs(sel.width - expectedWidth) < 0.01 &&
                Math.abs(sel.height - expectedHeight) < 0.01;
       })();
-    )",
+    )js",
                                view_bounds.width(), view_bounds.height()))
         .ExtractBool();
   }));

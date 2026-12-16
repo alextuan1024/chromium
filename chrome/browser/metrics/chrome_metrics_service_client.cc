@@ -96,8 +96,8 @@
 #include "components/metrics/net/network_metrics_provider.h"
 #include "components/metrics/persistent_histograms.h"
 #include "components/metrics/persistent_synthetic_trial_observer.h"
+#include "components/metrics/persistent_system_profile.h"
 #include "components/metrics/sampling_metrics_provider.h"
-#include "components/metrics/stability_metrics_helper.h"
 #include "components/metrics/structured/structured_metrics_features.h"  // nogncheck
 #include "components/metrics/structured/structured_metrics_service.h"  // nogncheck
 #include "components/metrics/system_profile_user_stream.h"
@@ -143,6 +143,11 @@
 #include "components/skills/features.h"  // nogncheck
 #endif
 
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_ANDROID)
+#include "chrome/browser/enterprise/signin/signals_disclaimer_metrics_provider.h"
+#endif
+
 #if BUILDFLAG(IS_POSIX)
 #include <signal.h>
 #endif
@@ -177,6 +182,7 @@
 #include "chrome/browser/ui/ash/shelf/chrome_shelf_metrics_provider.h"
 #include "chrome/browser/ui/tab_contents/tab_contents_iterator.h"
 #include "chrome/browser/ui/webui/ash/settings/services/metrics/os_settings_metrics_provider.h"
+#include "chrome/common/webui_url_constants.h"
 #include "chromeos/ash/components/demo_mode/utils/demo_session_utils.h"
 #include "components/session_manager/core/session_manager.h"  // nogncheck
 #include "components/tabs/public/tab_interface.h"
@@ -504,6 +510,12 @@ void UpdateMetricsServicesForPerUser(bool enabled) {
 }
 #endif
 
+std::vector<Profile*> GetLoadedProfiles() {
+  return (g_browser_process && g_browser_process->profile_manager())
+             ? g_browser_process->profile_manager()->GetLoadedProfiles()
+             : std::vector<Profile*>();
+}
+
 std::vector<policy::EnterpriseManagementMetricsProvider::ProfileState>
 GetEnterpriseManagementProfileStates() {
   std::vector<policy::EnterpriseManagementMetricsProvider::ProfileState> states;
@@ -579,7 +591,6 @@ void ChromeMetricsServiceClient::RegisterPrefs(PrefRegistrySimple* registry) {
   metrics::MetricsService::RegisterPrefs(registry);
   ukm::UkmService::RegisterPrefs(registry);
   metrics::dwa::DwaService::RegisterPrefs(registry);
-  metrics::StabilityMetricsHelper::RegisterPrefs(registry);
 
   RegisterFileMetricsPreferences(registry);
 
@@ -828,10 +839,12 @@ void ChromeMetricsServiceClient::RegisterMetricsServiceProviders() {
 
   metrics_service_->RegisterMetricsProvider(
       std::make_unique<metrics::ContentStabilityMetricsProvider>(
-          local_state, std::make_unique<ChromeMetricsExtensionsHelper>()));
+          /*local_state=*/nullptr,
+          std::make_unique<ChromeMetricsExtensionsHelper>()));
 
   metrics_service_->RegisterMetricsProvider(
-      std::make_unique<metrics::GPUMetricsProvider>());
+      std::make_unique<metrics::GPUMetricsProvider>(
+          metrics::GlobalPersistentSystemProfile::GetInstance(), local_state));
 
   metrics_service_->RegisterMetricsProvider(
       std::make_unique<metrics::RenderingPerfMetricsProvider>());
@@ -1039,12 +1052,7 @@ void ChromeMetricsServiceClient::RegisterMetricsServiceProviders() {
   if (base::FeatureList::IsEnabled(features::kSkillsMetricsProviderEnabled)) {
     metrics_service_->RegisterMetricsProvider(
         std::make_unique<skills::SkillsMetricsProvider>(
-            base::BindRepeating([]() {
-              return g_browser_process->profile_manager()
-                         ? g_browser_process->profile_manager()
-                               ->GetLoadedProfiles()
-                         : std::vector<Profile*>();
-            })));
+            base::BindRepeating(&GetLoadedProfiles)));
   }
 #endif  // !BUILDFLAG(IS_ANDROID)
 
@@ -1076,6 +1084,14 @@ void ChromeMetricsServiceClient::RegisterMetricsServiceProviders() {
           policy::ManagementServiceFactory::GetForPlatform(),
           base::BindRepeating(&GetEnterpriseManagementProfileStates)));
 
+#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+    BUILDFLAG(IS_ANDROID)
+  metrics_service_->RegisterMetricsProvider(
+      std::make_unique<SignalsDisclaimerMetricsProvider>(
+          base::BindRepeating(&GetLoadedProfiles)));
+#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
+        // BUILDFLAG(IS_ANDROID)
+
   if (base::FeatureList::IsEnabled(
           site_token_provider::features::kSiteTokenProviderEnabled)) {
     metrics_service_->RegisterMetricsProvider(
@@ -1104,7 +1120,8 @@ void ChromeMetricsServiceClient::RegisterUKMProviders() {
 
   PrefService* local_state = g_browser_process->local_state();
   ukm_service_->RegisterMetricsProvider(
-      std::make_unique<metrics::InstallDateProvider>(local_state));
+      std::make_unique<metrics::InstallDateProvider>(
+          local_state, metrics::InstallDateProvider::Granularity::kDay));
 
   ukm_service_->RegisterMetricsProvider(
       std::make_unique<metrics::GPUMetricsProvider>());
@@ -1125,9 +1142,6 @@ void ChromeMetricsServiceClient::RegisterUKMProviders() {
       std::make_unique<metrics::ComponentMetricsProvider>(
           std::make_unique<ChromeComponentMetricsProviderDelegate>(
               g_browser_process->component_updater())));
-
-  ukm_service_->RegisterMetricsProvider(
-      std::make_unique<metrics::EntropyStateProvider>(local_state));
 
 #if BUILDFLAG(IS_ANDROID)
   ukm_service_->RegisterMetricsProvider(
@@ -1359,10 +1373,6 @@ void ChromeMetricsServiceClient::OnURLOpenedFromOmnibox(OmniboxLog* log) {
   NotifyApplicationNotIdle();
 }
 
-bool ChromeMetricsServiceClient::IsOnCellularConnection() {
-  return metrics::ShouldUseCellularUploadInterval();
-}
-
 void ChromeMetricsServiceClient::OnHistoryDeleted() {
   if (ukm_service_) {
     ukm_service_->Purge();
@@ -1567,8 +1577,8 @@ std::string ChromeMetricsServiceClient::GetUploadSigningKey() {
   return decoded_key;
 }
 
-bool ChromeMetricsServiceClient::ShouldResetClientIdsOnClonedInstall() {
-  return metrics_service_->ShouldResetClientIdsOnClonedInstall();
+bool ChromeMetricsServiceClient::ShouldResetUkmClientIdOnClonedInstall() {
+  return metrics_state_manager_->ShouldResetUkmClientIdOnClonedInstall();
 }
 
 base::CallbackListSubscription
@@ -1580,10 +1590,11 @@ ChromeMetricsServiceClient::AddOnClonedInstallDetectedCallback(
 
 #if BUILDFLAG(IS_CHROMEOS)
 
-bool ChromeMetricsServiceClient::IsUkmDebugDataAllowed() const {
-  // Do not expose UKM debug data when multiple users are logged in so that
-  // cross-user UKM data cannot be observed across profiles.
-  return !user_manager::UserManager::IsInitialized() ||
+bool ChromeMetricsServiceClient::IsMetricsDebugDataAllowed() const {
+  // Do not expose metrics debug data when multiple users are logged in so that
+  // cross-user metrics data cannot be observed across profiles. Fail closed
+  // when `UserManager` is uninitialized.
+  return user_manager::UserManager::IsInitialized() &&
          user_manager::UserManager::Get()->GetLoggedInUsers().size() <= 1;
 }
 
@@ -1648,20 +1659,40 @@ void ChromeMetricsServiceClient::ActiveUserChanged(
       current_user_account_id_ != active_user->GetAccountId()) {
     if (ukm_service_) {
       // Flush and purge previously recorded UKM data from the outgoing user.
-      // Note that in a multi-user session, IsUkmDebugDataAllowed() also gates
-      // UKM debug data on chrome://ukm and chrome://metrics-internals while
-      // multiple users are logged in.
+      // Note that in a multi-user session, `IsMetricsDebugDataAllowed()` also
+      // gates UKM debug data on chrome://ukm and chrome://metrics-internals
+      // while multiple users are logged in.
       ukm_service_->Flush(
           metrics::MetricsLogsEventManager::CreateReason::kFlush);
       ukm_service_->PurgeInMemoryRecordings();
     }
-    // Reload any open chrome://ukm tabs so their frontend JS cache is cleared
-    // and they do not continue displaying UKM data from the previous user.
+    if (structured_metrics_service_) {
+      // Flush previously recorded structured metrics events from the outgoing
+      // user into a log. This is best effort: `TakeEvents()` may defer disk
+      // reads or skip the flush if another take is already in progress. Do not
+      // call `Purge()`, which wipes device and profile keys along with
+      // persisted unsent logs; debug UIs rely on the `IsDebugDataAllowed()`
+      // gates rather than this flush.
+      structured_metrics_service_->Flush(
+          metrics::MetricsLogsEventManager::CreateReason::kFlush);
+    }
+    if (metrics_service_) {
+      // Clear the logs buffered by log event observers (e.g., on
+      // chrome://metrics-internals; this also clears the global
+      // `--export-uma-logs-to-file` observer, matching UKM's
+      // `PurgeInMemoryRecordings()`).
+      metrics_service_->NotifyLogsCleared();
+    }
+    // Reload any open chrome://ukm and chrome://metrics-internals tabs so their
+    // frontend JS cache and per-page observers (UMA log observer,
+    // `StructuredMetricsDebugProvider`) are reset and they do not continue
+    // displaying or accumulating data from the previous user.
     tabs::ForEachTabInterface([](tabs::TabInterface* tab) {
       if (content::WebContents* web_contents = tab->GetContents()) {
         const GURL& url = web_contents->GetLastCommittedURL();
         if (url.SchemeIs(content::kChromeUIScheme) &&
-            url.host() == content::kChromeUIUkmHost) {
+            (url.host() == content::kChromeUIUkmHost ||
+             url.host() == chrome::kChromeUIMetricsInternalsHost)) {
           web_contents->GetController().Reload(content::ReloadType::NORMAL,
                                                /*check_for_repost=*/false);
         }

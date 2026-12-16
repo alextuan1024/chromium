@@ -275,7 +275,8 @@ Platform::CreateWebGLGraphicsContextProvider(
     bool fail_if_major_performance_caveat,
     WebGLContextType context_type,
     const WebURL& document_url,
-    WebGLContextInfo*) {
+    WebGLContextInfo*,
+    GraphicsContextThread context_thread) {
   return nullptr;
 }
 
@@ -302,6 +303,14 @@ void Platform::CreateWebGPUGraphicsContext3DProviderAsync(
     WebGPUReplyThread reply_thread,
     base::OnceCallback<
         void(std::unique_ptr<blink::WebGraphicsContext3DProvider>)> callback) {}
+
+void Platform::BindInProcessWebNNContextProvider(
+    CrossVariantMojoReceiver<webnn::mojom::WebNNContextProviderInterfaceBase>
+        receiver,
+    CrossVariantMojoRemote<webnn::mojom::WebNNWeightsFileCreatorInterfaceBase>
+        weights_file_creator,
+    scoped_refptr<base::SingleThreadTaskRunner> task_runner,
+    webnn::WebGPUContextHelperCallback webgpu_context_helper) {}
 
 scoped_refptr<viz::RasterContextProvider>
 Platform::SharedMainThreadContextProvider() {

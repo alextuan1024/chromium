@@ -16,9 +16,15 @@
  */
 
 import type * as Cdp from './cdp.js';
-import type {GoogCommand, GoogResult} from './generated/goog.js';
+import type {
+  GoogCommand,
+  GoogResult,
+  GoogSession as WebDriverBidiGoogSession,
+  GoogWebmcp as WebDriverBidiGoogWebmcp,
+} from './generated/goog.js';
 import type * as WebDriverBidiAutofill from './generated/webdriver-bidi-autofill.js';
-import type * as WebDriverBidiBluetooth from './generated/webdriver-bidi-bluetooth.js';
+// Import via `bluetooth.ts` so `Command` includes pending unmerged commands.
+import type * as WebDriverBidiBluetooth from './bluetooth.js';
 import type * as WebDriverBidiSpeculation from './generated/webdriver-bidi-nav-speculation.ts';
 import type * as WebDriverBidiPermissions from './generated/webdriver-bidi-permissions.js';
 import type * as WebDriverBidiUAClientHints from './generated/webdriver-bidi-ua-client-hints.js';
@@ -31,6 +37,8 @@ export type EventNames =
   | `${BiDiModule}`
   | `${Bluetooth.EventNames}`
   | `${BrowsingContext.EventNames}`
+  | `${GoogSession.EventNames}`
+  | `${GoogWebmcp.EventNames}`
   | `${Input.EventNames}`
   | `${Log.EventNames}`
   | `${Network.EventNames}`
@@ -50,6 +58,7 @@ export enum BiDiModule {
   Script = 'script',
   Session = 'session',
   Speculation = 'speculation',
+  WebMcp = 'goog:webmcp',
   // keep-sorted end
 }
 
@@ -125,6 +134,23 @@ export namespace Speculation {
   }
 }
 
+export namespace GoogSession {
+  export enum EventNames {
+    Changed = 'goog:session.changed',
+  }
+}
+
+export namespace GoogWebmcp {
+  export enum EventNames {
+    // keep-sorted start
+    ToolInvoked = 'goog:webmcp.toolInvoked',
+    ToolResponded = 'goog:webmcp.toolResponded',
+    ToolsAdded = 'goog:webmcp.toolsAdded',
+    ToolsRemoved = 'goog:webmcp.toolsRemoved',
+    // keep-sorted end
+  }
+}
+
 type ExternalSpecCommand<T> = {
   // id is defined by the main WebDriver BiDi spec and extension specs do
   // not re-define it. Therefore, it's not part of generated types.
@@ -158,17 +184,35 @@ export type BluetoothEvent =
   | ExternalSpecEvent<WebDriverBidiBluetooth.Bluetooth.CharacteristicEventGenerated>
   | ExternalSpecEvent<WebDriverBidiBluetooth.Bluetooth.DescriptorEventGenerated>;
 
+export type GoogSessionEvent =
+  ExternalSpecEvent<WebDriverBidiGoogSession.Changed>;
+
 export type SpeculationEvent =
   ExternalSpecEvent<WebDriverBidiSpeculation.Speculation.PrefetchStatusUpdated>;
 
-export type Event =
-  WebDriverBidi.Event | CdpEvent | BluetoothEvent | SpeculationEvent;
+export type GoogWebmcpEvent =
+  | ExternalSpecEvent<WebDriverBidiGoogWebmcp.ToolInvoked>
+  | ExternalSpecEvent<WebDriverBidiGoogWebmcp.ToolResponded>
+  | ExternalSpecEvent<WebDriverBidiGoogWebmcp.ToolsAdded>
+  | ExternalSpecEvent<WebDriverBidiGoogWebmcp.ToolsRemoved>;
 
+export type Event =
+  | WebDriverBidi.Event
+  | CdpEvent
+  | BluetoothEvent
+  | GoogSessionEvent
+  | GoogWebmcpEvent
+  | SpeculationEvent;
+
+// Subscribable event and module names. `goog:session.changed` is intentionally
+// omitted because it is always delivered to restricted sessions without
+// `session.subscribe`.
 export const EVENT_NAMES: Set<string> = new Set([
   // keep-sorted start
   ...Object.values(BiDiModule),
   ...Object.values(Bluetooth.EventNames),
   ...Object.values(BrowsingContext.EventNames),
+  ...Object.values(GoogWebmcp.EventNames),
   ...Object.values(Input.EventNames),
   ...Object.values(Log.EventNames),
   ...Object.values(Network.EventNames),
@@ -186,7 +230,12 @@ export type WithGoogParams<T> = T & {
 };
 
 export type Message = (
-  WebDriverBidi.Message | CdpEvent | BluetoothEvent | SpeculationEvent
+  | WebDriverBidi.Message
+  | CdpEvent
+  | BluetoothEvent
+  | GoogSessionEvent
+  | GoogWebmcpEvent
+  | SpeculationEvent
 ) & {
   'goog:channel'?: GoogChannel;
 };

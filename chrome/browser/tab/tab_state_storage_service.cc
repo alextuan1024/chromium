@@ -65,10 +65,26 @@ TabStateStorageService::TabStateStorageService(
     : tab_backend_(profile_path, support_off_the_record_data),
       packager_(std::move(packager)),
       tracker_factory_(tracker_factory) {
-  tab_backend_.Initialize();
+  tab_backend_.Initialize(
+      base::BindRepeating(&TabStateStorageService::OnDatabaseRecovery,
+                          weak_ptr_factory_.GetWeakPtr()));
 }
 
-TabStateStorageService::~TabStateStorageService() = default;
+TabStateStorageService::~TabStateStorageService() {
+  ClearAllUserData();
+}
+
+void TabStateStorageService::Shutdown() {
+  is_shut_down_ = true;
+}
+
+void TabStateStorageService::AddObserver(Observer* observer) {
+  observers_.AddObserver(observer);
+}
+
+void TabStateStorageService::RemoveObserver(Observer* observer) {
+  observers_.RemoveObserver(observer);
+}
 
 void TabStateStorageService::BoostPriority() {
   tab_backend_.BoostPriority();
@@ -297,15 +313,20 @@ void TabStateStorageService::ClearAllWindowsExcept(
 void TabStateStorageService::ClearDivergentNodesForWindow(
     std::string_view window_tag,
     bool is_off_the_record) {
-  tab_backend_.ClearDivergentNodesForWindow(window_tag, is_off_the_record);
+  ApplyUpdate([&](TabStateStorageUpdaterBuilder& builder) {
+    builder.ClearDivergentNodesForWindow(std::string(window_tag),
+                                         is_off_the_record);
+  });
 }
 
 void TabStateStorageService::ClearNodesForWindowExcept(
     std::string_view window_tag,
     bool is_off_the_record,
     std::vector<StorageId> ids) {
-  tab_backend_.ClearNodesForWindowExcept(window_tag, is_off_the_record,
-                                         std::move(ids));
+  ApplyUpdate([&](TabStateStorageUpdaterBuilder& builder) {
+    builder.ClearNodesForWindowExcept(std::string(window_tag),
+                                      is_off_the_record, std::move(ids));
+  });
 }
 
 std::string TabStateStorageService::GetWindowTag(
@@ -366,6 +387,17 @@ void TabStateStorageService::OnCollectionCreated(
 
   collection_handle_to_storage_id_[collection->GetHandle().raw_value()] =
       storage_id;
+}
+
+void TabStateStorageService::OnDatabaseRecovery(bool razed) {
+  if (is_shut_down_) {
+    return;
+  }
+  if (razed) {
+    observers_.Notify(&Observer::OnDatabaseRazed);
+  } else {
+    observers_.Notify(&Observer::OnDatabaseRecovered);
+  }
 }
 
 }  // namespace tabs

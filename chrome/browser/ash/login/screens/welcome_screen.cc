@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -20,6 +21,7 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/i18n/language_tag.h"
+#include "base/i18n/tag_converters.h"
 #include "base/logging.h"
 #include "base/memory/weak_ptr.h"
 #include "base/metrics/histogram_functions.h"
@@ -137,7 +139,7 @@ const WelcomeScreenA11yUserAction actions[] = {
      WelcomeScreen::A11yUserAction::kDisableVirtualKeyboard},
 };
 
-bool IsA11yUserAction(const std::string& action_id) {
+bool IsA11yUserAction(std::string_view action_id) {
   for (const auto& el : actions) {
     if (action_id == el.name_) {
       return true;
@@ -146,7 +148,7 @@ bool IsA11yUserAction(const std::string& action_id) {
   return false;
 }
 
-void RecordA11yUserAction(const std::string& action_id) {
+void RecordA11yUserAction(std::string_view action_id) {
   for (const auto& el : actions) {
     if (action_id == el.name_) {
       base::UmaHistogramEnumeration("OOBE.WelcomeScreen.A11yUserActions",
@@ -229,11 +231,9 @@ void WelcomeScreen::UpdateLanguageList() {
 }
 
 void WelcomeScreen::SetApplicationLocaleAndInputMethod(
-    const std::string& locale,
+    const base::i18n::LanguageTag& locale,
     const std::string& input_method) {
-  std::string_view app_locale =
-      application_locale_storage_->GetTag().tag_string();
-  if (app_locale == locale || locale.empty()) {
+  if (locale == application_locale_storage_->GetTag()) {
     // If the locale doesn't change, set input method directly.
     SetInputMethod(input_method);
     return;
@@ -258,11 +258,9 @@ std::string WelcomeScreen::GetInputMethod() const {
   return input_method_;
 }
 
-void WelcomeScreen::SetApplicationLocale(const std::string& locale,
+void WelcomeScreen::SetApplicationLocale(const base::i18n::LanguageTag& locale,
                                          const bool is_from_ui) {
-  std::string_view app_locale =
-      application_locale_storage_->GetTag().tag_string();
-  if (app_locale == locale || locale.empty()) {
+  if (locale == application_locale_storage_->GetTag()) {
     if (selected_language_code_.empty())
       UpdateLanguageList();
     return;
@@ -288,7 +286,7 @@ void WelcomeScreen::SetApplicationLocale(const std::string& locale,
   }
 }
 
-void WelcomeScreen::SetInputMethod(const std::string& input_method) {
+void WelcomeScreen::SetInputMethod(std::string_view input_method) {
   const std::vector<std::string>& input_methods =
       input_method::InputMethodManager::Get()
           ->GetActiveIMEState()
@@ -308,19 +306,19 @@ void WelcomeScreen::SetInputMethod(const std::string& input_method) {
       ->ChangeInputMethod(input_method_, false /* show_message */);
 }
 
-void WelcomeScreen::SetTimezone(const std::string& timezone_id) {
+void WelcomeScreen::SetTimezone(std::string_view timezone_id) {
   if (timezone_id.empty())
     return;
 
   timezone_ = timezone_id;
-  system::SetSystemAndSigninScreenTimezone(local_state_.get(), timezone_id);
+  system::SetSystemAndSigninScreenTimezone(local_state_.get(), timezone_);
 }
 
 std::string WelcomeScreen::GetTimezone() const {
   return timezone_;
 }
 
-void WelcomeScreen::SetDeviceRequisition(const std::string& requisition) {
+void WelcomeScreen::SetDeviceRequisition(std::string_view requisition) {
   if (requisition == kRemoraRequisitionIdentifier) {
     if (!IsMeetDeviceConfigurable(local_state_.get())) {
       return;
@@ -333,8 +331,8 @@ void WelcomeScreen::SetDeviceRequisition(const std::string& requisition) {
   std::string initial_requisition =
       policy::EnrollmentRequisitionManager::GetDeviceRequisition(
           local_state_.get());
-  policy::EnrollmentRequisitionManager::SetDeviceRequisition(local_state_.get(),
-                                                             requisition);
+  policy::EnrollmentRequisitionManager::SetDeviceRequisition(
+      local_state_.get(), std::string(requisition));
 
   if (policy::EnrollmentRequisitionManager::IsMeetDevice(local_state_.get())) {
     // CfM devices default to static timezone.
@@ -370,23 +368,18 @@ void WelcomeScreen::ShowImpl() {
   // resources. This would load fallback, but properly show "selected" locale
   // in the UI.
   if (selected_language_code_.empty()) {
-    std::string stored_locale =
-        local_state_->GetString(language::prefs::kApplicationLocale);
+    std::optional<base::i18n::LanguageTag> locale =
+        base::i18n::GetLanguageTagFromString(
+            local_state_->GetString(language::prefs::kApplicationLocale));
+    if (!locale) {
+      locale =
+          StartupCustomizationDocument::GetInstance()->initial_locale_default();
+    }
 
-    if (!stored_locale.empty()) {
-      SetApplicationLocale(stored_locale,
-                           /*is_from_ui=*/false);
+    if (locale) {
+      SetApplicationLocale(*locale, /*is_from_ui=*/false);
     } else {
-      const StartupCustomizationDocument* startup_manifest =
-          StartupCustomizationDocument::GetInstance();
-      const std::optional<base::i18n::LanguageTag> initial_locale =
-          startup_manifest->initial_locale_default();
-      // TODO(crbug.com/542711615): Make SetApplicationLocale() take a
-      // base::i18n::LanguageTag.
-      SetApplicationLocale(initial_locale
-                               ? std::string(initial_locale->tag_string())
-                               : std::string(),
-                           /*is_from_ui=*/false);
+      UpdateLanguageList();
     }
   }
 
@@ -418,7 +411,7 @@ void WelcomeScreen::HideImpl() {
 }
 
 void WelcomeScreen::OnUserAction(const base::ListValue& args) {
-  const std::string& action_id = args[0].GetString();
+  std::string_view action_id = args[0].GetStr();
   if (action_id == kUserActionQuickStartClicked) {
     OnQuickStartClicked();
     return;
@@ -465,25 +458,31 @@ void WelcomeScreen::OnUserAction(const base::ListValue& args) {
 
   if (action_id == kSetLocaleId) {
     CHECK_EQ(args.size(), 2u);
-    SetApplicationLocale(args[1].GetString(), /*is_from_ui=*/true);
+    const std::optional<base::i18n::LanguageTag> locale =
+        base::i18n::GetLanguageTagFromString(args[1].GetStr());
+    if (!locale) {
+      LOG(WARNING) << "Invalid locale from the UI: " << args[1].GetStr();
+      return;
+    }
+    SetApplicationLocale(*locale, /*is_from_ui=*/true);
     return;
   }
 
   if (action_id == kSetInputMethodId) {
     CHECK_EQ(args.size(), 2u);
-    SetInputMethod(args[1].GetString());
+    SetInputMethod(args[1].GetStr());
     return;
   }
 
   if (action_id == kSetTimezoneId) {
     CHECK_EQ(args.size(), 2u);
-    SetTimezone(args[1].GetString());
+    SetTimezone(args[1].GetStr());
     return;
   }
 
   if (action_id == kSetDeviceRequisition) {
     CHECK_EQ(args.size(), 2u);
-    SetDeviceRequisition(args[1].GetString());
+    SetDeviceRequisition(args[1].GetStr());
     return;
   }
 

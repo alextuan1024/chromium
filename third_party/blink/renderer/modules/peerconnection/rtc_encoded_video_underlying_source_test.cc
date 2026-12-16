@@ -6,11 +6,11 @@
 
 #include <memory>
 
+#include "base/run_loop.h"
+#include "base/task/thread_pool.h"
 #include "base/test/mock_callback.h"
-#include "base/test/scoped_feature_list.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
-#include "third_party/blink/public/common/features.h"
 #include "third_party/blink/renderer/bindings/core/v8/script_promise_tester.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_binding_for_testing.h"
 #include "third_party/blink/renderer/bindings/core/v8/v8_readable_stream_read_result.h"
@@ -30,6 +30,8 @@
 
 namespace blink {
 
+namespace {
+
 using webrtc::MockTransformableVideoFrame;
 
 class RTCEncodedVideoUnderlyingSourceTest : public testing::Test {
@@ -43,6 +45,8 @@ class RTCEncodedVideoUnderlyingSourceTest : public testing::Test {
   test::TaskEnvironment task_environment_;
   base::MockOnceClosure disconnect_callback_;
 };
+
+}  // namespace
 
 TEST_F(RTCEncodedVideoUnderlyingSourceTest,
        SourceDataFlowsThroughStreamAndCloses) {
@@ -102,21 +106,6 @@ TEST_F(RTCEncodedVideoUnderlyingSourceTest, QueuedFramesAreDroppedWhenOverflow) 
 }
 
 TEST_F(RTCEncodedVideoUnderlyingSourceTest, AvoidsLeaseOnMainThread) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(features::kWebRtcUseMediaThreadTypes);
-  V8TestingScope v8_scope;
-  ScriptState* script_state = v8_scope.GetScriptState();
-  auto* source = CreateSource(script_state);
-  ReadableStream::CreateWithCountQueueingStrategy(script_state, source, 0);
-
-  source->OnFrameFromSource(std::make_unique<MockTransformableVideoFrame>());
-  EXPECT_FALSE(source->GetRealmThreadTypeLeasedForTesting().has_value());
-}
-
-TEST_F(RTCEncodedVideoUnderlyingSourceTest,
-       AvoidsLeasesOnMainThreadWithFeatureDisabled) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndDisableFeature(features::kWebRtcUseMediaThreadTypes);
   V8TestingScope v8_scope;
   ScriptState* script_state = v8_scope.GetScriptState();
   auto* source = CreateSource(script_state);
@@ -127,8 +116,6 @@ TEST_F(RTCEncodedVideoUnderlyingSourceTest,
 }
 
 TEST_F(RTCEncodedVideoUnderlyingSourceTest, LeasesOnWorker) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(features::kWebRtcUseMediaThreadTypes);
   V8TestingScope v8_scope;
   ScriptState* script_state = v8_scope.GetScriptState();
   auto* source = CreateSource(script_state);
@@ -141,23 +128,7 @@ TEST_F(RTCEncodedVideoUnderlyingSourceTest, LeasesOnWorker) {
 }
 
 TEST_F(RTCEncodedVideoUnderlyingSourceTest,
-       AvoidsLeasesOnWorkerWithFeatureDisabled) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndDisableFeature(features::kWebRtcUseMediaThreadTypes);
-  V8TestingScope v8_scope;
-  ScriptState* script_state = v8_scope.GetScriptState();
-  auto* source = CreateSource(script_state);
-  source->SetRealmIsBoostableContextForTesting(true);
-  ReadableStream::CreateWithCountQueueingStrategy(script_state, source, 0);
-
-  source->OnFrameFromSource(std::make_unique<MockTransformableVideoFrame>());
-  EXPECT_FALSE(source->GetRealmThreadTypeLeasedForTesting().has_value());
-}
-
-TEST_F(RTCEncodedVideoUnderlyingSourceTest,
        ContextDestroyedCallsDisconnectCallback) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeature(features::kWebRtcUseMediaThreadTypes);
   Persistent<RTCEncodedVideoUnderlyingSource> source;
   {
     V8TestingScope v8_scope;
@@ -427,6 +398,64 @@ TEST_F(RTCEncodedVideoUnderlyingSourceTest, RemovePendingKeyFrameRequest) {
 
   EXPECT_CALL(disconnect_callback_, Run());
   source->Close();
+}
+
+TEST_F(RTCEncodedVideoUnderlyingSourceTest,
+       TransformerCallbackDropsFrameOnWrongThread) {
+  auto background_runner = base::ThreadPool::CreateSingleThreadTaskRunner({});
+
+  CrossThreadRepeatingFunction<void(
+      std::unique_ptr<webrtc::TransformableVideoFrameInterface>)>
+      callback;
+  {
+    V8TestingScope v8_scope;
+    ScriptState* script_state = v8_scope.GetScriptState();
+    auto* source = CreateSource(script_state);
+    auto* stream = ReadableStream::CreateWithCountQueueingStrategy(script_state,
+                                                                   source, 0);
+    callback = source->CreateTransformerCallback();
+
+    NonThrowableExceptionState exception_state;
+    auto* reader =
+        stream->GetDefaultReaderForTesting(script_state, exception_state);
+    ScriptPromiseTester read_tester(
+        script_state, reader->read(script_state, exception_state));
+
+    // Invoking on a different thread must drop the frame without touching the
+    // source (unwrapping the CrossThreadHandle on a non-creation thread would
+    // hit a CHECK).
+    base::RunLoop wrong_thread_loop;
+    background_runner->PostTaskAndReply(
+        FROM_HERE,
+        base::BindOnce(
+            [](decltype(callback)* cb) {
+              cb->Run(std::make_unique<MockTransformableVideoFrame>());
+            },
+            base::Unretained(&callback)),
+        wrong_thread_loop.QuitClosure());
+    wrong_thread_loop.Run();
+    EXPECT_FALSE(read_tester.IsFulfilled());
+
+    // Invoking on the creation thread delivers the frame normally.
+    callback.Run(std::make_unique<MockTransformableVideoFrame>());
+    read_tester.WaitUntilSettled();
+    EXPECT_TRUE(read_tester.IsFulfilled());
+
+    EXPECT_CALL(disconnect_callback_, Run());
+  }
+
+  // Invoking on a different thread after the context has been destroyed must
+  // still safely drop the frame without dereferencing the source.
+  base::RunLoop after_destroy_loop;
+  background_runner->PostTaskAndReply(
+      FROM_HERE,
+      base::BindOnce(
+          [](decltype(callback)* cb) {
+            cb->Run(std::make_unique<MockTransformableVideoFrame>());
+          },
+          base::Unretained(&callback)),
+      after_destroy_loop.QuitClosure());
+  after_destroy_loop.Run();
 }
 
 }  // namespace blink

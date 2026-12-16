@@ -8,11 +8,7 @@
 #include "base/feature_list.h"
 #include "base/metrics/field_trial_params.h"
 #include "base/no_destructor.h"
-#include "build/build_config.h"
 #include "components/history_clusters/core/features.h"
-#include "components/history_clusters/core/on_device_clustering_features.h"
-#include "components/search/ntp_features.h"
-#include "ui/base/l10n/l10n_util.h"
 
 namespace history_clusters {
 
@@ -80,28 +76,6 @@ Config::Config() {
             omnibox_history_cluster_provider_on_navigation_intents);
   }
 
-  // The `kOnDeviceClusteringKeywordFiltering` feature and child params.
-  {
-    keyword_filter_on_entity_aliases = base::GetFieldTrialParamByFeatureAsBool(
-        history_clusters::features::kOnDeviceClusteringKeywordFiltering,
-        "keyword_filter_on_entity_aliases", keyword_filter_on_entity_aliases);
-
-    max_entity_aliases_in_keywords = base::GetFieldTrialParamByFeatureAsInt(
-        history_clusters::features::kOnDeviceClusteringKeywordFiltering,
-        "max_entity_aliases_in_keywords", max_entity_aliases_in_keywords);
-    if (max_entity_aliases_in_keywords <= 0) {
-      max_entity_aliases_in_keywords = SIZE_MAX;
-    }
-
-    keyword_filter_on_noisy_visits = GetFieldTrialParamByFeatureAsBool(
-        history_clusters::features::kOnDeviceClusteringKeywordFiltering,
-        "keyword_filter_on_noisy_visits", keyword_filter_on_noisy_visits);
-
-    max_num_keywords_per_cluster = GetFieldTrialParamByFeatureAsInt(
-        features::kOnDeviceClusteringKeywordFiltering,
-        "max_num_keywords_per_cluster", max_num_keywords_per_cluster);
-  }
-
   // Lonely features without child params.
   {
     non_user_visible_debug =
@@ -109,12 +83,6 @@ Config::Config() {
 
     user_visible_debug =
         base::FeatureList::IsEnabled(internal::kUserVisibleDebug);
-
-    history_clusters_internals_page =
-        base::FeatureList::IsEnabled(internal::kHistoryClustersInternalsPage);
-
-    should_check_hosts_to_skip_clustering_for =
-        base::FeatureList::IsEnabled(features::kOnDeviceClusteringBlocklists);
 
     should_show_all_clusters_unconditionally_on_prominent_ui_surfaces =
         base::CommandLine::ForCurrentProcess()->HasSwitch(

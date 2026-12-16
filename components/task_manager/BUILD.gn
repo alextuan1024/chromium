@@ -1,0 +1,183 @@
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//components/guest_view/buildflags/buildflags.gni")
+
+if (is_android) {
+  import("//build/config/android/rules.gni")
+}
+
+# The platform-independent core of the task manager: the task model, the
+# TaskManagerInterface/TaskManagerObserver API and the sampling engine.
+# Embedder-specific task providers are supplied through TaskManagerClient.
+source_set("task_manager") {
+  sources = [
+    "process_resource_usage.cc",
+    "process_resource_usage.h",
+    "providers/browser_process_task.cc",
+    "providers/browser_process_task.h",
+    "providers/browser_process_task_provider.cc",
+    "providers/browser_process_task_provider.h",
+    "providers/child_process_task.cc",
+    "providers/child_process_task.h",
+    "providers/child_process_task_provider.cc",
+    "providers/child_process_task_provider.h",
+    "providers/fallback_task_provider.cc",
+    "providers/fallback_task_provider.h",
+    "providers/per_browser_context_worker_task_tracker.cc",
+    "providers/per_browser_context_worker_task_tracker.h",
+    "providers/render_process_host_task_provider.cc",
+    "providers/render_process_host_task_provider.h",
+    "providers/spare_render_process_host_task_provider.cc",
+    "providers/spare_render_process_host_task_provider.h",
+    "providers/web_contents/back_forward_cache_task.cc",
+    "providers/web_contents/back_forward_cache_task.h",
+    "providers/web_contents/prerender_task.cc",
+    "providers/web_contents/prerender_task.h",
+    "providers/web_contents/renderer_task.cc",
+    "providers/web_contents/renderer_task.h",
+    "providers/web_contents/subframe_task.cc",
+    "providers/web_contents/subframe_task.h",
+    "providers/web_contents/web_contents_tag.cc",
+    "providers/web_contents/web_contents_tag.h",
+    "providers/web_contents/web_contents_tags_manager.cc",
+    "providers/web_contents/web_contents_tags_manager.h",
+    "providers/web_contents/web_contents_task_provider.cc",
+    "providers/web_contents/web_contents_task_provider.h",
+    "providers/worker_task.cc",
+    "providers/worker_task.h",
+    "providers/worker_task_provider.cc",
+    "providers/worker_task_provider.h",
+    "sampling/shared_sampler.h",
+    "sampling/task_group.cc",
+    "sampling/task_group.h",
+    "sampling/task_group_sampler.cc",
+    "sampling/task_group_sampler.h",
+    "sampling/task_manager_impl.cc",
+    "sampling/task_manager_impl.h",
+    "sampling/vm_memory_sampler.h",
+    "task.cc",
+    "task.h",
+    "task_favicon_watcher.h",
+    "task_manager_client.cc",
+    "task_manager_client.h",
+    "task_manager_interface.cc",
+    "task_manager_interface.h",
+    "task_manager_observer.cc",
+    "task_manager_observer.h",
+    "task_provider.cc",
+    "task_provider.h",
+    "task_provider_observer.h",
+  ]
+
+  public_deps = [
+    "//base",
+    "//components/sessions:session_id",
+    "//content/public/browser",
+    "//content/public/common",
+    "//gpu/ipc/common",
+    "//services/resource_coordinator/public/cpp/memory_instrumentation",
+    "//third_party/blink/public/common:headers",
+    "//third_party/blink/public/common/tokens:tokens_headers",
+    "//ui/gfx",
+  ]
+
+  deps = [
+    "//base:i18n",
+    "//components/resources:components_scaled_resources",
+    "//components/sessions",
+    "//components/strings",
+    "//content/public/common:result_codes",
+    "//mojo/public/cpp/bindings",
+    "//pdf:buildflags",
+    "//services/network/public/cpp",
+    "//services/network/public/mojom",
+    "//sql",
+    "//ui/base",
+  ]
+
+  if (is_win) {
+    sources += [
+      "sampling/shared_sampler_win.cc",
+      "sampling/shared_sampler_win_defines.h",
+    ]
+    libs = [ "ntdll.lib" ]
+  } else {
+    sources += [ "sampling/shared_sampler_stub.cc" ]
+  }
+
+  if (enable_guest_view) {
+    sources += [
+      "providers/web_contents/guest_task_mparch.cc",
+      "providers/web_contents/guest_task_mparch.h",
+    ]
+    deps += [ "//components/guest_view/browser" ]
+  }
+}
+
+if (is_android) {
+  java_cpp_enum("java_enum_srcjar") {
+    visibility = [ "//chrome/browser/task_manager/internal/android:*" ]
+
+    # TODO(crbug.com/579698322): The enums are still generated into the
+    # org.chromium.chrome.browser.task_manager Java package. Move them to a
+    # components package together with their Java callers.
+    sources = [
+      "task.h",
+      "task_manager_observer.h",
+    ]
+  }
+}
+
+source_set("test_support") {
+  testonly = true
+  sources = [
+    "test/null_task_manager_client.cc",
+    "test/null_task_manager_client.h",
+  ]
+  public_deps = [ ":task_manager" ]
+  deps = [
+    "//base",
+    "//url",
+  ]
+}
+
+source_set("unit_tests") {
+  testonly = true
+  sources = [
+    "providers/browser_process_task_unittest.cc",
+    "providers/child_process_task_unittest.cc",
+    "providers/fallback_task_provider_unittest.cc",
+    "providers/render_process_host_task_provider_unittest.cc",
+    "providers/spare_render_process_host_task_unittest.cc",
+  ]
+  if (!is_android) {
+    sources += [
+      "sampling/task_group_unittest.cc",
+      "sampling/task_manager_impl_unittest.cc",
+    ]
+  }
+  if (is_win) {
+    sources += [ "sampling/shared_sampler_win_unittest.cc" ]
+  }
+  deps = [
+    ":task_manager",
+    ":test_support",
+    "//base",
+    "//base:i18n",
+    "//base/test:test_support",
+    "//components/sessions:session_id",
+    "//components/strings",
+    "//content/public/browser",
+    "//content/public/common",
+    "//content/test:test_support",
+    "//gpu/ipc/common",
+    "//services/network/public/mojom",
+    "//testing/gmock",
+    "//testing/gtest",
+    "//ui/base",
+    "//ui/gfx",
+    "//ui/gfx:test_support",
+  ]
+}

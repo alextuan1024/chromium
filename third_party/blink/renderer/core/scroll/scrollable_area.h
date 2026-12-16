@@ -52,7 +52,6 @@
 #include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
 #include "third_party/blink/renderer/platform/heap/disallow_new_wrapper.h"
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
-#include "third_party/blink/renderer/platform/heap/prefinalizer.h"
 #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 #include "third_party/blink/renderer/platform/timer.h"
 #include "third_party/blink/renderer/platform/wtf/math_extras.h"
@@ -91,8 +90,6 @@ enum IncludeScrollbarsInRect {
 };
 
 class CORE_EXPORT ScrollableArea : public GarbageCollectedMixin {
-  USING_PRE_FINALIZER(ScrollableArea, Dispose);
-
  public:
   // Enum to indicate how a scroll animation completed.
   enum class ScrollCompletionMode {
@@ -482,9 +479,6 @@ class CORE_EXPORT ScrollableArea : public GarbageCollectedMixin {
 
   virtual ~ScrollableArea();
 
-  void Dispose();
-  virtual void DisposeImpl() {}
-
   // Called when any of horizontal scrollbar, vertical scrollbar and scroll
   // corner is setNeedsPaintInvalidation.
   virtual void ScrollControlWasSetNeedsPaintInvalidation() = 0;
@@ -532,9 +526,7 @@ class CORE_EXPORT ScrollableArea : public GarbageCollectedMixin {
 
   void Trace(Visitor*) const override;
 
-  // TODO(https://crbug.com/40712058): The name is misleading because this is
-  // used only from `DisposeImpl`. Why is this not part of `DisposeImpl`?
-  virtual void ClearScrollableArea();
+  void ResetAnimators();
 
   virtual bool RestoreScrollAnchor(const SerializedAnchor&) { return false; }
   virtual ScrollAnchor* GetScrollAnchor() { return nullptr; }
@@ -626,6 +618,9 @@ class CORE_EXPORT ScrollableArea : public GarbageCollectedMixin {
   // Callback whenever the visual viewport changes scroll position or scale.
   virtual void DidUpdateVisualViewport() {}
 
+  // Update scrollbar proportions and cached maximum scroll offset.
+  virtual void UpdateScrollbarProportions() {}
+
   void RegisterTextOverflowPostLayoutSnapshot(
       TextOverflowPostLayoutSnapshot* snapshot) {
     text_overflow_snapshot_ = snapshot;
@@ -673,7 +668,7 @@ class CORE_EXPORT ScrollableArea : public GarbageCollectedMixin {
   // then reset to alpha, causing spurious "visibilityChanged" calls.
   virtual void ScrollbarVisibilityChanged() {}
 
-  bool HasBeenDisposed() const { return has_been_disposed_; }
+  virtual bool HasBeenDisposed() const { return false; }
 
   virtual const Document* GetDocument() const;
   bool IsLatchedForGestureScroll() const;
@@ -812,7 +807,6 @@ class CORE_EXPORT ScrollableArea : public GarbageCollectedMixin {
   unsigned scrollbars_hidden_if_overlay_ : 1;
   unsigned scrollbar_captured_ : 1;
   unsigned mouse_over_scrollbar_ : 1;
-  unsigned has_been_disposed_ : 1;
 
   std::optional<mojom::blink::ScrollType> active_smooth_scroll_type_;
 

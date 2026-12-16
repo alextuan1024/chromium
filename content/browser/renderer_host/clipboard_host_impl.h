@@ -105,9 +105,10 @@ class CONTENT_EXPORT ClipboardHostImpl : public blink::mojom::ClipboardHost,
     virtual void OnTextCopiedToClipboard(const std::u16string& copied_text) = 0;
 
 #if BUILDFLAG(IS_CHROMEOS)
-    // The Files app pastes its own custom formats alongside files, where a
-    // web page gets only the file list.
-    virtual bool IncludeAllTypesWhenFilesPresent() = 0;
+    // Whether this context may use the Files app's `fs/*` DataTransfer custom
+    // types: write them, and read all clipboard formats alongside files where
+    // a web page gets only the file list.
+    virtual bool CanUseFileSystemCustomData() const = 0;
 #endif
   };
 
@@ -177,6 +178,11 @@ class CONTENT_EXPORT ClipboardHostImpl : public blink::mojom::ClipboardHost,
   //
   // Performs a check to see if pasting `data` is allowed by data transfer
   // policies and invokes FinishPasteIfAllowed upon completion.
+  //
+  // `seqno` is the clipboard sequence number captured when the read was
+  // requested. If the clipboard has changed since then, `callback` gets
+  // std::nullopt without consulting the policies, as `clipboard_paste_data`
+  // may come from contents that the requester was never allowed to read.
   void PasteIfPolicyAllowed(ui::ClipboardBuffer clipboard_buffer,
                             const ui::ClipboardFormatType& data_type,
                             ui::ClipboardSequenceNumberToken seqno,

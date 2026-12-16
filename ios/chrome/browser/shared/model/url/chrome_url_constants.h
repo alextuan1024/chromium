@@ -225,12 +225,29 @@ inline constexpr char kGeminiPageContentSharingURL[] =
     "13594961?hl=en#chrome&zippy=%2Cwhat-happens-to-my-data-when-i-use-"
     "gemini-in-chrome";
 
+// Help Center URL for Gemini Auto Browse.
+inline constexpr char kGeminiAutoBrowseHelpCenterURL[] =
+    "https://support.google.com/gemini?p=gic_agent";
+
+// URL for the Google Generative AI Prohibited Use Policy.
+inline constexpr char kGoogleGenerativeAIUsePolicyURL[] =
+    "https://policies.google.com/terms/generative-ai/use-policy";
+
+// Help Center URL for unexpected results from Gemini.
+inline constexpr char kGeminiUnexpectedResultsHelpCenterURL[] =
+    "https://support.google.com/gemini?p=gic_unexpected_results";
+
 // URL for the Gemini Extensions Settings row.
 inline constexpr char kGeminiExtensionsURL[] = "https://gemini.google.com/apps";
 
 // URL navigated to after the Gemini App Store External Actions event.
 inline constexpr char kGeminiAppStorePromoURL[] =
     "https://www.google.com/chrome/mobile/#scrollable-gemini-in-chrome-slide-1";
+
+// Default URL opened when the user taps the Gemini Chrome Tip in the Magic
+// Stack.
+inline constexpr char kGeminiMagicStackTipURL[] =
+    "https://artsandculture.google.com/entity/impressionism/m03xj1";
 
 // URL for the Connected Apps Settings row.
 inline constexpr char kConnectedAppsURL[] =

@@ -5,8 +5,13 @@
 #include "components/password_manager/core/browser/actor_login/internal/actor_login_password_credentials_fetcher.h"
 
 #include <algorithm>
+#include <memory>
 #include <ranges>
+#include <utility>
 
+#include "base/check.h"
+#include "base/functional/bind.h"
+#include "base/memory/weak_ptr.h"
 #include "base/strings/to_string.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
@@ -17,9 +22,11 @@
 #include "components/password_manager/core/browser/actor_login/actor_login_types.h"
 #include "components/password_manager/core/browser/browser_save_password_progress_logger.h"
 #include "components/password_manager/core/browser/features/password_features.h"
+#include "components/password_manager/core/browser/form_fetcher.h"
 #include "components/password_manager/core/browser/form_fetcher_impl.h"
 #include "components/password_manager/core/browser/password_form.h"
 #include "components/password_manager/core/browser/password_form_cache.h"
+#include "components/password_manager/core/browser/password_form_digest.h"
 #include "components/password_manager/core/browser/password_form_manager.h"
 #include "components/password_manager/core/browser/password_manager_client.h"
 #include "components/password_manager/core/browser/password_manager_interface.h"
@@ -153,6 +160,7 @@ ActorLoginPasswordCredentialsFetcher::ActorLoginPasswordCredentialsFetcher(
       login_form_finder_(std::make_unique<ActorLoginFormFinder>(client)) {}
 
 ActorLoginPasswordCredentialsFetcher::~ActorLoginPasswordCredentialsFetcher() {
+  ResetFormFetcherObservation();
   if (mqls_logger_) {
     mqls_logger_->SetGetCredentialsDetails(std::move(get_credentials_logs_));
   }
@@ -202,33 +210,26 @@ void ActorLoginPasswordCredentialsFetcher::OnEligibleLoginFormManagersRetrieved(
       ActorLoginFormFinder::GetSigninFormManager(
           form_finder_result.eligible_managers);
 
-  if (signin_form_manager) {
-    immediately_available_to_login_ = true;
-    form_fetcher_ = signin_form_manager->GetFormFetcher();
-  } else {
-    immediately_available_to_login_ = false;
-    password_manager::PasswordFormDigest form_digest(
-        password_manager::PasswordForm::Scheme::kHtml,
-        password_manager_util::GetSignonRealm(request_origin_.GetURL()),
-        request_origin_.GetURL());
-    owned_form_fetcher_ = std::make_unique<password_manager::FormFetcherImpl>(
-        std::move(form_digest), client_,
-        /*should_migrate_http_passwords=*/false);
-    form_fetcher_ = owned_form_fetcher_.get();
-    form_fetcher_->Fetch();
-  }
-
+  immediately_available_to_login_ = signin_form_manager != nullptr;
   LogStatus(logger.get(),
             Logger::STRING_ACTOR_LOGIN_GET_CREDENTIALS_SIGNIN_FORM_EXISTS,
             immediately_available_to_login_);
-
-  // If `form_fetcher_` has already fetched credentials before,
-  // this will trigger `OnFetchCompleted` immediately (this results in
-  // `ActorLoginPasswordCredentialsFetcher` being destroyed).
-  form_fetcher_->AddConsumer(this);
+  if (signin_form_manager) {
+    form_fetcher_ = signin_form_manager->GetFormFetcher();
+    form_fetcher_destruction_subscription_ =
+        form_fetcher_->RegisterDestructionCallback(base::BindOnce(
+            &ActorLoginPasswordCredentialsFetcher::OnFormFetcherDestroyed,
+            weak_ptr_factory_.GetWeakPtr()));
+    // If `form_fetcher_` has already fetched credentials before, this will
+    // trigger `OnFetchCompleted()` asynchronously.
+    form_fetcher_->AddConsumer(this);
+  } else {
+    StartOwnedFormFetch();
+  }
 }
 
 void ActorLoginPasswordCredentialsFetcher::OnFetchCompleted() {
+  CHECK(form_fetcher_);
   std::unique_ptr<BrowserSavePasswordProgressLogger> logger =
       GetLogger(password_manager_->GetClient());
 
@@ -236,9 +237,7 @@ void ActorLoginPasswordCredentialsFetcher::OnFetchCompleted() {
       ConstructCredentialsList(form_fetcher_->GetBestMatches(), request_origin_,
                                immediately_available_to_login_);
 
-  CHECK(form_fetcher_);
-  // Removing consumer here, as here we are sure `form_fetcher_` still exists.
-  form_fetcher_->RemoveConsumer(this);
+  ResetFormFetcherObservation();
 
   LogStatus(logger.get(),
             Logger::STRING_ACTOR_LOGIN_GET_CREDENTIALS_NUM_CREDENTIALS,
@@ -250,6 +249,44 @@ void ActorLoginPasswordCredentialsFetcher::OnFetchCompleted() {
 
   std::move(callback_).Run(std::move(credentials),
                            ActorLoginCredentialsFetcher::Status::kSuccess);
+}
+
+void ActorLoginPasswordCredentialsFetcher::OnFormFetcherDestroyed() {
+  // The non-owned `FormFetcher` was destroyed before delivering results. Fall
+  // back to an owned fetcher so `callback_` still resolves and
+  // `ActorLoginDelegateImpl` does not get stuck in `kServiceBusy`.
+  // `StartOwnedFormFetch()` only queries `client_` and calls `Fetch()` before
+  // `AddConsumer(this)`, so completion remains asynchronous.
+  CHECK(!owned_form_fetcher_);
+  std::unique_ptr<BrowserSavePasswordProgressLogger> logger =
+      GetLogger(client_);
+  LogStatus(logger.get(),
+            Logger::STRING_ACTOR_LOGIN_GET_CREDENTIALS_FORM_FETCHER_DESTROYED);
+  form_fetcher_destruction_subscription_ = {};
+  form_fetcher_ = nullptr;
+  StartOwnedFormFetch();
+}
+
+void ActorLoginPasswordCredentialsFetcher::StartOwnedFormFetch() {
+  immediately_available_to_login_ = false;
+  password_manager::PasswordFormDigest form_digest(
+      password_manager::PasswordForm::Scheme::kHtml,
+      password_manager_util::GetSignonRealm(request_origin_.GetURL()),
+      request_origin_.GetURL());
+  owned_form_fetcher_ = std::make_unique<password_manager::FormFetcherImpl>(
+      std::move(form_digest), client_,
+      /*should_migrate_http_passwords=*/false);
+  form_fetcher_ = owned_form_fetcher_.get();
+  form_fetcher_->Fetch();
+  form_fetcher_->AddConsumer(this);
+}
+
+void ActorLoginPasswordCredentialsFetcher::ResetFormFetcherObservation() {
+  form_fetcher_destruction_subscription_ = {};
+  if (form_fetcher_) {
+    form_fetcher_->RemoveConsumer(this);
+    form_fetcher_ = nullptr;
+  }
 }
 
 void ActorLoginPasswordCredentialsFetcher::BuildGetCredentialsOutcome(

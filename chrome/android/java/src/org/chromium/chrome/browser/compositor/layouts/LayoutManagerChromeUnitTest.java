@@ -11,6 +11,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -43,6 +44,7 @@ import org.chromium.base.supplier.SettableNullableObservableSupplier;
 import org.chromium.base.test.BaseRobolectricTestRunner;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
+import org.chromium.base.test.util.HistogramWatcher;
 import org.chromium.cc.input.BrowserControlsState;
 import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider.ControlsPosition;
 import org.chromium.chrome.browser.browser_controls.BrowserStateBrowserControlsVisibilityDelegate;
@@ -59,9 +61,9 @@ import org.chromium.chrome.browser.tab.TabLaunchType;
 import org.chromium.chrome.browser.tab_ui.TabContentManager;
 import org.chromium.chrome.browser.tab_ui.TabSwitcher;
 import org.chromium.chrome.browser.tab_ui.TabSwitcherUtils;
+import org.chromium.chrome.browser.tab_ui.TabSwitcherUtils.HubShowReason;
 import org.chromium.chrome.browser.tabmodel.TabModel;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
-import org.chromium.chrome.browser.theme.ToolbarThemeColorProvider;
 import org.chromium.chrome.browser.toolbar.ToolbarPositionController;
 import org.chromium.chrome.browser.toolbar.ToolbarPositionController.ToolbarPositionAndSource;
 import org.chromium.components.browser_ui.widget.gesture.SwipeGestureListener.ScrollDirection;
@@ -98,8 +100,6 @@ public class LayoutManagerChromeUnitTest {
             ObservableSuppliers.createNullable();
     private final SettableMonotonicObservableSupplier<TabContentManager>
             mTabContentManagerSupplier = ObservableSuppliers.createMonotonic();
-    private final SettableNullableObservableSupplier<ToolbarThemeColorProvider>
-            mToolbarThemeColorProvider = ObservableSuppliers.createNullable();
 
     @Before
     public void setUp() {
@@ -131,7 +131,6 @@ public class LayoutManagerChromeUnitTest {
                         mTabSwitcherSupplier,
                         mTabModelSelectorSupplier,
                         mTabContentManagerSupplier,
-                        mToolbarThemeColorProvider,
                         mHubLayoutDependencyHolder);
         layoutManagerChrome.destroy();
         layoutManagerChrome.showLayout(LayoutType.HUB, /* animate= */ true);
@@ -147,7 +146,6 @@ public class LayoutManagerChromeUnitTest {
                         mTabSwitcherSupplier,
                         mTabModelSelectorSupplier,
                         mTabContentManagerSupplier,
-                        mToolbarThemeColorProvider,
                         mHubLayoutDependencyHolder);
         layoutManagerChrome.mToolbarSwipeLayout = mToolbarSwipeLayout;
         when(mTab.getId()).thenReturn(1);
@@ -166,7 +164,6 @@ public class LayoutManagerChromeUnitTest {
                         mTabSwitcherSupplier,
                         mTabModelSelectorSupplier,
                         mTabContentManagerSupplier,
-                        mToolbarThemeColorProvider,
                         mHubLayoutDependencyHolder);
         layoutManagerChrome.mToolbarSwipeLayout = mToolbarSwipeLayout;
         when(mTab.getId()).thenReturn(2);
@@ -230,7 +227,6 @@ public class LayoutManagerChromeUnitTest {
                         mTabSwitcherSupplier,
                         mTabModelSelectorSupplier,
                         mTabContentManagerSupplier,
-                        mToolbarThemeColorProvider,
                         mHubLayoutDependencyHolder);
         layoutManagerChrome.mStaticLayout = mStaticLayout;
         layoutManagerChrome.mHubLayout = mHubLayout;
@@ -251,7 +247,6 @@ public class LayoutManagerChromeUnitTest {
                         mTabSwitcherSupplier,
                         mTabModelSelectorSupplier,
                         mTabContentManagerSupplier,
-                        mToolbarThemeColorProvider,
                         mHubLayoutDependencyHolder);
         layoutManagerChrome.mStaticLayout = mStaticLayout;
         layoutManagerChrome.setContentOffsetX(75);
@@ -375,6 +370,9 @@ public class LayoutManagerChromeUnitTest {
         DeviceInfo.setIsDesktopForTesting(false);
         LayoutManagerChrome layoutManagerChrome = createLayoutManagerChromeSpy();
         layoutManagerChrome.mToolbarSwipeLayout = mToolbarSwipeLayout;
+        HistogramWatcher watcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        "Android.Hub.ShowReason", HubShowReason.TOOLBAR_SWIPE);
 
         SwipeHandler swipeHandler =
                 layoutManagerChrome.createToolbarSwipeHandler(
@@ -387,6 +385,7 @@ public class LayoutManagerChromeUnitTest {
         swipeHandler.onSwipeUpdated(moveEvent, 0, 0, 0, 100);
 
         verify(layoutManagerChrome).showLayout(eq(LayoutType.HUB), eq(true));
+        watcher.assertExpected();
     }
 
     @Test
@@ -404,10 +403,14 @@ public class LayoutManagerChromeUnitTest {
     public void testTabClosed_enabledOnPhone_showsHub() {
         DeviceInfo.setIsDesktopForTesting(false);
         LayoutManagerChrome layoutManagerChrome = createLayoutManagerChromeSpy();
+        HistogramWatcher watcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        "Android.Hub.ShowReason", HubShowReason.TAB_CLOSED);
 
         layoutManagerChrome.tabClosed(1, Tab.INVALID_TAB_ID, false, false);
 
         verify(layoutManagerChrome).showLayout(eq(LayoutType.HUB), anyBoolean());
+        watcher.assertExpected();
     }
 
     @Test
@@ -429,10 +432,14 @@ public class LayoutManagerChromeUnitTest {
         LayoutManagerChrome layoutManagerChrome = createLayoutManagerChromeSpy();
         layoutManagerChrome.mStaticLayout = mStaticLayout;
         when(layoutManagerChrome.getActiveLayout()).thenReturn(mStaticLayout);
+        HistogramWatcher watcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        "Android.Hub.ShowReason", HubShowReason.TABS_ALL_CLOSING);
 
         layoutManagerChrome.tabsAllClosing(false);
 
         verify(layoutManagerChrome).showLayout(eq(LayoutType.HUB), anyBoolean());
+        watcher.assertExpected();
     }
 
     @Test
@@ -468,10 +475,37 @@ public class LayoutManagerChromeUnitTest {
         doReturn(mTabModelSelector).when(layoutManagerChrome).getTabModelSelector();
         layoutManagerChrome.mStaticLayout = mStaticLayout;
         when(layoutManagerChrome.getActiveLayout()).thenReturn(mStaticLayout);
+        HistogramWatcher watcher =
+                HistogramWatcher.newSingleRecordWatcher(
+                        "Android.Hub.ShowReason", HubShowReason.EMPTY_TAB_MODEL_SWITCH);
 
         layoutManagerChrome.tabModelSwitched(false);
 
         verify(layoutManagerChrome).showLayout(eq(LayoutType.HUB), eq(false));
+        watcher.assertExpected();
+    }
+
+    @Test
+    public void testTabModelSwitched_zeroTabs_destroyed_doesNotShowHubOrRecordReason() {
+        DeviceInfo.setIsDesktopForTesting(false);
+        when(mTabModelSelector.isTabStateInitialized()).thenReturn(true);
+        lenient().when(mTabModelSelector.isIncognitoBrandedModelSelected()).thenReturn(false);
+        TabModel normalTabModel = mock(TabModel.class);
+        lenient().when(normalTabModel.getCount()).thenReturn(0);
+        lenient().when(mTabModelSelector.getModel(false)).thenReturn(normalTabModel);
+
+        LayoutManagerChrome layoutManagerChrome = createLayoutManagerChromeSpy();
+        layoutManagerChrome.destroy();
+        doReturn(mTabModelSelector).when(layoutManagerChrome).getTabModelSelector();
+        layoutManagerChrome.mStaticLayout = mStaticLayout;
+        lenient().when(layoutManagerChrome.getActiveLayout()).thenReturn(mStaticLayout);
+        HistogramWatcher watcher =
+                HistogramWatcher.newBuilder().expectNoRecords("Android.Hub.ShowReason").build();
+
+        layoutManagerChrome.tabModelSwitched(false);
+
+        verify(layoutManagerChrome, never()).showLayout(eq(LayoutType.HUB), anyBoolean());
+        watcher.assertExpected();
     }
 
     @Test
@@ -1085,7 +1119,6 @@ public class LayoutManagerChromeUnitTest {
                                 mTabSwitcherSupplier,
                                 mTabModelSelectorSupplier,
                                 mTabContentManagerSupplier,
-                                mToolbarThemeColorProvider,
                                 mHubLayoutDependencyHolder));
         doNothing().when(layoutManagerChrome).showLayout(eq(LayoutType.HUB), anyBoolean());
         return layoutManagerChrome;

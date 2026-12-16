@@ -71,11 +71,12 @@
 #include "chrome/browser/payments/browser_binding/mock_browser_bound_key_deleter_service.h"
 #include "chrome/browser/permissions/permission_actions_history_factory.h"
 #include "chrome/browser/permissions/permission_decision_auto_blocker_factory.h"
+#include "chrome/browser/preloading/prefetch/no_state_prefetch/no_state_prefetch_manager_factory.h"
+#include "chrome/browser/preloading/prefetch/no_state_prefetch/no_state_prefetch_unit_test_utils.h"
 #include "chrome/browser/privacy_sandbox/privacy_sandbox_settings_factory.h"
 #include "chrome/browser/private_verification_tokens/private_verification_tokens_service.h"
 #include "chrome/browser/private_verification_tokens/private_verification_tokens_service_factory.h"
 #include "chrome/browser/reading_list/reading_list_model_factory.h"
-#include "chrome/browser/safe_browsing/safe_browsing_service.h"
 #include "chrome/browser/safe_browsing/verdict_cache_manager_factory.h"
 #include "chrome/browser/segmentation_platform/segmentation_platform_service_factory.h"
 #include "chrome/browser/segmentation_platform/ukm_data_manager_test_utils.h"
@@ -153,6 +154,9 @@
 #include "components/history/core/common/pref_names.h"
 #include "components/language/core/browser/url_language_histogram.h"
 #include "components/media_device_salt/media_device_salt_service.h"
+#include "components/no_state_prefetch/browser/no_state_prefetch_handle.h"
+#include "components/no_state_prefetch/common/no_state_prefetch_final_status.h"
+#include "components/no_state_prefetch/common/no_state_prefetch_origin.h"
 #include "components/omnibox/browser/omnibox_prefs.h"
 #include "components/omnibox/browser/zero_suggest_cache_service.h"
 #include "components/omnibox/common/omnibox_features.h"
@@ -173,12 +177,14 @@
 #include "components/permissions/request_type.h"
 #include "components/permissions/resolvers/content_setting_permission_resolver.h"
 #include "components/prefs/scoped_user_pref_update.h"
+#include "components/prefs/testing_pref_store.h"
 #include "components/privacy_sandbox/privacy_sandbox_settings.h"
 #include "components/privacy_sandbox/privacy_sandbox_test_util.h"
 #include "components/private_verification_tokens/common/private_verification_tokens_database.h"
 #include "components/private_verification_tokens/common/private_verification_tokens_token.h"
 #include "components/reading_list/core/mock_reading_list_model_observer.h"
 #include "components/reading_list/core/reading_list_model.h"
+#include "components/safe_browsing/buildflags.h"
 #include "components/safe_browsing/core/browser/verdict_cache_manager.h"
 #include "components/security_interstitials/content/stateful_ssl_host_state_delegate.h"
 #include "components/segmentation_platform/public/features.h"
@@ -187,6 +193,7 @@
 #include "components/skills/mocks/mock_skills_service.h"
 #include "components/strike_database/strike_database.h"
 #include "components/sync/test/test_sync_service.h"
+#include "components/sync_preferences/testing_pref_service_syncable.h"
 #include "components/ukm/test_ukm_recorder.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/browser_thread.h"
@@ -237,6 +244,10 @@
 #include "url/origin.h"
 #include "url/scheme_host_port.h"
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+#include "chrome/browser/safe_browsing/safe_browsing_service.h"
+#endif
+
 #if BUILDFLAG(IS_ANDROID)
 #include "base/android/device_info.h"
 #include "chrome/browser/android/customtabs/chrome_origin_verifier.h"
@@ -260,7 +271,6 @@
 #include "components/search/ntp_features.h"
 #include "components/services/storage/public/mojom/local_storage_control.mojom.h"
 #include "components/services/storage/public/mojom/storage_usage_info.mojom.h"
-#include "components/sync_preferences/testing_pref_service_syncable.h"
 #include "content/public/browser/host_zoom_map.h"
 #include "third_party/blink/public/mojom/dom_storage/storage_area.mojom.h"
 #endif  // BUILDFLAG(IS_ANDROID)
@@ -276,7 +286,7 @@
 #include "chrome/browser/web_applications/test/web_app_test_utils.h"
 #include "chrome/browser/web_applications/web_app.h"
 #include "chrome/browser/web_applications/web_app_command_scheduler.h"
-#include "chrome/browser/web_applications/web_app_sync_bridge.h"
+#include "chrome/browser/web_applications/web_app_registrar.h"
 #endif  // !BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(IS_CHROMEOS)
@@ -441,6 +451,7 @@ class RemoveCookieTester {
   mojo::Remote<network::mojom::CookieManager> cookie_manager_;
 };
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 // Test `safe_browsing::SafeBrowsingService` subclass that creates and owns an
 // isolated in-process `network::NetworkContext` so that Safe Browsing cookie
 // removal can be tested in unit tests without a production network service.
@@ -506,6 +517,7 @@ class RemoveSafeBrowsingCookieTester : public RemoveCookieTester {
  private:
   raw_ptr<TestingBrowserProcess> browser_process_;
 };
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 class RemoveHistoryTester {
  public:
@@ -1529,6 +1541,7 @@ class ChromeBrowsingDataRemoverDelegateWithPasswordsTest
   }
 };
 
+#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 // Tests that clearing cookies with an all-time time range successfully removes
 // Safe Browsing cookies.
 TEST_F(ChromeBrowsingDataRemoverDelegateTest, RemoveSafeBrowsingCookieForever) {
@@ -1598,6 +1611,7 @@ TEST_F(ChromeBrowsingDataRemoverDelegateTest,
                               std::move(filter2));
   EXPECT_FALSE(tester.ContainsCookie());
 }
+#endif  // BUILDFLAG(SAFE_BROWSING_AVAILABLE)
 
 #if !BUILDFLAG(IS_ANDROID)
 TEST_F(ChromeBrowsingDataRemoverDelegateTest, ClearWebAppData) {
@@ -1616,14 +1630,18 @@ TEST_F(ChromeBrowsingDataRemoverDelegateTest, ClearWebAppData) {
   auto web_app_id = web_app::test::InstallDummyWebApp(GetProfile(), "Web App",
                                                       GURL("http://some.url"));
   auto last_launch_time = base::Time() + base::Seconds(10);
-  provider->sync_bridge_unsafe().SetAppLastLaunchTime(web_app_id,
-                                                      last_launch_time);
+  auto last_badging_time = base::Time() + base::Seconds(20);
+  base::test::TestFuture<void> badging_recorded;
+  base::test::TestFuture<void> launch_recorded;
+  provider->scheduler().RecordAppLaunch(web_app_id, last_launch_time,
+                                        launch_recorded.GetCallback());
+  ASSERT_TRUE(launch_recorded.Wait());
+  provider->scheduler().RecordAppBadging(web_app_id, last_badging_time,
+                                         badging_recorded.GetCallback());
+  ASSERT_TRUE(badging_recorded.Wait());
   EXPECT_EQ(
       provider->registrar_unsafe().GetAppById(web_app_id)->last_launch_time(),
       last_launch_time);
-  auto last_badging_time = base::Time() + base::Seconds(20);
-  provider->sync_bridge_unsafe().SetAppLastBadgingTime(web_app_id,
-                                                       last_badging_time);
   EXPECT_EQ(
       provider->registrar_unsafe().GetAppById(web_app_id)->last_badging_time(),
       last_badging_time);
@@ -2353,6 +2371,72 @@ TEST_F(ChromeBrowsingDataRemoverDelegateTest,
                                 content::BrowsingDataRemover::DATA_TYPE_CACHE,
                                 false);
   EXPECT_FALSE(favicon_service->WasUnableToDownloadFavicon(icon_url));
+}
+
+class ChromeBrowsingDataRemoverDelegateNoStatePrefetchTest
+    : public ChromeBrowsingDataRemoverDelegateTest {
+ public:
+  TestingProfile::TestingFactories GetTestingFactories() override {
+    TestingProfile::TestingFactories factories =
+        ChromeBrowsingDataRemoverDelegateTest::GetTestingFactories();
+    factories.emplace_back(
+        prerender::NoStatePrefetchManagerFactory::GetInstance(),
+        base::BindRepeating([](content::BrowserContext* context)
+                                -> std::unique_ptr<KeyedService> {
+          return std::make_unique<prerender::UnitTestNoStatePrefetchManager>(
+              Profile::FromBrowserContext(context));
+        }));
+    return factories;
+  }
+
+  prerender::UnitTestNoStatePrefetchManager* no_state_prefetch_manager() {
+    return static_cast<prerender::UnitTestNoStatePrefetchManager*>(
+        prerender::NoStatePrefetchManagerFactory::GetForBrowserContext(
+            GetProfile()));
+  }
+};
+
+// Test that clearing the cache also clears the records of recent prefetches,
+// so that a URL prefetched before the deletion can be prefetched again.
+TEST_F(ChromeBrowsingDataRemoverDelegateNoStatePrefetchTest,
+       ClearCacheClearsNoStatePrefetchRecords) {
+  prerender::UnitTestNoStatePrefetchManager* manager =
+      no_state_prefetch_manager();
+  ASSERT_TRUE(manager);
+  manager->SetIsLowEndDevice(false);
+
+  const GURL url("https://example.com/");
+  const url::Origin initiator_origin =
+      url::Origin::Create(GURL("https://initiator.example/"));
+  manager->CreateNextNoStatePrefetchContents(
+      url, prerender::FINAL_STATUS_CACHE_OR_HISTORY_CLEARED);
+  std::unique_ptr<prerender::NoStatePrefetchHandle> first_handle =
+      manager->StartPrefetchingWithPreconnectFallbackForTesting(
+          prerender::ORIGIN_LINK_REL_PRERENDER_CROSSDOMAIN, url,
+          initiator_origin);
+  ASSERT_TRUE(first_handle);
+  ASSERT_TRUE(manager->GetPrefetchInformation(url, nullptr, nullptr, nullptr));
+
+  BlockUntilBrowsingDataRemoved(base::Time(), base::Time::Max(),
+                                content::BrowsingDataRemover::DATA_TYPE_CACHE,
+                                false);
+  EXPECT_FALSE(manager->GetPrefetchInformation(url, nullptr, nullptr, nullptr));
+
+  // Advance the mock clock so that if `prefetches_` were not cleared, the
+  // repeat prefetch would have a non-zero `prefetch_age` and be suppressed
+  // as a duplicate.
+  task_environment()->AdvanceClock(base::Seconds(1));
+
+  // A repeat prefetch of the same URL must start.
+  prerender::FakeNoStatePrefetchContents* second_contents =
+      manager->CreateNextNoStatePrefetchContents(
+          url, prerender::FINAL_STATUS_PROFILE_DESTROYED);
+  std::unique_ptr<prerender::NoStatePrefetchHandle> second_handle =
+      manager->StartPrefetchingWithPreconnectFallbackForTesting(
+          prerender::ORIGIN_LINK_REL_PRERENDER_CROSSDOMAIN, url,
+          initiator_origin);
+  EXPECT_TRUE(second_handle);
+  EXPECT_TRUE(second_contents->prefetching_has_started());
 }
 
 // Test that clearing history forgets favicons that failed to download.
@@ -3274,6 +3358,9 @@ TEST_F(ChromeBrowsingDataRemoverDelegateTest, ClearsInitializedTranslations) {
                              ContentSettingsType::INITIALIZED_TRANSLATIONS)
           .is_none());
 
+  ASSERT_FALSE(
+      GetProfile()->GetTestingPrefService()->user_prefs_store()->committed());
+
   BlockUntilBrowsingDataRemoved(base::Time(), base::Time::Max(),
                                 constants::DATA_TYPE_SITE_USAGE_DATA, false);
 
@@ -3281,6 +3368,8 @@ TEST_F(ChromeBrowsingDataRemoverDelegateTest, ClearsInitializedTranslations) {
       map->GetWebsiteSetting(kOrigin, GURL(),
                              ContentSettingsType::INITIALIZED_TRANSLATIONS)
           .is_none());
+  EXPECT_TRUE(
+      GetProfile()->GetTestingPrefService()->user_prefs_store()->committed());
 }
 
 TEST_F(ChromeBrowsingDataRemoverDelegateTest, RemoveContentSettings) {

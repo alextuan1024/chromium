@@ -219,13 +219,25 @@ class CONTENT_EXPORT StoragePartition {
     // user-initiated clearing.
     REMOVE_DATA_MASK_INTEREST_GROUPS_USER_CLEAR = 1 << 20,
 
-    // Keepalive loads might be kept around in memory for a long time when
-    // waiting for a chance to retry. They should be removed as part of
-    // user-initiated clearing.
-    REMOVE_KEEPALIVE_LOADS_ATTEMPTING_RETRY = 1 << 21,
+    // Active in-flight keepalive loads should be aborted as part of browsing
+    // data clearing so delayed responses cannot persist state after data is
+    // cleared.
+    REMOVE_DATA_MASK_ACTIVE_KEEPALIVE_LOADS = 1 << 21,
 
     // Declarative Performance Observer data.
     REMOVE_DATA_MASK_DECLARATIVE_PERFORMANCE_OBSERVER = 1 << 22,
+
+    // Keepalive loads that do not currently hold an active network connection
+    // (e.g., deferred fetchLater requests and requests waiting to retry) should
+    // be aborted as part of browsing data clearing. Removing these does not
+    // close active network connections.
+    REMOVE_DATA_MASK_INACTIVE_KEEPALIVE_LOADS = 1 << 23,
+
+    // All keepalive loads (both active in-flight and inactive/deferred/retrying
+    // loads).
+    REMOVE_DATA_MASK_KEEPALIVE_LOADS =
+        REMOVE_DATA_MASK_ACTIVE_KEEPALIVE_LOADS |
+        REMOVE_DATA_MASK_INACTIVE_KEEPALIVE_LOADS,
 
     REMOVE_DATA_MASK_ALL = 0xFFFFFFFF,
   };
@@ -343,6 +355,14 @@ class CONTENT_EXPORT StoragePartition {
 
   // Clears the bluetooth allowed devices map.
   virtual void ClearBluetoothAllowedDevicesMap() = 0;
+
+  // Clears the bluetooth allowed devices map for a specific origin.
+  virtual void ClearBluetoothAllowedDevicesMapForOrigin(
+      const url::Origin& origin) = 0;
+
+  // Returns whether this `StoragePartition` is used for guests (e.g.
+  // `<webview>`).
+  virtual bool IsGuest() const = 0;
 
   virtual void AddObserver(DataRemovalObserver* observer) = 0;
 

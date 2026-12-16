@@ -5,7 +5,6 @@
 #ifndef COMPONENTS_HISTORY_CLUSTERS_CORE_CONFIG_H_
 #define COMPONENTS_HISTORY_CLUSTERS_CORE_CONFIG_H_
 
-#include "base/containers/flat_set.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
 
@@ -86,8 +85,7 @@ struct Config {
 
   // The `kOmniboxHistoryClusterProvider` feature and child params.
 
-  // Enables `HistoryClusterProvider` to surface Journeys as a suggestion row
-  // instead of an action chip.
+  // Enables `HistoryClusterProvider` to surface Journeys as a suggestion row.
   bool omnibox_history_cluster_provider = false;
 
   // If `omnibox_history_cluster_provider` is enabled, hides its suggestions but
@@ -122,32 +120,11 @@ struct Config {
   // `omnibox_history_cluster_provider` is disabled.
   bool omnibox_history_cluster_provider_on_navigation_intents = false;
 
-  // The `kOnDeviceClusteringKeywordFiltering` feature and child params.
-
-  // If enabled, adds the keywords of aliases for detected entity names to a
-  // cluster.
-  bool keyword_filter_on_entity_aliases = false;
-
-  // If greater than 0, the max number of aliases to include in keywords. If <=
-  // 0, all aliases will be included.
-  size_t max_entity_aliases_in_keywords = 0;
-
-  // If enabled, adds the keywords of detected entities from noisy visits to a
-  // cluster.
-  bool keyword_filter_on_noisy_visits = false;
-
-  // Maximum number of keywords to keep per cluster.
-  size_t max_num_keywords_per_cluster = 20;
-
   // On-device clustering params.
 
   // Returns the maximum duration between navigations that
   // a visit can be considered for the same cluster.
   base::TimeDelta cluster_navigation_time_cutoff = base::Minutes(60);
-
-  // The minimum threshold for whether an entity is considered relevant to the
-  // visit.
-  int entity_relevance_threshold = 60;
 
   // Returns the threshold for which we should mark a cluster as being able to
   // show on prominent UI surfaces.
@@ -204,12 +181,6 @@ struct Config {
   // Enables debug info in user-visible surfaces, like the actual WebUI page.
   // Does nothing if Journeys is disabled.
   bool user_visible_debug = false;
-
-  // Enables the history clusters internals page.
-  bool history_clusters_internals_page = false;
-
-  // Whether to check if all visits for a host should be in resulting clusters.
-  bool should_check_hosts_to_skip_clustering_for = false;
 
   // Whether to show all clusters on prominent UI surfaces unconditionally. This
   // should only be set to true via command line.

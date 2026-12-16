@@ -26,13 +26,16 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/time/clock.h"
 #include "base/time/default_clock.h"
+#include "base/time/time.h"
 #include "base/trace_event/trace_event.h"
 #include "base/values.h"
 #include "build/build_config.h"
 #include "components/content_settings/core/common/content_settings.h"
 #include "components/crx_file/id_util.h"
 #include "components/pref_registry/pref_registry_syncable.h"
+#include "components/prefs/pref_registry_simple.h"
 #include "components/prefs/pref_service.h"
+#include "components/prefs/scoped_user_pref_update.h"
 #include "components/supervised_user/core/common/buildflags.h"
 #include "components/supervised_user/core/common/pref_names.h"
 #include "extensions/browser/api/declarative_net_request/utils.h"
@@ -53,6 +56,7 @@
 #include "extensions/browser/isolated_mode_extension_settings.h"
 #include "extensions/browser/manifest_v2_handler.h"
 #include "extensions/browser/pref_names.h"
+#include "extensions/browser/pref_types.h"
 #include "extensions/browser/user_script_manager.h"
 #include "extensions/common/api/types.h"
 #include "extensions/common/constants.h"
@@ -65,7 +69,10 @@
 #include "extensions/common/permissions/permission_set.h"
 #include "extensions/common/permissions/permissions_info.h"
 #include "extensions/common/url_pattern.h"
+#include "extensions/common/url_pattern_set.h"
 #include "extensions/common/user_script.h"
+#include "services/preferences/public/cpp/dictionary_value_update.h"
+#include "services/preferences/public/cpp/scoped_pref_update.h"
 
 using extensions::mojom::ManifestLocation;
 
@@ -1433,38 +1440,29 @@ void ExtensionPrefs::SetIsIncognitoEnabled(const ExtensionId& extension_id,
                                            bool enabled) {
   UpdateExtensionPref(extension_id, kPrefIncognitoEnabled,
                       base::Value(enabled));
-  if (!IsolatedModeReplacesIncognito()) {
+  if (!isolated_mode_) {
     extension_pref_value_map_->SetExtensionIncognitoState(extension_id,
                                                           enabled);
   }
 }
 
-bool ExtensionPrefs::IsIsolatedModeEnabled(
+std::optional<bool> ExtensionPrefs::GetIsolatedModeEnabledPref(
     const ExtensionId& extension_id) const {
-  return ReadPrefAsBooleanAndReturn(extension_id, kPrefIsolatedModeEnabled);
+  bool enabled = false;
+  if (ReadPrefAsBoolean(extension_id, kPrefIsolatedModeEnabled, &enabled)) {
+    return enabled;
+  }
+  return std::nullopt;
 }
 
 void ExtensionPrefs::SetIsIsolatedModeEnabled(const ExtensionId& extension_id,
                                               bool enabled) {
   UpdateExtensionPref(extension_id, kPrefIsolatedModeEnabled,
                       base::Value(enabled));
-  if (IsolatedModeReplacesIncognito()) {
+  if (isolated_mode_) {
     extension_pref_value_map_->SetExtensionIncognitoState(extension_id,
                                                           enabled);
   }
-}
-
-bool ExtensionPrefs::IsolatedModeReplacesIncognito() {
-  // TODO(crbug.com/576933996): Initialize `isolated_mode_` eagerly in the
-  // constructor and remove this helper once tests set up Isolated Mode before
-  // ExtensionPrefs creation.
-  if (!isolated_mode_.has_value()) {
-    isolated_mode_ =
-        ExtensionsBrowserClient::Get() &&
-        ExtensionsBrowserClient::Get()->IsolatedModeReplacesIncognito(
-            browser_context_);
-  }
-  return *isolated_mode_;
 }
 
 bool ExtensionPrefs::AllowFileAccess(const ExtensionId& extension_id) const {
@@ -2263,7 +2261,11 @@ ExtensionPrefs::ExtensionPrefs(
       install_directory_(root_dir),
       extension_pref_value_map_(extension_pref_value_map),
       clock_(clock),
-      extensions_disabled_(extensions_disabled) {
+      extensions_disabled_(extensions_disabled),
+      isolated_mode_(
+          ExtensionsBrowserClient::Get() &&
+          ExtensionsBrowserClient::Get()->IsolatedModeReplacesIncognito(
+              browser_context)) {
   MakePathsRelative();
 
   // Ensure that any early observers are watching before prefs are initialized.
@@ -2275,8 +2277,6 @@ ExtensionPrefs::ExtensionPrefs(
   MigrateDeprecatedDisableReasons();
 
   CleanUpCdpInstalledExtensions();
-
-  CleanUpDuplicateSubEventFilters();
 
   CleanUpEmptyFilteredEventLists();
 
@@ -2308,6 +2308,7 @@ void ExtensionPrefs::RegisterProfilePrefs(
   registry->RegisterListPref(pref_names::kInstallDenyList);
   registry->RegisterDictionaryPref(pref_names::kInstallForceList);
   registry->RegisterDictionaryPref(pref_names::kExtensionManagement);
+  registry->RegisterBooleanPref(pref_names::kThirdPartyAgentsEnabled, true);
   registry->RegisterDictionaryPref(pref_names::kOAuthRedirectUrls);
   registry->RegisterListPref(pref_names::kAllowedTypes);
   registry->RegisterListPref(pref_names::kAllowedInstallSites);
@@ -2361,9 +2362,6 @@ void ExtensionPrefs::RegisterProfilePrefs(
   registry->RegisterStringPref(pref_names::kInitialInstallProviderName,
                                /*default_value=*/std::string());
 
-  registry->RegisterBooleanPref(
-      pref_names::kExtensionForceInstallWithSearchOrNewTabOverridesEnabled,
-      /*default_value=*/false);
   registry->RegisterIntegerPref(
       pref_names::kIsolatedModeUserInstalledExtensionsSettings,
       std::to_underlying(
@@ -2511,9 +2509,13 @@ void ExtensionPrefs::InitExtensionControlledPrefs(
     bool is_enabled =
         !IsExtensionDisabled(extension_id) &&
         !blocklist_prefs::IsExtensionBlocklisted(extension_id, this);
-    bool is_incognito_enabled = IsolatedModeReplacesIncognito()
-                                    ? IsIsolatedModeEnabled(extension_id)
-                                    : IsIncognitoEnabled(extension_id);
+    // Only the stored pref is available here.
+    // `ExtensionPrefValueMap::OnExtensionLoaded()` overwrites this with
+    // `util::IsIncognitoEnabled()`.
+    bool is_incognito_enabled =
+        isolated_mode_
+            ? GetIsolatedModeEnabledPref(extension_id).value_or(false)
+            : IsIncognitoEnabled(extension_id);
     extension_pref_value_map_->RegisterExtension(
         extension_id, install_time, is_enabled, is_incognito_enabled);
 
@@ -2619,9 +2621,12 @@ void ExtensionPrefs::FinishExtensionInfoPrefs(
     is_enabled = is_enabled && disable_reasons->empty();
   }
 
-  bool is_incognito_enabled = IsolatedModeReplacesIncognito()
-                                  ? IsIsolatedModeEnabled(extension_id)
-                                  : IsIncognitoEnabled(extension_id);
+  // Only the stored pref is available here.
+  // `ExtensionPrefValueMap::OnExtensionLoaded()` overwrites this with
+  // `util::IsIncognitoEnabled()`.
+  bool is_incognito_enabled =
+      isolated_mode_ ? GetIsolatedModeEnabledPref(extension_id).value_or(false)
+                     : IsIncognitoEnabled(extension_id);
 
   extension_pref_value_map_->RegisterExtension(
       extension_id, install_time, is_enabled, is_incognito_enabled);
@@ -2705,40 +2710,6 @@ void ExtensionPrefs::CleanUpCdpInstalledExtensions() {
   for (const auto& info : extensions_info) {
     if (GetCreationFlags(info.extension_id) & Extension::INSTALLED_VIA_CDP) {
       DeleteExtensionPrefs(info.extension_id);
-    }
-  }
-}
-
-void ExtensionPrefs::CleanUpDuplicateSubEventFilters() {
-  const base::DictValue& extensions = prefs_->GetDict(pref_names::kExtensions);
-  for (const auto [extension_id, _] : extensions) {
-    if (!crx_file::id_util::IdIsValid(extension_id)) {
-      continue;
-    }
-    for (auto* pref_key : {EventRouter::kFilteredEvents,
-                           EventRouter::kFilteredServiceWorkerEvents}) {
-      ScopedDictionaryUpdate update(this, extension_id, pref_key);
-      auto filtered_events = update.Get();
-      if (!filtered_events) {
-        continue;
-      }
-      std::vector<std::pair<std::string, base::ListValue>> replacements;
-      for (const auto [event_name, value] : *filtered_events->AsConstDict()) {
-        if (EventRouter::IsSubEventName(event_name) && value.is_list()) {
-          const auto& filter_list = value.GetList();
-          if (filter_list.size() > 1) {
-            // Keep only the last filter, which represents the most recent
-            // registration (matching `EventRouter::AddFilterToEvent`'s
-            // overwrite semantics).
-            base::ListValue replacement_list;
-            replacement_list.Append(filter_list.back().Clone());
-            replacements.emplace_back(event_name, std::move(replacement_list));
-          }
-        }
-      }
-      for (auto& [name, list] : replacements) {
-        filtered_events->SetKey(name, base::Value(std::move(list)));
-      }
     }
   }
 }

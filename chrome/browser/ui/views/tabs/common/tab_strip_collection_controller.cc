@@ -25,11 +25,13 @@
 #include "chrome/browser/ui/browser_element_identifiers.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/color/chrome_color_id.h"
 #include "chrome/browser/ui/startup/startup_browser_creator.h"
 #include "chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.h"
 #include "chrome/browser/ui/tabs/split_tab_util.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_group_model.h"
+#include "chrome/browser/ui/tabs/tab_group_strings.h"
 #include "chrome/browser/ui/tabs/tab_group_theme.h"
 #include "chrome/browser/ui/tabs/tab_menu_model.h"
 #include "chrome/browser/ui/tabs/tab_menu_model_delegate.h"
@@ -46,18 +48,18 @@
 #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
 #include "chrome/browser/ui/views/tabs/common/tab_drag_handler.h"
 #include "chrome/browser/ui/views/tabs/common/tab_group_view.h"
+#include "chrome/browser/ui/views/tabs/common/tab_strip_view.h"
 #include "chrome/browser/ui/views/tabs/common/tab_view.h"
-#include "chrome/browser/ui/views/tabs/groups/tab_group_accessibility.h"
 #include "chrome/browser/ui/views/tabs/groups/tab_group_editor_bubble_view.h"
 #include "chrome/browser/ui/views/tabs/horizontal/horizontal_tab_closing_helper.h"
 #include "chrome/browser/ui/views/tabs/tab/tab_context_menu_controller.h"
 #include "chrome/grit/generated_resources.h"
 #include "components/tab_groups/tab_group_id.h"
-#include "components/tabs/public/tab_collection_types.h"
 #include "components/tabs/public/tab_context_menu_command.h"
 #include "components/tabs/public/tab_group.h"
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/peak_gpu_memory_tracker_factory.h"
+#include "extensions/buildflags/buildflags.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/compositor/compositor.h"
 #include "ui/views/focus/focus_manager.h"
@@ -65,6 +67,11 @@
 #include "ui/views/view.h"
 #include "ui/views/view_utils.h"
 #include "ui/views/widget/widget.h"
+
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+#include "chrome/browser/agents/agent_service.h"
+#include "chrome/browser/agents/agent_service_factory.h"
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
 
 #if BUILDFLAG(IS_CHROMEOS)
 #include "chrome/browser/ash/boca/on_task/on_task_locked_controller.h"
@@ -181,6 +188,11 @@ std::optional<SkColor> TabStripCollectionController::GetGroupColor(
   const auto* color_provider = browser_view_->GetColorProvider();
   if (!color_provider) {
     return std::nullopt;
+  }
+
+  if (IsAgentGroup(group)) {
+    return color_provider->GetColor(
+        kColorTabGroupAgentHeaderBackgroundGradientStart);
   }
 
   return color_provider->GetColor(GetTabGroupTabStripColorId(
@@ -482,22 +494,6 @@ void TabStripCollectionController::ToggleTabGroupCollapsedState(
         group->IsCustomized());
   }
 
-  if (should_toggle_group) {
-    const TabCollectionNode* group_node =
-        root_node_->GetNodeForHandle(group->GetCollectionHandle());
-    if (group_node) {
-      for (const auto& child_node : group_node->children()) {
-        if (auto* tab_view = views::AsViewClass<TabView>(child_node->view())) {
-          if (is_currently_collapsed) {
-            tab_view->ReleaseFreezingVote(FreezingVoteReason::kCollapsedGroup);
-          } else {
-            tab_view->CreateFreezingVote(FreezingVoteReason::kCollapsedGroup);
-          }
-        }
-      }
-    }
-  }
-
   const bool is_implicit_action =
       origin == ToggleTabGroupCollapsedStateOrigin::kMenuAction ||
       origin == ToggleTabGroupCollapsedStateOrigin::kTabsSelected;
@@ -516,24 +512,18 @@ void TabStripCollectionController::ShowTabContextMenu(
     TabCollectionNode* collection_node,
     const gfx::Point& point,
     ui::mojom::MenuSourceType source_type) {
-  tabs::ConstChildPtr node_data = collection_node->GetNodeData();
-  CHECK(std::holds_alternative<tabs::ConstDanglingUntriagedTabInterface>(
-      node_data));
-  const tabs::TabInterface* tab =
-      std::get<tabs::ConstDanglingUntriagedTabInterface>(node_data);
-
-  std::optional<int> tab_index = model_->GetIndexOfTab(tab);
-  if (!tab_index.has_value()) {
+  const tabs::TabInterface* tab = collection_node->GetTabInterface();
+  if (!model_->ContainsTab(tab)) {
     return;
   }
 
+  const tabs::TabHandle handle = tab->GetHandle();
   context_menu_controller_ =
-      std::make_unique<TabContextMenuController>(tab->GetHandle(), this);
+      std::make_unique<TabContextMenuController>(handle, this);
 
   auto model = std::make_unique<TabMenuModel>(
       context_menu_controller_.get(),
-      TabMenuModelDelegate::From(browser_view_->browser()), model_,
-      tab_index.value());
+      TabMenuModelDelegate::From(browser_view_->browser()), model_, handle);
 
   CHECK(browser_view_->tab_strip_view());
   expand_on_hover_lock_ = browser_view_->tab_strip_view()->GetExpandOnHoverLock(
@@ -599,8 +589,8 @@ bool TabStripCollectionController::IsContextMenuCommandChecked(
 bool TabStripCollectionController::IsContextMenuCommandEnabled(
     tabs::TabInterface* tab,
     TabStripModel::ContextMenuCommand command_id) {
-  return model_->IsContextMenuCommandEnabled(model_->GetIndexOfTab(tab),
-                                             command_id);
+  return model_->IsContextMenuCommandEnabled(
+      tab ? tab->GetHandle() : tabs::TabHandle::Null(), command_id);
 }
 
 bool TabStripCollectionController::IsContextMenuCommandAlerted(
@@ -612,7 +602,8 @@ void TabStripCollectionController::ExecuteContextMenuCommand(
     tabs::TabInterface* tab,
     TabStripModel::ContextMenuCommand command_id,
     int event_flags) {
-  model_->ExecuteContextMenuCommand(model_->GetIndexOfTab(tab), command_id);
+  model_->ExecuteContextMenuCommand(
+      tab ? tab->GetHandle() : tabs::TabHandle::Null(), command_id);
 }
 
 bool TabStripCollectionController::GetContextMenuAccelerator(
@@ -677,9 +668,11 @@ void TabStripCollectionController::TabGroupFocusChanged(
     if (!previous_group->is_ephemeral()) {
       focus_transition_->previous_group_color =
           previous_group->visual_data()->color();
+      focus_transition_->previous_group_is_agent = IsAgentGroup(previous_group);
     }
     focus_transition_->target_group_color =
         target_group->visual_data()->color();
+    focus_transition_->target_group_is_agent = IsAgentGroup(target_group);
     focus_transition_->target_follows_previous =
         model_->GetIndexOfTab(target_group->GetFirstTab()) >
         model_->GetIndexOfTab(previous_group->GetFirstTab());
@@ -721,24 +714,6 @@ void TabStripCollectionController::TabGroupFocusChanged(
     browser_widget->ThemeChanged();
     if (auto* frame_view = browser_widget->GetFrameView()) {
       frame_view->SchedulePaint();
-    }
-  }
-
-  UpdateAllTabsFocusFreezing();
-}
-
-void TabStripCollectionController::UpdateAllTabsFocusFreezing() {
-  if (!features::IsTabGroupsFocusFreezingEnabled()) {
-    return;
-  }
-  if (!model_ || !browser_view_ || !browser_view_->tab_strip_view()) {
-    return;
-  }
-  for (tabs::TabInterface* tab : *model_) {
-    views::View* const view =
-        browser_view_->tab_strip_view()->GetTabAnchorView(tab->GetHandle());
-    if (auto* tab_view = views::AsViewClass<TabView>(view)) {
-      tab_view->UpdateFocusFreezing();
     }
   }
 }
@@ -1112,6 +1087,22 @@ void TabStripCollectionController::EndFocusTransition() {
   // animating a second time.
   ephemeral_group_removal_lock_.RunAndReset();
   focus_transition_.reset();
+  InvalidateHoverState();
+}
+
+bool TabStripCollectionController::IsAgentGroup(const TabGroup* group) const {
+  if (!group || group->is_ephemeral()) {
+    return false;
+  }
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  if (Profile* profile = browser_view_->GetProfile()) {
+    agents::AgentService* agent_service =
+        agents::AgentServiceFactory::GetForProfile(profile);
+    return agent_service && agent_service->GetAgentForTabGroup(
+                                group->GetCollectionHandle()) != nullptr;
+  }
+#endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  return false;
 }
 
 std::optional<TabStripCollectionController::FocusTransition>
@@ -1142,6 +1133,46 @@ base::AutoReset<bool> TabStripCollectionController::ScopedAnimateLayout() {
   return base::AutoReset<bool>(&is_animating_layout_change_, true);
 }
 
+void TabStripCollectionController::OnWillCloseAllTabs() {
+  if (is_closing_all_tabs_) {
+    return;
+  }
+  is_closing_all_tabs_ = true;
+  animation_coordinator_.CancelAllAnimations();
+  if (tab_closing_helper_) {
+    // Clear closing mode without scheduling a layout pass or animation.
+    tab_closing_helper_->ResetTabClosingMode();
+  }
+}
+
+void TabStripCollectionController::OnCloseAllTabsStopped() {
+  if (!is_closing_all_tabs_) {
+    return;
+  }
+  is_closing_all_tabs_ = false;
+  animation_coordinator_.InvalidateAllManagers();
+  if (auto* tab_strip_view =
+          views::AsViewClass<TabStripView>(root_node_->view())) {
+    tab_strip_view->InvalidateZOrder();
+  }
+}
+
+void TabStripCollectionController::OnWillReset() {
+  is_resetting_ = true;
+  animation_coordinator_.CancelAllAnimations();
+  if (tab_closing_helper_) {
+    tab_closing_helper_->ResetTabClosingMode();
+  }
+}
+
+void TabStripCollectionController::OnResetComplete() {
+  is_resetting_ = false;
+}
+
+void TabStripCollectionController::OnHoverStateRefreshed() {
+  hover_state_needs_refresh_ = false;
+}
+
 bool TabStripCollectionController::IsDragging() const {
   return drag_handler_->IsDragging();
 }
@@ -1152,6 +1183,9 @@ bool TabStripCollectionController::IsViewDragging(
 }
 
 bool TabStripCollectionController::ShouldAnimateLayout() const {
+  if (ShouldSuppressLayout()) {
+    return false;
+  }
   if (StartupBrowserCreator::InSynchronousProfileLaunch()) {
     return false;
   }
@@ -1173,4 +1207,21 @@ bool TabStripCollectionController::ShouldAnimateLayout() const {
     return false;
   }
   return is_animating_layout_change_ || drag_handler_->IsDragging();
+}
+
+bool TabStripCollectionController::ShouldSuppressLayout() const {
+  return is_closing_all_tabs_ || is_resetting_;
+}
+
+bool TabStripCollectionController::ShouldSuppressZOrderUpdates() const {
+  return ShouldSuppressLayout();
+}
+
+void TabStripCollectionController::InvalidateHoverState() {
+  // While dragging, the mouse is always over an active tab, so hover state
+  // does not need to be refreshed.
+  if (IsDragging()) {
+    return;
+  }
+  hover_state_needs_refresh_ = true;
 }

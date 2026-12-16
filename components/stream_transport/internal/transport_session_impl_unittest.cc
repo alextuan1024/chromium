@@ -17,17 +17,21 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/memory/weak_ptr.h"
+#include "base/numerics/safe_conversions.h"
 #include "base/test/bind.h"
 #include "base/test/gmock_expected_support.h"
 #include "base/test/metrics/histogram_tester.h"
+#include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/types/expected.h"
 #include "components/sharing_message/proto/actuator_downstream_message.pb.h"
 #include "components/stream_transport/internal/downstream_message_sequencer.h"
+#include "components/stream_transport/internal/features.h"
 #include "components/stream_transport/internal/metrics_utils.h"
 #include "components/stream_transport/internal/proto/transport_messages.pb.h"
 #include "components/stream_transport/internal/transport_handler_factory_registry_impl.h"
 #include "components/stream_transport/internal/transport_session_registry_impl.h"
+#include "components/stream_transport/internal/upstream_replay_buffer.h"
 #include "components/stream_transport/public/common.h"
 #include "components/stream_transport/public/payload_type_mapping.h"
 #include "components/stream_transport/test_support/mock_transport_channel.h"
@@ -754,7 +758,7 @@ TEST(TransportSessionImplTest, ProcessDownstreamMessageReportsDispatchFailure) {
       DownstreamPayloadDropReason::kDispatchFailed, 1);
 }
 
-TEST(TransportSessionImplTest, OnMessage) {
+TEST(TransportSessionImplTest, OnWakeMessage) {
   MockTransportChannel channel;
   TransportHandlerFactoryRegistryImpl registry;
 
@@ -779,10 +783,10 @@ TEST(TransportSessionImplTest, OnMessage) {
   EXPECT_CALL(*handler_ptr,
               OnMessage(PayloadType::kControl, serialized_command));
 
-  session.OnMessage(PayloadType::kControl, serialized_command);
+  session.OnWakeMessage(PayloadType::kControl, serialized_command);
 }
 
-TEST(TransportSessionImplTest, OnMessageSetsZeroSequenceForControlReplies) {
+TEST(TransportSessionImplTest, OnWakeMessageSetsZeroSequenceForControlReplies) {
   MockTransportChannel channel;
   TransportHandlerFactoryRegistryImpl registry;
   EXPECT_CALL(channel, GetHandlerFactoryRegistry())
@@ -823,7 +827,7 @@ TEST(TransportSessionImplTest, OnMessageSetsZeroSequenceForControlReplies) {
               SendUpstreamMessage("test_session", PayloadType::kControl,
                                   testing::_, std::optional<int64_t>(0)));
 
-  session.OnMessage(PayloadType::kControl, serialized_start);
+  session.OnWakeMessage(PayloadType::kControl, serialized_start);
 
   // Subsequent non-control payload in the same wake bundle does not populate
   // `responding_to_sequence_number`.
@@ -840,9 +844,10 @@ TEST(TransportSessionImplTest, OnMessageSetsZeroSequenceForControlReplies) {
                            "test_session", PayloadType::kExperimentalTriggering,
                            testing::_, std::optional<int64_t>(std::nullopt)));
 
-  session.OnMessage(PayloadType::kExperimentalTriggering, "trigger-bytes");
+  session.OnWakeMessage(PayloadType::kExperimentalTriggering, "trigger-bytes");
 
-  // Unsolicited control message sent outside `OnMessage()` has `std::nullopt`.
+  // Unsolicited control message sent outside `OnWakeMessage()` has
+  // `std::nullopt`.
   browser_actuator::ControlCommand unsolicited;
   EXPECT_CALL(channel, SendUpstreamMessage(
                            "test_session", PayloadType::kControl, testing::_,
@@ -851,7 +856,7 @@ TEST(TransportSessionImplTest, OnMessageSetsZeroSequenceForControlReplies) {
                   .has_value());
 }
 
-TEST(TransportSessionImplTest, OnMessageHandlesSessionDestructionSafely) {
+TEST(TransportSessionImplTest, OnWakeMessageHandlesSessionDestructionSafely) {
   MockTransportChannel channel;
   TransportHandlerFactoryRegistryImpl registry;
   EXPECT_CALL(channel, GetHandlerFactoryRegistry())
@@ -869,11 +874,135 @@ TEST(TransportSessionImplTest, OnMessageHandlesSessionDestructionSafely) {
   EXPECT_CALL(factory, OnNewSession(session_ptr))
       .WillOnce(testing::Return(std::move(handler)));
 
-  session_ptr->OnMessage(PayloadType::kControl, "close-bytes");
+  session_ptr->OnWakeMessage(PayloadType::kControl, "close-bytes");
   EXPECT_EQ(session, nullptr);
 }
 
-TEST(TransportSessionImplTest, OnMessageReportsWakeEnvelopeBeforeDispatch) {
+TEST(TransportSessionImplTest,
+     OnWakeMessageDeduplicatesWakeAndIgnoresWakeAfterStreamAdvances) {
+  MockTransportChannel channel;
+  TransportHandlerFactoryRegistryImpl registry;
+  EXPECT_CALL(channel, GetHandlerFactoryRegistry())
+      .WillRepeatedly(testing::Return(&registry));
+
+  TransportSessionImpl session("test_session", channel.GetWeakPtr());
+
+  MockTransportHandlerFactory control_factory({PayloadType::kControl},
+                                              FactoryId::kControl);
+  MockTransportHandlerFactory triggering_factory(
+      {PayloadType::kExperimentalTriggering},
+      FactoryId::kExperimentalTriggering);
+  MockTransportHandlerFactory actuation_factory({PayloadType::kActuation},
+                                                FactoryId::kActuation);
+  registry.RegisterFactory(&control_factory);
+  registry.RegisterFactory(&triggering_factory);
+  registry.RegisterFactory(&actuation_factory);
+
+  std::unique_ptr<MockTransportHandler> control_handler =
+      std::make_unique<MockTransportHandler>();
+  MockTransportHandler* control_handler_ptr = control_handler.get();
+  std::unique_ptr<MockTransportHandler> triggering_handler =
+      std::make_unique<MockTransportHandler>();
+  MockTransportHandler* triggering_handler_ptr = triggering_handler.get();
+  EXPECT_CALL(control_factory, OnNewSession(&session))
+      .WillOnce(testing::Return(std::move(control_handler)));
+  EXPECT_CALL(triggering_factory, OnNewSession(&session))
+      .WillOnce(testing::Return(std::move(triggering_handler)));
+  EXPECT_CALL(actuation_factory, OnNewSession).Times(0);
+
+  // First sequence-0 wake via `OnWakeMessage()` is dispatched and advances
+  // `last_seen_sequence_number()` to 0.
+  EXPECT_CALL(*control_handler_ptr, OnMessage(PayloadType::kControl, "wake-1"))
+      .Times(1);
+  session.OnWakeMessage(PayloadType::kControl, "wake-1");
+  EXPECT_EQ(session.last_seen_sequence_number(), 0);
+
+  // Duplicate sequence-0 wake for the same payload type is ignored.
+  EXPECT_CALL(*control_handler_ptr, OnMessage).Times(0);
+  session.OnWakeMessage(PayloadType::kControl, "wake-duplicate");
+
+  // Empty wake-up ping and non-empty wake payload of the same payload type are
+  // each allowed once before the stream starts, and duplicates of either are
+  // ignored.
+  EXPECT_CALL(*triggering_handler_ptr,
+              OnMessage(PayloadType::kExperimentalTriggering, ""))
+      .Times(1);
+  EXPECT_CALL(*triggering_handler_ptr,
+              OnMessage(PayloadType::kExperimentalTriggering, "opt-in-wake"))
+      .Times(1);
+  session.OnWakeMessage(PayloadType::kExperimentalTriggering, "");
+  session.OnWakeMessage(PayloadType::kExperimentalTriggering, "");
+  session.OnWakeMessage(PayloadType::kExperimentalTriggering, "opt-in-wake");
+  session.OnWakeMessage(PayloadType::kExperimentalTriggering,
+                        "opt-in-wake-dup");
+
+  // A sequence-0 message arriving on the stream after `OnWakeMessage()`
+  // already advanced the sequencer to 0 is dropped as a duplicate.
+  EXPECT_OK(session.ProcessDownstreamMessage(MakeDownstreamMessage(
+      browser_actuator::ACTUATOR_DOWNSTREAM_PAYLOAD_TYPE_CONTROL_COMMAND,
+      ExpectedTypeUrl(PayloadType::kControl), "stream-seq-0",
+      /*sequence_number=*/0)));
+
+  // Once the stream advances to sequence 1, late sequence-0 wake payloads via
+  // `OnWakeMessage()` (even for a payload type not yet seen on
+  // `OnWakeMessage()`) are ignored.
+  EXPECT_CALL(*triggering_handler_ptr,
+              OnMessage(PayloadType::kExperimentalTriggering, "stream-seq-1"))
+      .Times(1);
+  EXPECT_OK(session.ProcessDownstreamMessage(MakeDownstreamMessage(
+      browser_actuator::
+          ACTUATOR_DOWNSTREAM_PAYLOAD_TYPE_EXPERIMENTAL_TRIGGERING,
+      ExpectedTypeUrl(PayloadType::kExperimentalTriggering), "stream-seq-1",
+      /*sequence_number=*/1)));
+  EXPECT_EQ(session.last_seen_sequence_number(), 1);
+
+  session.OnWakeMessage(PayloadType::kActuation, "late-wake");
+}
+
+TEST(TransportSessionImplTest,
+     OnWakeMessageIgnoredAfterOutOfOrderStreamMessageIsBuffered) {
+  MockTransportChannel channel;
+  TransportHandlerFactoryRegistryImpl registry;
+  EXPECT_CALL(channel, GetHandlerFactoryRegistry())
+      .WillRepeatedly(testing::Return(&registry));
+
+  TransportSessionImpl session("test_session", channel.GetWeakPtr());
+
+  MockTransportHandlerFactory control_factory({PayloadType::kControl},
+                                              FactoryId::kControl);
+  MockTransportHandlerFactory triggering_factory(
+      {PayloadType::kExperimentalTriggering},
+      FactoryId::kExperimentalTriggering);
+  registry.RegisterFactory(&control_factory);
+  registry.RegisterFactory(&triggering_factory);
+
+  std::unique_ptr<MockTransportHandler> control_handler =
+      std::make_unique<MockTransportHandler>();
+  MockTransportHandler* control_handler_ptr = control_handler.get();
+  EXPECT_CALL(control_factory, OnNewSession(&session))
+      .WillOnce(testing::Return(std::move(control_handler)));
+  EXPECT_CALL(triggering_factory, OnNewSession).Times(0);
+
+  // Initial sequence-0 control wake succeeds.
+  EXPECT_CALL(*control_handler_ptr, OnMessage(PayloadType::kControl, "wake-1"))
+      .Times(1);
+  session.OnWakeMessage(PayloadType::kControl, "wake-1");
+  EXPECT_EQ(session.last_seen_sequence_number(), 0);
+
+  // Out-of-order sequence 2 arrives on the stream before sequence 1 and is
+  // buffered (so `deliverable` is empty and `last_seen` remains 0).
+  EXPECT_OK(session.ProcessDownstreamMessage(MakeDownstreamMessage(
+      browser_actuator::ACTUATOR_DOWNSTREAM_PAYLOAD_TYPE_CONTROL_COMMAND,
+      ExpectedTypeUrl(PayloadType::kControl), "stream-seq-2",
+      /*sequence_number=*/2)));
+  EXPECT_EQ(session.last_seen_sequence_number(), 0);
+
+  // A subsequent late `OnWakeMessage()` wake for an unseen payload type must be
+  // ignored without hitting `AdvanceLastSeenTo(0)` or dispatching.
+  session.OnWakeMessage(PayloadType::kExperimentalTriggering, "late-wake");
+}
+
+TEST(TransportSessionImplTest, OnWakeMessageReportsWakeEnvelopeBeforeDispatch) {
   MockTransportChannel channel;
   TransportHandlerFactoryRegistryImpl registry;
   EXPECT_CALL(channel, GetHandlerFactoryRegistry())
@@ -907,7 +1036,7 @@ TEST(TransportSessionImplTest, OnMessageReportsWakeEnvelopeBeforeDispatch) {
         EXPECT_EQ(reported.size(), 1u);
       });
 
-  session.OnMessage(PayloadType::kControl, serialized_start);
+  session.OnWakeMessage(PayloadType::kControl, serialized_start);
 
   ASSERT_EQ(reported.size(), 1u);
   const browser_actuator::ActuatorDownstreamMessage& envelope = reported[0];
@@ -922,7 +1051,7 @@ TEST(TransportSessionImplTest, OnMessageReportsWakeEnvelopeBeforeDispatch) {
             serialized_start);
 }
 
-TEST(TransportSessionImplTest, OnMessageReportsEnvelopeWithoutHandlers) {
+TEST(TransportSessionImplTest, OnWakeMessageReportsEnvelopeWithoutHandlers) {
   MockTransportChannel channel;
   TransportHandlerFactoryRegistryImpl registry;
   EXPECT_CALL(channel, GetHandlerFactoryRegistry())
@@ -939,11 +1068,11 @@ TEST(TransportSessionImplTest, OnMessageReportsEnvelopeWithoutHandlers) {
 
   // No handler is registered for the payload, but the wake-up is still
   // reported.
-  session.OnMessage(PayloadType::kActuation, kTestPayload);
+  session.OnWakeMessage(PayloadType::kActuation, kTestPayload);
   EXPECT_EQ(report_count, 1u);
 }
 
-TEST(TransportSessionImplTest, OnMessageStopsIfObserverDestroysSession) {
+TEST(TransportSessionImplTest, OnWakeMessageStopsIfObserverDestroysSession) {
   MockTransportChannel channel;
   TransportHandlerFactoryRegistryImpl registry;
   EXPECT_CALL(channel, GetHandlerFactoryRegistry())
@@ -962,11 +1091,11 @@ TEST(TransportSessionImplTest, OnMessageStopsIfObserverDestroysSession) {
   registry.RegisterFactory(&factory);
   EXPECT_CALL(factory, OnNewSession).Times(0);
 
-  session->OnMessage(PayloadType::kControl, kTestPayload);
+  session->OnWakeMessage(PayloadType::kControl, kTestPayload);
   EXPECT_EQ(session, nullptr);
 }
 
-TEST(TransportSessionImplTest, OnMessageReportsUnspecifiedPayloadType) {
+TEST(TransportSessionImplTest, OnWakeMessageReportsUnspecifiedPayloadType) {
   MockTransportChannel channel;
   TransportHandlerFactoryRegistryImpl registry;
   EXPECT_CALL(channel, GetHandlerFactoryRegistry())
@@ -981,7 +1110,7 @@ TEST(TransportSessionImplTest, OnMessageReportsUnspecifiedPayloadType) {
             reported.push_back(message);
           }));
 
-  session.OnMessage(PayloadType::kUnspecified, kTestPayload);
+  session.OnWakeMessage(PayloadType::kUnspecified, kTestPayload);
 
   ASSERT_EQ(reported.size(), 1u);
   ASSERT_EQ(reported[0].typed_payloads_size(), 1);
@@ -1704,6 +1833,456 @@ TEST(TransportSessionImplTest, CreateSeedsSequenceNumberByIngressSource) {
                                    InitIngressSource::kUnspecified);
   ASSERT_NE(unspecified_session, nullptr);
   EXPECT_EQ(unspecified_session->client_sequence_number(), 0);
+}
+
+browser_actuator::ActuatorUpstreamMessage MakeUpstreamEnvelope(
+    std::string_view session_id,
+    int64_t seq,
+    std::string_view payload = "payload") {
+  browser_actuator::ActuatorUpstreamMessage msg;
+  msg.set_session_id(std::string(session_id));
+  msg.set_client_sequence_number(seq);
+  browser_actuator::ActuatorUpstreamTypedPayload* typed =
+      msg.add_typed_payloads();
+  typed->set_payload_type(
+      browser_actuator::ACTUATOR_UPSTREAM_PAYLOAD_TYPE_PROBE);
+  typed->mutable_proto_payload()->set_value(std::string(payload));
+  return msg;
+}
+
+struct DispatchedResend {
+  browser_actuator::ActuatorUpstreamMessage envelope;
+  base::OnceCallback<void(int)> callback;
+};
+
+struct ResendSessionHarness {
+  explicit ResendSessionHarness(bool auto_complete_200 = false) {
+    session = std::make_unique<TransportSessionImpl>(
+        "s1", channel.GetWeakPtr(),
+        TransportSessionImpl::DownstreamMessageCallback(),
+        base::BindLambdaForTesting(
+            [this, auto_complete_200](
+                const browser_actuator::ActuatorUpstreamMessage& envelope,
+                base::OnceCallback<void(int)> cb) {
+              if (auto_complete_200) {
+                dispatched.push_back({envelope, {}});
+                std::move(cb).Run(200);
+              } else {
+                dispatched.push_back({envelope, std::move(cb)});
+              }
+            }));
+  }
+
+  void SendSeqs(int64_t from, int64_t to, bool buffer = true) {
+    for (int64_t seq = from; seq <= to; ++seq) {
+      session->IncrementClientSequenceNumber();
+      if (buffer) {
+        session->BufferUpstreamMessage(MakeUpstreamEnvelope("s1", seq));
+      }
+    }
+  }
+
+  MockTransportChannel channel;
+  std::vector<DispatchedResend> dispatched;
+  std::unique_ptr<TransportSessionImpl> session;
+};
+
+void ExpectProbeResend(
+    const browser_actuator::ActuatorUpstreamMessage& envelope,
+    int64_t expected_seq,
+    int32_t expected_attempt,
+    std::optional<std::string_view> expected_payload = std::nullopt) {
+  EXPECT_EQ(envelope.client_sequence_number(), expected_seq);
+  EXPECT_EQ(envelope.resend_attempt(), expected_attempt);
+  ASSERT_EQ(envelope.typed_payloads_size(), 1);
+  EXPECT_EQ(envelope.typed_payloads(0).payload_type(),
+            browser_actuator::ACTUATOR_UPSTREAM_PAYLOAD_TYPE_PROBE);
+  if (expected_payload.has_value()) {
+    EXPECT_EQ(envelope.typed_payloads(0).proto_payload().value(),
+              *expected_payload);
+  }
+}
+
+void ExpectUnavailableTombstone(
+    const browser_actuator::ActuatorUpstreamMessage& envelope,
+    int64_t expected_seq,
+    int32_t expected_attempt,
+    browser_actuator::ControlCommand::UpstreamUnavailable::Reason
+        expected_reason) {
+  EXPECT_EQ(envelope.client_sequence_number(), expected_seq);
+  EXPECT_EQ(envelope.resend_attempt(), expected_attempt);
+  ASSERT_EQ(envelope.typed_payloads_size(), 1);
+  EXPECT_EQ(envelope.typed_payloads(0).payload_type(),
+            browser_actuator::ACTUATOR_UPSTREAM_PAYLOAD_TYPE_CONTROL_COMMAND);
+  EXPECT_EQ(envelope.typed_payloads(0).proto_payload().type_url(),
+            ExpectedTypeUrl(PayloadType::kControl));
+  browser_actuator::ControlCommand cmd;
+  ASSERT_TRUE(
+      cmd.ParseFromString(envelope.typed_payloads(0).proto_payload().value()));
+  ASSERT_TRUE(cmd.has_upstream_unavailable());
+  EXPECT_EQ(cmd.upstream_unavailable().reason(), expected_reason);
+}
+
+TEST(TransportSessionImplTest,
+     HandleResendUpstreamDispatchesResendsAndTombstonesInOrder) {
+  using UnavailableReason =
+      browser_actuator::ControlCommand::UpstreamUnavailable;
+  base::HistogramTester histograms;
+  ResendSessionHarness h;
+
+  // Advance sequence cursor to 5, buffering only 2, 4, 5 (1 and 3 missing).
+  h.SendSeqs(1, 5, /*buffer=*/false);
+  h.session->BufferUpstreamMessage(MakeUpstreamEnvelope("s1", 2, "p2"));
+  h.session->BufferUpstreamMessage(MakeUpstreamEnvelope("s1", 4, "p4"));
+  h.session->BufferUpstreamMessage(MakeUpstreamEnvelope("s1", 5, "p5"));
+
+  // Non-positive and out-of-range `from_sequence_number` values are ignored.
+  for (int64_t bad_from : {0, -2, 6}) {
+    h.session->HandleResendUpstream(bad_from);
+  }
+  EXPECT_TRUE(h.dispatched.empty());
+
+  h.session->HandleResendUpstream(/*from_sequence_number=*/1);
+  ASSERT_EQ(h.dispatched.size(), 5u);
+  for (const auto& item : h.dispatched) {
+    EXPECT_EQ(item.envelope.session_id(), "s1");
+  }
+  ExpectUnavailableTombstone(h.dispatched[0].envelope, 1, 1,
+                             UnavailableReason::REASON_NOT_BUFFERED);
+  ExpectProbeResend(h.dispatched[1].envelope, 2, 1, "p2");
+  ExpectUnavailableTombstone(h.dispatched[2].envelope, 3, 1,
+                             UnavailableReason::REASON_NOT_BUFFERED);
+  ExpectProbeResend(h.dispatched[3].envelope, 4, 1, "p4");
+  ExpectProbeResend(h.dispatched[4].envelope, 5, 1, "p5");
+
+  // Complete all 5 and re-request from seq 2: attempts increment to 2.
+  for (auto& item : h.dispatched) {
+    std::move(item.callback).Run(200);
+  }
+  h.dispatched.clear();
+
+  h.session->HandleResendUpstream(/*from_sequence_number=*/2);
+  ASSERT_EQ(h.dispatched.size(), 4u);
+  ExpectProbeResend(h.dispatched[0].envelope, 2, 2);
+  ExpectUnavailableTombstone(h.dispatched[1].envelope, 3, 2,
+                             UnavailableReason::REASON_NOT_BUFFERED);
+  ExpectProbeResend(h.dispatched[2].envelope, 4, 2);
+  ExpectProbeResend(h.dispatched[3].envelope, 5, 2);
+
+  histograms.ExpectBucketCount("StreamTransport.UpstreamReplay.DispatchedItem",
+                               UpstreamReplayItemType::kResend, 6);
+  histograms.ExpectBucketCount("StreamTransport.UpstreamReplay.DispatchedItem",
+                               UpstreamReplayItemType::kTombstone, 3);
+  histograms.ExpectUniqueSample(
+      "StreamTransport.UpstreamReplay.TombstoneReason",
+      UpstreamReplayTombstoneReason::kNotBuffered, 3);
+  histograms.ExpectUniqueSample(
+      "StreamTransport.UpstreamReplay.ResendHttpStatus", 200, 5);
+}
+
+TEST(TransportSessionImplTest,
+     HandleResendUpstreamEnforcesInFlightLimitAndMergesSecondRequest) {
+  ResendSessionHarness h;
+  h.SendSeqs(1, 11);
+
+  // 1..11: 8 in flight, 3 queued (9..11).
+  h.session->HandleResendUpstream(/*from_sequence_number=*/1);
+  EXPECT_EQ(h.dispatched.size(), TransportSessionImpl::kMaxInFlightResends);
+  EXPECT_EQ(h.session->in_flight_resends_for_testing(), 8u);
+  EXPECT_EQ(h.session->queued_resends_for_testing(), 3u);
+
+  // Send 12..13 and request from 5: 5..11 deduplicated, 12..13 merged.
+  h.SendSeqs(12, 13);
+  h.session->HandleResendUpstream(/*from_sequence_number=*/5);
+  EXPECT_EQ(h.dispatched.size(), 8u);
+  EXPECT_EQ(h.session->in_flight_resends_for_testing(), 8u);
+  EXPECT_EQ(h.session->queued_resends_for_testing(), 5u);
+
+  std::vector<int64_t> sent_seqs;
+  while (!h.dispatched.empty()) {
+    std::vector<DispatchedResend> batch = std::exchange(h.dispatched, {});
+    for (DispatchedResend& item : batch) {
+      sent_seqs.push_back(item.envelope.client_sequence_number());
+      EXPECT_EQ(item.envelope.resend_attempt(), 1);
+      std::move(item.callback).Run(200);
+    }
+  }
+  EXPECT_EQ(h.session->in_flight_resends_for_testing(), 0u);
+  EXPECT_EQ(h.session->queued_resends_for_testing(), 0u);
+  EXPECT_THAT(sent_seqs,
+              testing::ElementsAre(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13));
+}
+
+TEST(TransportSessionImplTest,
+     HandleResendUpstreamSafeWhenSessionDestroyedMidDrain) {
+  ResendSessionHarness h;
+  h.SendSeqs(1, 10);
+
+  h.session->HandleResendUpstream(/*from_sequence_number=*/1);
+  ASSERT_EQ(h.dispatched.size(), 8u);
+
+  // Destroy the session while 8 resends are in flight and 2 remain queued.
+  h.session.reset();
+  for (auto& item : h.dispatched) {
+    std::move(item.callback).Run(200);
+  }
+  EXPECT_EQ(h.dispatched.size(), 8u);
+}
+
+TEST(TransportSessionImplTest,
+     HandleResendUpstreamSendsTombstonesWhenFeatureDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(kBrowserActuatorUpstreamReplay);
+  base::HistogramTester histograms;
+  ResendSessionHarness h(/*auto_complete_200=*/true);
+
+  h.SendSeqs(1, 3);
+  EXPECT_EQ(h.session->replay_buffer_for_testing().GetStats().buffered_entries,
+            0u);
+
+  // Out-of-bounds `from_sequence_number` values are ignored when disabled too.
+  h.session->HandleResendUpstream(/*from_sequence_number=*/0);
+  h.session->HandleResendUpstream(/*from_sequence_number=*/4);
+  EXPECT_TRUE(h.dispatched.empty());
+
+  h.session->HandleResendUpstream(/*from_sequence_number=*/1);
+  ASSERT_EQ(h.dispatched.size(), 3u);
+  for (size_t i = 0; i < 3; ++i) {
+    ExpectUnavailableTombstone(
+        h.dispatched[i].envelope,
+        /*expected_seq=*/base::checked_cast<int64_t>(i) + 1,
+        /*expected_attempt=*/1,
+        browser_actuator::ControlCommand::UpstreamUnavailable::
+            REASON_REPLAY_DISABLED);
+  }
+  histograms.ExpectUniqueSample(
+      "StreamTransport.UpstreamReplay.TombstoneReason",
+      UpstreamReplayTombstoneReason::kReplayDisabled, 3);
+}
+
+TEST(TransportSessionImplTest, HandleResendUpstreamClassifiesTombstoneReasons) {
+  using UnavailableReason =
+      browser_actuator::ControlCommand::UpstreamUnavailable;
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitWithFeaturesAndParameters(
+      {{kBrowserActuatorUpstreamReplay,
+        {{kUpstreamReplayBufferMaxEntries.name, "2"},
+         {kUpstreamReplayBufferMaxBytes.name, "64"}}}},
+      {});
+  base::HistogramTester histograms;
+  ResendSessionHarness h(/*auto_complete_200=*/true);
+
+  // Seq 1 evicted by count cap, seq 2 oversized, 3..4 buffered, 5 never
+  // buffered.
+  h.SendSeqs(1, 5, /*buffer=*/false);
+  h.session->BufferUpstreamMessage(MakeUpstreamEnvelope("s1", 1, "p1"));
+  h.session->BufferUpstreamMessage(
+      MakeUpstreamEnvelope("s1", 2, std::string(128, 'x')));
+  h.session->BufferUpstreamMessage(MakeUpstreamEnvelope("s1", 3, "p3"));
+  h.session->BufferUpstreamMessage(MakeUpstreamEnvelope("s1", 4, "p4"));
+
+  h.session->HandleResendUpstream(/*from_sequence_number=*/1);
+  ASSERT_EQ(h.dispatched.size(), 5u);
+  ExpectUnavailableTombstone(h.dispatched[0].envelope, 1, 1,
+                             UnavailableReason::REASON_EVICTED);
+  ExpectUnavailableTombstone(h.dispatched[1].envelope, 2, 1,
+                             UnavailableReason::REASON_OVERSIZED);
+  ExpectProbeResend(h.dispatched[2].envelope, 3, 1);
+  ExpectProbeResend(h.dispatched[3].envelope, 4, 1);
+  ExpectUnavailableTombstone(h.dispatched[4].envelope, 5, 1,
+                             UnavailableReason::REASON_NOT_BUFFERED);
+
+  histograms.ExpectBucketCount("StreamTransport.UpstreamReplay.TombstoneReason",
+                               UpstreamReplayTombstoneReason::kEvicted, 1);
+  histograms.ExpectBucketCount("StreamTransport.UpstreamReplay.TombstoneReason",
+                               UpstreamReplayTombstoneReason::kOversized, 1);
+  histograms.ExpectBucketCount("StreamTransport.UpstreamReplay.TombstoneReason",
+                               UpstreamReplayTombstoneReason::kNotBuffered, 1);
+}
+
+TEST(TransportSessionImplTest,
+     HandleResendUpstreamRecordsQueueTruncationHistogram) {
+  base::HistogramTester histograms;
+  ResendSessionHarness h;
+  h.SendSeqs(1, 10, /*buffer=*/false);
+
+  // First request within caps: recorded as not truncated (`false`).
+  h.session->HandleResendUpstream(/*from_sequence_number=*/1);
+  histograms.ExpectBucketCount(
+      "StreamTransport.UpstreamReplay.ResendQueueTruncated", false, 1);
+
+  // Second request pushing the pending queue past `kMaxQueuedResends`:
+  // truncated.
+  const int64_t total_sent =
+      base::checked_cast<int64_t>(TransportSessionImpl::kMaxQueuedResends) + 20;
+  h.SendSeqs(11, total_sent, /*buffer=*/false);
+  h.session->HandleResendUpstream(/*from_sequence_number=*/11);
+  EXPECT_EQ(h.session->in_flight_resends_for_testing(),
+            TransportSessionImpl::kMaxInFlightResends);
+  EXPECT_EQ(h.session->queued_resends_for_testing(),
+            TransportSessionImpl::kMaxQueuedResends);
+  histograms.ExpectBucketCount(
+      "StreamTransport.UpstreamReplay.ResendQueueTruncated", true, 1);
+}
+
+TEST(TransportSessionImplTest,
+     HandleResendUpstreamRecordsErrorMetricsAndContinuesDrainWithoutRetry) {
+  base::HistogramTester histograms;
+  ResendSessionHarness h;
+  h.SendSeqs(1, 10);
+
+  h.session->HandleResendUpstream(/*from_sequence_number=*/1);
+  ASSERT_EQ(h.dispatched.size(), 8u);
+
+  // Fail seq 1 with HTTP 500 and seq 2 with local error -1: neither retries
+  // automatically, and queued seqs 9..10 drain immediately.
+  std::move(h.dispatched[0].callback).Run(500);
+  std::move(h.dispatched[1].callback).Run(-1);
+  ASSERT_EQ(h.dispatched.size(), 10u);
+  EXPECT_EQ(h.dispatched[8].envelope.client_sequence_number(), 9);
+  EXPECT_EQ(h.dispatched[9].envelope.client_sequence_number(), 10);
+
+  // HTTP 500 is recorded; local error (-1) has no HTTP status and is omitted.
+  histograms.ExpectUniqueSample(
+      "StreamTransport.UpstreamReplay.ResendHttpStatus", 500, 1);
+}
+
+TEST(TransportSessionImplTest,
+     DrainResendQueueSafeWhenSessionDestroyedSynchronouslyInCallback) {
+  MockTransportChannel channel;
+  size_t dispatch_count = 0;
+
+  std::unique_ptr<TransportSessionImpl> session;
+  session = std::make_unique<TransportSessionImpl>(
+      "s1", channel.GetWeakPtr(),
+      TransportSessionImpl::DownstreamMessageCallback(),
+      base::BindLambdaForTesting(
+          [&](const browser_actuator::ActuatorUpstreamMessage&,
+              base::OnceCallback<void(int)>) {
+            if (++dispatch_count == 2) {
+              session.reset();
+            }
+          }));
+
+  for (int i = 1; i <= 5; ++i) {
+    session->IncrementClientSequenceNumber();
+    session->BufferUpstreamMessage(MakeUpstreamEnvelope("s1", i));
+  }
+
+  session->HandleResendUpstream(/*from_sequence_number=*/1);
+  EXPECT_EQ(session, nullptr);
+  EXPECT_EQ(dispatch_count, 2u);
+}
+
+TEST(TransportSessionImplTest,
+     HandleResendUpstreamTruncatesDisabledFeatureWindowAtLookupCap) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(kBrowserActuatorUpstreamReplay);
+  base::HistogramTester histograms;
+  ResendSessionHarness h;
+
+  const int64_t total_sent = base::checked_cast<int64_t>(
+                                 UpstreamReplayBuffer::kMaxSequencesPerLookup) +
+                             10;
+  h.SendSeqs(1, total_sent, /*buffer=*/false);
+
+  h.session->HandleResendUpstream(/*from_sequence_number=*/1);
+  EXPECT_EQ(h.session->in_flight_resends_for_testing(),
+            TransportSessionImpl::kMaxInFlightResends);
+  EXPECT_EQ(h.session->queued_resends_for_testing(),
+            UpstreamReplayBuffer::kMaxSequencesPerLookup -
+                TransportSessionImpl::kMaxInFlightResends);
+  histograms.ExpectUniqueSample(
+      "StreamTransport.UpstreamReplay.ResendQueueTruncated", true, 1);
+}
+
+TEST(TransportSessionImplTest, AckUpstreamThroughPrunesBufferAndQueuedResends) {
+  ResendSessionHarness h;
+  h.SendSeqs(1, 11);
+
+  // Request from 1 covers 1..11: 1..8 in flight, 9..11 queued.
+  h.session->HandleResendUpstream(/*from_sequence_number=*/1);
+  ASSERT_EQ(h.dispatched.size(), 8u);
+  ASSERT_EQ(h.session->queued_resends_for_testing(), 3u);
+
+  // Ack through 10 drops 1..10 from buffer and prunes queued 9..10 (plus
+  // attempt counters for 1..10), leaving only seq 11 queued.
+  h.session->AckUpstreamThrough(10);
+  const auto stats = h.session->replay_buffer_for_testing().GetStats();
+  EXPECT_EQ(stats.buffered_entries, 1u);
+  EXPECT_EQ(stats.oldest_sequence_number, 11);
+  EXPECT_EQ(stats.acked_through_sequence_number, 10);
+  EXPECT_EQ(h.session->queued_resends_for_testing(), 1u);
+
+  // Completing an in-flight resend (seq 1) drains only seq 11.
+  std::move(h.dispatched[0].callback).Run(200);
+  ASSERT_EQ(h.dispatched.size(), 9u);
+  EXPECT_EQ(h.dispatched[8].envelope.client_sequence_number(), 11);
+  EXPECT_EQ(h.dispatched[8].envelope.resend_attempt(), 1);
+
+  // Re-request unacked seq 11 (counter kept -> 2) and acked seq 1 (counter
+  // pruned -> restarts at 1).
+  std::move(h.dispatched[1].callback).Run(200);
+  std::move(h.dispatched[8].callback).Run(200);
+  h.session->HandleResendUpstream(/*from_sequence_number=*/11);
+  h.session->HandleResendUpstream(/*from_sequence_number=*/1);
+  ASSERT_EQ(h.dispatched.size(), 11u);
+  EXPECT_EQ(h.dispatched[9].envelope.client_sequence_number(), 11);
+  EXPECT_EQ(h.dispatched[9].envelope.resend_attempt(), 2);
+  EXPECT_EQ(h.dispatched[10].envelope.client_sequence_number(), 1);
+  EXPECT_EQ(h.dispatched[10].envelope.resend_attempt(), 1);
+}
+
+TEST(TransportSessionImplTest,
+     AckUpstreamThroughPrunesQueuedTombstonesWhenFeatureDisabled) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(kBrowserActuatorUpstreamReplay);
+  ResendSessionHarness h;
+  h.SendSeqs(1, 11, /*buffer=*/false);
+
+  h.session->HandleResendUpstream(/*from_sequence_number=*/1);
+  ASSERT_EQ(h.dispatched.size(), 8u);
+  ASSERT_EQ(h.session->queued_resends_for_testing(), 3u);
+
+  // Ack through 10 still prunes queued tombstones 9 and 10, leaving only 11.
+  h.session->AckUpstreamThrough(10);
+  EXPECT_EQ(h.session->queued_resends_for_testing(), 1u);
+  EXPECT_EQ(h.session->replay_buffer_for_testing()
+                .GetStats()
+                .acked_through_sequence_number,
+            0);
+
+  std::move(h.dispatched[0].callback).Run(200);
+  ASSERT_EQ(h.dispatched.size(), 9u);
+  EXPECT_EQ(h.dispatched[8].envelope.client_sequence_number(), 11);
+}
+
+TEST(TransportSessionImplTest, AckUpstreamThroughClampsToClientSequenceNumber) {
+  ResendSessionHarness h;
+
+  // Before any upstream message is sent, an over-ack clamps to 0.
+  h.session->AckUpstreamThrough(50);
+  EXPECT_EQ(h.session->replay_buffer_for_testing()
+                .GetStats()
+                .acked_through_sequence_number,
+            0);
+
+  h.SendSeqs(1, 3);
+  ASSERT_EQ(h.session->replay_buffer_for_testing().GetStats().buffered_entries,
+            3u);
+
+  // An ack beyond `client_sequence_number_` clamps to 3, clears 1..3, and
+  // still allows seq 4 to be buffered.
+  h.session->AckUpstreamThrough(100);
+  auto stats = h.session->replay_buffer_for_testing().GetStats();
+  EXPECT_EQ(stats.buffered_entries, 0u);
+  EXPECT_EQ(stats.acked_through_sequence_number, 3);
+
+  h.SendSeqs(4, 4);
+  stats = h.session->replay_buffer_for_testing().GetStats();
+  EXPECT_EQ(stats.buffered_entries, 1u);
+  EXPECT_EQ(stats.oldest_sequence_number, 4);
+  EXPECT_EQ(stats.newest_sequence_number, 4);
 }
 
 }  // namespace

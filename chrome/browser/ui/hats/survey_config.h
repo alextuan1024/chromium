@@ -107,8 +107,6 @@ inline constexpr char kHatsSurveyTriggerLensOverlayResults[] =
     "lens-overlay-results";
 inline constexpr char kHatsSurveyTriggerNtpModules[] = "ntp-modules";
 inline constexpr char kHatsSurveyTriggerNextPanel[] = "next-panel";
-inline constexpr char kHatsSurveyTriggerNtpPhotosModuleOptOut[] =
-    "ntp-photos-module-opt-out";
 inline constexpr char kHatsSurveyTriggerPerformanceControlsPerformance[] =
     "performance-general";
 inline constexpr char kHatsSurveyTriggerPerformanceControlsPPM[] =
@@ -209,12 +207,6 @@ inline constexpr char
 inline constexpr char
     kHatsSurveyTriggerAutofillPersonalizationAndTrustPasswordFilled[] =
         "autofill-personalization-and-trust-password-filled";
-inline constexpr char
-    kHatsSurveyTriggerAutofillPersonalizationAndTrustAtMemoryFilled[] =
-        "autofill-personalization-and-trust-at-memory-filled";
-inline constexpr char
-    kHatsSurveyTriggerAutofillPersonalizationAndTrustAtMemoryDismissed[] =
-        "autofill-personalization-and-trust-at-memory-dismissed";
 inline constexpr char
     kHatsSurveyTriggerAutofillPersonalizationAndTrustFedCmAccepted[] =
         "autofill-personalization-and-trust-fedcm-accepted";

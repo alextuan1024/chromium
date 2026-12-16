@@ -83,12 +83,14 @@
 #include "net/base/net_errors.h"
 #include "net/cookies/canonical_cookie.h"
 #include "services/network/public/mojom/clear_data_filter.mojom.h"
+#include "services/network/public/mojom/network_context.mojom.h"
 #include "third_party/blink/public/common/logging/logging_utils.h"
 #include "third_party/blink/public/common/mediastream/media_stream_request.h"
 #include "third_party/blink/public/common/page/page_zoom.h"
 #include "third_party/blink/public/common/permissions/permission_utils.h"
 #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+#include "third_party/blink/public/mojom/frame/find_in_page.mojom.h"
 #include "third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom.h"
 #include "third_party/blink/public/mojom/window_features/window_features.mojom.h"
 #include "ui/base/mojom/window_open_disposition.mojom-shared.h"
@@ -1013,7 +1015,7 @@ void WebViewGuest::NewGuestWebViewCallback(
 
   NewWindowInfo info(url, frame_name);
   info.open_url_params = std::move(open_url_params);
-  pending_new_windows_.insert(std::make_pair(raw_new_guest, std::move(info)));
+  pending_new_windows_.emplace(raw_new_guest, std::move(info));
 
   // Request permission to show the new window.
   RequestNewWindowPermission(disposition, gfx::Rect(), std::move(new_guest));
@@ -2172,8 +2174,7 @@ void WebViewGuest::WebContentsCreated(WebContents* source_contents,
   CHECK(guest);
   guest->SetOpener(this);
   guest->name_ = frame_name;
-  pending_new_windows_.insert(
-      std::make_pair(guest, NewWindowInfo(target_url, frame_name)));
+  pending_new_windows_.emplace(guest, NewWindowInfo(target_url, frame_name));
 }
 
 void WebViewGuest::DidOpenRequestedURL(

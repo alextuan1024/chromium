@@ -6,6 +6,7 @@ package org.chromium.chrome.browser.tab;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -17,12 +18,17 @@ import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
+import static org.robolectric.Shadows.shadowOf;
+
+import android.os.Looper;
 
 import org.junit.Before;
 import org.junit.Rule;
@@ -34,16 +40,20 @@ import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
+import org.mockito.quality.Strictness;
 import org.robolectric.annotation.Config;
 import org.robolectric.shadows.ShadowLooper;
 import org.robolectric.shadows.ShadowSystemClock;
 
+import org.chromium.base.Callback;
+import org.chromium.base.CommandLine;
 import org.chromium.base.DeviceInfo;
+import org.chromium.base.ResettersForTesting;
 import org.chromium.base.UnownedUserDataHost;
+import org.chromium.base.UserDataHost;
 import org.chromium.base.supplier.MonotonicObservableSupplier;
 import org.chromium.base.supplier.ObservableSuppliers;
 import org.chromium.base.test.BaseRobolectricTestRunner;
-import org.chromium.base.test.util.DisabledTest;
 import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.Features.EnableFeatures;
 import org.chromium.base.test.util.HistogramWatcher;
@@ -51,16 +61,25 @@ import org.chromium.cc.input.BrowserControlsState;
 import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider;
 import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProvider.ControlsPosition;
 import org.chromium.chrome.browser.browser_controls.BrowserControlsStateProviderSupplier;
+import org.chromium.chrome.browser.device.DeviceClassManager;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
+import org.chromium.chrome.browser.flags.ChromeSwitches;
+import org.chromium.chrome.browser.pdf.PdfInfo;
 import org.chromium.chrome.browser.price_tracking.PriceTrackingFeatures;
 import org.chromium.chrome.browser.profiles.Profile;
+import org.chromium.chrome.browser.tab.TabStateBrowserControlsVisibilityDelegate.NavigationType;
+import org.chromium.chrome.browser.tabmodel.TabModelType;
+import org.chromium.chrome.browser.ui.native_page.NativePage;
 import org.chromium.components.browser_ui.util.BrowserControlsVisibilityDelegate;
 import org.chromium.components.browser_ui.util.ComposedBrowserControlsVisibilityDelegate;
+import org.chromium.components.embedder_support.contextmenu.ContextMenuPopulatorFactory;
+import org.chromium.components.external_intents.ExternalNavigationHandler;
 import org.chromium.components.security_state.ConnectionSecurityLevel;
 import org.chromium.components.security_state.SecurityStateModel;
 import org.chromium.components.security_state.SecurityStateModelJni;
 import org.chromium.components.web_distiller.core.WebDistillerUrlUtils;
 import org.chromium.components.web_distiller.core.WebDistillerUrlUtilsJni;
+import org.chromium.content_public.browser.ImeAdapter;
 import org.chromium.content_public.browser.NavigationHandle;
 import org.chromium.content_public.browser.WebContents;
 import org.chromium.content_public.browser.WebContentsObserver;
@@ -72,7 +91,10 @@ import org.chromium.url.GURL;
 import org.chromium.url.JUnitTestGURLs;
 import org.chromium.url.Origin;
 
+import java.time.Duration;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 /** Tests for {@link TabStateBrowserControlsVisibilityDelegate}. */
@@ -80,19 +102,21 @@ import java.util.function.Function;
 @Config(shadows = {ShadowSystemClock.class})
 @DisableFeatures(ChromeFeatureList.ANDROID_SETTINGS_URL)
 public class TabStateBrowserControlsVisibilityDelegateTest {
-    private static final String SAME_ORIGIN_MINIMIZATION_NOT_IMPLEMENTED =
-            "Same-origin Omnibox minimization is not implemented yet, crbug.com/578150286";
     // Arbitrary pixel height for the mocked BrowserControlsStateProvider. The code under test only
     // compares it with other provider values, so it does not need to match a resource.
     private static final int TOP_CONTROLS_HEIGHT_PX = 56;
     private static final int HIDDEN_TOP_CONTROLS_OFFSET = -TOP_CONTROLS_HEIGHT_PX;
+    private static final int BOTTOM_CONTROLS_HEIGHT_PX = 56;
+    private static final int HIDDEN_BOTTOM_CONTROLS_OFFSET = BOTTOM_CONTROLS_HEIGHT_PX;
     private static final int FALLBACK_SHOW_AFTER_MS = 1500;
     private static final String MINIMIZATION_WITH_FALLBACK_PARAM =
             ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION
                     + ":fallback_show_after_ms/"
                     + FALLBACK_SHOW_AFTER_MS;
+    private static final String NAVIGATION_TYPE_HISTOGRAM =
+            "Android.SameOriginMinimization.NavigationType";
 
-    @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule();
+    @Rule public MockitoRule mMockitoRule = MockitoJUnit.rule().strictness(Strictness.STRICT_STUBS);
 
     @Mock private TabImpl mTabImpl;
 
@@ -119,6 +143,7 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
 
     private MockTab mTab;
     private boolean mIsTabHidden;
+    private boolean mIsDetachedFromActivity;
     private WebContentsObserver mWebContentsObserver;
 
     // Held here because UnownedUserDataHost keeps only weak references to its data.
@@ -130,15 +155,23 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
         SecurityStateModelJni.setInstanceForTesting(mSecurityStateModelNatives);
         TabBrowserControlsConstraintsHelperJni.setInstanceForTesting(mConstraintsHelperJniMock);
         PriceTrackingFeatures.setPriceAnnotationsEnabledForTesting(false);
-        when(mBrowserControlsStateProvider.getControlsPosition()).thenReturn(ControlsPosition.TOP);
-        when(mBrowserControlsStateProvider.getTopControlsHeight())
+        lenient()
+                .when(mBrowserControlsStateProvider.getControlsPosition())
+                .thenReturn(ControlsPosition.TOP);
+        lenient()
+                .when(mBrowserControlsStateProvider.getTopControlsHeight())
                 .thenReturn(TOP_CONTROLS_HEIGHT_PX);
+    }
+
+    private TabStateBrowserControlsVisibilityDelegate createDelegateForTabImpl() {
+        when(mTabImpl.getUserDataHost()).thenReturn(new UserDataHost());
+        return TabStateBrowserControlsVisibilityDelegate.from(mTabImpl);
     }
 
     private static MonotonicObservableSupplier<BrowserControlsStateProvider> attachProvider(
             WindowAndroid window, BrowserControlsStateProvider provider) {
         UnownedUserDataHost host = new UnownedUserDataHost();
-        when(window.getUnownedUserDataHost()).thenReturn(host);
+        lenient().when(window.getUnownedUserDataHost()).thenReturn(host);
         when(window.getOcclusionSupplier()).thenReturn(ObservableSuppliers.alwaysFalse());
         MonotonicObservableSupplier<BrowserControlsStateProvider> supplier =
                 ObservableSuppliers.createMonotonic(provider);
@@ -162,7 +195,7 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
         when(mNavigationHandle3.getUrl()).thenReturn(redGurl);
 
         TabStateBrowserControlsVisibilityDelegate controlsVisibilityDelegate =
-                new TabStateBrowserControlsVisibilityDelegate(mTabImpl);
+                createDelegateForTabImpl();
         verify(mTabImpl).addObserver(mTabObserverCaptor.capture());
         TabObserver tabObserver = mTabObserverCaptor.getValue();
 
@@ -202,12 +235,12 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
     @Test
     public void sameDocumentNavigationsIgnored() {
         when(mTabImpl.getUrl()).thenReturn(JUnitTestGURLs.BLUE_1);
-        when(mNavigationHandle1.getNavigationId()).thenReturn(1L);
-        when(mNavigationHandle1.getUrl()).thenReturn(JUnitTestGURLs.BLUE_1);
+        lenient().when(mNavigationHandle1.getNavigationId()).thenReturn(1L);
+        lenient().when(mNavigationHandle1.getUrl()).thenReturn(JUnitTestGURLs.BLUE_1);
         when(mNavigationHandle1.isSameDocument()).thenReturn(true);
 
         TabStateBrowserControlsVisibilityDelegate controlsVisibilityDelegate =
-                new TabStateBrowserControlsVisibilityDelegate(mTabImpl);
+                createDelegateForTabImpl();
         verify(mTabImpl).addObserver(mTabObserverCaptor.capture());
         TabObserver tabObserver = mTabObserverCaptor.getValue();
 
@@ -244,7 +277,7 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
         when(mNavigationHandle2.getUrl()).thenReturn(redGurl);
 
         TabStateBrowserControlsVisibilityDelegate controlsVisibilityDelegate =
-                new TabStateBrowserControlsVisibilityDelegate(mTabImpl);
+                createDelegateForTabImpl();
         verify(mTabImpl).addObserver(mTabObserverCaptor.capture());
         TabObserver tabObserver = mTabObserverCaptor.getValue();
 
@@ -295,7 +328,7 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
         when(mNavigationHandle1.isSameDocument()).thenReturn(false);
 
         TabStateBrowserControlsVisibilityDelegate controlsVisibilityDelegate =
-                new TabStateBrowserControlsVisibilityDelegate(mTabImpl);
+                createDelegateForTabImpl();
         verify(mTabImpl).addObserver(mTabObserverCaptor.capture());
         TabObserver tabObserver = mTabObserverCaptor.getValue();
 
@@ -340,7 +373,7 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
         when(mNavigationHandle1.isSameDocument()).thenReturn(false);
 
         TabStateBrowserControlsVisibilityDelegate controlsVisibilityDelegate =
-                new TabStateBrowserControlsVisibilityDelegate(mTabImpl);
+                createDelegateForTabImpl();
         verify(mTabImpl).addObserver(mTabObserverCaptor.capture());
         TabObserver tabObserver = mTabObserverCaptor.getValue();
 
@@ -385,7 +418,7 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
         when(mNavigationHandle1.isSameDocument()).thenReturn(false);
 
         TabStateBrowserControlsVisibilityDelegate controlsVisibilityDelegate =
-                new TabStateBrowserControlsVisibilityDelegate(mTabImpl);
+                createDelegateForTabImpl();
         verify(mTabImpl).addObserver(mTabObserverCaptor.capture());
         TabObserver tabObserver = mTabObserverCaptor.getValue();
 
@@ -433,7 +466,7 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
         when(mNavigationHandle1.getUrl()).thenReturn(JUnitTestGURLs.BLUE_1);
 
         TabStateBrowserControlsVisibilityDelegate controlsVisibilityDelegate =
-                new TabStateBrowserControlsVisibilityDelegate(mTabImpl);
+                createDelegateForTabImpl();
         verify(mTabImpl).addObserver(mTabObserverCaptor.capture());
         TabObserver tabObserver = mTabObserverCaptor.getValue();
 
@@ -475,7 +508,7 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
         when(mNavigationHandle1.getUrl()).thenReturn(JUnitTestGURLs.BLUE_1);
 
         TabStateBrowserControlsVisibilityDelegate controlsVisibilityDelegate =
-                new TabStateBrowserControlsVisibilityDelegate(mTabImpl);
+                createDelegateForTabImpl();
         verify(mTabImpl).addObserver(mTabObserverCaptor.capture());
         TabObserver tabObserver = mTabObserverCaptor.getValue();
 
@@ -495,10 +528,365 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
                 controlsVisibilityDelegate.calculateVisibilityConstraints());
     }
 
+    /**
+     * Lightweight {@link TabDelegateFactory} for reparenting tests that composes {@link
+     * TabStateBrowserControlsVisibilityDelegate#from(Tab)} with caller-supplied activity delegates.
+     */
+    private static class FakeTabDelegateFactory implements TabDelegateFactory {
+        private final boolean mIsTabInBrowser;
+        private final BrowserControlsVisibilityDelegate[] mExtraDelegates;
+
+        FakeTabDelegateFactory(
+                boolean isTabInBrowser, BrowserControlsVisibilityDelegate... extraDelegates) {
+            mIsTabInBrowser = isTabInBrowser;
+            mExtraDelegates = extraDelegates;
+        }
+
+        @Override
+        public BrowserControlsVisibilityDelegate createBrowserControlsVisibilityDelegate(Tab tab) {
+            ComposedBrowserControlsVisibilityDelegate composed =
+                    new ComposedBrowserControlsVisibilityDelegate(
+                            TabStateBrowserControlsVisibilityDelegate.from(tab));
+            for (BrowserControlsVisibilityDelegate extra : mExtraDelegates) {
+                composed.addDelegate(extra);
+            }
+            return composed;
+        }
+
+        @Override
+        public TabWebContentsDelegateAndroid createWebContentsDelegate(Tab tab) {
+            return mock(TabWebContentsDelegateAndroid.class);
+        }
+
+        @Override
+        public ExternalNavigationHandler createExternalNavigationHandler(Tab tab) {
+            return null;
+        }
+
+        @Override
+        public ContextMenuPopulatorFactory createContextMenuPopulatorFactory(Tab tab) {
+            return mock(ContextMenuPopulatorFactory.class);
+        }
+
+        @Override
+        public NativePage createNativePage(
+                String url, NativePage candidatePage, Tab tab, PdfInfo pdfInfo) {
+            return null;
+        }
+
+        @Override
+        public int getTabModelType() {
+            return TabModelType.STANDARD;
+        }
+
+        @Override
+        public boolean isCustomTab() {
+            return !mIsTabInBrowser;
+        }
+
+        @Override
+        public boolean isTabInPwa() {
+            return false;
+        }
+
+        @Override
+        public boolean isTabInBrowser() {
+            return mIsTabInBrowser;
+        }
+
+        @Override
+        public boolean isTabInPopup() {
+            return false;
+        }
+    }
+
+    private MockTab createMockTab() {
+        mIsTabHidden = false;
+        mIsDetachedFromActivity = false;
+        return new MockTab(1, mProfile) {
+            @Override
+            public boolean isHidden() {
+                return mIsTabHidden;
+            }
+
+            @Override
+            public boolean isDetachedFromActivity() {
+                return mIsDetachedFromActivity;
+            }
+
+            @Override
+            public void updateAttachment(
+                    WindowAndroid window, TabDelegateFactory tabDelegateFactory) {
+                mIsDetachedFromActivity = window == null;
+                super.updateAttachment(window, tabDelegateFactory);
+            }
+
+            @Override
+            public void show(@TabSelectionType int type) {
+                mIsTabHidden = false;
+                for (TabObserver observer : mObservers) {
+                    observer.onShown(this, type);
+                }
+            }
+
+            @Override
+            public void willShowBrowserControls() {
+                boolean hasViewTransitionOptIn = getWebContents().hasViewTransitionOptIn();
+                for (TabObserver observer : mObservers) {
+                    observer.onWillShowBrowserControls(this, hasViewTransitionOptIn);
+                }
+            }
+        };
+    }
+
+    private void initTabWebContentsObserver(MockTab tab, WebContents webContents) {
+        TabWebContentsObserver tabWebContentsObserver = TabWebContentsObserver.from(tab);
+        tabWebContentsObserver.initWebContents(webContents);
+        mWebContentsObserver = tabWebContentsObserver.getWebContentsObserverForTesting();
+    }
+
+    /**
+     * Test helper: initializes {@link #mTab} with a fake Custom Tab {@link TabDelegateFactory} and
+     * {@link TabBrowserControlsConstraintsHelper} for reparenting tests.
+     */
+    private ImeAdapter setupReparentableCustomTab(
+            boolean shouldEnableUrlBarHiding,
+            BrowserControlsVisibilityDelegate browserStateVisibilityDelegate) {
+        TabDelegateFactory factory =
+                shouldEnableUrlBarHiding
+                        ? new FakeTabDelegateFactory(
+                                /* isTabInBrowser= */ false, browserStateVisibilityDelegate)
+                        : new FakeTabDelegateFactory(
+                                /* isTabInBrowser= */ false,
+                                new BrowserControlsVisibilityDelegate(BrowserControlsState.SHOWN),
+                                browserStateVisibilityDelegate);
+
+        TabImplJni.setInstanceForTesting(mock(TabImpl.Natives.class));
+        when(mWindowAndroid.getOcclusionSupplier()).thenReturn(ObservableSuppliers.alwaysFalse());
+        when(mOtherWindowAndroid.getOcclusionSupplier())
+                .thenReturn(ObservableSuppliers.alwaysFalse());
+
+        ImeAdapter imeAdapter = stubWebContentsImeAdapter(mWebContents);
+        when(mWebContents.getVisibleUrl()).thenReturn(JUnitTestGURLs.BLUE_1);
+
+        mTab = createMockTab();
+        mTab.setIsTabInBrowser(false);
+        TabHelpers.initTabHelpers(mTab, /* parentTab= */ null);
+        InterceptNavigationDelegateTabHelper.getFromTab(mTab).destroy();
+        mTab.setWebContentsOverrideForTesting(mWebContents);
+        mTab.updateAttachment(mWindowAndroid, factory);
+        mTab.setIsInitialized(true);
+
+        initTabWebContentsObserver(mTab, mWebContents);
+
+        ShadowLooper.idleMainLooper();
+        clearInvocations(mConstraintsHelperJniMock);
+        return imeAdapter;
+    }
+
+    /**
+     * Test helper: stubs {@link WebContents#getOrSetUserData} so {@link ImeAdapter#fromWebContents}
+     * returns a stable mock for verifying IME observer registration and detachment.
+     */
+    private static ImeAdapter stubWebContentsImeAdapter(WebContents webContents) {
+        AtomicReference<ImeAdapter> imeAdapterRef = new AtomicReference<>();
+        doAnswer(
+                        invocation -> {
+                            Class<?> key = invocation.getArgument(0);
+                            if (ImeAdapter.class.isAssignableFrom(key)) {
+                                ImeAdapter adapter = imeAdapterRef.get();
+                                if (adapter == null) {
+                                    adapter = (ImeAdapter) mock(key);
+                                    imeAdapterRef.set(adapter);
+                                }
+                                return adapter;
+                            }
+                            return mock(key);
+                        })
+                .when(webContents)
+                .getOrSetUserData(any(), any());
+        return ImeAdapter.fromWebContents(webContents);
+    }
+
+    /**
+     * Test helper: detaches {@link #mTab} and re-attaches it with a fresh tabbed-mode {@link
+     * FakeTabDelegateFactory}, returning the new activity's visibility delegate.
+     */
+    private BrowserControlsVisibilityDelegate reparentToChrome(WindowAndroid windowAndroid) {
+        mTab.updateAttachment(/* window= */ null, /* tabDelegateFactory= */ null);
+        BrowserControlsVisibilityDelegate appVisibilityDelegate =
+                new BrowserControlsVisibilityDelegate(BrowserControlsState.BOTH);
+        mTab.setIsTabInBrowser(true);
+        mTab.updateAttachment(
+                windowAndroid,
+                new FakeTabDelegateFactory(/* isTabInBrowser= */ true, appVisibilityDelegate));
+        ShadowLooper.idleMainLooper();
+        return appVisibilityDelegate;
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.BROWSER_CONTROLS_HIDING_TOKEN)
+    public void testReparentCustomTabToChrome_UrlBarHidingDisabled_HidingTokenEnabled_KeepsLock() {
+        setupReparentableCustomTab(
+                /* shouldEnableUrlBarHiding= */ false,
+                new BrowserControlsVisibilityDelegate(BrowserControlsState.BOTH));
+        assertEquals(
+                BrowserControlsState.SHOWN,
+                TabBrowserControlsConstraintsHelper.getConstraints(mTab));
+
+        NavigationHandle navigation = startNavigation(JUnitTestGURLs.RED_1, /* navigationId= */ 1L);
+        assertEquals(
+                BrowserControlsState.SHOWN,
+                TabBrowserControlsConstraintsHelper.getConstraints(mTab));
+
+        // Reparent Custom Tab -> ChromeTabbedActivity while cross-origin navigation is pending.
+        reparentToChrome(mOtherWindowAndroid);
+        assertEquals(
+                BrowserControlsState.SHOWN,
+                TabBrowserControlsConstraintsHelper.getConstraints(mTab));
+
+        // Lock must persist past 3s and across tab hide/show while the navigation is in flight.
+        ShadowSystemClock.advanceBy(
+                TabStateBrowserControlsVisibilityDelegate.getLoadDelayMs() + 1000,
+                TimeUnit.MILLISECONDS);
+        ShadowLooper.runUiThreadTasks();
+        assertEquals(
+                BrowserControlsState.SHOWN,
+                TabBrowserControlsConstraintsHelper.getConstraints(mTab));
+
+        hideTab(TabHidingType.ACTIVITY_HIDDEN);
+        mTab.show(TabSelectionType.FROM_USER);
+        ShadowLooper.runUiThreadTasks();
+        assertEquals(
+                BrowserControlsState.SHOWN,
+                TabBrowserControlsConstraintsHelper.getConstraints(mTab));
+
+        finishNavigation(navigation, JUnitTestGURLs.RED_1, /* isSameOrigin= */ false);
+        assertPostLoadLockExpiresAfterDelay(TabStateBrowserControlsVisibilityDelegate.from(mTab));
+    }
+
+    @Test
+    public void testReparentDuringPostLoadLockoutWindow_PreservesRemainingLock() {
+        setupReparentableCustomTab(
+                /* shouldEnableUrlBarHiding= */ true,
+                new BrowserControlsVisibilityDelegate(BrowserControlsState.BOTH));
+
+        NavigationHandle navigation = startNavigation(JUnitTestGURLs.RED_1, /* navigationId= */ 1L);
+        finishNavigation(navigation, JUnitTestGURLs.RED_1, /* isSameOrigin= */ false);
+        assertEquals(
+                BrowserControlsState.SHOWN,
+                TabBrowserControlsConstraintsHelper.getConstraints(mTab));
+
+        // Advance part of the post-load lockout window, then reparent into Chrome.
+        long elapsedMs = 1000;
+        long remainingMs = TabStateBrowserControlsVisibilityDelegate.getLoadDelayMs() - elapsedMs;
+        ShadowSystemClock.advanceBy(elapsedMs, TimeUnit.MILLISECONDS);
+        ShadowLooper.runUiThreadTasks();
+
+        reparentToChrome(mOtherWindowAndroid);
+        assertEquals(
+                BrowserControlsState.SHOWN,
+                TabBrowserControlsConstraintsHelper.getConstraints(mTab));
+
+        // Must unlock at the original timer deadline without resetting to a full load delay.
+        ShadowSystemClock.advanceBy(remainingMs - 1, TimeUnit.MILLISECONDS);
+        ShadowLooper.runUiThreadTasks();
+        assertEquals(
+                BrowserControlsState.SHOWN,
+                TabBrowserControlsConstraintsHelper.getConstraints(mTab));
+
+        ShadowSystemClock.advanceBy(1, TimeUnit.MILLISECONDS);
+        ShadowLooper.runUiThreadTasks();
+        assertEquals(
+                BrowserControlsState.BOTH,
+                TabBrowserControlsConstraintsHelper.getConstraints(mTab));
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.BROWSER_CONTROLS_HIDING_TOKEN)
+    public void testReparentDoesNotLeakObserversAndDestroyCleansUp() {
+        BrowserControlsVisibilityDelegate cctBrowserStateDelegate =
+                new BrowserControlsVisibilityDelegate(BrowserControlsState.BOTH);
+        ImeAdapter imeAdapter =
+                setupReparentableCustomTab(
+                        /* shouldEnableUrlBarHiding= */ true, cctBrowserStateDelegate);
+        assertEquals(1, cctBrowserStateDelegate.getObserverCount());
+        int initialObserverCount = mTab.getObservers().size();
+
+        // Reparent multiple times with BROWSER_CONTROLS_HIDING_TOKEN enabled (double-call path).
+        BrowserControlsVisibilityDelegate chrome1AppDelegate =
+                reparentToChrome(mOtherWindowAndroid);
+        assertEquals(0, cctBrowserStateDelegate.getObserverCount());
+        assertEquals(1, chrome1AppDelegate.getObserverCount());
+        assertEquals(initialObserverCount, mTab.getObservers().size());
+
+        BrowserControlsVisibilityDelegate chrome2AppDelegate = reparentToChrome(mWindowAndroid);
+        assertEquals(0, chrome1AppDelegate.getObserverCount());
+        assertEquals(1, chrome2AppDelegate.getObserverCount());
+        assertEquals(initialObserverCount, mTab.getObservers().size());
+        verify(imeAdapter, times(1)).addEventObserver(any());
+
+        // Queue a post-load unlock timer before destroying the tab.
+        NavigationHandle navigation = startNavigation(JUnitTestGURLs.RED_1, /* navigationId= */ 1L);
+        finishNavigation(navigation, JUnitTestGURLs.RED_1, /* isSameOrigin= */ false);
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                TabStateBrowserControlsVisibilityDelegate.from(mTab);
+        assertEquals(BrowserControlsState.SHOWN, (int) delegate.get());
+        AtomicBoolean observerNotifiedAfterDestroy = new AtomicBoolean(false);
+        Callback<Integer> directObserver = value -> observerNotifiedAfterDestroy.set(true);
+        delegate.addSyncObserver(directObserver);
+
+        // If destroy() failed to remove its TabObserver, dispatching onHidden here (before
+        // MockTab#destroy clears mObservers) would release the post-load lock to BOTH.
+        mTab.addObserver(
+                new TabObserver() {
+                    @Override
+                    public void onDestroyed(Tab tab) {
+                        for (TabObserver observer : mTab.getTabObservers()) {
+                            observer.onHidden(tab, TabHidingType.ACTIVITY_HIDDEN);
+                        }
+                    }
+                });
+
+        mTab.destroy();
+        // Exercise the second destroy() call from TabImpl#destroyInternal ->
+        // mUserDataHost.destroy().
+        mTab.getUserDataHost().destroy();
+
+        assertEquals(0, chrome2AppDelegate.getObserverCount());
+        verify(imeAdapter, times(1)).removeEventObserver(any());
+
+        // Advancing past the post-load timer after destroy must not fire or update constraints.
+        ShadowSystemClock.advanceBy(
+                TabStateBrowserControlsVisibilityDelegate.getLoadDelayMs() + 1000,
+                TimeUnit.MILLISECONDS);
+        ShadowLooper.runUiThreadTasks();
+        assertEquals(BrowserControlsState.SHOWN, (int) delegate.get());
+        assertFalse(observerNotifiedAfterDestroy.get());
+    }
+
+    @Test
+    public void testWebContentsChangeDetachesOldImeObserver() {
+        when(mTabImpl.getUrl()).thenReturn(JUnitTestGURLs.BLUE_1);
+        ImeAdapter oldImeAdapter = stubWebContentsImeAdapter(mWebContents);
+        when(mTabImpl.getWebContents()).thenReturn(mWebContents);
+
+        TabStateBrowserControlsVisibilityDelegate delegate = createDelegateForTabImpl();
+        verify(mTabImpl).addObserver(mTabObserverCaptor.capture());
+        verify(oldImeAdapter, times(1)).addEventObserver(delegate);
+
+        ImeAdapter newImeAdapter = stubWebContentsImeAdapter(mOtherWebContents);
+        when(mTabImpl.getWebContents()).thenReturn(mOtherWebContents);
+        mTabObserverCaptor.getValue().onContentChanged(mTabImpl);
+
+        verify(oldImeAdapter, times(1)).removeEventObserver(delegate);
+        verify(newImeAdapter, times(1)).addEventObserver(delegate);
+    }
+
     @Test
     public void testLockedByTabState_ChromeUrl() {
         TabStateBrowserControlsVisibilityDelegate controlsVisibilityDelegate =
-                new TabStateBrowserControlsVisibilityDelegate(mTabImpl);
+                createDelegateForTabImpl();
         doReturn(JUnitTestGURLs.NTP_URL).when(mTabImpl).getUrl();
         doReturn(mWebContents).when(mTabImpl).getWebContents();
 
@@ -510,7 +898,7 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
     @Test
     public void testLockedByTabState_TabContentDangerous() {
         TabStateBrowserControlsVisibilityDelegate controlsVisibilityDelegate =
-                new TabStateBrowserControlsVisibilityDelegate(mTabImpl);
+                createDelegateForTabImpl();
         doReturn(JUnitTestGURLs.BLUE_1).when(mTabImpl).getUrl();
         doReturn(mWebContents).when(mTabImpl).getWebContents();
         doReturn(ConnectionSecurityLevel.DANGEROUS)
@@ -525,7 +913,7 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
     @Test
     public void testLockedByTabState_EditableNodeFocus() {
         TabStateBrowserControlsVisibilityDelegate controlsVisibilityDelegate =
-                new TabStateBrowserControlsVisibilityDelegate(mTabImpl);
+                createDelegateForTabImpl();
         doReturn(JUnitTestGURLs.BLUE_1).when(mTabImpl).getUrl();
         doReturn(mWebContents).when(mTabImpl).getWebContents();
         controlsVisibilityDelegate.onNodeAttributeUpdated(true, true);
@@ -538,7 +926,7 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
     @Test
     public void testLockedByTabState_TabError() {
         TabStateBrowserControlsVisibilityDelegate controlsVisibilityDelegate =
-                new TabStateBrowserControlsVisibilityDelegate(mTabImpl);
+                createDelegateForTabImpl();
         doReturn(JUnitTestGURLs.BLUE_1).when(mTabImpl).getUrl();
         doReturn(mWebContents).when(mTabImpl).getWebContents();
         doReturn(true).when(mTabImpl).isShowingErrorPage();
@@ -551,7 +939,7 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
     @Test
     public void testLockedByTabState_TabHidden() {
         TabStateBrowserControlsVisibilityDelegate controlsVisibilityDelegate =
-                new TabStateBrowserControlsVisibilityDelegate(mTabImpl);
+                createDelegateForTabImpl();
         doReturn(JUnitTestGURLs.BLUE_1).when(mTabImpl).getUrl();
         doReturn(mWebContents).when(mTabImpl).getWebContents();
         doReturn(true).when(mTabImpl).isHidden();
@@ -568,7 +956,7 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
         when(mNavigationHandle1.getUrl()).thenReturn(JUnitTestGURLs.BLUE_1);
         when(mNavigationHandle1.isSameDocument()).thenReturn(false);
 
-        new TabStateBrowserControlsVisibilityDelegate(mTabImpl);
+        createDelegateForTabImpl();
         verify(mTabImpl).addObserver(mTabObserverCaptor.capture());
         TabObserver tabObserver = mTabObserverCaptor.getValue();
 
@@ -588,34 +976,13 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
                             ? extends BrowserControlsVisibilityDelegate>
                     visibilityDelegateWrapper) {
         mProviderSupplier = attachProvider(mWindowAndroid, mBrowserControlsStateProvider);
-        mIsTabHidden = false;
-        mTab =
-                new MockTab(1, mProfile) {
-                    @Override
-                    public boolean isHidden() {
-                        return mIsTabHidden;
-                    }
-
-                    @Override
-                    public void show(@TabSelectionType int type) {
-                        mIsTabHidden = false;
-                        for (TabObserver observer : mObservers) {
-                            observer.onShown(this, type);
-                        }
-                    }
-
-                    @Override
-                    public void willShowBrowserControls() {
-                        boolean hasViewTransitionOptIn = getWebContents().hasViewTransitionOptIn();
-                        for (TabObserver observer : mObservers) {
-                            observer.onWillShowBrowserControls(this, hasViewTransitionOptIn);
-                        }
-                    }
-                };
+        mTab = createMockTab();
         mTab.setIsTabInBrowser(true);
         when(mWebContents.getVisibleUrl()).thenReturn(initialUrl);
-        when(mWebContents.getLastCommittedUrl()).thenReturn(initialUrl);
-        when(mBrowserControlsStateProvider.getTopControlOffset()).thenReturn(topControlsOffset);
+        lenient().when(mWebContents.getLastCommittedUrl()).thenReturn(initialUrl);
+        lenient()
+                .when(mBrowserControlsStateProvider.getTopControlOffset())
+                .thenReturn(topControlsOffset);
 
         TabHelpers.initTabHelpers(mTab, /* parentTab= */ null);
         TabBrowserControlsOffsetHelper.get(mTab)
@@ -627,7 +994,7 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
                         /* bottomControlsMinHeightOffset= */ 0);
 
         TabStateBrowserControlsVisibilityDelegate delegate =
-                new TabStateBrowserControlsVisibilityDelegate(mTab);
+                TabStateBrowserControlsVisibilityDelegate.from(mTab);
         BrowserControlsVisibilityDelegate visibilityDelegate =
                 visibilityDelegateWrapper.apply(delegate);
         when(mTabDelegateFactory.createBrowserControlsVisibilityDelegate(mTab))
@@ -637,9 +1004,7 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
         mTab.setIsInitialized(true);
         TabBrowserControlsConstraintsHelper.updateVisibilityDelegate(mTab);
 
-        TabWebContentsObserver tabWebContentsObserver = TabWebContentsObserver.from(mTab);
-        tabWebContentsObserver.initWebContents(mWebContents);
-        mWebContentsObserver = tabWebContentsObserver.getWebContentsObserverForTesting();
+        initTabWebContentsObserver(mTab, mWebContents);
 
         delegate.updateVisibilityConstraints();
         ShadowLooper.idleMainLooper();
@@ -654,11 +1019,56 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
 
     private TabStateBrowserControlsVisibilityDelegate createWiredDelegateWithMinHeight(
             int height, int minHeight, int minHeightOffset, int topControlsOffset) {
-        when(mBrowserControlsStateProvider.getTopControlsHeight()).thenReturn(height);
-        when(mBrowserControlsStateProvider.getTopControlsMinHeight()).thenReturn(minHeight);
-        when(mBrowserControlsStateProvider.getTopControlsMinHeightOffset())
+        lenient().when(mBrowserControlsStateProvider.getTopControlsHeight()).thenReturn(height);
+        lenient()
+                .when(mBrowserControlsStateProvider.getTopControlsMinHeight())
+                .thenReturn(minHeight);
+        lenient()
+                .when(mBrowserControlsStateProvider.getTopControlsMinHeightOffset())
                 .thenReturn(minHeightOffset);
         return createWiredDelegate(JUnitTestGURLs.BLUE_1, topControlsOffset, Function.identity());
+    }
+
+    private TabStateBrowserControlsVisibilityDelegate createWiredBottomControlsDelegate(
+            GURL initialUrl,
+            int height,
+            int minHeight,
+            int minHeightOffset,
+            int bottomControlsOffset) {
+        lenient()
+                .when(mBrowserControlsStateProvider.getControlsPosition())
+                .thenReturn(ControlsPosition.BOTTOM);
+        lenient().when(mBrowserControlsStateProvider.getTopControlsHeight()).thenReturn(0);
+        lenient().when(mBrowserControlsStateProvider.getBottomControlsHeight()).thenReturn(height);
+        lenient()
+                .when(mBrowserControlsStateProvider.getBottomControlsMinHeight())
+                .thenReturn(minHeight);
+        lenient()
+                .when(mBrowserControlsStateProvider.getBottomControlsMinHeightOffset())
+                .thenReturn(minHeightOffset);
+        lenient()
+                .when(mBrowserControlsStateProvider.getBottomControlOffset())
+                .thenReturn(bottomControlsOffset);
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredDelegate(initialUrl, /* topControlsOffset= */ 0, Function.identity());
+        TabBrowserControlsOffsetHelper.get(mTab)
+                .setOffsets(
+                        /* topControlsOffset= */ 0,
+                        /* contentOffset= */ 0,
+                        /* topControlsMinHeightOffset= */ 0,
+                        bottomControlsOffset,
+                        minHeightOffset);
+        return delegate;
+    }
+
+    private TabStateBrowserControlsVisibilityDelegate createWiredHiddenBottomControlsDelegate(
+            GURL initialUrl) {
+        return createWiredBottomControlsDelegate(
+                initialUrl,
+                BOTTOM_CONTROLS_HEIGHT_PX,
+                /* minHeight= */ 0,
+                /* minHeightOffset= */ 0,
+                HIDDEN_BOTTOM_CONTROLS_OFFSET);
     }
 
     private void hideTab(@TabHidingType int type) {
@@ -763,8 +1173,8 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
             boolean isSameOrigin,
             boolean isErrorPage) {
         if (hasCommitted) {
-            when(mWebContents.getVisibleUrl()).thenReturn(committedUrl);
-            when(mWebContents.getLastCommittedUrl()).thenReturn(committedUrl);
+            lenient().when(mWebContents.getVisibleUrl()).thenReturn(committedUrl);
+            lenient().when(mWebContents.getLastCommittedUrl()).thenReturn(committedUrl);
         }
         navigation.callDidFinishForTesting(committedUrl, hasCommitted, isSameOrigin, isErrorPage);
         mWebContentsObserver.didFinishNavigationInPrimaryMainFrame(navigation);
@@ -1055,7 +1465,7 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
         assertEquals(BrowserControlsState.SHOWN, delegate.calculateVisibilityConstraints());
         verifyControlsShownWithoutAnimation();
 
-        // Error pages hold LockReason.TAB_ERROR even after the 3s post-load lock expires.
+        // Error pages keep controls locked even after the 3s post-load lock expires.
         ShadowSystemClock.advanceBy(3, TimeUnit.SECONDS);
         ShadowLooper.runUiThreadTasks();
         assertEquals(BrowserControlsState.SHOWN, delegate.calculateVisibilityConstraints());
@@ -1305,7 +1715,6 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
     }
 
     @Test
-    @DisabledTest(message = "crbug.com/579544435")
     @EnableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
     public void testSameOriginMinimization_EditableFocusAtNavigationStartLocksControls() {
         GURL sourceUrl = JUnitTestGURLs.BLUE_1;
@@ -1327,7 +1736,6 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
     }
 
     @Test
-    @DisabledTest(message = "crbug.com/579544435")
     @EnableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
     public void testSameOriginMinimization_DangerousContentAtNavigationStartLocksControls() {
         GURL sourceUrl = JUnitTestGURLs.BLUE_1;
@@ -1347,7 +1755,6 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
     }
 
     @Test
-    @DisabledTest(message = "crbug.com/579544435")
     @EnableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
     public void testSameOriginMinimization_ErrorPageAtNavigationStartLocksControls() {
         GURL initialUrl = JUnitTestGURLs.RED_1;
@@ -1381,7 +1788,6 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
     }
 
     @Test
-    @DisabledTest(message = "crbug.com/579544435")
     @EnableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
     public void testSameOriginMinimization_AccessibilityEnabledAtNavigationStartLocksControls() {
         GURL sourceUrl = JUnitTestGURLs.BLUE_1;
@@ -1398,6 +1804,69 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
 
         finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
         assertPostLoadLockExpiresAfterDelay(delegate);
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testSameOriginMinimization_FullscreenDisabledAtNavigationStartLocksControls() {
+        ResettersForTesting.register(
+                () -> {
+                    CommandLine.getInstance().removeSwitch(ChromeSwitches.DISABLE_FULLSCREEN);
+                    DeviceClassManager.resetForTesting();
+                });
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredHiddenControlsDelegate(sourceUrl);
+
+        CommandLine.getInstance().appendSwitch(ChromeSwitches.DISABLE_FULLSCREEN);
+        DeviceClassManager.resetForTesting();
+        assertEquals(BrowserControlsState.SHOWN, delegate.calculateVisibilityConstraints());
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        CommandLine.getInstance().removeSwitch(ChromeSwitches.DISABLE_FULLSCREEN);
+        DeviceClassManager.resetForTesting();
+        delegate.updateVisibilityConstraints();
+        assertVisibilityConstraints(delegate, BrowserControlsState.SHOWN);
+
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+        assertPostLoadLockExpiresAfterDelay(delegate);
+    }
+
+    private void assertComposedDelegateConstraintAtNavigationStartLocksControls(
+            @BrowserControlsState int initialConstraint) {
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredHiddenControlsDelegate(sourceUrl);
+        BrowserControlsVisibilityDelegate appDelegate =
+                new BrowserControlsVisibilityDelegate(initialConstraint);
+        when(mTabDelegateFactory.createBrowserControlsVisibilityDelegate(mTab))
+                .thenReturn(new ComposedBrowserControlsVisibilityDelegate(delegate, appDelegate));
+        TabBrowserControlsConstraintsHelper.updateVisibilityDelegate(mTab);
+        ShadowLooper.idleMainLooper();
+        assertEquals(initialConstraint, TabBrowserControlsConstraintsHelper.getConstraints(mTab));
+
+        // Start navigation while the activity-scoped delegate constrains controls away from BOTH,
+        // then restore BOTH before commit so only the navigation load lock keeps SHOWN.
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        appDelegate.set(BrowserControlsState.BOTH);
+        assertVisibilityConstraints(delegate, BrowserControlsState.SHOWN);
+
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+        assertPostLoadLockExpiresAfterDelay(delegate);
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testSameOriginMinimization_ComposedDelegateShownAtNavigationStartLocksControls() {
+        assertComposedDelegateConstraintAtNavigationStartLocksControls(BrowserControlsState.SHOWN);
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testSameOriginMinimization_ComposedDelegateHiddenAtNavigationStartLocksControls() {
+        assertComposedDelegateConstraintAtNavigationStartLocksControls(BrowserControlsState.HIDDEN);
     }
 
     @Test
@@ -1632,7 +2101,7 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
         verifyControlsLockedShown();
         clearInvocations(mConstraintsHelperJniMock);
 
-        when(mBrowserControlsStateProvider.getTopControlOffset()).thenReturn(-28);
+        lenient().when(mBrowserControlsStateProvider.getTopControlOffset()).thenReturn(-28);
         TabBrowserControlsOffsetHelper.get(mTab).setOffsets(-28, 28, 0, 0, 0);
         redirectNavigation(navigation, JUnitTestGURLs.RED_1);
         finishNavigation(navigation, JUnitTestGURLs.RED_1, /* isSameOrigin= */ false);
@@ -1656,7 +2125,6 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
                 .when(mOtherWebContents)
                 .getOrSetUserData(any(), any());
         when(mOtherWebContents.getVisibleUrl()).thenReturn(JUnitTestGURLs.BLUE_2);
-        when(mOtherWebContents.getLastCommittedUrl()).thenReturn(JUnitTestGURLs.BLUE_2);
 
         for (TabObserver observer : mTab.getTabObservers()) {
             observer.onContentChanged(mTab);
@@ -1763,7 +2231,7 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
         verifyControlsLockedShown();
         clearInvocations(mConstraintsHelperJniMock);
 
-        when(mBrowserControlsStateProvider.getTopControlOffset()).thenReturn(-28);
+        lenient().when(mBrowserControlsStateProvider.getTopControlOffset()).thenReturn(-28);
         TabBrowserControlsOffsetHelper.get(mTab)
                 .setOffsets(
                         /* topControlsOffset= */ -28,
@@ -1831,6 +2299,8 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
         finishNavigation(firstNav, destinationUrl, /* isSameOrigin= */ true);
 
         // The tab moves to another window, whose controls are fully visible.
+        when(mOtherBrowserControlsStateProvider.getControlsPosition())
+                .thenReturn(ControlsPosition.TOP);
         when(mOtherBrowserControlsStateProvider.getTopControlsHeight())
                 .thenReturn(TOP_CONTROLS_HEIGHT_PX);
         mOtherProviderSupplier =
@@ -1844,12 +2314,187 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
     }
 
     @Test
-    @EnableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
-    public void testSameOriginMinimization_BottomControlsNeverTriggers() {
+    @EnableFeatures(MINIMIZATION_WITH_FALLBACK_PARAM)
+    public void testSameOriginMinimization_TabDetachedMidNavigationLocksControls() {
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
         TabStateBrowserControlsVisibilityDelegate delegate =
-                createWiredHiddenControlsDelegate(JUnitTestGURLs.BLUE_1);
+                createWiredHiddenControlsDelegate(sourceUrl);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        assertVisibilityConstraints(delegate, BrowserControlsState.BOTH);
+        assertNotEquals(Duration.ZERO, shadowOf(Looper.getMainLooper()).getNextScheduledTaskTime());
+
+        // Detaching the tab mid-navigation cancels the slow-load fallback and locks the delegate.
+        mTab.updateAttachment(/* window= */ null, /* tabDelegateFactory= */ null);
+        assertVisibilityConstraints(delegate, BrowserControlsState.SHOWN);
+        verifyControlsLockedShown();
+        ShadowLooper.idleMainLooper();
+        assertEquals(Duration.ZERO, shadowOf(Looper.getMainLooper()).getNextScheduledTaskTime());
+
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+        assertPostLoadLockExpiresAfterDelay(delegate);
+    }
+
+    @Test
+    @EnableFeatures(MINIMIZATION_WITH_FALLBACK_PARAM)
+    public void testSameOriginMinimization_BottomToolbarScrolledOffKeepsControlsHidden() {
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredHiddenBottomControlsDelegate(sourceUrl);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        assertEquals(BrowserControlsState.BOTH, delegate.calculateVisibilityConstraints());
+        verify(mConstraintsHelperJniMock, never())
+                .updateState(any(), anyInt(), anyInt(), anyBoolean(), any());
+
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+        assertEquals(BrowserControlsState.BOTH, delegate.calculateVisibilityConstraints());
+        verifyControlsUnlockedPushed();
+
+        ShadowSystemClock.advanceBy(FALLBACK_SHOW_AFTER_MS, TimeUnit.MILLISECONDS);
+        ShadowLooper.runUiThreadTasks();
+        assertEquals(BrowserControlsState.BOTH, delegate.calculateVisibilityConstraints());
+        verifyControlsNeverLockedShown();
+    }
+
+    @Test
+    @EnableFeatures(MINIMIZATION_WITH_FALLBACK_PARAM)
+    public void testSameOriginMinimization_BottomNonScrollableChinScrolledOffKeepsControlsHidden() {
+        // A 24 px NEVER_SCROLL_OFF bottom chin stays visible (hiddenRatio < 1.0f). The 56 px
+        // bottom toolbar above it is fully scrolled off.
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredBottomControlsDelegate(
+                        JUnitTestGURLs.BLUE_1,
+                        /* height= */ 80,
+                        /* minHeight= */ 24,
+                        /* minHeightOffset= */ 24,
+                        /* bottomControlsOffset= */ 56);
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        assertEquals(BrowserControlsState.BOTH, delegate.calculateVisibilityConstraints());
+        verify(mConstraintsHelperJniMock, never())
+                .updateState(any(), anyInt(), anyInt(), anyBoolean(), any());
+
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+        assertEquals(BrowserControlsState.BOTH, delegate.calculateVisibilityConstraints());
+        verifyControlsUnlockedPushed();
+
+        ShadowSystemClock.advanceBy(FALLBACK_SHOW_AFTER_MS, TimeUnit.MILLISECONDS);
+        ShadowLooper.runUiThreadTasks();
+        assertEquals(BrowserControlsState.BOTH, delegate.calculateVisibilityConstraints());
+        verifyControlsNeverLockedShown();
+    }
+
+    @Test
+    @EnableFeatures(MINIMIZATION_WITH_FALLBACK_PARAM)
+    public void testSameOriginMinimization_BottomPinnedByReadAloudLocksControls() {
+        // Read Aloud mini player (72 px, NEVER_SCROLL_OFF) above the 56 px toolbar pins the entire
+        // bottom stack so height == minHeight.
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredBottomControlsDelegate(
+                        JUnitTestGURLs.BLUE_1,
+                        /* height= */ 128,
+                        /* minHeight= */ 128,
+                        /* minHeightOffset= */ 128,
+                        /* bottomControlsOffset= */ 0);
+
+        assertSameOriginNavigationLocksControls(delegate);
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testSameOriginMinimization_BottomToolbarRevealedDuringLoadSnapsAtCommit() {
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredHiddenBottomControlsDelegate(sourceUrl);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        assertEquals(BrowserControlsState.BOTH, delegate.calculateVisibilityConstraints());
+
+        // User scrolls to partially reveal the bottom toolbar while the load is still in flight.
+        when(mBrowserControlsStateProvider.getBottomControlOffset()).thenReturn(14);
+        TabBrowserControlsOffsetHelper.get(mTab)
+                .setOffsets(
+                        /* topControlsOffset= */ 0,
+                        /* contentOffset= */ 0,
+                        /* topControlsMinHeightOffset= */ 0,
+                        /* bottomControlsOffset= */ 14,
+                        /* bottomControlsMinHeightOffset= */ 0);
+
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+
+        assertEquals(BrowserControlsState.SHOWN, delegate.calculateVisibilityConstraints());
+        verifyControlsShownWithoutAnimation();
+
+        ShadowSystemClock.advanceBy(3, TimeUnit.SECONDS);
+        ShadowLooper.runUiThreadTasks();
+        assertEquals(BrowserControlsState.BOTH, delegate.calculateVisibilityConstraints());
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testSameOriginMinimization_PositionSwitchTopToBottomMidLoadLocksAtCommit() {
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredHiddenControlsDelegate(sourceUrl);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        assertEquals(BrowserControlsState.BOTH, delegate.calculateVisibilityConstraints());
+
+        // Toolbar moves to the bottom mid-load and is visible there.
         when(mBrowserControlsStateProvider.getControlsPosition())
                 .thenReturn(ControlsPosition.BOTTOM);
+        when(mBrowserControlsStateProvider.getBottomControlsHeight())
+                .thenReturn(BOTTOM_CONTROLS_HEIGHT_PX);
+        when(mBrowserControlsStateProvider.getBottomControlOffset()).thenReturn(0);
+
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+
+        assertEquals(BrowserControlsState.SHOWN, delegate.calculateVisibilityConstraints());
+        verifyControlsShownWithoutAnimation();
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testSameOriginMinimization_PositionSwitchBottomToTopMidLoadLocksAtCommit() {
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredHiddenBottomControlsDelegate(sourceUrl);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        assertEquals(BrowserControlsState.BOTH, delegate.calculateVisibilityConstraints());
+
+        // Toolbar moves to the top mid-load and is visible there.
+        when(mBrowserControlsStateProvider.getControlsPosition()).thenReturn(ControlsPosition.TOP);
+        when(mBrowserControlsStateProvider.getTopControlsHeight())
+                .thenReturn(TOP_CONTROLS_HEIGHT_PX);
+        when(mBrowserControlsStateProvider.getTopControlOffset()).thenReturn(0);
+
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+
+        assertEquals(BrowserControlsState.SHOWN, delegate.calculateVisibilityConstraints());
+        verifyControlsShownWithoutAnimation();
+    }
+
+    @Test
+    @DisableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testSameOriginMinimization_BottomToolbarFlagOffLocksControls() {
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredHiddenBottomControlsDelegate(JUnitTestGURLs.BLUE_1);
+        assertSameOriginNavigationLocksControls(delegate);
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION + ":arm/minimize_omnibox")
+    public void testSameOriginMinimization_BottomToolbarMinimizeOmniboxArmLocksControls() {
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredHiddenBottomControlsDelegate(JUnitTestGURLs.BLUE_1);
         assertSameOriginNavigationLocksControls(delegate);
     }
 
@@ -1878,6 +2523,25 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
                 createWiredHiddenControlsDelegate(JUnitTestGURLs.BLUE_1);
         DeviceInfo.setIsXrForTesting(true);
         assertSameOriginNavigationLocksControls(delegate);
+    }
+
+    @Test
+    @EnableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testSameOriginMinimization_NavigationStartingWhileDetachedLocksControls() {
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredHiddenControlsDelegate(sourceUrl);
+
+        // TabImpl preserves mWindowAndroid while detached; a navigation starting before
+        // window-only re-attachment (e.g. ReparentingTask#finishAsNoOp) must take the load lock.
+        mTab.updateAttachment(/* window= */ null, /* tabDelegateFactory= */ null);
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        mTab.updateAttachment(mWindowAndroid, /* tabDelegateFactory= */ null);
+        assertVisibilityConstraints(delegate, BrowserControlsState.SHOWN);
+
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+        assertPostLoadLockExpiresAfterDelay(delegate);
     }
 
     @Test
@@ -2152,10 +2816,606 @@ public class TabStateBrowserControlsVisibilityDelegateTest {
         assertSameOriginNavigationLocksControls(delegate);
     }
 
+    /**
+     * Control classifies a hidden-toolbar same-origin navigation like arm=hide_on_same_origin_nav
+     * would.
+     */
+    @Test
+    @DisableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testNavigationType_ControlSameOriginFromHidden() {
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredHiddenControlsDelegate(sourceUrl);
+        HistogramWatcher watcher = expectNavigationType(NavigationType.SAME_ORIGIN_FROM_HIDDEN);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        // Control still takes the load lock and shows the Omnibox.
+        assertEquals(BrowserControlsState.SHOWN, delegate.calculateVisibilityConstraints());
+        verifyControlsLockedShown();
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /** arm=hide_on_same_origin_nav keeps the Omnibox hidden and records the Control bucket. */
+    @Test
+    @EnableFeatures(MINIMIZATION_WITH_FALLBACK_PARAM)
+    public void testNavigationType_HideOnSameOriginNavArmSameOriginFromHidden() {
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredHiddenControlsDelegate(sourceUrl);
+        HistogramWatcher watcher = expectNavigationType(NavigationType.SAME_ORIGIN_FROM_HIDDEN);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        // arm=hide_on_same_origin_nav skipped the load lock, so the Omnibox can stay hidden.
+        assertEquals(BrowserControlsState.BOTH, delegate.calculateVisibilityConstraints());
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /** arm=hide_on_same_origin_nav: a tab hide during the load is not the slow-load fallback. */
+    @Test
+    @EnableFeatures(MINIMIZATION_WITH_FALLBACK_PARAM)
+    public void testNavigationType_TabHiddenMidNavigationIsNotFallback() {
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        createWiredHiddenControlsDelegate(sourceUrl);
+        HistogramWatcher watcher = expectNavigationType(NavigationType.SAME_ORIGIN_FROM_HIDDEN);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        hideTab(TabHidingType.ACTIVITY_HIDDEN);
+        mTab.show(TabSelectionType.FROM_USER);
+        // The load lock already shows the Omnibox, so a later timer does not count as the fallback.
+        ShadowSystemClock.advanceBy(FALLBACK_SHOW_AFTER_MS, TimeUnit.MILLISECONDS);
+        ShadowLooper.runUiThreadTasks();
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /** arm=hide_on_same_origin_nav with a fallback delay of 0 never starts the fallback timer. */
+    @Test
+    @EnableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION + ":fallback_show_after_ms/0")
+    public void testNavigationType_ZeroFallbackDelayIsNotFallback() {
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        createWiredHiddenControlsDelegate(sourceUrl);
+        HistogramWatcher watcher = expectNavigationType(NavigationType.SAME_ORIGIN_FROM_HIDDEN);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        // No slow-load timer was started, so none fires.
+        ShadowSystemClock.advanceBy(FALLBACK_SHOW_AFTER_MS, TimeUnit.MILLISECONDS);
+        ShadowLooper.runUiThreadTasks();
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /** A visible toolbar at start is bucket 1, even though the origin matches. */
+    @Test
+    @DisableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testNavigationType_SameOriginFromVisible() {
+        HistogramWatcher watcher = expectNavigationType(NavigationType.SAME_ORIGIN_FROM_VISIBLE);
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        // Controls are fully visible rather than off-screen.
+        createWiredDelegate(sourceUrl, /* topControlsOffset= */ 0, Function.identity());
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /**
+     * Control: a same-origin navigation that starts during the load lock of the previous page is
+     * bucket 1, like any other navigation that starts with the toolbar visible.
+     */
+    @Test
+    @DisableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testNavigationType_ControlStartedDuringLoadLockIsFromVisible() {
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL firstDestinationUrl = JUnitTestGURLs.BLUE_2;
+        GURL secondDestinationUrl = JUnitTestGURLs.BLUE_3;
+        // Controls are fully visible rather than off-screen.
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredDelegate(sourceUrl, /* topControlsOffset= */ 0, Function.identity());
+        // Both navigations start with the toolbar visible.
+        HistogramWatcher watcher =
+                HistogramWatcher.newBuilder()
+                        .expectIntRecordTimes(
+                                NAVIGATION_TYPE_HISTOGRAM,
+                                NavigationType.SAME_ORIGIN_FROM_VISIBLE,
+                                2)
+                        .build();
+
+        NavigationHandle firstNavigation =
+                startNavigation(firstDestinationUrl, /* navigationId= */ 1L);
+        finishNavigation(firstNavigation, firstDestinationUrl, /* isSameOrigin= */ true);
+        // The first page committed, and its load lock still holds the Omnibox visible.
+        assertEquals(BrowserControlsState.SHOWN, delegate.calculateVisibilityConstraints());
+
+        // The user taps a link before the load lock ends: the clock does not advance.
+        NavigationHandle secondNavigation =
+                startNavigation(secondDestinationUrl, /* navigationId= */ 2L);
+        finishNavigation(secondNavigation, secondDestinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /** arm=hide_on_same_origin_nav classifies a start during the load lock like Control. */
+    @Test
+    @EnableFeatures(MINIMIZATION_WITH_FALLBACK_PARAM)
+    public void testNavigationType_HideOnSameOriginNavArmStartedDuringLoadLockIsFromVisible() {
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL firstDestinationUrl = JUnitTestGURLs.BLUE_2;
+        GURL secondDestinationUrl = JUnitTestGURLs.BLUE_3;
+        // Controls are fully visible, so the first navigation takes the load lock in this arm too.
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredDelegate(sourceUrl, /* topControlsOffset= */ 0, Function.identity());
+        HistogramWatcher watcher =
+                HistogramWatcher.newBuilder()
+                        .expectIntRecordTimes(
+                                NAVIGATION_TYPE_HISTOGRAM,
+                                NavigationType.SAME_ORIGIN_FROM_VISIBLE,
+                                2)
+                        .build();
+
+        NavigationHandle firstNavigation =
+                startNavigation(firstDestinationUrl, /* navigationId= */ 1L);
+        finishNavigation(firstNavigation, firstDestinationUrl, /* isSameOrigin= */ true);
+        assertEquals(BrowserControlsState.SHOWN, delegate.calculateVisibilityConstraints());
+
+        NavigationHandle secondNavigation =
+                startNavigation(secondDestinationUrl, /* navigationId= */ 2L);
+        finishNavigation(secondNavigation, secondDestinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /**
+     * A toolbar that is locked for another reason stays bucket 4, also while the load lock is
+     * active.
+     */
+    @Test
+    @DisableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testNavigationType_OtherLockDuringLoadLockIsNotCandidate() {
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL firstDestinationUrl = JUnitTestGURLs.BLUE_2;
+        GURL secondDestinationUrl = JUnitTestGURLs.BLUE_3;
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredDelegate(sourceUrl, /* topControlsOffset= */ 0, Function.identity());
+        HistogramWatcher watcher =
+                HistogramWatcher.newBuilder()
+                        .expectIntRecord(
+                                NAVIGATION_TYPE_HISTOGRAM, NavigationType.SAME_ORIGIN_FROM_VISIBLE)
+                        .expectIntRecord(
+                                NAVIGATION_TYPE_HISTOGRAM, NavigationType.SAME_ORIGIN_NOT_CANDIDATE)
+                        .build();
+
+        NavigationHandle firstNavigation =
+                startNavigation(firstDestinationUrl, /* navigationId= */ 1L);
+        finishNavigation(firstNavigation, firstDestinationUrl, /* isSameOrigin= */ true);
+
+        // An editable field takes focus while the load lock is still active.
+        delegate.onNodeAttributeUpdated(/* editable= */ true, /* password= */ false);
+        NavigationHandle secondNavigation =
+                startNavigation(secondDestinationUrl, /* navigationId= */ 2L);
+        finishNavigation(secondNavigation, secondDestinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /**
+     * A second navigation that starts while the first is still in flight is bucket 1: the load lock
+     * of the first is active, even though the toolbar has not moved into view yet.
+     */
+    @Test
+    @DisableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testNavigationType_OverlappingNavigationDuringLoadLockIsFromVisible() {
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL firstDestinationUrl = JUnitTestGURLs.BLUE_2;
+        GURL secondDestinationUrl = JUnitTestGURLs.BLUE_3;
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredHiddenControlsDelegate(sourceUrl);
+        HistogramWatcher watcher =
+                HistogramWatcher.newBuilder()
+                        .expectIntRecord(
+                                NAVIGATION_TYPE_HISTOGRAM, NavigationType.SAME_ORIGIN_FROM_HIDDEN)
+                        .expectIntRecord(
+                                NAVIGATION_TYPE_HISTOGRAM, NavigationType.SAME_ORIGIN_FROM_VISIBLE)
+                        .build();
+
+        NavigationHandle firstNavigation =
+                startNavigation(firstDestinationUrl, /* navigationId= */ 1L);
+        // The toolbar offset still reads as off screen, but the Omnibox is locked SHOWN.
+        NavigationHandle secondNavigation =
+                startNavigation(secondDestinationUrl, /* navigationId= */ 2L);
+        assertEquals(BrowserControlsState.SHOWN, delegate.calculateVisibilityConstraints());
+        finishNavigation(firstNavigation, firstDestinationUrl, /* isSameOrigin= */ true);
+        finishNavigation(secondNavigation, secondDestinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /** A same-origin start that redirects cross-origin before commit is bucket 0. */
+    @Test
+    @EnableFeatures(MINIMIZATION_WITH_FALLBACK_PARAM)
+    public void testNavigationType_SameOriginRedirectedCrossOriginIsCrossOrigin() {
+        HistogramWatcher watcher = expectNavigationType(NavigationType.CROSS_ORIGIN);
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        GURL crossOriginRedirectUrl = JUnitTestGURLs.RED_1;
+        createWiredHiddenControlsDelegate(sourceUrl);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        redirectNavigation(navigation, crossOriginRedirectUrl);
+        finishNavigation(navigation, crossOriginRedirectUrl, /* isSameOrigin= */ false);
+
+        watcher.assertExpected();
+    }
+
+    /**
+     * arm=hide_on_same_origin_nav only. The slow-load fallback shows the toolbar before commit:
+     * bucket 3.
+     */
+    @Test
+    @EnableFeatures(MINIMIZATION_WITH_FALLBACK_PARAM)
+    public void testNavigationType_FallbackShownBeforeCommit() {
+        HistogramWatcher watcher =
+                expectNavigationType(NavigationType.SAME_ORIGIN_FALLBACK_SHOWN_ON_SLOW_LOAD);
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        createWiredHiddenControlsDelegate(sourceUrl);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        // Reach fallback_show_after_ms while the navigation is still in flight.
+        ShadowSystemClock.advanceBy(FALLBACK_SHOW_AFTER_MS, TimeUnit.MILLISECONDS);
+        ShadowLooper.runUiThreadTasks();
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /**
+     * arm=hide_on_same_origin_nav: the user reveals the toolbar before the fallback timer fires.
+     * Not a fallback.
+     */
+    @Test
+    @EnableFeatures(MINIMIZATION_WITH_FALLBACK_PARAM)
+    public void testNavigationType_UserRevealBeforeFallbackTimerIsNotFallback() {
+        HistogramWatcher watcher = expectNavigationType(NavigationType.SAME_ORIGIN_FROM_HIDDEN);
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        createWiredHiddenControlsDelegate(sourceUrl);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        // The user scrolls up to reveal the Omnibox while the load is still in flight.
+        when(mBrowserControlsStateProvider.getTopControlOffset()).thenReturn(-14);
+        TabBrowserControlsOffsetHelper.get(mTab)
+                .setOffsets(
+                        /* topControlsOffset= */ -14,
+                        /* contentOffset= */ 42,
+                        /* topControlsMinHeightOffset= */ 0,
+                        /* bottomControlsOffset= */ 0,
+                        /* bottomControlsMinHeightOffset= */ 0);
+        // The timer fires, but the toolbar is already partly visible.
+        ShadowSystemClock.advanceBy(FALLBACK_SHOW_AFTER_MS, TimeUnit.MILLISECONDS);
+        ShadowLooper.runUiThreadTasks();
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /**
+     * arm=hide_on_same_origin_nav: another navigation holds the load lock when the timer fires. Not
+     * a fallback.
+     */
+    @Test
+    @EnableFeatures(MINIMIZATION_WITH_FALLBACK_PARAM)
+    public void testNavigationType_FallbackTimerDuringLoadLockIsNotFallback() {
+        HistogramWatcher watcher = expectNavigationType(NavigationType.SAME_ORIGIN_FROM_HIDDEN);
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredHiddenControlsDelegate(sourceUrl);
+
+        NavigationHandle keptHidden = startNavigation(destinationUrl, /* navigationId= */ 1L);
+        // An overlapping cross-origin navigation takes the load lock and shows the Omnibox. It
+        // stays in flight, so that only the first navigation records a sample. Its initiator
+        // origin is never read, so it is built without withInitiatorOrigin().
+        NavigationHandle crossOrigin =
+                rendererInitiated(JUnitTestGURLs.RED_1, PageTransition.LINK)
+                        .setNavigationId(2L)
+                        .build();
+        mWebContentsObserver.didStartNavigationInPrimaryMainFrame(crossOrigin);
+        assertEquals(BrowserControlsState.SHOWN, delegate.calculateVisibilityConstraints());
+        // The timer fires, but the load lock already shows the Omnibox.
+        ShadowSystemClock.advanceBy(FALLBACK_SHOW_AFTER_MS, TimeUnit.MILLISECONDS);
+        ShadowLooper.runUiThreadTasks();
+        finishNavigation(keptHidden, destinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /** arm=hide_on_same_origin_nav: a cross-origin commit wins over the slow-load fallback. */
+    @Test
+    @EnableFeatures(MINIMIZATION_WITH_FALLBACK_PARAM)
+    public void testNavigationType_FallbackThenCrossOriginRedirectIsCrossOrigin() {
+        HistogramWatcher watcher = expectNavigationType(NavigationType.CROSS_ORIGIN);
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        GURL crossOriginRedirectUrl = JUnitTestGURLs.RED_1;
+        createWiredHiddenControlsDelegate(sourceUrl);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        // The slow-load fallback shows the Omnibox, then the navigation redirects.
+        ShadowSystemClock.advanceBy(FALLBACK_SHOW_AFTER_MS, TimeUnit.MILLISECONDS);
+        ShadowLooper.runUiThreadTasks();
+        redirectNavigation(navigation, crossOriginRedirectUrl);
+        finishNavigation(navigation, crossOriginRedirectUrl, /* isSameOrigin= */ false);
+
+        watcher.assertExpected();
+    }
+
+    /**
+     * arm=hide_on_same_origin_nav: the user reveals the toolbar and the page commits before the
+     * fallback timer.
+     */
+    @Test
+    @EnableFeatures(MINIMIZATION_WITH_FALLBACK_PARAM)
+    public void testNavigationType_UserRevealThenCommitIsFromHidden() {
+        HistogramWatcher watcher = expectNavigationType(NavigationType.SAME_ORIGIN_FROM_HIDDEN);
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredHiddenControlsDelegate(sourceUrl);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        // The user scrolls up to reveal the Omnibox while the load is still in flight.
+        when(mBrowserControlsStateProvider.getTopControlOffset()).thenReturn(-14);
+        TabBrowserControlsOffsetHelper.get(mTab)
+                .setOffsets(
+                        /* topControlsOffset= */ -14,
+                        /* contentOffset= */ 42,
+                        /* topControlsMinHeightOffset= */ 0,
+                        /* bottomControlsOffset= */ 0,
+                        /* bottomControlsMinHeightOffset= */ 0);
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+
+        // The commit re-check snaps the Omnibox to shown without animation and locks it, but the
+        // navigation still started hidden.
+        assertEquals(BrowserControlsState.SHOWN, delegate.calculateVisibilityConstraints());
+        verifyControlsShownWithoutAnimation();
+        watcher.assertExpected();
+    }
+
+    /** The minimize_omnibox arm takes the load lock and classifies like Control. */
+    @Test
+    @EnableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION + ":arm/minimize_omnibox")
+    public void testNavigationType_MinimizeOmniboxArmSameOriginFromHidden() {
+        HistogramWatcher watcher = expectNavigationType(NavigationType.SAME_ORIGIN_FROM_HIDDEN);
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        TabStateBrowserControlsVisibilityDelegate delegate =
+                createWiredHiddenControlsDelegate(sourceUrl);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        assertEquals(BrowserControlsState.SHOWN, delegate.calculateVisibilityConstraints());
+        verifyControlsLockedShown();
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /** A hidden toolbar with a navigation that is not a candidate, such as a reload: bucket 4. */
+    @Test
+    @DisableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testNavigationType_NotCandidateFromHiddenToolbar() {
+        HistogramWatcher watcher = expectNavigationType(NavigationType.SAME_ORIGIN_NOT_CANDIDATE);
+        GURL url = JUnitTestGURLs.BLUE_1;
+        createWiredHiddenControlsDelegate(url);
+
+        // A browser reload, for example from the toolbar or pull-to-refresh.
+        NavigationHandle navigation = startReloadNavigation(url, /* navigationId= */ 0L);
+        finishNavigation(navigation, url, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /** A navigation that is not a candidate is bucket 4 with a visible toolbar too. */
+    @Test
+    @DisableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testNavigationType_NotCandidateFromVisibleToolbar() {
+        HistogramWatcher watcher = expectNavigationType(NavigationType.SAME_ORIGIN_NOT_CANDIDATE);
+        GURL url = JUnitTestGURLs.BLUE_1;
+        // Controls are fully visible rather than off-screen.
+        createWiredDelegate(url, /* topControlsOffset= */ 0, Function.identity());
+
+        NavigationHandle navigation = startReloadNavigation(url, /* navigationId= */ 0L);
+        finishNavigation(navigation, url, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /** A navigation in a background tab is not a candidate: bucket 4. */
+    @Test
+    @DisableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testNavigationType_BackgroundTabWithHiddenToolbarIsNotCandidate() {
+        HistogramWatcher watcher = expectNavigationType(NavigationType.SAME_ORIGIN_NOT_CANDIDATE);
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        // The window's toolbar reads as scrolled off screen.
+        createWiredHiddenControlsDelegate(sourceUrl);
+        // The tab goes to the background, so that reading now belongs to another tab.
+        hideTab(TabHidingType.CHANGED_TABS);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /** A background tab is bucket 4 as well when the window's toolbar reads as visible. */
+    @Test
+    @DisableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testNavigationType_BackgroundTabWithVisibleToolbarIsNotCandidate() {
+        HistogramWatcher watcher = expectNavigationType(NavigationType.SAME_ORIGIN_NOT_CANDIDATE);
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        // The window's toolbar reads as fully visible.
+        createWiredDelegate(sourceUrl, /* topControlsOffset= */ 0, Function.identity());
+        hideTab(TabHidingType.CHANGED_TABS);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /** A same-document navigation records nothing. */
+    @Test
+    @DisableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testNavigationType_SameDocumentNavigationNotRecorded() {
+        HistogramWatcher watcher =
+                HistogramWatcher.newBuilder().expectNoRecords(NAVIGATION_TYPE_HISTOGRAM).build();
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        createWiredHiddenControlsDelegate(sourceUrl);
+
+        NavigationHandle navigation =
+                rendererInitiated(destinationUrl, PageTransition.LINK)
+                        .setIsSameDocument(true)
+                        .build();
+        mWebContentsObserver.didStartNavigationInPrimaryMainFrame(navigation);
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /**
+     * A WebContents swap drops the pending navigations, so a navigation of the old WebContents that
+     * still finishes records nothing.
+     */
+    @Test
+    @EnableFeatures(MINIMIZATION_WITH_FALLBACK_PARAM)
+    public void testNavigationType_WebContentsSwapClearsPendingNavigations() {
+        HistogramWatcher watcher =
+                HistogramWatcher.newBuilder().expectNoRecords(NAVIGATION_TYPE_HISTOGRAM).build();
+        createWiredHiddenControlsDelegate(JUnitTestGURLs.BLUE_1);
+        InterceptNavigationDelegateTabHelper.getFromTab(mTab).destroy();
+        doAnswer(invocation -> mock((Class<?>) invocation.getArgument(0)))
+                .when(mWebContents)
+                .getOrSetUserData(any(), any());
+        doAnswer(invocation -> mock((Class<?>) invocation.getArgument(0)))
+                .when(mOtherWebContents)
+                .getOrSetUserData(any(), any());
+        for (TabObserver observer : mTab.getTabObservers()) {
+            observer.onContentChanged(mTab);
+        }
+
+        NavigationHandle navigation = startNavigation(JUnitTestGURLs.BLUE_2);
+        // The slow-load fallback fires, so the navigation is pending as "fallback shown".
+        ShadowSystemClock.advanceBy(FALLBACK_SHOW_AFTER_MS, TimeUnit.MILLISECONDS);
+        ShadowLooper.runUiThreadTasks();
+
+        mTab.setWebContentsOverrideForTesting(mOtherWebContents);
+        for (TabObserver observer : mTab.getTabObservers()) {
+            observer.onContentChanged(mTab);
+        }
+        finishNavigation(navigation, JUnitTestGURLs.BLUE_2, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /** Tabs outside the browser app (Custom Tabs, TWAs, WebAPKs) record nothing. */
+    @Test
+    @DisableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testNavigationType_OutsideBrowserNotRecorded() {
+        HistogramWatcher watcher =
+                HistogramWatcher.newBuilder().expectNoRecords(NAVIGATION_TYPE_HISTOGRAM).build();
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        createWiredHiddenControlsDelegate(sourceUrl);
+        mTab.setIsTabInBrowser(false);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /**
+     * A navigation that starts in a tab outside the browser app records nothing, even if the tab
+     * moves to the browser app (for example "Open in Chrome") before the navigation finishes.
+     */
+    @Test
+    @DisableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testNavigationType_StartedOutsideBrowserThenReparentedNotRecorded() {
+        HistogramWatcher watcher =
+                HistogramWatcher.newBuilder().expectNoRecords(NAVIGATION_TYPE_HISTOGRAM).build();
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        createWiredHiddenControlsDelegate(sourceUrl);
+        mTab.setIsTabInBrowser(false);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        // The tab is in the browser app at finish, so only the missing entry stops the record.
+        mTab.setIsTabInBrowser(true);
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /** Navigations on an automotive device record nothing. */
+    @Test
+    @DisableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testNavigationType_AutomotiveNotRecorded() {
+        HistogramWatcher watcher =
+                HistogramWatcher.newBuilder().expectNoRecords(NAVIGATION_TYPE_HISTOGRAM).build();
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        createWiredHiddenControlsDelegate(sourceUrl);
+        DeviceInfo.setIsAutomotiveForTesting(true);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        finishNavigation(navigation, destinationUrl, /* isSameOrigin= */ true);
+
+        watcher.assertExpected();
+    }
+
+    /** An uncommitted finish (e.g. 204, download, abort) records nothing. */
+    @Test
+    @DisableFeatures(ChromeFeatureList.CLANK_OMNIBOX_MINIMIZATION)
+    public void testNavigationType_UncommittedNavigationNotRecorded() {
+        HistogramWatcher watcher =
+                HistogramWatcher.newBuilder().expectNoRecords(NAVIGATION_TYPE_HISTOGRAM).build();
+        GURL sourceUrl = JUnitTestGURLs.BLUE_1;
+        GURL destinationUrl = JUnitTestGURLs.BLUE_2;
+        createWiredHiddenControlsDelegate(sourceUrl);
+
+        NavigationHandle navigation = startNavigation(destinationUrl);
+        finishNavigation(
+                navigation,
+                destinationUrl,
+                /* hasCommitted= */ false,
+                /* isSameOrigin= */ true,
+                /* isErrorPage= */ false);
+
+        watcher.assertExpected();
+    }
+
     HistogramWatcher expectBrowserControlLocked() {
         return HistogramWatcher.newBuilder()
                 .expectBooleanRecord("Android.BrowserControls.LockedByTabState", true)
                 .allowExtraRecordsForHistogramsAbove()
                 .build();
+    }
+
+    private static HistogramWatcher expectNavigationType(@NavigationType int type) {
+        return HistogramWatcher.newSingleRecordWatcher(NAVIGATION_TYPE_HISTOGRAM, type);
     }
 }

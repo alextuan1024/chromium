@@ -25,6 +25,7 @@
 #include "chrome/browser/profiles/profile_attributes_entry.h"
 #include "chrome/browser/profiles/profile_attributes_init_params.h"
 #include "chrome/browser/profiles/profile_attributes_storage.h"
+#include "chrome/browser/profiles/profile_avatar_icon_util.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/profiles/profile_shortcut_manager.h"
 #include "chrome/browser/profiles/profile_shortcut_manager_win.h"
@@ -48,8 +49,9 @@ class ProfileShortcutManagerTest : public testing::Test {
   ProfileShortcutManagerTest()
       : profile_attributes_storage_(nullptr),
         fake_user_desktop_(base::DIR_USER_DESKTOP),
-        fake_system_desktop_(base::DIR_COMMON_DESKTOP) {
-  }
+        fake_system_desktop_(base::DIR_COMMON_DESKTOP),
+        fake_taskbar_pins_(base::DIR_TASKBAR_PINS),
+        fake_implicit_app_shortcuts_(base::DIR_IMPLICIT_APP_SHORTCUTS) {}
 
   void SetUp() override {
     ProfileShortcutManagerWin::DisableUnpinningForTests();
@@ -364,6 +366,8 @@ class ProfileShortcutManagerTest : public testing::Test {
   raw_ptr<ProfileAttributesStorage> profile_attributes_storage_;
   base::ScopedPathOverride fake_user_desktop_;
   base::ScopedPathOverride fake_system_desktop_;
+  base::ScopedPathOverride fake_taskbar_pins_;
+  base::ScopedPathOverride fake_implicit_app_shortcuts_;
   std::u16string profile_1_name_;
   base::FilePath profile_1_path_;
   std::u16string profile_2_name_;
@@ -476,10 +480,18 @@ TEST_F(ProfileShortcutManagerTest, NonProfileShortcutUpgrade) {
 TEST_F(ProfileShortcutManagerTest, DesktopShortcutsDeleteSecondToLast) {
   SetupAndCreateTwoShortcuts(FROM_HERE);
 
-  // Delete one shortcut.
+  base::FilePath taskbar_directory;
+  ASSERT_TRUE(
+      base::PathService::Get(base::DIR_TASKBAR_PINS, &taskbar_directory));
+  const base::FilePath taskbar_shortcut =
+      taskbar_directory.Append(L"Deleted profile.lnk");
+  ASSERT_TRUE(base::CopyFile(GetDefaultShortcutPathForProfile(profile_2_name_),
+                             taskbar_shortcut));
+
   profile_attributes_storage_->RemoveProfile(profile_2_path_);
   task_environment_.RunUntilIdle();
   EXPECT_FALSE(ProfileShortcutExistsAtDefaultPath(profile_2_name_));
+  EXPECT_FALSE(base::PathExists(taskbar_shortcut));
 
   // Verify that the remaining shortcut points at the remaining profile.
   ValidateSingleProfileShortcut(FROM_HERE, profile_1_path_);
@@ -531,6 +543,85 @@ TEST_F(ProfileShortcutManagerTest, DeleteSecondToLastProfileWithShortcut) {
   // Verify that shortcuts with profile names do not exist.
   EXPECT_FALSE(base::PathExists(profile_1_shortcut_path));
   EXPECT_FALSE(base::PathExists(profile_2_shortcut_path));
+}
+
+// Only a taskbar shortcut remains after the user deletes the desktop shortcuts.
+// Deleting its profile should remove it without recreating a desktop shortcut.
+TEST_F(ProfileShortcutManagerTest, DeleteProfileWithTaskbarOnlyShortcuts) {
+  SetupAndCreateTwoShortcuts(FROM_HERE);
+
+  base::FilePath taskbar_directory;
+  ASSERT_TRUE(
+      base::PathService::Get(base::DIR_TASKBAR_PINS, &taskbar_directory));
+  const base::FilePath taskbar_shortcut =
+      taskbar_directory.Append(L"Deleted profile.lnk");
+  ASSERT_TRUE(base::Move(GetDefaultShortcutPathForProfile(profile_2_name_),
+                         taskbar_shortcut));
+  ASSERT_TRUE(
+      base::DeleteFile(GetDefaultShortcutPathForProfile(profile_1_name_)));
+  ASSERT_TRUE(base::IsDirectoryEmpty(GetUserShortcutsDirectory()));
+
+  profile_attributes_storage_->RemoveProfile(profile_2_path_);
+  task_environment_.RunUntilIdle();
+
+  EXPECT_FALSE(base::PathExists(taskbar_shortcut));
+  EXPECT_TRUE(base::IsDirectoryEmpty(GetUserShortcutsDirectory()));
+}
+
+// Deleting a profile removes both desktop and implicit app shortcuts, while
+// preserving shortcuts for other profiles.
+TEST_F(ProfileShortcutManagerTest,
+       DeleteProfileWithDesktopAndImplicitAppShortcuts) {
+  SetupAndCreateTwoShortcuts(FROM_HERE);
+
+  base::FilePath implicit_apps_directory;
+  ASSERT_TRUE(base::PathService::Get(base::DIR_IMPLICIT_APP_SHORTCUTS,
+                                     &implicit_apps_directory));
+  const base::FilePath shortcut_directory =
+      implicit_apps_directory.Append(L"App");
+  ASSERT_TRUE(base::CreateDirectory(shortcut_directory));
+  const base::FilePath deleted_profile_shortcut =
+      shortcut_directory.Append(L"Deleted profile.lnk");
+  const base::FilePath remaining_profile_shortcut =
+      shortcut_directory.Append(L"Remaining profile.lnk");
+  ASSERT_TRUE(base::CopyFile(GetDefaultShortcutPathForProfile(profile_2_name_),
+                             deleted_profile_shortcut));
+  ASSERT_TRUE(base::CopyFile(GetDefaultShortcutPathForProfile(profile_1_name_),
+                             remaining_profile_shortcut));
+
+  profile_attributes_storage_->RemoveProfile(profile_2_path_);
+  task_environment_.RunUntilIdle();
+
+  EXPECT_FALSE(ProfileShortcutExistsAtDefaultPath(profile_2_name_));
+  EXPECT_FALSE(base::PathExists(deleted_profile_shortcut));
+  EXPECT_TRUE(base::PathExists(remaining_profile_shortcut));
+  ValidateSingleProfileShortcut(FROM_HERE, profile_1_path_);
+}
+
+// Deleting a profile with only implicit app shortcuts must not recreate a
+// desktop shortcut that the user already deleted.
+TEST_F(ProfileShortcutManagerTest, DeleteProfileWithImplicitAppOnlyShortcuts) {
+  SetupAndCreateTwoShortcuts(FROM_HERE);
+
+  base::FilePath implicit_apps_directory;
+  ASSERT_TRUE(base::PathService::Get(base::DIR_IMPLICIT_APP_SHORTCUTS,
+                                     &implicit_apps_directory));
+  const base::FilePath shortcut_directory =
+      implicit_apps_directory.Append(L"App");
+  ASSERT_TRUE(base::CreateDirectory(shortcut_directory));
+  const base::FilePath implicit_shortcut =
+      shortcut_directory.Append(L"Deleted profile.lnk");
+  ASSERT_TRUE(base::Move(GetDefaultShortcutPathForProfile(profile_2_name_),
+                         implicit_shortcut));
+  ASSERT_TRUE(
+      base::DeleteFile(GetDefaultShortcutPathForProfile(profile_1_name_)));
+  ASSERT_TRUE(base::IsDirectoryEmpty(GetUserShortcutsDirectory()));
+
+  profile_attributes_storage_->RemoveProfile(profile_2_path_);
+  task_environment_.RunUntilIdle();
+
+  EXPECT_FALSE(base::PathExists(implicit_shortcut));
+  EXPECT_TRUE(base::IsDirectoryEmpty(GetUserShortcutsDirectory()));
 }
 
 TEST_F(ProfileShortcutManagerTest, DeleteOnlyProfileWithShortcuts) {
@@ -849,7 +940,7 @@ TEST_F(ProfileShortcutManagerTest, ProfileShortcutsWithSystemLevelShortcut) {
       profile_attributes_storage_->GetProfileAttributesWithPath(
           profile_3_path_);
   ASSERT_NE(entry_3, nullptr);
-  entry_3->SetAvatarIconIndex(3u);
+  entry_3->SetAvatarIconIndex(profiles::GetModernAvatarIconStartIndex() + 2);
   task_environment_.RunUntilIdle();
   EXPECT_FALSE(ProfileShortcutExistsAtDefaultPath(profile_3_name_));
 
@@ -989,7 +1080,7 @@ TEST_F(ProfileShortcutManagerTest, ProfileIconOnAvatarChange) {
       profile_attributes_storage_->GetProfileAttributesWithPath(
           profile_1_path_);
   ASSERT_NE(entry_1, nullptr);
-  entry_1->SetAvatarIconIndex(1u);
+  entry_1->SetAvatarIconIndex(profiles::GetModernAvatarIconStartIndex());
   task_environment_.RunUntilIdle();
 
   std::string new_badged_icon_1;
@@ -1005,7 +1096,7 @@ TEST_F(ProfileShortcutManagerTest, ProfileIconOnAvatarChange) {
   EXPECT_NE(unbadged_icon_1, new_badged_icon_1);
 
   // Ensure the icon doesn't change on avatar change without 2 profiles.
-  entry_1->SetAvatarIconIndex(1u);
+  entry_1->SetAvatarIconIndex(profiles::GetModernAvatarIconStartIndex());
   task_environment_.RunUntilIdle();
 
   std::string unbadged_icon_1_a;

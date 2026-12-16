@@ -26,6 +26,7 @@
 #include "base/feature_list.h"
 #include "base/functional/callback.h"
 #include "base/hash/hash.h"
+#include "base/i18n/language_tag.h"
 #include "base/memory/ref_counted.h"
 #include "base/metrics/field_trial.h"
 #include "base/metrics/metrics_hashes.h"
@@ -46,7 +47,6 @@
 #include "base/test/task_environment.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
-#include "components/autofill/core/browser/at_memory/at_memory_manager.h"
 #include "components/autofill/core/browser/autofill_field.h"
 #include "components/autofill/core/browser/autofill_format_string.h"
 #include "components/autofill/core/browser/crowdsourcing/mock_autofill_crowdsourcing_manager.h"
@@ -88,8 +88,6 @@
 #include "components/autofill/core/browser/foundations/with_test_autofill_client_driver_manager.h"
 #include "components/autofill/core/browser/geo/alternative_state_name_map_test_util.h"
 #include "components/autofill/core/browser/heuristic_source.h"
-#include "components/autofill/core/browser/integrators/at_memory/memory_search_result.h"
-#include "components/autofill/core/browser/integrators/at_memory/mock_at_memory_query_service.h"
 #include "components/autofill/core/browser/integrators/autofill_ai/autofill_ai_manager_test_api.h"
 #include "components/autofill/core/browser/integrators/autofill_ai/mock_autofill_ai_manager.h"
 #include "components/autofill/core/browser/integrators/compose/autofill_compose_delegate.h"
@@ -159,11 +157,8 @@
 #include "components/autofill/core/common/mojom/autofill_types.mojom-shared.h"
 #include "components/autofill/core/common/signatures.h"
 #include "components/feature_engagement/public/feature_constants.h"
-#include "components/optimization_guide/core/feature_registry/enterprise_policy_registry.h"
-#include "components/optimization_guide/core/feature_registry/feature_registration.h"
 #include "components/optimization_guide/proto/features/common_quality_data.pb.h"
 #include "components/personal_context/core/mock_personal_context_eligibility_service.h"
-#include "components/personal_context/core/personal_context_prefs.h"
 #include "components/prefs/pref_service.h"
 #include "components/security_state/core/security_state.h"
 #include "components/signin/public/identity_manager/identity_test_environment.h"
@@ -1035,7 +1030,7 @@ class BrowserAutofillManagerTest : public testing::Test,
 
     InitAutofillClient();
     autofill_client().Init(&sync_service());
-    CreateAutofillDriver();
+    CreateAndActivateAutofillDriver();
 
     // Initialize the TestPersonalDataManager with some default data.
     CreateTestAutofillProfiles();
@@ -1478,187 +1473,6 @@ class BrowserAutofillManagerTest : public testing::Test,
   std::unique_ptr<NiceMock<MockAutocompleteHistoryManager>>
       mock_autocomplete_history_manager_;
 };
-
-class BrowserAutofillManagerAtMemoryTest : public BrowserAutofillManagerTest {
- public:
-  void SetUp() override {
-    BrowserAutofillManagerTest::SetUp();
-
-    feature_list_.InitWithFeatures(
-        /*enabled_features=*/{features::kAutofillAtMemory,
-                              features::kShowAutocompleteAtMemoryButton},
-        /*disabled_features=*/{});
-
-    autofill_client().GetPrefs()->registry()->RegisterIntegerPref(
-        optimization_guide::prefs::kFindAndFillWithGeminiSettings,
-        std::to_underlying(optimization_guide::EnterprisePolicyValue::kAllow));
-    autofill_client().GetPrefs()->SetBoolean(
-        personal_context::prefs::kPersonalContextInAutofillSettingsToggleStatus,
-        true);
-    ON_CALL(mock_personal_context_service_, GetEligibilityState())
-        .WillByDefault(Return(
-            personal_context::PersonalContextEligibilityState::kEligible));
-    autofill_client().set_personal_context_eligibility_service(
-        &mock_personal_context_service_);
-  }
-
- protected:
-  NiceMock<personal_context::MockPersonalContextEligibilityService>
-      mock_personal_context_service_;
-  base::test::ScopedFeatureList feature_list_;
-};
-
-TEST_F(BrowserAutofillManagerAtMemoryTest, AtMemoryTriggersEmptySuggestions) {
-  FormData form = CreateTestAddressFormData();
-  FormsSeen({form});
-
-#if !BUILDFLAG(IS_ANDROID)
-  EXPECT_CALL(password_delegate(), ShowSuggestions).Times(0);
-#else   // BUILDFLAG(IS_ANDROID)
-  EXPECT_CALL(password_delegate(), ShowKeyboardReplacingSurface).Times(0);
-#endif  // !BUILDFLAG(IS_ANDROID)
-
-  // For AtMemory, the manager immediately returns empty suggestions so the UI
-  // can show the search bar.
-  OnAskForValuesToFill(
-      form, form.fields()[0],
-      AutofillSuggestionTriggerSource::kAtMemoryContextMenu,
-      PasswordSuggestionRequest({}, form, /*username_field_id=*/{},
-                                /*password_field_id=*/{}));
-  external_delegate()->CheckNoSuggestions(form.fields()[0].global_id());
-}
-
-// Tests that when `PersonalContextEligibilityState` is `kDisabledNotEligible`
-// for a given profile, the AtMemory popup doesn't trigger.
-TEST_F(BrowserAutofillManagerAtMemoryTest, TriggerDroppedWhenNotEligible) {
-  FormData form = CreateTestAddressFormData();
-  FormsSeen({form});
-
-  ON_CALL(mock_personal_context_service_, GetEligibilityState())
-      .WillByDefault(Return(personal_context::PersonalContextEligibilityState::
-                                kDisabledNotEligible));
-
-  autofill_client().set_personal_context_eligibility_state(
-      personal_context::PersonalContextEligibilityState::kDisabledNotEligible);
-
-  OnAskForValuesToFill(form, form.fields()[0],
-                       AutofillSuggestionTriggerSource::kAtMemoryDoubleCtrl);
-
-  // No suggestions should be returned, not even empty ones.
-  EXPECT_FALSE(external_delegate()->on_suggestions_returned_seen());
-}
-
-// Tests that when the Personal Context toggle is off, the AtMemory popup
-// doesn't trigger.
-TEST_F(BrowserAutofillManagerAtMemoryTest, TriggerDroppedWhenToggleOff) {
-  FormData form = CreateTestAddressFormData();
-  FormsSeen({form});
-
-  // Turn off the toggle.
-  autofill_client().GetPrefs()->SetBoolean(
-      personal_context::prefs::kPersonalContextInAutofillSettingsToggleStatus,
-      false);
-
-  OnAskForValuesToFill(form, form.fields()[0],
-                       AutofillSuggestionTriggerSource::kAtMemoryDoubleCtrl);
-
-  // No suggestions should be returned, not even empty ones.
-  EXPECT_FALSE(external_delegate()->on_suggestions_returned_seen());
-}
-
-TEST_F(BrowserAutofillManagerAtMemoryTest,
-       ComposeDelayedNudgeDoesNotHideAtMemory) {
-  const FormData form = CreateTestAddressFormData();
-  FormsSeen({form});
-
-  // Trigger suggestions with AtMemory.
-  OnAskForValuesToFill(form, form.fields()[0],
-                       AutofillSuggestionTriggerSource::kAtMemoryDoubleCtrl);
-
-  // Verify that suggestions were shown (empty suggestions for AtMemory).
-  EXPECT_TRUE(autofill_client().IsShowingAutofillPopup());
-  EXPECT_EQ(external_delegate()->trigger_source(),
-            AutofillSuggestionTriggerSource::kAtMemoryDoubleCtrl);
-
-  // Trigger suggestions with ComposeDelayedProactiveNudge.
-  // This should be ignored because AtMemory suggestions are already showing.
-  OnAskForValuesToFill(
-      form, form.fields()[0],
-      AutofillSuggestionTriggerSource::kComposeDelayedProactiveNudge);
-
-  // Verify that the AtMemory suggestions are still showing (popup is not hidden
-  // or replaced by the nudge).
-  EXPECT_TRUE(autofill_client().IsShowingAutofillPopup());
-  EXPECT_EQ(external_delegate()->trigger_source(),
-            AutofillSuggestionTriggerSource::kAtMemoryDoubleCtrl);
-}
-
-// Tests that if the main frame URL is blocked, AtMemory is blocked.
-TEST_F(BrowserAutofillManagerAtMemoryTest,
-       TriggerDroppedWhenMainFrameUrlBlocked) {
-  GURL main_frame_url("https://blocked-main.com");
-  GURL field_url("https://allowed-field.com");
-
-  autofill_client().set_last_committed_primary_main_frame_url(main_frame_url);
-  const FormData form = test::GetFormData(
-      {.fields = {{.origin = url::Origin::Create(field_url)}}});
-
-  FormsSeen({form});
-
-  MockAutofillOptimizationGuideDecider* decider =
-      autofill_client().GetAutofillOptimizationGuideDecider();
-  ON_CALL(*decider, ShouldBlockAtMemory(main_frame_url))
-      .WillByDefault(Return(true));
-  ON_CALL(*decider, ShouldBlockAtMemory(field_url))
-      .WillByDefault(Return(false));
-
-  OnAskForValuesToFill(form, form.fields()[0],
-                       AutofillSuggestionTriggerSource::kAtMemoryDoubleCtrl);
-
-  // Trigger should be dropped, no suggestions returned.
-  EXPECT_FALSE(external_delegate()->on_suggestions_returned_seen());
-}
-
-// Tests that if the field frame URL is blocked, AtMemory is blocked.
-TEST_F(BrowserAutofillManagerAtMemoryTest, TriggerDroppedWhenFieldUrlBlocked) {
-  GURL main_frame_url("https://allowed-main.com");
-  GURL field_url("https://blocked-field.com");
-
-  autofill_client().set_last_committed_primary_main_frame_url(main_frame_url);
-  const FormData form = test::GetFormData(
-      {.fields = {{.origin = url::Origin::Create(field_url)}}});
-
-  FormsSeen({form});
-
-  MockAutofillOptimizationGuideDecider* decider =
-      autofill_client().GetAutofillOptimizationGuideDecider();
-  ON_CALL(*decider, ShouldBlockAtMemory(main_frame_url))
-      .WillByDefault(Return(false));
-  ON_CALL(*decider, ShouldBlockAtMemory(field_url)).WillByDefault(Return(true));
-
-  OnAskForValuesToFill(form, form.fields()[0],
-                       AutofillSuggestionTriggerSource::kAtMemoryDoubleCtrl);
-
-  // Trigger should be dropped, no suggestions returned.
-  EXPECT_FALSE(external_delegate()->on_suggestions_returned_seen());
-}
-
-TEST_F(BrowserAutofillManagerTest, IgnoreInactivityQueryIfPopupVisible) {
-  FormData form = CreateTestAddressFormData();
-  FormsSeen({form});
-
-  OnAskForValuesToFill(form, form.fields()[0],
-                       AutofillSuggestionTriggerSource::kTextFieldValueChanged);
-  external_delegate()->CheckSuggestionCount(form.fields()[0].global_id(), 4);
-
-  // Trigger inactivity query. It should be ignored if the popup is visible.
-  OnAskForValuesToFill(
-      form, form.fields()[0],
-      AutofillSuggestionTriggerSource::kAtMemoryInactivityNudge);
-
-  // Verify suggestions are unchanged (not replaced or cleared).
-  external_delegate()->CheckSuggestionCount(form.fields()[0].global_id(), 4);
-}
 
 // Test that the correct logger is returned for an address field.
 TEST_F(BrowserAutofillManagerTest, GetEventFormLogger_Address) {
@@ -2189,7 +2003,8 @@ TEST_F(BrowserAutofillManagerTest,
       /*disabled_features=*/{features::kAutofillNewSuggestionGeneration});
 
   AutofillProfile profile(i18n_model_definition::kLegacyHierarchyCountryCode);
-  profile.SetInfo(ADDRESS_HOME_LINE1, u"sherman wallaby 42 sidney", "en-US");
+  profile.SetInfo(ADDRESS_HOME_LINE1, u"sherman wallaby 42 sidney",
+                  base::i18n::GetKnownLanguageTag("en-US"));
   personal_data().test_address_data_manager().AddProfile(profile);
 
   FormData form =
@@ -3733,9 +3548,9 @@ TEST_F(BrowserAutofillManagerWithLogEventsTest,
   // Simulate having seen this form on page load.
   auto form_structure_instance = std::make_unique<FormStructure>(form);
   FormStructure* form_structure = form_structure_instance.get();
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -3777,9 +3592,9 @@ TEST_F(BrowserAutofillManagerWithLogEventsTest,
   // Simulate having seen this form on page load.
   auto form_structure_instance = std::make_unique<FormStructure>(form);
   FormStructure* form_structure = form_structure_instance.get();
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -3880,9 +3695,9 @@ TEST_F(BrowserAutofillManagerWithLogEventsTest,
   // Simulate having seen this form on page load.
   auto form_structure_instance = std::make_unique<FormStructure>(form);
   FormStructure* form_structure = form_structure_instance.get();
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -3997,6 +3812,147 @@ TEST_F(BrowserAutofillManagerTest, SingleFieldFormFillerOffTheRecord) {
   FormData form = CreateTestAddressFormData();
   EXPECT_CALL(single_field_fill_router(), OnWillSubmitForm).Times(0);
   FormSubmitted(form);
+}
+
+// Tests that submitting an uncached form notifies `SingleFieldFillRouter` with
+// a null `FormStructure` and skips vote upload.
+TEST_F(BrowserAutofillManagerTest,
+       OnWillSubmitForm_UncachedFormPassesNullFormStructure) {
+  FormData form = CreateTestAddressFormData();
+  ASSERT_EQ(autofill_manager().FindCachedFormById(form.global_id()), nullptr);
+
+  EXPECT_CALL(crowdsourcing_manager(), StartUploadRequest).Times(0);
+  EXPECT_CALL(single_field_fill_router(),
+              OnWillSubmitForm(SameGlobalId(form), testing::IsNull()));
+  FormSubmitted(form);
+}
+
+// Tests that when a cached form fails `ShouldUploadForm()` (e.g. Autofill is
+// disabled while Password Manager still parsed and cached the form),
+// `OnWillSubmitForm()` receives an updated clone of the cached `FormStructure`
+// preserving field predictions, while import and vote upload are skipped.
+TEST_F(BrowserAutofillManagerTest,
+       OnWillSubmitForm_CachedFormFailingShouldUploadPreservesPredictions) {
+  autofill_client().SetAutofillProfileEnabled(false);
+  payments_autofill_client().SetAutofillPaymentMethodsEnabled(false);
+
+  FormData form = test::GetFormData(
+      {.fields = {{.label = u"Promo Code", .name = u"promo"},
+                  {.label = u"OTP", .name = u"otp"},
+                  {.label = u"First Name", .name = u"fname"}}});
+  FormsSeen({form});
+
+  FormStructure* cached_form =
+      test_api(autofill_manager()).FindCachedFormById(form.global_id());
+  ASSERT_NE(cached_form, nullptr);
+  test_api(*cached_form)
+      .SetFieldTypes(
+          /*heuristic_types=*/{UNKNOWN_TYPE, UNKNOWN_TYPE, NAME_FIRST},
+          /*server_types=*/{MERCHANT_PROMO_CODE, ONE_TIME_CODE, NAME_FIRST});
+  ASSERT_FALSE(autofill_manager().ShouldUploadForm(*cached_form));
+
+  personal_data().test_address_data_manager().ClearProfiles();
+  test_api(form).field(0).set_value(u"SAVE20");
+  test_api(form).field(1).set_value(u"123456");
+  test_api(form).field(2).set_value(u"Elvis");
+
+  EXPECT_CALL(crowdsourcing_manager(), StartUploadRequest).Times(0);
+  EXPECT_CALL(single_field_fill_router(),
+              OnWillSubmitForm(SameGlobalId(form), testing::NotNull()))
+      .WillOnce([&](const FormData& submitted_form,
+                    const FormStructure* form_structure) {
+        EXPECT_NE(form_structure, cached_form);
+        ASSERT_EQ(form_structure->field_count(), 3u);
+        EXPECT_THAT(form_structure->field(0)->Type().GetTypes(),
+                    Contains(MERCHANT_PROMO_CODE));
+        EXPECT_EQ(form_structure->field(0)->value(), u"SAVE20");
+        EXPECT_THAT(form_structure->field(1)->Type().GetTypes(),
+                    Contains(ONE_TIME_CODE));
+        EXPECT_EQ(form_structure->field(1)->value(), u"123456");
+        EXPECT_THAT(form_structure->field(2)->Type().GetTypes(),
+                    Contains(NAME_FIRST));
+        EXPECT_EQ(form_structure->field(2)->value(), u"Elvis");
+
+        single_field_fill_router().SingleFieldFillRouter::OnWillSubmitForm(
+            submitted_form, form_structure);
+      });
+
+  FormSubmitted(form);
+  EXPECT_THAT(personal_data().address_data_manager().GetProfiles(), IsEmpty());
+}
+
+// Tests that when fields are dynamically added and removed before submitting a
+// cached form that fails `ShouldUploadForm()`, the cloned `FormStructure` is
+// updated via `UpdateFormData()` so its field count and fields match the
+// submitted `FormData` (satisfying `SingleFieldFillRouter::OnWillSubmitForm`'s
+// `CHECK`) while preserving predictions on surviving fields.
+TEST_F(BrowserAutofillManagerTest,
+       OnWillSubmitForm_CachedFormFailingShouldUploadWithDynamicFieldChanges) {
+  FormData form = test::GetFormData(
+      {.fields = {{.label = u"Promo Code", .name = u"promo"},
+                  {.label = u"Removed OTP", .name = u"otp"},
+                  {.label = u"Username", .name = u"username"}}});
+
+  auto form_structure = std::make_unique<FormStructure>(form);
+  test_api(*form_structure)
+      .SetFieldTypes(
+          /*heuristic_types=*/{UNKNOWN_TYPE, UNKNOWN_TYPE, UNKNOWN_TYPE},
+          /*server_types=*/{MERCHANT_PROMO_CODE, ONE_TIME_CODE, USERNAME});
+  const FormSignature query_signature = form_structure->form_signature();
+  test_api(autofill_manager()).AddSeenFormStructure(std::move(form_structure));
+
+  autofill_client().SetAutofillProfileEnabled(false);
+  payments_autofill_client().SetAutofillPaymentMethodsEnabled(false);
+  const FormStructure* cached_form =
+      autofill_manager().FindCachedFormById(form.global_id());
+  ASSERT_NE(cached_form, nullptr);
+  ASSERT_FALSE(autofill_manager().ShouldUploadForm(*cached_form));
+
+  // Dynamically remove field 1 ("otp") and append two new fields without
+  // calling `FormsSeen()`, changing the field count from 3 to 4.
+  test_api(form).Remove(1);
+  test_api(form).Append(CreateTestFormField("City", "city", "Memphis",
+                                            FormControlType::kInputText));
+  test_api(form).Append(CreateTestFormField("Notes", "notes", "Hello",
+                                            FormControlType::kInputText));
+  test_api(form).field(0).set_value(u"SAVE20");
+  test_api(form).field(1).set_value(u"elvis");
+  ASSERT_EQ(form.fields().size(), 4u);
+  ASSERT_EQ(cached_form->field_count(), 3u);
+
+  EXPECT_CALL(crowdsourcing_manager(), StartUploadRequest).Times(0);
+  EXPECT_CALL(single_field_fill_router(),
+              OnWillSubmitForm(SameGlobalId(form), testing::NotNull()))
+      .WillOnce([&](const FormData& submitted_form,
+                    const FormStructure* updated_structure) {
+        ASSERT_EQ(updated_structure->field_count(), 4u);
+        EXPECT_EQ(updated_structure->form_signature(), query_signature);
+
+        EXPECT_THAT(updated_structure->field(0)->Type().GetTypes(),
+                    Contains(MERCHANT_PROMO_CODE));
+        EXPECT_EQ(updated_structure->field(0)->value(), u"SAVE20");
+
+        EXPECT_THAT(updated_structure->field(1)->Type().GetTypes(),
+                    Contains(USERNAME));
+        EXPECT_EQ(updated_structure->field(1)->value(), u"elvis");
+
+        EXPECT_THAT(updated_structure->field(2)->Type().GetTypes(),
+                    ElementsAre(UNKNOWN_TYPE));
+        EXPECT_EQ(updated_structure->field(2)->value(), u"Memphis");
+
+        EXPECT_THAT(updated_structure->field(3)->Type().GetTypes(),
+                    ElementsAre(UNKNOWN_TYPE));
+        EXPECT_EQ(updated_structure->field(3)->value(), u"Hello");
+
+        // Delegate to the real router to verify its field-count `CHECK` holds.
+        single_field_fill_router().SingleFieldFillRouter::OnWillSubmitForm(
+            submitted_form, updated_structure);
+      });
+
+  FormSubmitted(form);
+  EXPECT_EQ(
+      autofill_manager().FindCachedFormById(form.global_id())->field_count(),
+      3u);
 }
 
 // Tests that form import (saving to Autofill) is suppressed when there is an
@@ -4230,9 +4186,9 @@ TEST_F(BrowserAutofillManagerTest, OnLoadedServerPredictionsFromApi) {
   // Simulate having seen this form on page load.
   auto form_structure_instance = std::make_unique<FormStructure>(form);
   FormStructure* form_structure = form_structure_instance.get();
-  RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -4246,9 +4202,9 @@ TEST_F(BrowserAutofillManagerTest, OnLoadedServerPredictionsFromApi) {
   auto form_structure_instance2 = std::make_unique<FormStructure>(form2);
   // This pointer is valid as long as autofill manager lives.
   FormStructure* form_structure2 = form_structure_instance2.get();
-  regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure2->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure2->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure2->fields());
   form_structure2->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                 LanguageCode(""), nullptr);
@@ -4319,9 +4275,9 @@ TEST_F(BrowserAutofillManagerTest, DetermineHeuristicsWithOverallPrediction) {
   FormStructure* form_structure = [&] {
     auto form_structure = std::make_unique<FormStructure>(form);
     FormStructure* ptr = form_structure.get();
-    const RegexPredictions regex_predictions = DetermineRegexTypes(
-        GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-        nullptr, /*ignore_small_forms=*/true);
+    const RegexPredictions regex_predictions =
+        DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                            form_structure->ToFormData(), nullptr);
     regex_predictions.ApplyTo(form_structure->fields());
     form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                  LanguageCode(""), nullptr);
@@ -4890,16 +4846,15 @@ TEST_F(BrowserAutofillManagerTest,
                                     {.label = u"Field 3", .name = u"field3"}}});
 
   auto form_structure = std::make_unique<FormStructure>(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
   // Make sure the form can not be autofilled now.
-  ASSERT_FALSE(std::ranges::any_of(
-      form_structure->fields(),
-      [](const auto& field) { return field->IsFieldFillable(); }));
+  ASSERT_FALSE(std::ranges::any_of(form_structure->fields(),
+                                   &AutofillField::IsFieldFillable));
 
   for (size_t idx = 0; idx < form_structure->field_count(); ++idx) {
     ASSERT_EQ(UNKNOWN_TYPE, form_structure->field(idx)->heuristic_type());
@@ -4940,25 +4895,16 @@ TEST_F(BrowserAutofillManagerTest,
 }
 TEST_F(BrowserAutofillManagerTest,
        IbanFormProcessed_AutofillOptimizationGuideDeciderPresent) {
-  FormData form_data = CreateTestIbanFormData();
-  FormStructure form_structure{form_data};
-  test_api(form_structure).SetFieldTypes({IBAN_VALUE}, {IBAN_VALUE});
-
   EXPECT_CALL(*autofill_client().GetAutofillOptimizationGuideDecider(),
               OnDidParseForm);
-
-  test_api(autofill_manager()).OnFormProcessed(form_structure);
+  autofill_manager().AddSeenForm(CreateTestIbanFormData(), {IBAN_VALUE});
 }
 
 TEST_F(BrowserAutofillManagerTest,
        IbanFormProcessed_AutofillOptimizationGuideDeciderNotPresent) {
-  FormData form_data = CreateTestIbanFormData();
-  FormStructure form_structure{form_data};
-  test_api(form_structure).SetFieldTypes({IBAN_VALUE}, {IBAN_VALUE});
-
   // Test that form processing doesn't crash when we have an IBAN form but no
   // AutofillOptimizationGuideDecider present.
-  test_api(autofill_manager()).OnFormProcessed(form_structure);
+  autofill_manager().AddSeenForm(CreateTestIbanFormData(), {IBAN_VALUE});
 }
 
 TEST_F(BrowserAutofillManagerTest,
@@ -5605,7 +5551,7 @@ TEST_F(BrowserAutofillManagerTest,
 }
 
 TEST_F(BrowserAutofillManagerTest,
-       DidShowSuggestions_AddessSuggestion_NoPreflightFetchingCall) {
+       DidShowSuggestions_AddressSuggestion_NoPreflightFetchingCall) {
   FormData form = CreateTestAddressFormData();
   FormsSeen({form});
 
@@ -5613,68 +5559,6 @@ TEST_F(BrowserAutofillManagerTest,
   autofill_manager().DidShowSuggestions(
       {Suggestion(SuggestionType::kAddressEntry)}, /*metadata=*/{},
       form.global_id(), form.fields()[0].global_id(), {});
-}
-
-// Tests that if the context is insecure, the suggestions are filtered out
-// to not contain SPII.
-TEST_F(BrowserAutofillManagerTest, DidShowSuggestions_FormNonSecureContext) {
-  base::test::ScopedFeatureList scoped_feature_list{
-      features::kAutofillAtMemory};
-  // Ensure that the client context is insecure.
-  autofill_client().set_last_committed_primary_main_frame_url(
-      GURL("http://example.com"));
-  ASSERT_FALSE(autofill_client().IsContextSecure());
-
-  auto mock_query_service =
-      std::make_unique<testing::NiceMock<MockAtMemoryQueryService>>();
-  MockAtMemoryQueryService* mock_query_service_ptr = mock_query_service.get();
-  autofill_client().set_at_memory_query_service(std::move(mock_query_service));
-
-  // Create a form on an insecure page. The action can be secure, but the
-  // context is what matters.
-  FormData insecure_form;
-  insecure_form.set_name(u"InsecureForm");
-  insecure_form.set_url(GURL("http://example.com/form.html"));
-  insecure_form.set_action(GURL("https://example.com/search"));
-  test_api(insecure_form)
-      .Append(CreateTestFormField("Search", "search", "",
-                                  FormControlType::kInputText));
-
-  OnAskForValuesToFill(insecure_form, insecure_form.fields()[0]);
-
-  std::vector<Suggestion> updated_suggestions;
-  auto update_callback = base::BindLambdaForTesting(
-      [&](std::vector<Suggestion> suggestions,
-          AutofillSuggestionTriggerSource trigger_source) {
-        updated_suggestions = std::move(suggestions);
-      });
-  autofill_manager().DidShowSuggestions(
-      {Suggestion(SuggestionType::kAddressEntry)}, /*metadata=*/{},
-      insecure_form.global_id(), test::MakeFieldGlobalId(), update_callback,
-      AutofillSuggestionTriggerSource::kAtMemoryDoubleCtrl);
-
-  // Submit search query. This should invoke Query on mock query service.
-  base::RepeatingCallback<void(MemorySearchResults)> search_callback;
-  EXPECT_CALL(*mock_query_service_ptr,
-              Query(std::u16string_view(u"query"), _, _, _))
-      .WillOnce(testing::SaveArg<3>(&search_callback));
-  autofill_client().GetAtMemoryManager()->OnSearchSubmitted(u"query");
-  ASSERT_FALSE(search_callback.is_null());
-
-  // Prepare search results containing a SPII entry.
-  std::vector<MemorySearchResult> entries;
-  entries.emplace_back(MemoryDataType::kPassportNumber, u"Passport",
-                       u"123456789");
-  MemorySearchResults results(MemorySearchStatus::kFinalResponseSuccess,
-                              std::move(entries));
-
-  // Send search results. Since the context is insecure, the SPII entry must be
-  // filtered out, leaving no suggestions.
-  search_callback.Run(std::move(results));
-  EXPECT_THAT(updated_suggestions,
-              ElementsAre(EqualsSuggestion(
-                  SuggestionType::kAtMemorySearchResult,
-                  l10n_util::GetStringUTF16(IDS_AUTOFILL_AT_MEMORY_NO_DATA))));
 }
 
 TEST_F(BrowserAutofillManagerTest, PageLanguageGetsCorrectlySet) {
@@ -5713,10 +5597,31 @@ class BrowserAutofillManagerTestPageLanguageDetection
 };
 
 TEST_P(BrowserAutofillManagerTestPageLanguageDetection, GetsCorrectlyDetected) {
+  // Some parameter combinations make the only root frame inactive or embedded,
+  // leaving no active primary main frame.
+  autofill_client().GetAutofillDriverFactory().RequirePrimaryMainFrame(false);
+
+  // The frame under test is the root frame or, if `has_parent()`, a child frame
+  // of the root frame.
+  autofill_driver(0).SetIsEmbedded(is_embedded());
+  if (has_parent()) {
+    TestAutofillDriverFactory::CreateParams params = {.parent =
+                                                          &autofill_driver(0)};
+    if (is_active()) {
+      CreateAndActivateAutofillDriver(params);
+    } else {
+      CreateAutofillDriver(params);
+    }
+  } else if (!is_active()) {
+    DeactivateAutofillDriver(autofill_driver(0));
+  }
+  const size_t index = has_parent() ? 1 : 0;
+  auto& manager = autofill_manager(index);
+
   MockAutofillManagerObserver observer;
   base::ScopedObservation<AutofillManager, MockAutofillManagerObserver>
       observation{&observer};
-  observation.Observe(&autofill_manager());
+  observation.Observe(&manager);
 
   MockFunction<void()> check;
   {
@@ -5728,8 +5633,7 @@ TEST_P(BrowserAutofillManagerTestPageLanguageDetection, GetsCorrectlyDetected) {
   }
 
   FormData form = CreateTestAddressFormData();
-  autofill_manager().OnFormsSeen({form}, {},
-                                 AutofillManagerTestApi::pass_key());
+  manager.OnFormsSeen({form}, {}, AutofillManagerTestApi::pass_key());
 
   check.Call();
 
@@ -5737,11 +5641,7 @@ TEST_P(BrowserAutofillManagerTestPageLanguageDetection, GetsCorrectlyDetected) {
   language_detection_details.adopted_language = "hu";
   autofill_client().GetLanguageState()->SetCurrentLanguage("hu");
 
-  autofill_driver().SetIsActive(is_active());
-  autofill_driver().SetParent(has_parent() ? &autofill_driver() : nullptr);
-  autofill_driver().SetIsEmbedded(is_embedded());
-  autofill_manager().OnLanguageDetermined(language_detection_details);
-  autofill_driver().SetParent(nullptr);
+  manager.OnLanguageDetermined(language_detection_details);
 }
 
 INSTANTIATE_TEST_SUITE_P(All,
@@ -5824,9 +5724,9 @@ TEST_F(BrowserAutofillManagerTest, AutocompleteMetrics) {
   }
   // Override the types and simulate seeing the form on page load.
   auto form_structure = std::make_unique<FormStructure>(form);
-  const RegexPredictions regex_predictions = DetermineRegexTypes(
-      GeoIpCountryCode(""), LanguageCode(""), form_structure->ToFormData(),
-      nullptr, /*ignore_small_forms=*/true);
+  const RegexPredictions regex_predictions =
+      DetermineRegexTypes(GeoIpCountryCode(""), LanguageCode(""),
+                          form_structure->ToFormData(), nullptr);
   regex_predictions.ApplyTo(form_structure->fields());
   form_structure->RationalizeAndAssignSections(GeoIpCountryCode(""),
                                                LanguageCode(""), nullptr);
@@ -6261,50 +6161,6 @@ TEST_F(BrowserAutofillManagerTest, NoComposeSuggestionsByDefault) {
        CreateManageAddressesSuggestion()});
 }
 
-#if BUILDFLAG(IS_ANDROID)
-// Parametrized over `kAutofillNewSuggestionGeneration`: the textarea
-// suppression must apply on both the legacy and the new generation path.
-class BrowserAutofillManagerTextAreaTest
-    : public BrowserAutofillManagerTest,
-      public testing::WithParamInterface<bool> {
- public:
-  BrowserAutofillManagerTextAreaTest() {
-    feature_list_.InitWithFeatureState(
-        features::kAutofillNewSuggestionGeneration, GetParam());
-  }
-
- private:
-  base::test::ScopedFeatureList feature_list_;
-};
-
-INSTANTIATE_TEST_SUITE_P(All,
-                         BrowserAutofillManagerTextAreaTest,
-                         testing::Bool());
-
-// Tests that with `kAutofillAtMemorySupportTextAreaOnAndroid`, no Autofill
-// suggestions are generated for a <textarea> on Android, even if the field is
-// classified: textareas only offer the AtMemory entry point in the keyboard
-// accessory.
-TEST_P(BrowserAutofillManagerTextAreaTest, NoSuggestionsForTextAreaOnAndroid) {
-  FormData form = CreateTestAddressFormData();
-  test_api(form).field(3).set_form_control_type(FormControlType::kTextArea);
-  FormsSeen({form});
-
-  // Without the feature, the classified textarea yields address suggestions
-  // (two entries, a separator and "Manage addresses").
-  OnAskForValuesToFill(form, form.fields()[3]);
-  external_delegate()->CheckSuggestionCount(form.fields()[3].global_id(), 4);
-
-  // With the feature, it yields none.
-  base::test::ScopedFeatureList feature_list{
-      features::kAutofillAtMemorySupportTextAreaOnAndroid};
-  EXPECT_CALL(autocomplete_history_manager(), OnGetSingleFieldSuggestions)
-      .Times(0);
-  OnAskForValuesToFill(form, form.fields()[3]);
-  external_delegate()->CheckNoSuggestions(form.fields()[3].global_id());
-}
-#endif  // BUILDFLAG(IS_ANDROID)
-
 // Tests that Compose suggestions are queried if the trigger source indicates
 // that the focus change happened without click/tap interaction. It also
 // verifies that neither Autofill nor single form fill suggestions are queried.
@@ -6476,7 +6332,7 @@ TEST_F(BrowserAutofillManagerTest_AutofillAi,
   ASSERT_TRUE(cached_form);
   cached_form->field(0)->SetTypeTo(
       AutofillType(ORDER_ID), AutofillPredictionSource::kServerCrowdsourcing);
-  ai_manager().OnFormSeen(*cached_form);
+  ai_manager().UpdateLoggerReadinessData(*cached_form);
 
   std::vector<Suggestion> root_suggestions =
       ai_manager().GetSuggestions(*cached_form, form.fields()[0]);
@@ -6565,8 +6421,7 @@ class BrowserAutofillManagerTest_MockAutofillAi
       auto fs = std::make_unique<FormStructure>(form);
       form_structure = fs.get();
       const RegexPredictions regex_predictions = DetermineRegexTypes(
-          GeoIpCountryCode(""), LanguageCode(""), fs->ToFormData(), nullptr,
-          /*ignore_small_forms=*/true);
+          GeoIpCountryCode(""), LanguageCode(""), fs->ToFormData(), nullptr);
       regex_predictions.ApplyTo(fs->fields());
       fs->RationalizeAndAssignSections(GeoIpCountryCode(""), LanguageCode(""),
                                        nullptr);
@@ -6684,9 +6539,59 @@ TEST_F(BrowserAutofillManagerTest_MockAutofillAi,
               Contains(EqualsSuggestion(SuggestionType::kAddressEntry)));
 }
 
+// Tests that on an insecure context, Autofill AI suggestions are suppressed
+// while shared fields still fall back to regular Address suggestions.
+TEST_F(BrowserAutofillManagerTest_MockAutofillAi,
+       NoAutofillAiSuggestionsOnInsecureContext_FallsBackToAddress) {
+  autofill_client().set_last_committed_primary_main_frame_url(
+      GURL("http://insecure.test"));
+  ASSERT_FALSE(autofill_client().IsContextSecure());
+  SeeForm(/*may_run_model=*/false);
+
+  // Autofill AI-only field produces no suggestions.
+  OnAskForValuesToFill(
+      passport_form(), passport_form().fields()[2],
+      AutofillSuggestionTriggerSource::kFormControlElementClicked);
+  external_delegate()->CheckNoSuggestions(
+      passport_form().fields()[2].global_id());
+
+  // Shared name field falls back to Address Autofill.
+  OnAskForValuesToFill(
+      passport_form(), passport_form().fields()[0],
+      AutofillSuggestionTriggerSource::kFormControlElementClicked);
+  EXPECT_THAT(
+      external_delegate()->suggestions(),
+      AllOf(Contains(EqualsSuggestion(SuggestionType::kAddressEntry)),
+            Not(Contains(EqualsSuggestion(SuggestionType::kFillAutofillAi)))));
+}
+
+class BrowserAutofillManagerTest_MockAutofillAi_ImportPriority
+    : public BrowserAutofillManagerTest_MockAutofillAi,
+      public testing::WithParamInterface<bool> {
+ public:
+  BrowserAutofillManagerTest_MockAutofillAi_ImportPriority() {
+    feature_list_.InitWithFeatureState(
+        features::kAutofillPrioritizePaymentsSaveOverAutofillAi,
+        prioritize_payments_over_autofill_ai());
+  }
+
+  bool prioritize_payments_over_autofill_ai() const { return GetParam(); }
+
+ private:
+  base::test::ScopedFeatureList feature_list_;
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    All,
+    BrowserAutofillManagerTest_MockAutofillAi_ImportPriority,
+    testing::Bool(),
+    [](const testing::TestParamInfo<bool>& info) {
+      return info.param ? "PrioritizePayments" : "Default";
+    });
+
 // Tests that an Autofill profile is not imported into the address data manager
 // when the submitted form was imported by AutofillAI.
-TEST_F(BrowserAutofillManagerTest_MockAutofillAi,
+TEST_P(BrowserAutofillManagerTest_MockAutofillAi_ImportPriority,
        ProfileNotImportedOnSuccessfulAutofillAiImport) {
   TestAddressDataManager& adm = personal_data().test_address_data_manager();
   FormData form = CreateTestAddressFormData();
@@ -6704,14 +6609,16 @@ TEST_F(BrowserAutofillManagerTest_MockAutofillAi,
   // prediction improvements.
   adm.ClearProfiles();
   ASSERT_TRUE(adm.GetProfiles().empty());
-  EXPECT_CALL(mock_ai_manager(), OnFormSubmitted).WillOnce(Return(true));
+  EXPECT_CALL(mock_ai_manager(), OnFormSubmitted(_, _, /*allow_prompt=*/true))
+      .WillOnce(Return(true));
+  EXPECT_CALL(mock_ai_manager(), MaybeShowWalletReminderNotice).Times(0);
   FormSubmitted(response_data);
   EXPECT_TRUE(adm.GetProfiles().empty());
 }
 
 // Tests that an Autofill profile is imported into the address data manager when
 // the submitted form was not imported by AutofillAI.
-TEST_F(BrowserAutofillManagerTest_MockAutofillAi,
+TEST_P(BrowserAutofillManagerTest_MockAutofillAi_ImportPriority,
        ProfileImportedOnFailedAutofillAiImport) {
   TestAddressDataManager& adm = personal_data().test_address_data_manager();
   FormData form = CreateTestAddressFormData();
@@ -6728,9 +6635,46 @@ TEST_F(BrowserAutofillManagerTest_MockAutofillAi,
   // that the profile is imported again.
   adm.ClearProfiles();
   ASSERT_TRUE(adm.GetProfiles().empty());
-  EXPECT_CALL(mock_ai_manager(), OnFormSubmitted).WillOnce(Return(false));
+  EXPECT_CALL(mock_ai_manager(), OnFormSubmitted(_, _, /*allow_prompt=*/true))
+      .WillOnce(Return(false));
+  if (prioritize_payments_over_autofill_ai()) {
+    // With the flag on, the address prompt suppresses Autofill AI's Wallet
+    // reminder notice.
+    EXPECT_CALL(mock_ai_manager(), MaybeShowWalletReminderNotice).Times(0);
+  } else {
+    // With the flag off, Autofill AI's Wallet reminder notice is checked before
+    // `FormDataImporter` runs.
+    EXPECT_CALL(mock_ai_manager(), MaybeShowWalletReminderNotice)
+        .WillOnce(Return(false));
+  }
   FormSubmitted(response_data);
   EXPECT_FALSE(adm.GetProfiles().empty());
+}
+
+// Tests that an Autofill profile is not imported when `OnFormSubmitted()`
+// returns false but `MaybeShowWalletReminderNotice()` shows a Wallet reminder
+// notice.
+TEST_F(BrowserAutofillManagerTest_MockAutofillAi,
+       ProfileNotImportedWhenAutofillAiShowsWalletReminderNotice) {
+  base::test::ScopedFeatureList feature_list;
+  feature_list.InitAndDisableFeature(
+      features::kAutofillPrioritizePaymentsSaveOverAutofillAi);
+  TestAddressDataManager& adm = personal_data().test_address_data_manager();
+  FormData form = CreateTestAddressFormData();
+  FormsSeen({form});
+
+  FormData response_data =
+      AutofillFormAndGetResults(form, form.fields()[0], kElvisProfileGuid);
+  ExpectFilledAddressFormElvis(response_data, false);
+
+  adm.ClearProfiles();
+  ASSERT_TRUE(adm.GetProfiles().empty());
+  EXPECT_CALL(mock_ai_manager(), OnFormSubmitted(_, _, /*allow_prompt=*/true))
+      .WillOnce(Return(false));
+  EXPECT_CALL(mock_ai_manager(), MaybeShowWalletReminderNotice)
+      .WillOnce(Return(true));
+  FormSubmitted(response_data);
+  EXPECT_TRUE(adm.GetProfiles().empty());
 }
 
 // Tests that Autofill suggestions are not shown if TouchToFillAutofill is
@@ -6980,82 +6924,6 @@ TEST_F(BrowserAutofillManagerTest_MockAutofillAi_WithModel, CacheResultUsed) {
             AutofillFormatStringSource::kModelResult);
 }
 
-// Tests that invalid format strings from cache results are not applied to
-// fields.
-TEST_F(BrowserAutofillManagerTest_MockAutofillAi_WithModel,
-       CacheResultInvalidFormatStringIgnored) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeatureWithParameters(
-      features::kAutofillAiServerModel,
-      {{"autofill_ai_model_use_cache_results", "true"}});
-
-  const FormData form = passport_form();
-  const FieldSignature field_signature =
-      CalculateFieldSignatureForField(form.fields()[3]);
-  const FormSignature form_signature = CalculateFormSignature(form);
-
-  AutofillFormatString invalid_format_string;
-  invalid_format_string.value = u"invalid_format";
-  invalid_format_string.type = FormatString_Type_DATE;
-
-  using FieldIdentifier = AutofillAiModelCache::FieldIdentifier;
-  using ModelFieldPrediction = AutofillAiModelCache::FieldPrediction;
-  auto predictions =
-      base::flat_map<FieldIdentifier, ModelFieldPrediction>({std::pair{
-          FieldIdentifier{.signature = field_signature},
-          ModelFieldPrediction({PASSPORT_ISSUE_DATE}, invalid_format_string)}});
-
-  EXPECT_CALL(cache(), Contains(form_signature)).WillOnce(Return(true));
-  EXPECT_CALL(cache(), GetFieldPredictions(form_signature))
-      .WillOnce(Return(predictions));
-  EXPECT_CALL(executor(), GetPredictions).Times(0);
-  const FormGlobalId form_id =
-      SeeForm(/*may_run_model=*/true, /*add_autofill_ai_predictions=*/false);
-
-  const FormStructure* const fs =
-      autofill_manager().FindCachedFormById(form_id);
-  ASSERT_TRUE(fs);
-  EXPECT_THAT(fs->field(3)->Type().GetAutofillAiTypes(),
-              ElementsAre(PASSPORT_ISSUE_DATE));
-  EXPECT_FALSE(fs->field(3)->format_string().has_value());
-  EXPECT_EQ(fs->field(3)->format_string_source(),
-            AutofillFormatStringSource::kUnset);
-}
-
-// Tests that if the form has at least one existing AutofillAI prediction, then
-// the cache is not used for populating predictions.
-TEST_F(BrowserAutofillManagerTest_MockAutofillAi_WithModel,
-       CacheResultsDoNotOverrideAiServerPredictions) {
-  base::test::ScopedFeatureList feature_list;
-  feature_list.InitAndEnableFeatureWithParameters(
-      features::kAutofillAiServerModel,
-      {{"autofill_ai_model_use_cache_results", "true"}});
-
-  // Get the same form that will be seen to calculate the field signatures.
-  const FormData form = passport_form();
-  const FieldSignature field_signature1 =
-      CalculateFieldSignatureForField(form.fields()[2]);
-  const FieldSignature field_signature2 =
-      CalculateFieldSignatureForField(form.fields()[3]);
-  const FormSignature form_signature = CalculateFormSignature(form);
-
-  using FieldIdentifier = AutofillAiModelCache::FieldIdentifier;
-  using ModelFieldPrediction = AutofillAiModelCache::FieldPrediction;
-  auto predictions = base::flat_map<FieldIdentifier, ModelFieldPrediction>(
-      {std::pair{FieldIdentifier{.signature = field_signature1},
-                 ModelFieldPrediction({PASSPORT_NUMBER})},
-       std::pair{
-           FieldIdentifier{.signature = field_signature2},
-           ModelFieldPrediction(
-               {PASSPORT_ISSUE_DATE},
-               AutofillFormatString(u"D.M.YYYY", FormatString_Type_DATE))}});
-
-  ON_CALL(cache(), Contains(form_signature)).WillByDefault(Return(true));
-  EXPECT_CALL(cache(), GetFieldPredictions(form_signature)).Times(0);
-  EXPECT_CALL(executor(), GetPredictions).Times(0);
-  SeeForm(/*may_run_model=*/false);
-}
-
 #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
         // BUILDFLAG(IS_CHROMEOS)
 
@@ -7213,6 +7081,7 @@ class BrowserAutofillManagerVotingTest : public BrowserAutofillManagerTest {
     // All uploads should be expected explicitly.
     EXPECT_CALL(crowdsourcing_manager(), StartUploadRequest).Times(0);
 
+    form_.set_host_frame(autofill_driver().GetFrameToken());
     form_.set_name(u"MyForm");
     form_.set_url(GURL("https://myform.com/form.html"));
     form_.set_action(GURL("https://myform.com/submit.html"));
@@ -7498,7 +7367,8 @@ TEST_F(BrowserAutofillManagerTest,
       features::kAutofillAddressSuggestionsOnTyping};
   AutofillProfile profile(i18n_model_definition::kLegacyHierarchyCountryCode);
   const std::u16string address_home_line1 = u"sherman wallaby 42 sidney";
-  profile.SetInfo(ADDRESS_HOME_LINE1, address_home_line1, "en-US");
+  profile.SetInfo(ADDRESS_HOME_LINE1, address_home_line1,
+                  base::i18n::GetKnownLanguageTag("en-US"));
   personal_data().test_address_data_manager().ClearProfiles();
   personal_data().test_address_data_manager().AddProfile(profile);
 
@@ -7796,31 +7666,103 @@ class BrowserAutofillManagerOtpTypedValueTest
         features::kAutofillNewSuggestionGeneration, GetParam());
   }
 
+ protected:
+  FormData SetUpOtpFormWithTokens(
+      std::vector<one_time_tokens::OneTimeToken> tokens) {
+    FormData form = CreateAndSeeOtpForm();
+    ON_CALL(otp_manager(), GetOtpSuggestions)
+        .WillByDefault(
+            base::test::RunOnceCallbackRepeatedly<2>(std::move(tokens)));
+    ON_CALL(autocomplete_history_manager(), OnGetSingleFieldSuggestions)
+        .WillByDefault(
+            [](const FormData& form, const FormStructure* form_structure,
+               const FormFieldData& field, const AutofillField* autofill_field,
+               const AutofillClient& client,
+               SingleFieldFillRouter::OnSuggestionsReturnedCallback
+                   on_suggestions_returned) {
+              std::move(on_suggestions_returned).Run(field.global_id(), {});
+            });
+    return form;
+  }
+
  private:
   base::test::ScopedFeatureList feature_list_;
 };
 
-// Tests that OTP suggestions are matched against the value that the user types
-// into the OTP field: An OTP that completes the typed value is offered, while
-// an OTP that contradicts it is not.
+// Tests that OTP suggestions (both SMS and Gmail) and the resulting suggestion
+// availability state are unaffected by the trigger field's value or
+// renderer-reported autofilled state on both legacy and new suggestion
+// generation paths, and that no suggestions are returned when no OTPs exist.
 TEST_P(BrowserAutofillManagerOtpTypedValueTest,
-       OtpSuggestionsAreMatchedAgainstTypedValue) {
-  FormData form = CreateAndSeeOtpForm();
+       OtpSuggestionsIgnoreFieldValue) {
+  FormData form = SetUpOtpFormWithTokens(
+      {one_time_tokens::OneTimeToken(one_time_tokens::OneTimeTokenType::kSmsOtp,
+                                     "083203", base::TimeTicks::Now()),
+       one_time_tokens::OneTimeToken(one_time_tokens::OneTimeTokenType::kGmail,
+                                     "083203", base::TimeTicks::Now(),
+                                     "sender@example.com")});
+
+  for (const auto& [field_value, is_autofilled] :
+       std::vector<std::pair<std::u16string, bool>>{{u"", false},
+                                                    {u"08", false},
+                                                    {u"12", false},
+                                                    {u"083203", false},
+                                                    {u"083203", true},
+                                                    {u"083-203", true}}) {
+    SCOPED_TRACE(testing::Message()
+                 << "field_value=" << base::UTF16ToUTF8(field_value)
+                 << ", is_autofilled=" << is_autofilled);
+    external_delegate()->OnAutofillAvailabilityEvent(
+        mojom::AutofillSuggestionAvailability::kNoSuggestions);
+    ASSERT_FALSE(
+        external_delegate()->has_suggestions_available_on_field_focus());
+    test_api(form).field(0).set_value(field_value);
+    test_api(form).field(0).set_is_autofilled_according_to_renderer(
+        is_autofilled);
+    OnAskForValuesToFill(
+        form, form.fields()[0],
+        AutofillSuggestionTriggerSource::kTextFieldValueChanged);
+    EXPECT_TRUE(external_delegate()->on_suggestions_returned_seen());
+    EXPECT_TRUE(autofill_client().IsShowingAutofillPopup());
+    EXPECT_THAT(
+        external_delegate()->suggestions(),
+        ElementsAre(
+            EqualsSuggestion(SuggestionType::kOneTimePasswordEntry, u"083203"),
+            EqualsSuggestion(SuggestionType::kGmailOneTimePasswordEntry,
+                             u"083203"),
+            EqualsSuggestion(SuggestionType::kSeparator),
+            EqualsSuggestion(SuggestionType::kOpenGmailForOtps)));
+    external_delegate()->OnSuggestionsShown(external_delegate()->suggestions(),
+                                            {});
+    EXPECT_TRUE(
+        external_delegate()->has_suggestions_available_on_field_focus());
+  }
+
+  // When no OTP is available, no suggestions are returned and availability is
+  // cleared.
   ON_CALL(otp_manager(), GetOtpSuggestions)
       .WillByDefault(base::test::RunOnceCallbackRepeatedly<2>(
-          std::vector<one_time_tokens::OneTimeToken>{
-              one_time_tokens::OneTimeToken(
-                  one_time_tokens::OneTimeTokenType::kSmsOtp, "083203",
-                  base::TimeTicks::Now())}));
-  ON_CALL(autocomplete_history_manager(), OnGetSingleFieldSuggestions)
-      .WillByDefault(
-          [](const FormData& form, const FormStructure* form_structure,
-             const FormFieldData& field, const AutofillField* autofill_field,
-             const AutofillClient& client,
-             SingleFieldFillRouter::OnSuggestionsReturnedCallback
-                 on_suggestions_returned) {
-            std::move(on_suggestions_returned).Run(field.global_id(), {});
-          });
+          std::vector<one_time_tokens::OneTimeToken>{}));
+  test_api(form).field(0).set_value(u"08");
+  test_api(form).field(0).set_is_autofilled_according_to_renderer(false);
+  OnAskForValuesToFill(form, form.fields()[0],
+                       AutofillSuggestionTriggerSource::kTextFieldValueChanged);
+  external_delegate()->CheckNoSuggestions(form.fields()[0].global_id());
+  EXPECT_FALSE(external_delegate()->has_suggestions_available_on_field_focus());
+}
+
+// Tests that when `kAutofillSkipOtpFieldValueMatching` is disabled, OTP
+// suggestions and suggestion availability depend on the trigger field's typed
+// value: an OTP completing the prefix is offered, while a contradicting value
+// clears suggestions and availability.
+TEST_P(BrowserAutofillManagerOtpTypedValueTest,
+       OtpSuggestionsAreMatchedAgainstTypedValue) {
+  base::test::ScopedFeatureList disable_skip_matching;
+  disable_skip_matching.InitAndDisableFeature(
+      features::kAutofillSkipOtpFieldValueMatching);
+  FormData form = SetUpOtpFormWithTokens(
+      {one_time_tokens::OneTimeToken(one_time_tokens::OneTimeTokenType::kSmsOtp,
+                                     "083203", base::TimeTicks::Now())});
 
   test_api(form).field(0).set_value(u"08");
   OnAskForValuesToFill(form, form.fields()[0],
@@ -7828,11 +7770,15 @@ TEST_P(BrowserAutofillManagerOtpTypedValueTest,
   EXPECT_THAT(external_delegate()->suggestions(),
               ElementsAre(EqualsSuggestion(
                   SuggestionType::kOneTimePasswordEntry, u"083203")));
+  external_delegate()->OnSuggestionsShown(external_delegate()->suggestions(),
+                                          {});
+  EXPECT_TRUE(external_delegate()->has_suggestions_available_on_field_focus());
 
   test_api(form).field(0).set_value(u"12");
   OnAskForValuesToFill(form, form.fields()[0],
                        AutofillSuggestionTriggerSource::kTextFieldValueChanged);
   external_delegate()->CheckNoSuggestions(form.fields()[0].global_id());
+  EXPECT_FALSE(external_delegate()->has_suggestions_available_on_field_focus());
 }
 
 INSTANTIATE_TEST_SUITE_P(,

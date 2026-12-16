@@ -7,13 +7,15 @@
 #include <stddef.h>
 
 #include <algorithm>
+#include <map>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 
 #include "base/containers/fixed_flat_map.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
-#include "base/json/json_reader.h"
 #include "base/logging.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/trace_event/trace_event.h"
@@ -509,7 +511,7 @@ void PolicyProvider::GetContentSettingsFromPreferences() {
                      << " from " << entry.pref_name;
       }
 
-      const std::string& original_pattern_str = pattern_str_list[i].GetString();
+      std::string_view original_pattern_str = pattern_str_list[i].GetStr();
       VLOG(2) << "Reading content settings pattern " << original_pattern_str
               << " from " << entry.pref_name;
 
@@ -572,69 +574,51 @@ void PolicyProvider::GetContentSettingsFromPreferences() {
 
 // static
 void PolicyProvider::PopulateAutoSelectCertificateSettings(
-    const base::ListValue& pref_list,
+    const base::ListValue& rule_list,
     OriginValueMap& value_map) {
-  // Parse the list of pattern filter strings. A pattern filter string has
-  // the following JSON format:
-  //
-  // {
-  //   "pattern": <content settings pattern string>,
-  //   "filter" : <certificate filter in JSON format>
-  // }
-  //
-  // e.g.
-  // {
-  //   "pattern": "[*.]example.com",
-  //   "filter": {
-  //      "ISSUER": {
-  //        "CN": "some name"
-  //      }
-  //   }
-  // }
-  std::unordered_map<std::string, base::DictValue> filters_map;
-  for (const auto& pattern_filter_str : pref_list) {
-    if (!pattern_filter_str.is_string()) {
-      continue;
-    }
-
-    std::optional<base::DictValue> pattern_filter = base::JSONReader::ReadDict(
-        pattern_filter_str.GetString(), base::JSON_ALLOW_TRAILING_COMMAS);
+  // Each element in `rule_list` must be a structured
+  // `{ "pattern": <string>, "filter": <dict> }` dictionary. Group by canonical
+  // pattern string (rather than `ContentSettingsPattern` directly, whose
+  // `operator<` does not satisfy strict weak ordering) so invalid patterns are
+  // rejected immediately and equivalent pattern strings (e.g.
+  // "https://example.com" and "https://EXAMPLE.com") merge their filter lists
+  // rather than overwriting each other.
+  std::map<std::string, std::pair<ContentSettingsPattern, base::DictValue>>
+      filters_map;
+  for (const auto& entry : rule_list) {
+    const base::DictValue* pattern_filter = entry.GetIfDict();
     if (!pattern_filter) {
-      VLOG(1) << "Ignoring invalid certificate auto select setting. Reason:"
-              << " Invalid JSON object: " << pattern_filter_str.GetString();
       continue;
     }
 
-    const std::string* pattern = pattern_filter->FindString("pattern");
-    const base::Value* filter = pattern_filter->Find("filter");
-    if (!pattern || !filter) {
+    std::optional<std::string_view> pattern_str =
+        pattern_filter->FindStr("pattern");
+    const base::DictValue* filter = pattern_filter->FindDict("filter");
+    if (!pattern_str || !filter) {
       VLOG(1) << "Ignoring invalid certificate auto select setting. Reason:"
               << " Missing pattern or filter.";
       continue;
     }
 
-    const std::string& pattern_str = *pattern;
-    // This adds a `pattern_str` entry to `filters_map` if not already present,
-    // and gets a pointer to its `filters` list, inserting an entry into the
-    // dictionary if needed.
-    base::ListValue* filter_list =
-        filters_map[pattern_str].EnsureList("filters");
-
-    // Don't pass removed values from `pattern_filter`, because base::Values
-    // read with JSONReader use a shared string buffer. Instead, Clone() here.
-    filter_list->Append(filter->Clone());
-  }
-
-  for (auto& [pattern_str, setting] : filters_map) {
     ContentSettingsPattern pattern =
-        ContentSettingsPattern::FromString(pattern_str);
-    // Ignore invalid patterns.
+        ContentSettingsPattern::FromString(*pattern_str);
     if (!pattern.IsValid()) {
       VLOG(1) << "Ignoring invalid certificate auto select setting:"
-              << " Invalid content settings pattern: " << pattern.ToString();
+              << " Invalid content settings pattern: " << *pattern_str;
       continue;
     }
 
+    std::string canonical_pattern = pattern.ToString();
+    auto it = filters_map
+                  .try_emplace(std::move(canonical_pattern), std::move(pattern),
+                               base::DictValue())
+                  .first;
+    base::ListValue* filter_list = it->second.second.EnsureList("filters");
+    filter_list->Append(filter->Clone());
+  }
+
+  for (auto& [canonical_pattern, pattern_and_setting] : filters_map) {
+    auto& [pattern, setting] = pattern_and_setting;
     value_map.SetValue(pattern, ContentSettingsPattern::Wildcard(),
                        ContentSettingsType::AUTO_SELECT_CERTIFICATE,
                        base::Value(std::move(setting)), {});

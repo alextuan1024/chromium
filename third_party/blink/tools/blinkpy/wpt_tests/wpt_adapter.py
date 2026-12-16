@@ -88,6 +88,8 @@ class WPTAdapter:
     ):
         options, tests = parse_arguments(args)
         cls._ensure_value(options, 'wpt_only', True)
+        if options.product == 'headless_shell':
+            options.use_xvfb = False
         if options.use_upstream_wpt:
             cls._ensure_value(options, 'no_virtual_tests', True)
             cls._ensure_value(
@@ -712,7 +714,6 @@ class WPTAdapter:
         # This will leave behind a checkout in `/tmp/external/wpt` that can be
         # `git fetch`ed later instead of checked out from scratch.
         local_wpt = LocalWPT(self.host, path=self.tests_root)
-        local_wpt.mirror_url = 'https://github.com/web-platform-tests/wpt.git'
         # Shallow clone the last `depth` revisions instead of the entire
         # history. The `depth` is an estimated upper bound on the number of
         # merged commits in any 3h window.

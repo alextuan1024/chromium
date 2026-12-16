@@ -518,11 +518,12 @@ suite('SettingsMenuRefresh2026', () => {
       'chrome://extensions',
       '/help',
     ];
-    const getMenuHrefs = () =>
-        Array
-            .from(settingsMenu.shadowRoot.querySelectorAll<HTMLAnchorElement>(
-                'cr-menu-selector a[role=menuitem]'))
-            .map(link => link.getAttribute('href'));
+    const getMenuHrefs = () => {
+      return Array
+          .from(settingsMenu.shadowRoot.querySelectorAll<HTMLAnchorElement>(
+              'cr-menu-selector a[role=menuitem]'))
+          .map(link => link.getAttribute('href'));
+    };
     assertDeepEquals(baseHrefs, getMenuHrefs());
 
     const homeItem =
@@ -542,7 +543,7 @@ suite('SettingsMenuRefresh2026', () => {
 
     document.documentElement.toggleAttribute('settings-refresh-2026', true);
     try {
-      settingsMenu.style.width = '55px';
+      settingsMenu.style.width = '72px';
       settingsMenu.style.overflow = 'auto';
       settingsMenu.collapsed = true;
       await microtasksFinished();

@@ -33,6 +33,12 @@ BASE_FEATURE(kClaimDuplicateGamepadsProductIdentifier,
 // gamepads with unknown mappings, instead of dropping them or letting
 // multiple input axes alias the same canonical axis.
 BASE_FEATURE(kAndroidUnknownGamepadExtraAxes, base::FEATURE_ENABLED_BY_DEFAULT);
+
+// On Android, expose buttons without a standard mapping (e.g. BUTTON_C,
+// BUTTON_Z) as extra buttons for gamepads with unknown mappings, instead of
+// collecting them and never surfacing them to the Gamepad API.
+BASE_FEATURE(kAndroidUnknownGamepadExtraButtons,
+             base::FEATURE_ENABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_ANDROID)
 
 #if BUILDFLAG(IS_WIN)
@@ -55,6 +61,10 @@ BASE_FEATURE(kXboxUseGameControllerDataFetcherMac,
 // Enable PlayStation gamepad support in
 // GameControllerDataFetcherMac
 BASE_FEATURE(kPlayStationUseGameControllerDataFetcherMac,
+             base::FEATURE_ENABLED_BY_DEFAULT);
+// Disable the system action of the Home, Menu and Options buttons while a page
+// is using gamepads, so the page receives them.
+BASE_FEATURE(kGamepadDisableSystemGesturesMac,
              base::FEATURE_ENABLED_BY_DEFAULT);
 #endif  // BUILDFLAG(IS_APPLE)
 

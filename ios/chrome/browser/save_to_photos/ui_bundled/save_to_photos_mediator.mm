@@ -152,8 +152,7 @@ NSString* const kGooglePhotosAppURLScheme = @"googlephotos";
     _googleOneHandler = googleOneHandler;
 
     CHECK(_identityManager->HasPrimaryAccount(signin::ConsentLevel::kSignin) ||
-              base::FeatureList::IsEnabled(kIOSSaveToPhotosSignedOut),
-          base::NotFatalUntil::M152);
+          base::FeatureList::IsEnabled(kIOSSaveToPhotosSignedOut));
     _identityManagerObserver =
         std::make_unique<signin::IdentityManagerObserverBridge>(
             _identityManager, self);
@@ -161,7 +160,7 @@ NSString* const kGooglePhotosAppURLScheme = @"googlephotos";
     _authServiceObserverBridge =
         std::make_unique<AuthenticationServiceObserverBridge>(
             authenticationService, self);
-    CHECK(authenticationService->SigninEnabled(), base::NotFatalUntil::M152);
+    CHECK(authenticationService->SigninEnabled());
   }
   return self;
 }
@@ -310,7 +309,7 @@ NSString* const kGooglePhotosAppURLScheme = @"googlephotos";
 
 // Resume the process of saving the image once the data has been fetched.
 - (void)continueSaveImageWithData:(NSData*)imageData {
-  CHECK(_imageName, base::NotFatalUntil::M156);
+  CHECK(_imageName);
   _imageData = imageData;
 
   // Although it is unlikely, the user could sign-out while the image data is
@@ -391,8 +390,8 @@ NSString* const kGooglePhotosAppURLScheme = @"googlephotos";
 // Once the destination account is known, tries to upload the image using the
 // Photos service.
 - (void)tryUploadImage {
-  CHECK(_imageName, base::NotFatalUntil::M156);
-  CHECK(_identity, base::NotFatalUntil::M156);
+  CHECK(_imageName);
+  CHECK(_identity);
   if (!_identity.hasValidAuth) {
     // The account is on the device, but the user is not identified anymore.
     // Let’s offer them to reauthentify first.

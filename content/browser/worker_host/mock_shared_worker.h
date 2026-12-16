@@ -105,6 +105,11 @@ class MockSharedWorkerFactory : public blink::mojom::SharedWorkerFactory {
     return last_storage_access_api_status_;
   }
 
+  mojo::PendingRemote<blink::mojom::BrowserInterfaceBroker>
+  TakeBrowserInterfaceBroker() {
+    return std::move(browser_interface_broker_);
+  }
+
  private:
   // blink::mojom::SharedWorkerFactory methods:
   void CreateSharedWorker(
@@ -116,7 +121,7 @@ class MockSharedWorkerFactory : public blink::mojom::SharedWorkerFactory {
       const std::string& user_agent,
       const blink::UserAgentMetadata& ua_metadata,
       bool pause_on_start,
-      const base::UnguessableToken& devtools_worker_token,
+      const blink::DevToolsWorkerToken& devtools_worker_token,
       const blink::RendererPreferences& renderer_preferences,
       mojo::PendingReceiver<blink::mojom::RendererPreferenceWatcher>
           preference_watcher_receiver,
@@ -162,6 +167,8 @@ class MockSharedWorkerFactory : public blink::mojom::SharedWorkerFactory {
   // Kept outside of `create_params_` because CheckReceivedCreateSharedWorker()
   // consumes `create_params_`.
   std::optional<net::StorageAccessApiStatus> last_storage_access_api_status_;
+  mojo::PendingRemote<blink::mojom::BrowserInterfaceBroker>
+      browser_interface_broker_;
 };
 
 class MockSharedWorkerClient : public blink::mojom::SharedWorkerClient {

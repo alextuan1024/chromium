@@ -4,10 +4,9 @@
 
 #import "ios/chrome/browser/composebox/shared/metrics/composebox_metrics_recorder.h"
 
-#import "components/omnibox/browser/searchbox_utils.h"
-
 #import "base/test/metrics/histogram_tester.h"
 #import "components/contextual_search/contextual_search_metrics_recorder.h"
+#import "components/omnibox/browser/searchbox_utils.h"
 #import "ios/chrome/browser/composebox/public/composebox_entrypoint.h"
 #import "testing/gtest/include/gtest/gtest.h"
 #import "testing/gtest_mac.h"
@@ -231,8 +230,10 @@ TEST_F(ComposeboxMetricsRecorderTest, AttachmentsMenuOpenedWithVisibleButtons) {
       FuseboxAttachmentButtonType::kFiles};
   [recorder_ recordAttachmentsMenuOpenedWithVisibleButtons:visibleButtons];
 
-  histogram_tester_.ExpectBucketCount(
-      "Omnibox.MobileFusebox.AttachmentsPopupToggled", true, 1);
+  histogram_tester_.ExpectTotalCount(
+      "Omnibox.MobileFusebox.AttachmentsPopupToggled", 0);
+  histogram_tester_.ExpectTotalCount(
+      "ContextualSearch.AttachmentsMenuToggled.Unknown", 0);
   histogram_tester_.ExpectBucketCount(
       "Omnibox.MobileFusebox.AttachmentButtonShown",
       static_cast<int>(FuseboxAttachmentButtonType::kCamera), 1);
@@ -357,4 +358,38 @@ TEST_F(ComposeboxMetricsRecorderTest, PickerOutcome) {
   histogram_tester_.ExpectBucketCount(
       "Omnibox.MobileFusebox.PickerOutcome.Tabs",
       static_cast<int>(MobileFuseboxPickerOutcome::kAttachmentAdded), 1);
+}
+
+// Tests that `ComposeboxEntrypoint::kVoiceSearch` records the `.VoiceSearch`
+// entrypoint suffix for navigation and attachment-button session histograms.
+TEST_F(ComposeboxMetricsRecorderTest, VoiceSearchEntrypoint) {
+  ComposeboxMetricsRecorder* voice_recorder = [[ComposeboxMetricsRecorder alloc]
+      initWithEntrypoint:ComposeboxEntrypoint::kVoiceSearch];
+  [voice_recorder
+      recordComposeboxFocusResultedInNavigation:YES
+                                withAttachments:NO
+                                    requestType:AutocompleteRequestType::
+                                                    kSearch];
+  histogram_tester_.ExpectBucketCount(
+      "Omnibox.FocusResultedInNavigation",
+      static_cast<int>(FocusResultedInNavigationType::kNavigationNoAttachments),
+      1);
+  histogram_tester_.ExpectBucketCount(
+      "Omnibox.FocusResultedInNavigation.VoiceSearch",
+      static_cast<int>(FocusResultedInNavigationType::kNavigationNoAttachments),
+      1);
+  histogram_tester_.ExpectBucketCount(
+      "Omnibox.FocusResultedInNavigation.VoiceSearch.Search",
+      static_cast<int>(FocusResultedInNavigationType::kNavigationNoAttachments),
+      1);
+
+  [voice_recorder
+      recordAttachmentButtonUsed:FuseboxAttachmentButtonType::kCamera];
+  [voice_recorder recordAttachmentButtonsUsageInSession];
+  histogram_tester_.ExpectBucketCount(
+      "Omnibox.MobileFusebox.AttachmentButtonUsedInSession.Camera.VoiceSearch",
+      true, 1);
+  histogram_tester_.ExpectBucketCount(
+      "Omnibox.MobileFusebox.AttachmentButtonUsedInSession.Gallery.VoiceSearch",
+      false, 1);
 }

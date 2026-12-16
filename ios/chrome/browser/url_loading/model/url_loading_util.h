@@ -10,25 +10,17 @@
 #import "components/search_engines/template_url.h"
 #import "components/sessions/core/session_id.h"
 #import "ios/chrome/browser/url_loading/model/url_loading_params.h"
+#import "ui/base/mojom/window_open_disposition.mojom-forward.h"
 #import "ui/base/page_transition_types.h"
-#import "ui/base/window_open_disposition.h"
 
 class Browser;
 class GURL;
 
-namespace web {
-class WebState;
-}
-
 // true if `url` can be loaded in an incognito tab.
 bool IsURLAllowedInIncognito(const GURL& url);
 
-// Loads `url` in `web_state`, performing any necessary updates to
-// `profile`. It is an error to pass a value of GURL that doesn't have a
-// javascript: scheme.
-void LoadJavaScriptURL(const GURL& url,
-                       Browser* browser,
-                       web::WebState* web_state);
+// Returns true if `url` is the chrome: browser crash debug URL.
+bool IsChromeBrowserCrashURL(const GURL& url);
 
 // Restores the closed tab identified by `session_id`, using `disposition`,
 // into `browser`.

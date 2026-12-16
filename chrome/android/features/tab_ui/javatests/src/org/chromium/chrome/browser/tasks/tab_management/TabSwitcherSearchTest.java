@@ -15,8 +15,8 @@ import static org.chromium.ui.base.DeviceFormFactor.PHONE;
 import androidx.core.util.Pair;
 import androidx.test.filters.LargeTest;
 import androidx.test.filters.MediumTest;
-import androidx.test.platform.app.InstrumentationRegistry;
 
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -25,16 +25,14 @@ import org.junit.runner.RunWith;
 import org.chromium.base.test.util.Batch;
 import org.chromium.base.test.util.CallbackHelper;
 import org.chromium.base.test.util.CommandLineFlags;
-import org.chromium.base.test.util.CriteriaHelper;
 import org.chromium.base.test.util.DisableIf;
 import org.chromium.base.test.util.DisabledTest;
-import org.chromium.base.test.util.Features.DisableFeatures;
 import org.chromium.base.test.util.RequiresRestart;
 import org.chromium.base.test.util.Restriction;
 import org.chromium.base.test.util.UserActionTester;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.ChromeTabbedActivity;
-import org.chromium.chrome.browser.flags.ChromeFeatureList;
+import org.chromium.chrome.browser.bookmarks.BookmarkModel;
 import org.chromium.chrome.browser.flags.ChromeSwitches;
 import org.chromium.chrome.browser.history.BrowsingHistoryBridge;
 import org.chromium.chrome.browser.history.HistoryItem;
@@ -44,17 +42,14 @@ import org.chromium.chrome.test.ChromeJUnit4ClassRunner;
 import org.chromium.chrome.test.transit.ChromeTransitTestRules;
 import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
 import org.chromium.chrome.test.transit.Journeys;
-import org.chromium.chrome.test.transit.hub.NewTabGroupDialogFacility;
 import org.chromium.chrome.test.transit.hub.RegularTabSwitcherStation;
 import org.chromium.chrome.test.transit.hub.TabGroupDialogFacility;
-import org.chromium.chrome.test.transit.hub.TabSwitcherListEditorFacility;
 import org.chromium.chrome.test.transit.hub.TabSwitcherSearchStation;
 import org.chromium.chrome.test.transit.hub.TabSwitcherSearchStation.SuggestionFacility;
 import org.chromium.chrome.test.transit.ntp.RegularNewTabPageStation;
 import org.chromium.chrome.test.transit.page.WebPageStation;
 import org.chromium.chrome.test.transit.testhtmls.NavigatePageStations;
 import org.chromium.chrome.test.util.BookmarkTestUtil;
-import org.chromium.chrome.test.util.MenuUtils;
 import org.chromium.net.test.EmbeddedTestServer;
 import org.chromium.ui.base.DeviceFormFactor;
 import org.chromium.ui.base.PageTransition;
@@ -65,10 +60,6 @@ import java.util.concurrent.TimeoutException;
 /** Tests for search in the tab switcher. */
 @RunWith(ChromeJUnit4ClassRunner.class)
 @CommandLineFlags.Add({ChromeSwitches.DISABLE_FIRST_RUN_EXPERIENCE})
-@DisableFeatures({
-    ChromeFeatureList.ANDROID_DESKTOP_BOOKMARK_POPUP,
-    ChromeFeatureList.ANDROID_THEME_MODULE
-})
 @Batch(Batch.PER_CLASS)
 public class TabSwitcherSearchTest {
     private static final int SERVER_PORT = 13245;
@@ -88,9 +79,13 @@ public class TabSwitcherSearchTest {
                 mCtaTestRule.getEmbeddedTestServerRule().setServerPort(SERVER_PORT).getServer();
         mPage = mCtaTestRule.startOnBlankPage();
         mUserActionTester = new UserActionTester();
+    }
 
-        ChromeTabbedActivity cta = mCtaTestRule.getActivity();
-        CriteriaHelper.pollUiThread(cta.getTabModelSelector()::isTabStateInitialized);
+    @After
+    public void tearDown() {
+        if (mUserActionTester != null) {
+            mUserActionTester.tearDown();
+        }
     }
 
     @Test
@@ -354,14 +349,7 @@ public class TabSwitcherSearchTest {
                 PageTransition.TYPED | PageTransition.FROM_ADDRESS_BAR,
                 secondTab);
         RegularTabSwitcherStation tabSwitcher = secondPage.openRegularTabSwitcher();
-        TabSwitcherListEditorFacility<RegularTabSwitcherStation> editor =
-                tabSwitcher.openAppMenu().clickSelectTabs();
-        editor = editor.addTabToSelection(0, firstTabId);
-        editor = editor.addTabToSelection(1, secondTabId);
-        NewTabGroupDialogFacility<RegularTabSwitcherStation> dialog =
-                editor.openAppMenuWithEditor().groupTabs();
-        dialog = dialog.inputName(tabGroupTitle);
-        dialog.pressDone();
+        Journeys.mergeTabsToNewGroup(tabSwitcher, List.of(firstTab, secondTab), tabGroupTitle);
 
         TabSwitcherSearchStation tabSwitcherSearchStation = tabSwitcher.openTabSwitcherSearch();
         tabSwitcherSearchStation.typeInOmnibox("test");
@@ -400,14 +388,7 @@ public class TabSwitcherSearchTest {
                 PageTransition.TYPED | PageTransition.FROM_ADDRESS_BAR,
                 secondTab);
         RegularTabSwitcherStation tabSwitcher = secondPage.openRegularTabSwitcher();
-        TabSwitcherListEditorFacility<RegularTabSwitcherStation> editor =
-                tabSwitcher.openAppMenu().clickSelectTabs();
-        editor = editor.addTabToSelection(0, firstTabId);
-        editor = editor.addTabToSelection(1, secondTabId);
-        NewTabGroupDialogFacility<RegularTabSwitcherStation> dialog =
-                editor.openAppMenuWithEditor().groupTabs();
-        dialog = dialog.inputName(tabGroupTitle);
-        dialog.pressDone();
+        Journeys.mergeTabsToNewGroup(tabSwitcher, List.of(firstTab, secondTab), tabGroupTitle);
 
         TabSwitcherSearchStation tabSwitcherSearchStation = tabSwitcher.openTabSwitcherSearch();
         tabSwitcherSearchStation.typeInOmnibox("navigate");
@@ -446,14 +427,7 @@ public class TabSwitcherSearchTest {
                 PageTransition.TYPED | PageTransition.FROM_ADDRESS_BAR,
                 secondTab);
         RegularTabSwitcherStation tabSwitcher = secondPage.openRegularTabSwitcher();
-        TabSwitcherListEditorFacility<RegularTabSwitcherStation> editor =
-                tabSwitcher.openAppMenu().clickSelectTabs();
-        editor = editor.addTabToSelection(0, firstTabId);
-        editor = editor.addTabToSelection(1, secondTabId);
-        NewTabGroupDialogFacility<RegularTabSwitcherStation> dialog =
-                editor.openAppMenuWithEditor().groupTabs();
-        dialog = dialog.inputName(tabGroupTitle);
-        dialog.pressDone();
+        Journeys.mergeTabsToNewGroup(tabSwitcher, List.of(firstTab, secondTab), tabGroupTitle);
 
         TabSwitcherSearchStation tabSwitcherSearchStation =
                 tabSwitcher.selectTabGroupsPane().openTabGroupsPaneSearch();
@@ -502,11 +476,13 @@ public class TabSwitcherSearchTest {
                                 mTestServer.getURL("/chrome/test/data/android/navigate/one.html"));
         BookmarkTestUtil.waitForBookmarkModelLoaded();
 
-        // Click star button to bookmark the current tab.
-        MenuUtils.invokeCustomMenuActionSync(
-                InstrumentationRegistry.getInstrumentation(),
-                mCtaTestRule.getActivity(),
-                R.id.bookmark_this_page_id);
+        Tab tab = openPage.getTab();
+        runOnUiThreadBlocking(
+                () -> {
+                    BookmarkModel model = BookmarkModel.getForProfile(tab.getProfile());
+                    model.addBookmark(
+                            model.getDefaultBookmarkFolder(), 0, tab.getTitle(), tab.getUrl());
+                });
 
         TabSwitcherSearchStation tabSwitcherSearchStation =
                 openPage.loadWebPageProgrammatically(

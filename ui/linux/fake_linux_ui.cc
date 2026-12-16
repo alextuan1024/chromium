@@ -106,15 +106,11 @@ void FakeLinuxUi::SetColorScheme(std::optional<bool> prefer_dark) {}
 
 void FakeLinuxUi::SetAccentColor(std::optional<SkColor> accent_color) {}
 
+void FakeLinuxUi::SetHighContrast(bool high_contrast) {}
+
 bool FakeLinuxUi::AnimationsEnabled() const {
   return true;
 }
-
-void FakeLinuxUi::AddWindowButtonOrderObserver(
-    ui::WindowButtonOrderObserver* observer) {}
-
-void FakeLinuxUi::RemoveWindowButtonOrderObserver(
-    ui::WindowButtonOrderObserver* observer) {}
 
 std::unique_ptr<ui::NavButtonProvider> FakeLinuxUi::CreateNavButtonProvider(
     ui::FrameType type) {
@@ -126,10 +122,6 @@ ui::WindowFrameProvider* FakeLinuxUi::GetWindowFrameProvider(FrameType type,
                                                              bool tiled,
                                                              bool maximized) {
   return nullptr;
-}
-
-base::flat_map<std::string, std::string> FakeLinuxUi::GetKeyboardLayoutMap() {
-  return base::flat_map<std::string, std::string>();
 }
 
 std::string FakeLinuxUi::GetCursorThemeName() {

@@ -22,12 +22,12 @@ import '../settings_page/settings_subpage.js';
 // <if expr="not is_chromeos">
 import './sync_account_control.js';
 
+import type {CrDialogElement} from '//resources/cr_elements/cr_dialog/cr_dialog.js';
 // </if>
 
-import type {CrDialogElement} from '//resources/cr_elements/cr_dialog/cr_dialog.js';
 import type {CrInputElement} from '//resources/cr_elements/cr_input/cr_input.js';
 import {WebUiListenerMixinLit} from '//resources/cr_elements/web_ui_listener_mixin_lit.js';
-import {assert, assertNotReached} from '//resources/js/assert.js';
+import {assert, assertNotReachedCase} from '//resources/js/assert.js';
 import {focusWithoutInk} from '//resources/js/focus_without_ink.js';
 import {CrLitElement} from '//resources/lit/v3_0/lit.rollup.js';
 import type {PropertyValues} from '//resources/lit/v3_0/lit.rollup.js';
@@ -127,13 +127,11 @@ export class SettingsSyncPageElement extends SettingsSyncPageElementBase {
 
       existingPassphraseLabel_: {type: String},
 
-      mayShowLinkedGoogleServicesSetting_: {type: Boolean},
-
       personalizationCollapseExpanded_: {type: Boolean},
     };
   }
 
-  accessor focusConfig: FocusConfig;
+  accessor focusConfig: FocusConfig|undefined;
   private accessor pageStatus_: PageStatus = PageStatus.CONFIGURE;
   accessor syncPrefs: SyncPrefs|null = null;
   protected accessor syncStatus_:
@@ -146,7 +144,7 @@ export class SettingsSyncPageElement extends SettingsSyncPageElementBase {
   private accessor signedIn_: boolean = true;
   protected accessor syncDisabledByAdmin_: boolean = false;
   protected accessor syncSectionDisabled_: boolean = false;
-  protected accessor mayShowLinkedGoogleServicesSetting_: boolean =
+  protected readonly mayShowLinkedGoogleServicesSetting_: boolean =
       loadTimeData.getBoolean('mayShowLinkedGoogleServicesSetting');
   protected accessor personalizationCollapseExpanded_: boolean = false;
 
@@ -162,9 +160,10 @@ export class SettingsSyncPageElement extends SettingsSyncPageElementBase {
       MetricsBrowserProxyImpl.getInstance();
   private syncBrowserProxy_: SyncBrowserProxy =
       SyncBrowserProxyImpl.getInstance();
-  private collapsibleSectionsInitialized_: boolean;
   private didAbort_: boolean;
-  private setupCancelConfirmed_: boolean;
+  // <if expr="not is_chromeos">
+  private setupCancelConfirmed_: boolean = false;
+  // </if>
   private beforeunloadCallback_: ((e: Event) => void)|null;
   private unloadCallback_: (() => void)|null;
 
@@ -191,20 +190,9 @@ export class SettingsSyncPageElement extends SettingsSyncPageElementBase {
     this.unloadCallback_ = null;
 
     /**
-     * Whether the initial layout for collapsible sections has been computed. It
-     * is computed only once; the first time the sync status is updated.
-     */
-    this.collapsibleSectionsInitialized_ = false;
-
-    /**
      * Whether the user decided to abort sync.
      */
     this.didAbort_ = true;
-
-    /**
-     * Whether the user confirmed the cancellation of sync.
-     */
-    this.setupCancelConfirmed_ = false;
   }
 
   override connectedCallback() {
@@ -289,7 +277,7 @@ export class SettingsSyncPageElement extends SettingsSyncPageElementBase {
     if (Router.getInstance().getCurrentRoute() === routes.SYNC &&
         !this.shouldShowSyncPage_()) {
       this.onNavigateAwayFromPage_();
-      Router.getInstance().navigateTo(routes.PEOPLE);
+      Router.getInstance().navigateTo(routes.SYNC.parent!);
     }
   }
 
@@ -307,18 +295,23 @@ export class SettingsSyncPageElement extends SettingsSyncPageElementBase {
     return this.syncStatus_.signedInState === SignedInState.SYNCING;
   }
 
+  // LINT.IfChange(ComputeSyncSectionDisabled)
   private computeSyncSectionDisabled_(): boolean {
     return this.syncStatus_.signedInState !== SignedInState.SYNCING ||
         !!this.syncStatus_.disabled ||
         (!!this.syncStatus_.hasError &&
          !shouldShowSyncTogglesForStatusAction(this.syncStatus_.statusAction));
   }
+  // LINT.ThenChange(//chrome/browser/ui/webui/settings/search/people_section.cc:SyncControlsVisibility)
 
   private computeSyncDisabledByAdmin_(): boolean {
     return !!this.syncStatus_.managed;
   }
 
   private onFocusConfigChange_() {
+    if (!this.focusConfig) {
+      return;
+    }
     this.focusConfig.set(
         Router.getInstance().getRoutes().SYNC_ADVANCED.path, () => {
           const toFocus =
@@ -364,7 +357,7 @@ export class SettingsSyncPageElement extends SettingsSyncPageElementBase {
       if (!this.shouldShowSyncPage_()) {
         this.onNavigateAwayFromPage_();
         if (router.getCurrentRoute() === router.getRoutes().SYNC) {
-          Router.getInstance().navigateTo(routes.PEOPLE);
+          Router.getInstance().navigateTo(routes.SYNC.parent!);
         }
         return;
       }
@@ -418,8 +411,6 @@ export class SettingsSyncPageElement extends SettingsSyncPageElementBase {
     if (this.beforeunloadCallback_) {
       return;
     }
-
-    this.collapsibleSectionsInitialized_ = false;
 
     // Display loading page until the settings have been retrieved.
     this.pageStatus_ = PageStatus.SPINNER;
@@ -574,9 +565,10 @@ export class SettingsSyncPageElement extends SettingsSyncPageElementBase {
 
   private submitExistingPassphrase_() {
     this.syncBrowserProxy_.setDecryptionPassphrase(this.existingPassphrase_)
-        .then(
-            sucessfullySet => this.handlePageStatusChanged_(
-                this.computePageStatusAfterPassphraseChange_(sucessfullySet)));
+        .then(sucessfullySet => {
+          this.handlePageStatusChanged_(
+              this.computePageStatusAfterPassphraseChange_(sucessfullySet));
+        });
 
     this.existingPassphrase_ = '';
   }
@@ -611,7 +603,7 @@ export class SettingsSyncPageElement extends SettingsSyncPageElementBase {
         return;
       case PageStatus.DONE:
         if (router.getCurrentRoute() === router.getRoutes().SYNC) {
-          router.navigateTo(router.getRoutes().PEOPLE);
+          router.navigateTo(router.getRoutes().SYNC.parent!);
         }
         return;
       case PageStatus.PASSPHRASE_FAILED:
@@ -624,15 +616,7 @@ export class SettingsSyncPageElement extends SettingsSyncPageElementBase {
         }
         return;
       default:
-        assertNotReached();
-    }
-  }
-
-  private onLearnMoreClick_(event: Event) {
-    if ((event.target as HTMLElement).tagName === 'A') {
-      // Stop the propagation of events, so that clicking on links inside
-      // checkboxes or radio buttons won't change the value.
-      event.stopPropagation();
+        assertNotReachedCase(pageStatus);
     }
   }
 

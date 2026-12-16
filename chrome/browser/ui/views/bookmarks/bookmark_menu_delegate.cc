@@ -370,8 +370,10 @@ void BookmarkMenuDelegate::ExecuteCommand(int id, int mouse_event_flags) {
   std::vector<raw_ptr<const BookmarkNode, DanglingUntriaged>> selection =
       menu_id_to_node_map_.find(id)->second.GetUnderlyingNodes(
           GetBookmarkMergedSurfaceService());
-  bookmarks::OpenAllIfAllowed(browser_, selection, initial_disposition,
-                              context);
+  bookmarks::OpenAllIfAllowed(
+      browser_,
+      std::vector<const BookmarkNode*>(selection.begin(), selection.end()),
+      initial_disposition, context);
 }
 
 bool BookmarkMenuDelegate::ShouldExecuteCommandWithoutClosingMenu(
@@ -541,8 +543,7 @@ void BookmarkMenuDelegate::RunContextMenuAt(
   auto* bookmark_model = BookmarkModelFactory::GetForBrowserContext(profile_);
   std::vector<raw_ptr<const bookmarks::BookmarkNode, DanglingUntriaged>> nodes;
   for (int64_t node_id : node_ids) {
-    const BookmarkNode* node =
-        bookmarks::GetBookmarkNodeByID(bookmark_model, node_id);
+    const BookmarkNode* node = bookmark_model->GetNodeById(node_id);
     if (node) {
       nodes.push_back(node);
     }

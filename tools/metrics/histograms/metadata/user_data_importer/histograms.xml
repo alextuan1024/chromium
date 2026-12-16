@@ -70,6 +70,18 @@ chromium-metrics-reviews@google.com.
   <token key="ImportSource" variants="ImportSource"/>
 </histogram>
 
+<histogram name="UserDataImporter.{ImportSource}.History.Error"
+    enum="UserDataImportHistoryError" expires_after="2027-06-04">
+  <owner>pabouchard@google.com</owner>
+  <owner>bling-transactions@google.com</owner>
+  <summary>
+    Records the specific error encountered when preparing or parsing history.
+    This is independent of other data types; it's possible for this to fail but
+    another data type to subsequently be imported.
+  </summary>
+  <token key="ImportSource" variants="ImportSource"/>
+</histogram>
+
 <histogram name="UserDataImporter.{ImportSource}.Passwords.Error"
     enum="UserDataImportPasswordsError" expires_after="2027-02-25">
   <owner>tmartino@chromium.org</owner>
@@ -108,7 +120,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="UserDataImporter.{ImportSource}.TotalFileSize" units="KB"
-    expires_after="2027-02-25">
+    expires_after="2027-06-13">
   <owner>tmartino@chromium.org</owner>
   <owner>bling-transactions@google.com</owner>
   <summary>
@@ -119,7 +131,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="UserDataImporter.{ImportSource}.{ImportDataType}.FileSize"
-    units="KB" expires_after="2027-02-25">
+    units="KB" expires_after="2027-06-13">
   <owner>tmartino@chromium.org</owner>
   <owner>bling-transactions@google.com</owner>
   <summary>
@@ -168,7 +180,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="UserDataImporter.{ImportSource}.{ImportDataType}.ImportedCount"
-    units="count" expires_after="2027-02-25">
+    units="count" expires_after="2027-05-23">
   <owner>fsenra@google.com</owner>
   <owner>treib@chromium.org</owner>
   <summary>
@@ -180,7 +192,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="UserDataImporter.{ImportSource}.{ImportDataType}.Outcome"
-    enum="UserDataImportOutcome" expires_after="2027-02-25">
+    enum="UserDataImportOutcome" expires_after="2027-05-23">
   <owner>tmartino@chromium.org</owner>
   <owner>bling-transactions@google.com</owner>
   <summary>
@@ -192,7 +204,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="UserDataImporter.{ImportSource}.{ImportDataType}.PreparedCount"
-    units="items" expires_after="2027-02-25">
+    units="items" expires_after="2027-05-23">
   <owner>tmartino@chromium.org</owner>
   <owner>bling-transactions@google.com</owner>
   <summary>

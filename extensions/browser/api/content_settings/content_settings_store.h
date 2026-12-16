@@ -100,6 +100,9 @@ class ContentSettingsStore
       ChromeSettingScope scope,
       ContentSettingsType content_type);
 
+  // Clears all incognito session-only content settings for all extensions.
+  void ClearAllIncognitoSessionOnlySettings();
+
   // Serializes all content settings set by the extension with ID `extension_id`
   // and returns them as a list of Values.
   base::ListValue GetSettingsForExtension(const ExtensionId& extension_id,
@@ -113,7 +116,9 @@ class ContentSettingsStore
 
   // //////////////////////////////////////////////////////////////////////////
 
-  // Registers the time when an extension `ext_id` is installed.
+  // Registers the time when an extension `ext_id` is installed. New entries
+  // default to incognito access disabled until `SetExtensionIncognitoState()`
+  // enables it.
   void RegisterExtension(const std::string& ext_id,
                          const base::Time& install_time,
                          bool is_enabled);
@@ -124,6 +129,11 @@ class ContentSettingsStore
   // Hides or makes the extension content settings of the specified extension
   // visible.
   void SetExtensionState(const std::string& ext_id, bool is_enabled);
+
+  // Sets whether `ext_id` is allowed in incognito. Does not change whether the
+  // extension is enabled.
+  void SetExtensionIncognitoState(const std::string& ext_id,
+                                  bool is_incognito_enabled);
 
   // Adds `observer`. This method should only be called on the UI thread.
   void AddObserver(Observer* observer);
@@ -159,6 +169,8 @@ class ContentSettingsStore
       EXCLUSIVE_LOCKS_REQUIRED(lock_);
   ExtensionEntries::iterator FindIterator(const std::string& ext_id)
       EXCLUSIVE_LOCKS_REQUIRED(lock_);
+
+  static bool HasIncognitoSettings(const ExtensionEntry& entry);
 
   void ShouldNotifyForEntry(const ExtensionEntry& entry,
                             bool* notify,

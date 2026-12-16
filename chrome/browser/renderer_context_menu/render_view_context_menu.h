@@ -96,6 +96,10 @@ namespace ui {
 class DataTransferEndpoint;
 }
 
+namespace url {
+class Origin;
+}  // namespace url
+
 #if BUILDFLAG(IS_CHROMEOS)
 namespace ash {
 class SystemWebAppDelegate;
@@ -164,6 +168,7 @@ class RenderViewContextMenu
   ui::ImageModel GetIconForCommandId(int command_id) const override;
   void AddSpellCheckServiceItem(bool is_checked) override;
   void AddAccessibilityLabelsServiceItem(bool is_checked) override;
+  bool CanSendEditCommandToSourceFrame() const override;
 
   // Registers a one-time callback that will be called the next time a context
   // menu is shown.
@@ -437,6 +442,7 @@ class RenderViewContextMenu
   bool IsVideoFrameItemEnabled(int id) const;
 
   // Command execution functions.
+  void ExecReloadFrame();
   void ExecOpenWebApp();
   void ExecProtocolHandler(int event_flags, int handler_index);
   void ExecOpenLinkInProfile(int profile_index);
@@ -495,6 +501,10 @@ class RenderViewContextMenu
   // the original page being distilled.
   content::WebContents* GetWebContentsForDataControls() const;
 
+  // Returns the initiator origin for navigations opened from this menu,
+  // sanitizing extension precursor origins when the menu was opened inside a
+  // dedicated PDF process.
+  url::Origin GetInitiatorOrigin() const;
 
   // Returns a list of registered ProtocolHandlers that can handle the clicked
   // on URL.
@@ -554,6 +564,17 @@ class RenderViewContextMenu
   // Shows the standalone clipboard history menu. `event_flags` describes the
   // event that caused the menu to show.
   void ShowClipboardHistoryMenu(int event_flags);
+
+  // Pastes the clipboard history item specified by `item_id`. `event_flags`
+  // describes the event that caused the paste.
+  void PasteClipboardHistoryItem(const base::UnguessableToken& item_id,
+                                 int event_flags);
+
+  // Returns a check that Ash runs right before it delivers a clipboard history
+  // paste from this menu, so that the paste is dropped unless
+  // CanSendEditCommandToSourceFrame() still holds and the source frame's view
+  // has focus.
+  base::RepeatingCallback<bool()> CreateCanPasteCallback();
 #endif  // BUILDFLAG(IS_CHROMEOS)
 
 #if !BUILDFLAG(IS_ANDROID)
@@ -676,9 +697,15 @@ class RenderViewContextMenu
   bool glic_share_image_item_shown_ = false;
   bool glic_share_image_item_executed_ = false;
 
-  // Tracks the originating document at menu-open time so Glic actions can bail
-  // out if the tab navigated while the menu was open.
+  // The document the menu was opened on. It can go away while the menu is open.
   const content::WeakDocumentPtr source_document_at_menu_open_;
+
+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+  // Whether the context menu was opened on a document hosted in a dedicated PDF
+  // process, captured at construction in case the process exits while the menu
+  // is open.
+  const bool is_source_pdf_process_;
+#endif
 
   base::WeakPtrFactory<RenderViewContextMenu> weak_pointer_factory_{this};
 };

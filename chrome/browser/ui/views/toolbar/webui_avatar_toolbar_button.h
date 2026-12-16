@@ -66,6 +66,7 @@ class WebUIAvatarToolbarButton : public AvatarToolbarButtonInterface {
           explicit_action,
       bool should_announce) override;
   bool HasExplicitButtonState() const override;
+  bool HasActivePromo() const override;
   bool IsReadyForIPH() const override;
 
   void ClearActiveStateForTesting() override;
@@ -83,6 +84,16 @@ class WebUIAvatarToolbarButton : public AvatarToolbarButtonInterface {
   // Called when the toolbar state's `controls_appear_inactive` changes, so the
   // icon can be updated.
   void OnControlsAppearInactiveChanged();
+
+  // Returns the horizontal width in DIPs to reserve for `<avatar-button>` in
+  // the toolbar (including expanded inline margins when labeled), or 0 if the
+  // avatar button is disabled or hidden for the current profile.
+  //
+  // Label text width is measured via `gfx::GetStringWidth()`, which rounds up
+  // to the nearest integer DIP, so when a label is shown the returned width is
+  // an approximation that may be slightly larger than `<avatar-button>`'s
+  // rendered floating-point CSS width.
+  int GetWidth() const;
 
  private:
   // Used by tests to access the private state_manager_ for verification and
@@ -129,6 +140,7 @@ class WebUIAvatarToolbarButton : public AvatarToolbarButtonInterface {
   base::CallbackListSubscription button_shown_subscription_;
 
   toolbar_ui_api::IconHandle avatar_icon_handle_;
+  toolbar_ui_api::IconHandle avatar_hovered_icon_handle_;
 
   base::WeakPtrFactory<WebUIAvatarToolbarButton> weak_ptr_factory_{this};
 };

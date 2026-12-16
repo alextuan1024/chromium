@@ -10,7 +10,6 @@ source_set("android") {
     "accessory_sheet_data.h",
     "accessory_sheet_enums.h",
     "address_accessory_controller.h",
-    "at_memory_accessory_controller.h",
     "manual_filling_controller.h",
     "password_accessory_controller.h",
     "payment_method_accessory_controller.h",
@@ -32,8 +31,6 @@ source_set("impl") {
     "accessory_sheet_data.cc",
     "address_accessory_controller_impl.cc",
     "address_accessory_controller_impl.h",
-    "at_memory_accessory_controller_impl.cc",
-    "at_memory_accessory_controller_impl.h",
     "manual_filling_controller_impl.cc",
     "manual_filling_controller_impl.h",
     "manual_filling_utils.cc",
@@ -64,6 +61,15 @@ source_set("impl") {
   ]
 }
 
+source_set("test_support") {
+  testonly = true
+  sources = [ "payment_method_accessory_controller_impl_test_api.h" ]
+  public_deps = [
+    ":impl",
+    "//base",
+  ]
+}
+
 source_set("unit_tests") {
   testonly = true
   sources = [
@@ -74,6 +80,7 @@ source_set("unit_tests") {
   ]
   deps = [
     ":impl",
+    ":test_support",
     "../test_utils/android",
     "//base",
     "//chrome/app:generated_resources_grit",

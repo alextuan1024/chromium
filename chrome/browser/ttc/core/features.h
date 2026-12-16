@@ -29,23 +29,6 @@ inline constexpr base::FeatureParam<base::TimeDelta>
     kPlaybackStatusReportInterval{&kTtc, "playback_status_report_interval",
                                   base::Milliseconds(200)};
 
-enum class TtcPageContentMode {
-  kDefault,
-  kActionable,
-};
-
-// "default" here refers to APC default. Actionable is the Ttc's default fetch
-// mode.
-inline constexpr base::FeatureParam<TtcPageContentMode>::Option
-    kTtcPageContentModeOptions[] = {
-        {TtcPageContentMode::kDefault, "default"},
-        {TtcPageContentMode::kActionable, "actionable"},
-};
-
-inline constexpr base::FeatureParam<TtcPageContentMode> kTtcPageContentMode{
-    &kTtc, "apc_mode", TtcPageContentMode::kActionable,
-    &kTtcPageContentModeOptions};
-
 // Enables the first run experience feature for TTC. While FRE is under
 // development, this is used to hide the unfinished FRE. Once FRE is complete,
 // this can be used to suppress the feature in tests.
@@ -55,8 +38,13 @@ BASE_DECLARE_FEATURE(kTtcFre);
 // (pipeline health, timeline, tool calls, problems and audio) for debugging.
 BASE_DECLARE_FEATURE(kTtcDebugTools);
 
+// Records the session's actor journal trace in memory so it can be downloaded
+// from the UI after an issue manifests. Enabled by default on dogfood clients
+// unless explicitly overridden.
+BASE_DECLARE_FEATURE(kTtcInMemoryJournal);
+
 // Enables Human-on-the-Loop (HOTL) local user confirmation before executing
-// click_element tool actions.
+// click tool actions.
 BASE_DECLARE_FEATURE(kTtcHotlClickConfirmation);
 
 // Finch-configurable timeout waiting for the user to respond to a HOTL
@@ -64,45 +52,60 @@ BASE_DECLARE_FEATURE(kTtcHotlClickConfirmation);
 inline constexpr base::FeatureParam<base::TimeDelta> kHotlConfirmationTimeout{
     &kTtcHotlClickConfirmation, "confirmation_timeout", base::Seconds(10)};
 
-// Offers the model a get_pointer tool that resolves where the user's pointer
-// has been during their turn, so "what is this?" can be answered. Design:
-// go/ttc-get-pointer.
-BASE_DECLARE_FEATURE(kTtcGetPointer);
+// Finch-configurable maximum time to let already-queued model playback finish
+// draining before flushing it and routing microphone audio to the HOTL speech
+// recognizer.
+inline constexpr base::FeatureParam<base::TimeDelta> kHotlPlaybackDrainTimeout{
+    &kTtcHotlClickConfirmation, "playback_drain_timeout", base::Seconds(2)};
 
-// Thresholds for resolving where the user pointed; see PointerTracker::Config.
-inline constexpr base::FeatureParam<double> kTtcGetPointerDwellRadiusDip{
-    &kTtcGetPointer, "dwell_radius_dip", 12.0};
+// Finch-configurable delay after queued playback drains or flushes before
+// routing microphone frames to the HOTL speech recognizer, covering output
+// latency and in-flight capture chunks.
 inline constexpr base::FeatureParam<base::TimeDelta>
-    kTtcGetPointerMinDwellDuration{&kTtcGetPointer, "min_dwell_duration",
-                                   base::Milliseconds(300)};
-inline constexpr base::FeatureParam<base::TimeDelta>
-    kTtcGetPointerPreTurnLookback{&kTtcGetPointer, "pre_turn_lookback",
-                                  base::Seconds(1)};
-inline constexpr base::FeatureParam<base::TimeDelta> kTtcGetPointerIdleLimit{
-    &kTtcGetPointer, "idle_limit", base::Seconds(15)};
-// The most locations get_pointer reports; more than one serves "compare this
-// with that".
-inline constexpr base::FeatureParam<int> kTtcGetPointerMaxResults{
-    &kTtcGetPointer, "max_results", 1};
-// Whether get_pointer reports the DOM node and document ids of the elements
-// it describes. Off until the server maps them to the node ids that the model
-// knows: until then the model would mistake a DOM node id for one of those
-// and act on another element.
-inline constexpr base::FeatureParam<bool> kTtcGetPointerIncludeNodeIdentity{
-    &kTtcGetPointer, "include_node_identity", false};
-// How long get_pointer waits for the page to be captured before it gives up.
-inline constexpr base::FeatureParam<base::TimeDelta>
-    kTtcGetPointerCaptureTimeout{&kTtcGetPointer, "capture_timeout",
-                                 base::Seconds(3)};
-// Whether get_pointer answers with the text the user has selected when they
-// are not pointing at anything, e.g. on a tablet, where there is no pointer.
-inline constexpr base::FeatureParam<bool> kTtcGetPointerUseSelection{
-    &kTtcGetPointer, "use_selection", false};
-// Whether get_pointer briefly marks, on the page, where it took the user to be
-// pointing, so that they can see what the answer is about. Does nothing on
-// Android yet.
-inline constexpr base::FeatureParam<bool> kTtcGetPointerShowMark{
-    &kTtcGetPointer, "show_mark", false};
+    kHotlPlaybackDrainTailGuard{&kTtcHotlClickConfirmation,
+                                "playback_drain_tail_guard",
+                                base::Milliseconds(250)};
+
+// Warns the user with a toast when the system output is muted or very quiet,
+// so that they know why they don't hear the model. Only ChromeOS reads the
+// output volume so far; other platforms never warn.
+BASE_DECLARE_FEATURE(kTtcSpeakerVolumeWarning);
+
+// Output volume percent [0, 100] at or below which the volume counts as low.
+// Values <= 0 disable the low-volume warning.
+inline constexpr base::FeatureParam<int> kTtcSpeakerVolumeMinPercent{
+    &kTtcSpeakerVolumeWarning, "min_volume_percent", 20};
+
+// Extra percentage points above `min_volume_percent` that volume must exceed
+// before the low-volume warning re-arms, suppressing jitter around the
+// threshold. Negative values are clamped to 0.
+inline constexpr base::FeatureParam<int>
+    kTtcSpeakerVolumeResetHysteresisPercent{&kTtcSpeakerVolumeWarning,
+                                            "reset_hysteresis_percent", 5};
+
+// Enables a hold-to-speak shortcut during TTC sessions (see
+// prefs::kTtcHoldToSpeakShortcut): holding it turns the microphone on, and
+// releasing it turns the microphone off.
+BASE_DECLARE_FEATURE(kTtcHoldToSpeak);
+
+// Finch-configurable time the hold-to-speak shortcut must be held before the
+// microphone turns on, so that brief or accidental presses are ignored.
+// Desktop only: on Android the shortcut is push to talk, and turns the
+// microphone on as soon as it is pressed.
+inline constexpr base::FeatureParam<base::TimeDelta> kTtcHoldToSpeakThreshold{
+    &kTtcHoldToSpeak, "hold_threshold", base::Milliseconds(250)};
+
+// Validates model-supplied URLs in ToolController::OpenUrl to block data
+// exfiltration and top-domain impersonation.
+BASE_DECLARE_FEATURE(kTtcOpenUrlValidation);
+
+// Enables the `get_screenshot` tool for TTC.
+// TODO(b/592436054): Re-enable by default once follow-up work lands.
+BASE_DECLARE_FEATURE(kTtcGetScreenshot);
+
+// Ducks playing Chrome tab audio via MediaSession AudioFocusManager while the
+// model is speaking on Desktop.
+BASE_DECLARE_FEATURE(kTtcAudioDucking);
 
 }  // namespace ttc
 

@@ -137,7 +137,6 @@ struct GL_EXPORT VulkanPhysicalDeviceProperties {
 GL_EXPORT BASE_DECLARE_FEATURE(kDCompDebugVisualization);
 GL_EXPORT BASE_DECLARE_FEATURE(kDCompTripleBufferVideoSwapChain);
 GL_EXPORT BASE_DECLARE_FEATURE(kDirectCompositionSoftwareOverlays);
-GL_EXPORT BASE_DECLARE_FEATURE(kDirectCompositionLetterboxVideoOptimization);
 GL_EXPORT BASE_DECLARE_FEATURE(kDirectCompositionUnlimitedOverlays);
 GL_EXPORT BASE_DECLARE_FEATURE(kDesktopPlaneRemovalForMFFullScreenLetterbox);
 #if BUILDFLAG(IS_WIN)
@@ -154,9 +153,7 @@ extern const GL_EXPORT base::FeatureParam<DCLayerTree2Mode>
     kDCLayerTree2ModeParam;
 #endif
 GL_EXPORT BASE_DECLARE_FEATURE(kEGLDualGPURendering);
-GL_EXPORT BASE_DECLARE_FEATURE(kIntelVpSuperResolution);
 GL_EXPORT BASE_DECLARE_FEATURE(kDefaultANGLEVulkan);
-GL_EXPORT BASE_DECLARE_FEATURE(kTrackCurrentShaders);
 GL_EXPORT BASE_DECLARE_FEATURE(kVulkanFromANGLE);
 GL_EXPORT BASE_DECLARE_FEATURE(kDXGIWaitableSwapChain);
 GL_EXPORT BASE_DECLARE_FEATURE(kGpuVsync);
@@ -170,6 +167,16 @@ GL_EXPORT bool IsDefaultANGLEVulkan();
 GL_EXPORT bool IsUsingVulkan();
 GL_EXPORT bool CheckVulkanCompatibilities(
     const VulkanPhysicalDeviceProperties& device_properties);
+
+#if BUILDFLAG(ENABLE_VULKAN)
+// Reconstructs raw VkPhysicalDeviceProperties::driverVersion from ANGLE's
+// vendor-parsed VersionInfo fields. Exposed for unit testing.
+GL_EXPORT uint32_t ReconstructVulkanDriverVersionForTesting(uint32_t vendor_id,
+                                                            uint32_t major,
+                                                            uint32_t minor,
+                                                            uint32_t sub_minor,
+                                                            uint32_t patch);
+#endif  // BUILDFLAG(ENABLE_VULKAN)
 
 GL_EXPORT bool SupportsEGLDualGPURendering();
 

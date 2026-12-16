@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+import {assertNotReachedCase} from '//resources/js/assert.js';
 import type {BitmapMappedFromTrustedProcess} from '//resources/mojo/skia/public/mojom/bitmap.mojom-webui.js';
 import type {PointF, RectF} from '//resources/mojo/ui/gfx/geometry/mojom/geometry.mojom-webui.js';
 
@@ -71,11 +72,6 @@ class SelectionOverlayBaseHandlerImpl extends SelectionOverlayBaseHandler {
         .callbackRouter.clearAllSelections.addListener(callback);
   }
 
-  addNotifyResultsPanelOpenedListener(callback: () => void): number {
-    return BrowserProxyImpl.getInstance()
-        .callbackRouter.notifyResultsPanelOpened.addListener(callback);
-  }
-
   addSetPostRegionSelectionListener(callback: (region: RectF) => void): number {
     return BrowserProxyImpl.getInstance()
         .callbackRouter.setPostRegionSelection.addListener(
@@ -114,7 +110,7 @@ class SelectionOverlayBaseHandlerImpl extends SelectionOverlayBaseHandler {
         interaction = UserAction.kRegionSelectionChange;
         break;
       default:
-        break;
+        assertNotReachedCase(source);
     }
     recordLensOverlayInteraction(INVOCATION_SOURCE, interaction);
     BrowserProxyImpl.getInstance().handler.issueLensRegionRequest(

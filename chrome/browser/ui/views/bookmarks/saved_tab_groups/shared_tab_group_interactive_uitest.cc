@@ -69,9 +69,8 @@ class SharedTabGroupInteractiveUiTest
 
   void SetUpOnMainThread() override {
     TabStripInteractiveTestMixin<InteractiveBrowserTest>::SetUpOnMainThread();
-    TabGroupSyncServiceInitializedObserver initialized_observer(
-        TabGroupSyncServiceFactory::GetForProfile(browser()->GetProfile()));
-    ASSERT_TRUE(initialized_observer.Wait());
+    ASSERT_TRUE(WaitForTabGroupSyncServiceInitialized(
+        TabGroupSyncServiceFactory::GetForProfile(browser()->GetProfile())));
   }
 
   MultiStep ShowBookmarksBar() {
@@ -419,6 +418,8 @@ IN_PROC_BROWSER_TEST_F(SharedTabGroupInteractiveUiTest,
       WaitForShow(kTabGroupEditorBubbleId),
       PressButton(kTabGroupEditorBubbleShareGroupButtonId),
       WaitForShow(kDataSharingSigninPromptDialogCancelButtonElementId),
+      // The editor bubble must not stay open above the modal dialog.
+      WaitForHide(kTabGroupEditorBubbleId),
       PressButton(kDataSharingSigninPromptDialogCancelButtonElementId),
       WaitForHide(kDataSharingSigninPromptDialogCancelButtonElementId));
 
@@ -444,6 +445,8 @@ IN_PROC_BROWSER_TEST_F(SharedTabGroupInteractiveUiTest,
       WaitForShow(kTabGroupEditorBubbleId),
       PressButton(kTabGroupEditorBubbleManageSharedGroupButtonId),
       WaitForShow(kDataSharingSigninPromptDialogCancelButtonElementId),
+      // The editor bubble must not stay open above the modal dialog.
+      WaitForHide(kTabGroupEditorBubbleId),
       PressButton(kDataSharingSigninPromptDialogCancelButtonElementId),
       WaitForHide(kDataSharingSigninPromptDialogCancelButtonElementId));
 

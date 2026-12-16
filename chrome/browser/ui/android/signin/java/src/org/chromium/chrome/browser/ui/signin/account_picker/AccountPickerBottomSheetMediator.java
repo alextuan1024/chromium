@@ -9,9 +9,6 @@ import static org.chromium.build.NullUtil.assertNonNull;
 import android.accounts.AccountManager;
 import android.app.Activity;
 import android.content.Intent;
-import android.net.Uri;
-
-import androidx.browser.customtabs.CustomTabsIntent;
 
 import org.chromium.base.Callback;
 import org.chromium.base.CallbackController;
@@ -46,9 +43,7 @@ import org.chromium.components.signin.AccountsChangeObserver;
 import org.chromium.components.signin.SigninFeatureMap;
 import org.chromium.components.signin.SigninFeatures;
 import org.chromium.components.signin.base.AccountInfo;
-import org.chromium.components.signin.base.CoreAccountInfo;
 import org.chromium.components.signin.identitymanager.IdentityManager;
-import org.chromium.components.signin.identitymanager.IdentityManager.RefreshTokensLoadingState;
 import org.chromium.components.signin.identitymanager.PrimaryAccountChangeEvent;
 import org.chromium.components.signin.metrics.AccountConsistencyPromoAction;
 import org.chromium.components.signin.metrics.SigninAccessPoint;
@@ -79,9 +74,9 @@ public class AccountPickerBottomSheetMediator
          * Sets up the management notice hosted by the {@link ViewState#CONFIRM_MANAGEMENT} screen
          * for the given account.
          *
-         * @param account The account being signed in.
+         * @param accountId The id of the account being signed in.
          */
-        void setUpManagementNoticeForAccount(CoreAccountInfo account);
+        void setUpManagementNoticeForAccount(CoreAccountId accountId);
     }
 
     private final WindowAndroid mWindowAndroid;
@@ -124,6 +119,7 @@ public class AccountPickerBottomSheetMediator
     // TODO(crbug.com/328747528): The web sign-in specific logic should be moved out of the bottom
     // sheet MVC.
     private final boolean mIsWebSignin;
+    private final SigninPreferencesManager mSigninPreferencesManager;
 
     private final PropertyObserver<PropertyKey> mModelPropertyChangedObserver;
     private final SettableNonNullObservableSupplier<Boolean> mBackPressStateChangedSupplier =
@@ -134,6 +130,7 @@ public class AccountPickerBottomSheetMediator
             WindowAndroid windowAndroid,
             IdentityManager identityManager,
             SigninManager signinManager,
+            SigninPreferencesManager signinPreferencesManager,
             @Nullable AccountPreviewDataService accountPreviewDataService,
             AccountPickerDelegate accountPickerDelegate,
             Runnable dismissBottomSheet,
@@ -163,6 +160,7 @@ public class AccountPickerBottomSheetMediator
                 windowAndroid,
                 identityManager,
                 signinManager,
+                signinPreferencesManager,
                 accountPreviewDataService,
                 accountPickerDelegate,
                 /* requestDisplayBottomSheet= */ null,
@@ -181,6 +179,7 @@ public class AccountPickerBottomSheetMediator
             WindowAndroid windowAndroid,
             IdentityManager identityManager,
             SigninManager signinManager,
+            SigninPreferencesManager signinPreferencesManager,
             @Nullable AccountPreviewDataService accountPreviewDataService,
             AccountPickerDelegate accountPickerDelegate,
             Runnable requestDisplayBottomSheet,
@@ -194,6 +193,7 @@ public class AccountPickerBottomSheetMediator
                 windowAndroid,
                 identityManager,
                 signinManager,
+                signinPreferencesManager,
                 accountPreviewDataService,
                 accountPickerDelegate,
                 requestDisplayBottomSheet,
@@ -212,6 +212,7 @@ public class AccountPickerBottomSheetMediator
             WindowAndroid windowAndroid,
             IdentityManager identityManager,
             SigninManager signinManager,
+            SigninPreferencesManager signinPreferencesManager,
             @Nullable AccountPreviewDataService accountPreviewDataService,
             AccountPickerDelegate accountPickerDelegate,
             @Nullable Runnable requestDisplayBottomSheet,
@@ -238,15 +239,15 @@ public class AccountPickerBottomSheetMediator
         mDeviceLockActivityLauncher = deviceLockActivityLauncher;
         mInitialViewState = initialViewState;
         mIsWebSignin = isWebSignin;
+        mSigninPreferencesManager = signinPreferencesManager;
         mSigninAccessPoint = signinAccessPoint;
-        mDismissalLogger = new AccountPickerDismissalLogger(mSigninAccessPoint, mIsWebSignin);
+        mIsSeamlessSignin = launchMode == AccountPickerLaunchMode.SEAMLESS_SIGNIN;
 
         mAccountManagerFacade = AccountManagerFacadeProvider.getInstance();
 
         switch (launchMode) {
             case AccountPickerLaunchMode.CHOOSE_ACCOUNT:
             case AccountPickerLaunchMode.DEFAULT:
-                mIsSeamlessSignin = false;
                 mModel =
                         AccountPickerBottomSheetProperties.createModel(
                                 this::onSelectedAccountClicked,
@@ -264,7 +265,6 @@ public class AccountPickerBottomSheetMediator
                 assert requestDisplayBottomSheet != null
                         : "Seamless sign-in requires a display request callback.";
                 assert accountId != null : "Seamless sign-in requires an initial account ID.";
-                mIsSeamlessSignin = true;
                 mModel =
                         AccountPickerBottomSheetProperties.createModelForSeamlessSignin(
                                 this::onContinueAsClicked,
@@ -279,6 +279,13 @@ public class AccountPickerBottomSheetMediator
                 throw new IllegalStateException(
                         "All values of AccountPickerLaunchMode should be handled.");
         }
+
+        mDismissalLogger =
+                new AccountPickerDismissalLogger(
+                        mSigninAccessPoint,
+                        mIsWebSignin,
+                        mSigninPreferencesManager,
+                        this::isAccountPickerShown);
 
         mModelPropertyChangedObserver =
                 (source, propertyKey) -> {
@@ -313,6 +320,12 @@ public class AccountPickerBottomSheetMediator
     /** Implements {@link AccountPickerCoordinator.Listener}. */
     @Override
     public void addAccount() {
+        SigninMetricsUtils.logSigninFunnelEvent(
+                mSigninAccessPoint, SigninFunnelEvent.ACCOUNT_PICKER_ADD_ACCOUNT_CLICKED);
+        startAddAccountFlow();
+    }
+
+    private void startAddAccountFlow() {
         assert !mIsSeamlessSignin
                 : "Adding an account is not supported in the seamless sign-in flow.";
         SigninMetricsUtils.logAccountConsistencyPromoAction(
@@ -339,8 +352,9 @@ public class AccountPickerBottomSheetMediator
                 intent -> {
                     if (intent == null) {
                         // AccountManagerFacade couldn't create intent, use SigninUtils to open
-                        // settings instead.
-                        SigninUtils.openSettingsForAllAccounts(mActivity);
+                        // settings instead, unless the device doesn't allow adding accounts.
+                        SigninUtils.openDeviceSettingsForAllAccountsUnlessBlocked(
+                                mActivity, mSigninManager);
                         return;
                     }
 
@@ -381,6 +395,10 @@ public class AccountPickerBottomSheetMediator
     @Override
     public boolean onBackPressed() {
         if (shouldHandleBackPress()) {
+            if (isAccountPickerShown()) {
+                SigninMetricsUtils.logSigninFunnelEvent(
+                        mSigninAccessPoint, SigninFunnelEvent.ACCOUNT_PICKER_DISMISSED);
+            }
             mModel.set(AccountPickerBottomSheetProperties.VIEW_STATE, mInitialViewState);
             return true;
         }
@@ -471,13 +489,7 @@ public class AccountPickerBottomSheetMediator
     /** Implements {@link EnterpriseSignalsDisclaimerCoordinator.Delegate}. */
     @Override
     public void showInfoPage(String url) {
-        assert url.startsWith("https://") : "URL must start with https://";
-        // Open the page in a Chrome custom tab on top of the sign-in UI, so that the user can
-        // return to the management notice after reading it.
-        CustomTabsIntent customTabsIntent =
-                new CustomTabsIntent.Builder().setShowTitle(true).build();
-        customTabsIntent.intent.setPackage(mActivity.getPackageName());
-        customTabsIntent.launchUrl(mActivity, Uri.parse(url));
+        SigninUtils.showInfoPage(mActivity, url);
     }
 
     /** Implements {@link EnterpriseSignalsDisclaimerCoordinator.Delegate}. */
@@ -505,6 +517,12 @@ public class AccountPickerBottomSheetMediator
         return mModel;
     }
 
+    /** Returns whether the expanded account picker list is currently shown. */
+    boolean isAccountPickerShown() {
+        return mModel.get(AccountPickerBottomSheetProperties.VIEW_STATE)
+                == ViewState.EXPANDED_ACCOUNT_LIST;
+    }
+
     void destroy() {
         mCallbackController.destroy();
         mAccountPickerDelegate.onAccountPickerDestroy();
@@ -523,9 +541,7 @@ public class AccountPickerBottomSheetMediator
             return false;
         }
         boolean hasExpandedAccountList =
-                mModel.get(AccountPickerBottomSheetProperties.VIEW_STATE)
-                                == ViewState.EXPANDED_ACCOUNT_LIST
-                        && mInitialViewState != ViewState.EXPANDED_ACCOUNT_LIST;
+                isAccountPickerShown() && mInitialViewState != ViewState.EXPANDED_ACCOUNT_LIST;
         boolean isOnConfirmManagement =
                 mModel.get(AccountPickerBottomSheetProperties.VIEW_STATE)
                         == ViewState.CONFIRM_MANAGEMENT;
@@ -547,10 +563,12 @@ public class AccountPickerBottomSheetMediator
             return;
         }
 
-        if (accountId != null) {
-            mDefaultAccount =
-                    assertNonNull(AccountUtils.findAccountByAccountId(accounts, accountId));
+        @Nullable AccountInfo requestedAccount =
+                accountId == null ? null : AccountUtils.findAccountByAccountId(accounts, accountId);
+        if (requestedAccount != null) {
+            mDefaultAccount = requestedAccount;
         } else {
+            // Also reached if the requested account is signed in to another profile.
             AccountPreviewPreference preference = getValidAccountPreference(accounts);
             if (preference != null) {
                 mDefaultAccount =
@@ -566,7 +584,10 @@ public class AccountPickerBottomSheetMediator
         mModel.set(AccountPickerBottomSheetProperties.VIEW_STATE, mInitialViewState);
     }
 
-    /** Logs that the bottom sheet was shown with or without accounts in the sign-in funnel. */
+    /**
+     * Logs that the bottom sheet was shown with or without accounts, or with the account list
+     * expanded, in the sign-in funnel.
+     */
     private void logBottomSheetShown() {
         if (mInitializedWithNoAccount) {
             SigninMetricsUtils.logSigninFunnelEvent(
@@ -574,6 +595,9 @@ public class AccountPickerBottomSheetMediator
         } else if (mInitialViewState == ViewState.COLLAPSED_ACCOUNT_LIST) {
             SigninMetricsUtils.logSigninFunnelEvent(
                     mSigninAccessPoint, SigninFunnelEvent.BOTTOM_SHEET_SHOWN_WITH_ACCOUNT);
+        } else if (mInitialViewState == ViewState.EXPANDED_ACCOUNT_LIST) {
+            SigninMetricsUtils.logSigninFunnelEvent(
+                    mSigninAccessPoint, SigninFunnelEvent.ACCOUNT_PICKER_SHOWN);
         }
     }
 
@@ -644,10 +668,8 @@ public class AccountPickerBottomSheetMediator
     private List<AccountInfo> getAccounts() {
         if (SigninFeatureMap.isEnabled(
                 SigninFeatures.MAKE_IDENTITY_MANAGER_SOURCE_OF_ACCOUNTS_PART2)) {
-            return mIdentityManager.getRefreshTokensLoadingState()
-                            == RefreshTokensLoadingState.SUCCEEDED
-                    ? mIdentityManager.getExtendedAccountInfoForAccountsWithRefreshToken()
-                    : List.of();
+            // Excludes the accounts signed in to other profiles.
+            return mProfileDataCache.getFilteredAccountInfoIfFulfilledOrEmpty();
         }
         return AccountUtils.getAccountsIfFulfilledOrEmpty(mAccountManagerFacade.getAccounts());
     }
@@ -680,6 +702,8 @@ public class AccountPickerBottomSheetMediator
         SigninMetricsUtils.logSigninFunnelEvent(
                 mSigninAccessPoint, SigninFunnelEvent.CHOOSE_OTHER_ACCOUNT_CLICKED);
         mModel.set(AccountPickerBottomSheetProperties.VIEW_STATE, ViewState.EXPANDED_ACCOUNT_LIST);
+        SigninMetricsUtils.logSigninFunnelEvent(
+                mSigninAccessPoint, SigninFunnelEvent.ACCOUNT_PICKER_SHOWN);
     }
 
     /**
@@ -709,7 +733,8 @@ public class AccountPickerBottomSheetMediator
                 assert !mIsSeamlessSignin;
                 SigninMetricsUtils.logSigninFunnelEvent(
                         mSigninAccessPoint, SigninFunnelEvent.ADD_ACCOUNT_CLICKED);
-                addAccount();
+                // Skip addAccount(), which logs the account picker add account event.
+                startAddAccountFlow();
             }
             case ViewState.SIGNIN_AUTH_ERROR -> {
                 assert !mIsSeamlessSignin;
@@ -815,7 +840,7 @@ public class AccountPickerBottomSheetMediator
 
     private void shownConfirmManagementSheet() {
         if (ChromeFeatureList.isEnabled(ChromeFeatureList.ANDROID_NEW_MANAGEMENT_NOTICE)) {
-            mDelegate.setUpManagementNoticeForAccount(assertNonNull(mSelectedAccount));
+            mDelegate.setUpManagementNoticeForAccount(assertNonNull(mSelectedAccount).getId());
         }
         mModel.set(AccountPickerBottomSheetProperties.VIEW_STATE, ViewState.CONFIRM_MANAGEMENT);
         if (mIsSeamlessSignin && mRequestDisplayBottomSheet != null) {
@@ -854,8 +879,7 @@ public class AccountPickerBottomSheetMediator
         }
 
         if (mIsWebSignin) {
-            SigninPreferencesManager.getInstance()
-                    .clearWebSigninAccountPickerActiveDismissalCount();
+            mSigninPreferencesManager.clearWebSigninAccountPickerActiveDismissalCount();
         }
 
         if (mIdentityManager.hasPrimaryAccount()) {

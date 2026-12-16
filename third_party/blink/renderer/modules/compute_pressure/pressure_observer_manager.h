@@ -5,6 +5,8 @@
 #ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_COMPUTE_PRESSURE_PRESSURE_OBSERVER_MANAGER_H_
 #define THIRD_PARTY_BLINK_RENDERER_MODULES_COMPUTE_PRESSURE_PRESSURE_OBSERVER_MANAGER_H_
 
+#include <cstdint>
+
 #include "services/device/public/mojom/pressure_update.mojom-blink-forward.h"
 #include "third_party/blink/public/mojom/compute_pressure/web_pressure_manager.mojom-blink.h"
 #include "third_party/blink/public/mojom/frame/lifecycle.mojom-blink.h"
@@ -18,6 +20,7 @@
 #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
 #include "third_party/blink/renderer/platform/mojo/heap_mojo_remote.h"
 #include "third_party/blink/renderer/platform/supplementable.h"
+#include "third_party/blink/renderer/platform/wtf/forward.h"
 
 namespace blink {
 
@@ -57,10 +60,17 @@ class MODULES_EXPORT PressureObserverManager final
   // Called when `pressure_manager_` is disconnected.
   void OnConnectionError();
 
+  // Drains pending resolvers for `source`, resets its client, and rejects the
+  // drained resolvers with `DOMExceptionCode::kNotSupportedError` and
+  // `message`.
+  void ResetClientAndRejectResolvers(V8PressureSource::Enum source,
+                                     const StringView& message);
+
   // Called to reset for all PressureSources.
   void Reset();
 
   void DidAddClient(V8PressureSource::Enum,
+                    uint64_t expected_reset_count,
                     device::mojom::blink::PressureManagerAddClientResult);
 
   // Connection to the browser side implementation.

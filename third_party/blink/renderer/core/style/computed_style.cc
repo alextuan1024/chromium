@@ -33,6 +33,7 @@
 #include "base/debug/alias.h"
 #include "base/memory/values_equivalent.h"
 #include "base/no_destructor.h"
+#include "base/notreached.h"
 #include "base/numerics/clamped_math.h"
 #include "build/build_config.h"
 #include "cc/input/overscroll_behavior.h"
@@ -52,6 +53,8 @@
 #include "third_party/blink/renderer/core/css/properties/longhands.h"
 #include "third_party/blink/renderer/core/css/resolver/style_resolver.h"
 #include "third_party/blink/renderer/core/dom/document.h"
+#include "third_party/blink/renderer/core/dom/dom_node_ids.h"
+#include "third_party/blink/renderer/core/dom/element.h"
 #include "third_party/blink/renderer/core/dom/pseudo_element.h"
 #include "third_party/blink/renderer/core/frame/local_dom_window.h"
 #include "third_party/blink/renderer/core/frame/settings.h"
@@ -93,6 +96,7 @@
 #include "third_party/blink/renderer/core/svg/svg_geometry_element.h"
 #include "third_party/blink/renderer/core/svg/svg_length_functions.h"
 #include "third_party/blink/renderer/platform/fonts/font.h"
+#include "third_party/blink/renderer/platform/fonts/font_data_lookup.h"
 #include "third_party/blink/renderer/platform/fonts/font_selector.h"
 #include "third_party/blink/renderer/platform/geometry/contoured_rect.h"
 #include "third_party/blink/renderer/platform/geometry/length_functions.h"
@@ -714,15 +718,6 @@ bool ComputedStyle::InheritedEqualIncludingInheritedVariables(
              other.IndependentInheritedAnimatedSources();
 }
 
-ComputedStyle::InheritedPropertyHash
-ComputedStyle::FirstDifferingInheritedProperty(
-    const ComputedStyle& other) const {
-  // We use a by-value check that is a bit more expensive than
-  // pointer comparison, but yields many more MPC hits,
-  // so it generally makes up for it.
-  return ComputedStyleBase::FirstDifferingInheritedProperty(other);
-}
-
 StyleDifference ComputedStyle::VisualInvalidationDiff(
     const Document& document,
     const ComputedStyle& other) const {
@@ -1061,6 +1056,15 @@ bool ComputedStyle::DiffNeedsNormalPaintInvalidation(
     return true;
   }
 
+  // Repaint when background-color's animated source changes so paint updates
+  // its deferred property key even if the resolved color is unchanged.
+  if (RuntimeEnabledFeatures::
+          CompositeBackgroundColorAsDeferredPropertyEnabled() &&
+      GetAnimatedSource(CSSPropertyID::kBackgroundColor) !=
+          other.GetAnimatedSource(CSSPropertyID::kBackgroundColor)) {
+    return true;
+  }
+
   if ((field_diff & kOutline) && !OutlineVisuallyEqual(other)) {
     return true;
   }
@@ -1201,6 +1205,11 @@ bool ComputedStyle::DiffNeedsRecomputeVisualOverflow(
   }
 
   if ((field_diff & kBorderImage) && !BorderVisualOverflowEqual(other)) {
+    return true;
+  }
+
+  if ((field_diff & kBorderWidth) &&
+      (HasBorderShape() || other.HasBorderShape())) {
     return true;
   }
 
@@ -1731,7 +1740,7 @@ void ComputedStyle::ApplyMotionPathTransform(float origin_x,
     // a display-locked subtree incorrectly use an empty (i.e., blocked by
     // display locking) offset-path. Supporting layout queries requires adding
     // a layout usage mode and plumbing the client LayoutObject/Node (including
-    // for SVG children, where TransformHelper passes a null box) to ensure
+    // for SVG children, where transform_helper passes a null box) to ensure
     // forced-layout updates on a locked subtree (e.g., lockedPath.getBBox())
     // don't let unlocked elements resolve a paint-locked offset-path during
     // layout and paint with it.
@@ -1879,7 +1888,7 @@ String ApplyLegacyGeorgianUppercaseWorkaround(const String& text) {
       result.Append(character);
     }
   }
-  return result.ToString();
+  return result.ReleaseString();
 }
 
 String ApplyFullwidthTransform(const String& text,
@@ -2217,9 +2226,22 @@ namespace {
 
 // Returns the decoration of the text-decoration properties of `style`.
 AppliedTextDecoration TextDecorationOf(const ComputedStyle& style) {
+  const Longhand& color_property = GetCSSPropertyTextDecorationColor();
+  Color unvisited_color = color_property.ColorIncludingFallback(false, style);
+  Color visited_color = unvisited_color;
+  if (style.InsideLink() != EInsideLink::kNotInsideLink) {
+    const CSSProperty* visited_property = color_property.GetVisitedProperty();
+    DCHECK(visited_property);
+    Color raw_visited =
+        To<Longhand>(*visited_property).ColorIncludingFallback(true, style);
+    visited_color = Color::FromColorSpace(
+        raw_visited.GetColorSpace(), raw_visited.Param0(), raw_visited.Param1(),
+        raw_visited.Param2(), unvisited_color.Alpha());
+  }
   return AppliedTextDecoration(
       style.GetTextDecorationLine(), style.TextDecorationStyle(),
-      style.VisitedDependentColor(GetCSSPropertyTextDecorationColor()),
+      unvisited_color, visited_color,
+      style.InsideLink() == EInsideLink::kInsideVisitedLink,
       style.GetTextDecorationThickness(), style.TextUnderlineOffset(),
       style.GetTextDecorationInset(), style.BoxDecorationBreak());
 }
@@ -2246,8 +2268,49 @@ bool ComputedStyle::PrecomputedHoverChangesTextDecoration(
     return true;
   }
   const Longhand& color = GetCSSPropertyTextDecorationColor();
-  return VisitedDependentColor(color) !=
-         hover_style.VisitedDependentColor(color);
+  if (color.ColorIncludingFallback(false, *this) !=
+      color.ColorIncludingFallback(false, hover_style)) {
+    return true;
+  }
+  if (InsideLink() != EInsideLink::kNotInsideLink) {
+    const Longhand& visited_color =
+        To<Longhand>(*color.GetVisitedProperty());
+    if (visited_color.ColorIncludingFallback(true, *this) !=
+        visited_color.ColorIncludingFallback(true, hover_style)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void ComputedStyle::CachePrecomputedHoverTextDecoration(
+    Element& element) const {
+  const ComputedStyle* hover_style =
+      GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover);
+  CHECK(hover_style);
+  if (!PrecomputedHoverChangesTextDecoration(*hover_style)) {
+    return;
+  }
+  const bool is_current_visible =
+      IsVisibleTextDecoration(GetTextDecorationLine(), TextDecorationColor());
+  // If only the precomputed style shows the decoration (see
+  // `StyleResolver::ValidPrecomputedHoverDiff()`), the decoration is that of
+  // the precomputed style, transparent until it applies.
+  const bool use_precomputed_decoration =
+      !is_current_visible &&
+      IsVisibleTextDecoration(hover_style->GetTextDecorationLine(),
+                              hover_style->TextDecorationColor());
+  AppliedTextDecoration decoration =
+      TextDecorationOf(use_precomputed_decoration ? *hover_style : *this);
+  if (use_precomputed_decoration) {
+    decoration.SetColor(Color::kTransparent);
+  }
+  decoration.SetPrecomputedHoverState(
+      {.is_current_visible = is_current_visible,
+       .source_id = DOMNodeIds::IdForNode(&element)});
+  EnsureCachedData().precomputed_hover_text_decoration_ =
+      std::make_unique<StyleCachedData::PrecomputedHoverTextDecoration>(
+          decoration);
 }
 
 AppliedTextDecorationVector* ComputedStyle::EnsureAppliedTextDecorationsCache()
@@ -2263,28 +2326,17 @@ AppliedTextDecorationVector* ComputedStyle::EnsureAppliedTextDecorationsCache()
       decorations->ReserveInitialCapacity(base_decorations->size() + 1u);
       *decorations = *base_decorations;
     }
-    const ComputedStyle* hover_style =
-        GetCachedPseudoElementStyle(kPseudoIdPrecomputedHover);
-    const bool is_current_visible =
-        IsVisibleTextDecoration(GetTextDecorationLine(), TextDecorationColor());
-    // If only the precomputed style shows the decoration (see
-    // `StyleResolver::ValidPrecomputedHoverDiff()`), the decoration is that of
-    // the precomputed style, transparent until it applies.
-    const bool use_precomputed_decoration =
-        !is_current_visible && hover_style &&
-        IsVisibleTextDecoration(hover_style->GetTextDecorationLine(),
-                                hover_style->TextDecorationColor());
-    AppliedTextDecoration decoration =
-        TextDecorationOf(use_precomputed_decoration ? *hover_style : *this);
-    if (use_precomputed_decoration) {
-      decoration.SetColor(Color::kTransparent);
-    }
-    if (hover_style && PrecomputedHoverChangesTextDecoration(*hover_style)) {
-      decoration.SetPrecomputedHoverState(
-          {.is_current_visible = is_current_visible});
-    }
-    decorations->push_back(decoration);
+    // A decoration that the precomputed :hover style changes is built when the
+    // style is resolved, as only then is its source known (see
+    // CachePrecomputedHoverTextDecoration()).
+    const StyleCachedData::PrecomputedHoverTextDecoration* hover_decoration =
+        cached_data_ ? cached_data_->precomputed_hover_text_decoration_.get()
+                     : nullptr;
+    decorations->push_back(hover_decoration ? hover_decoration->decoration
+                                            : TextDecorationOf(*this));
     EnsureCachedData().applied_text_decorations_ = decorations;
+    // The list is only built once, so the decoration is no longer needed.
+    cached_data_->precomputed_hover_text_decoration_.reset();
   }
 
   return cached_data_->applied_text_decorations_.Get();
@@ -2511,15 +2563,23 @@ float ComputedStyle::ComputedLineHeight() const {
   return ComputedLineHeight(LineHeight(), *GetFont());
 }
 
-LayoutUnit ComputedStyle::ComputedLineHeightAsFixed(const Font& font) const {
+std::optional<LayoutUnit> ComputedStyle::ComputedLineHeightAsFixedInternal(
+    const Font& font,
+    FontDataLookup lookup) const {
   const Length& lh = LineHeight();
 
   // For "normal" line-height use the font's built-in spacing if available.
   if (lh.IsAuto()) {
-    if (font.PrimaryFont()) {
-      return font.PrimaryFont()->GetFontMetrics().FixedLineSpacing();
+    if (const SimpleFontData* primary_font = font.PrimaryFont(lookup)) {
+      return primary_font->GetFontMetrics().FixedLineSpacing();
     }
-    return LayoutUnit();
+    switch (lookup) {
+      case FontDataLookup::kCachedOnly:
+        return std::nullopt;
+      case FontDataLookup::kLoadIfNeeded:
+        return LayoutUnit();
+    }
+    NOTREACHED();
   }
 
   if (lh.HasPercent()) {
@@ -2530,8 +2590,19 @@ LayoutUnit ComputedStyle::ComputedLineHeightAsFixed(const Font& font) const {
   return LayoutUnit::FromFloatRound(lh.Pixels());
 }
 
+LayoutUnit ComputedStyle::ComputedLineHeightAsFixed(const Font& font) const {
+  return *ComputedLineHeightAsFixedInternal(font,
+                                            FontDataLookup::kLoadIfNeeded);
+}
+
 LayoutUnit ComputedStyle::ComputedLineHeightAsFixed() const {
   return ComputedLineHeightAsFixed(*GetFont());
+}
+
+std::optional<LayoutUnit> ComputedStyle::ComputedLineHeightAsFixedIfFontCached()
+    const {
+  return ComputedLineHeightAsFixedInternal(*GetFont(),
+                                           FontDataLookup::kCachedOnly);
 }
 
 StyleColor ComputedStyle::DecorationColorIncludingFallback(
@@ -2575,7 +2646,8 @@ bool ComputedStyle::HasBackground() const {
   }
   // When background color could change on the compositor thread, trigger
   // repaint even if transparent to collect the artifacts needed to update it.
-  if (RuntimeEnabledFeatures::CompositeColorAnimationEnabled() &&
+  if (RuntimeEnabledFeatures::
+          CompositeBackgroundColorAsDeferredPropertyEnabled() &&
       GetAnimatedSource(CSSPropertyID::kBackgroundColor).IsValid()) {
     return true;
   }
@@ -2705,14 +2777,6 @@ blink::Color ComputedStyle::VisitedDependentContextPaint(
                                visited_color.Param0(), visited_color.Param1(),
                                visited_color.Param2(),
                                unvisited_color.Alpha());
-}
-
-blink::Color ComputedStyle::ResolvedColor(const StyleColor& color,
-                                          bool* is_current_color) const {
-  bool visited_link = (InsideLink() == EInsideLink::kInsideVisitedLink);
-  blink::Color current_color =
-      visited_link ? GetInternalVisitedCurrentColor() : GetCurrentColor();
-  return color.Resolve(current_color, UsedColorScheme(), is_current_color);
 }
 
 TextEmphasisMark ComputedStyle::GetTextEmphasisMark() const {
@@ -3162,14 +3226,21 @@ AnimatedColor ComputedStyle::VisitedDependentAnimatedColor(
     const Longhand& color_property) const {
   // Resolve the color, which paint keeps as the fallback when animated.
   const blink::Color color = VisitedDependentColor(color_property);
-  if (!RuntimeEnabledFeatures::CompositeColorAnimationEnabled()) {
+  if (!RuntimeEnabledFeatures::
+          CompositeBackgroundColorAsDeferredPropertyEnabled()) {
     return color;
   }
 
   // Return the plain color when no animation drives this property.
-  const AnimatedSource source = GetAnimatedSource(color_property.PropertyID());
+  AnimatedSource source = GetAnimatedSource(color_property.PropertyID());
   if (!source.IsValid()) {
     return color;
+  }
+
+  // Forced colors and :visited styles can change the resolved color. Mark both
+  // visited and unvisited links to avoid leaking browsing history.
+  if (InForcedColorsMode() || InsideLink() != EInsideLink::kNotInsideLink) {
+    source.has_untracked_dependencies = true;
   }
 
   // Valid sources only exist for properties in AnimatedSourceProperty.

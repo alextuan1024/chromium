@@ -20,6 +20,8 @@
 #include <vector>
 
 #include "base/base_paths.h"
+#include "base/base_paths_win.h"
+#include "base/check.h"
 #include "base/command_line.h"
 #include "base/files/file_enumerator.h"
 #include "base/files/file_path.h"
@@ -89,6 +91,26 @@ std::optional<std::wstring> SidInSddlForm(const base::win::Sid& sid) {
   return sddl->substr(2);
 }
 
+// Temporarily switches the current directory to a unique temp dir.
+class ScopedTempCurrentDirectory {
+ public:
+  ScopedTempCurrentDirectory() {
+    CHECK(base::GetCurrentDirectory(&original_dir_));
+    CHECK(temp_dir_.CreateUniqueTempDir());
+    CHECK(base::SetCurrentDirectory(temp_dir_.GetPath()));
+  }
+  ScopedTempCurrentDirectory(const ScopedTempCurrentDirectory&) = delete;
+  ScopedTempCurrentDirectory& operator=(const ScopedTempCurrentDirectory&) =
+      delete;
+  ~ScopedTempCurrentDirectory() {
+    CHECK(base::SetCurrentDirectory(original_dir_));
+  }
+
+ private:
+  base::FilePath original_dir_;
+  base::ScopedTempDir temp_dir_;
+};
+
 }  // namespace
 
 class WinUtilServiceNameTest : public ::testing::TestWithParam<std::string> {
@@ -149,11 +171,17 @@ TEST(WinUtil, ShellExecuteAndWait) {
   EXPECT_THAT(ShellExecuteAndWait(base::FilePath(L"NonExistent.Exe"), {}, {}),
               base::test::ErrorIs(HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)));
 
+  base::FilePath system_dir;
+  ASSERT_TRUE(base::PathService::Get(base::DIR_SYSTEM, &system_dir));
+  const ScopedTempCurrentDirectory temp_cwd;
+
+  base::CommandLine test_process_cmd_line = GetTestProcessCommandLine(
+      GetUpdaterScopeForTesting(), test::GetTestName());
+  test_process_cmd_line.AppendSwitchPath(kTestExpectCurrentDirectory,
+                                         system_dir);
   EXPECT_THAT(
-      ShellExecuteAndWait(GetTestProcessCommandLine(GetUpdaterScopeForTesting(),
-                                                    test::GetTestName())
-                              .GetProgram(),
-                          {}, {}),
+      ShellExecuteAndWait(test_process_cmd_line.GetProgram(),
+                          test_process_cmd_line.GetArgumentsString(), {}),
       base::test::ValueIs(DWORD{0}));
 }
 
@@ -161,8 +189,14 @@ TEST(WinUtil, RunElevated) {
   if (!::IsUserAnAdmin()) {
     return;
   }
-  const base::CommandLine test_process_cmd_line = GetTestProcessCommandLine(
+  base::FilePath system_dir;
+  ASSERT_TRUE(base::PathService::Get(base::DIR_SYSTEM, &system_dir));
+  const ScopedTempCurrentDirectory temp_cwd;
+
+  base::CommandLine test_process_cmd_line = GetTestProcessCommandLine(
       GetUpdaterScopeForTesting(), test::GetTestName());
+  test_process_cmd_line.AppendSwitchPath(kTestExpectCurrentDirectory,
+                                         system_dir);
   EXPECT_THAT(RunElevated(test_process_cmd_line.GetProgram(),
                           test_process_cmd_line.GetArgumentsString()),
               base::test::ValueIs(DWORD{0}));
@@ -325,6 +359,19 @@ TEST(WinUtil, GetCOMCallerSid) {
 
 TEST(WinUtil, EnableSecureDllLoading) {
   EXPECT_TRUE(EnableSecureDllLoading());
+}
+
+TEST(WinUtil, SetCurrentDirectoryToSystem) {
+  base::FilePath system_dir;
+  ASSERT_TRUE(base::PathService::Get(base::DIR_SYSTEM, &system_dir));
+  const ScopedTempCurrentDirectory temp_cwd;
+
+  EXPECT_TRUE(SetCurrentDirectoryToSystem());
+  base::FilePath current_dir;
+  ASSERT_TRUE(base::GetCurrentDirectory(&current_dir));
+  EXPECT_TRUE(base::FilePath::CompareEqualIgnoreCase(
+      current_dir.StripTrailingSeparators().value(),
+      system_dir.StripTrailingSeparators().value()));
 }
 
 TEST(WinUtil, EnableProcessHeapMetadataProtection) {
@@ -537,6 +584,17 @@ TEST(WinUtil, GetAppAPValue) {
                           base::UTF8ToWide(kTestAppID));
 }
 
+TEST(WinUtil, AppClientsKeyExists) {
+  const UpdaterScope scope = GetUpdaterScopeForTesting();
+  EXPECT_FALSE(AppClientsKeyExists(scope, kTestAppID));
+
+  CreateAppClientKey(scope, base::UTF8ToWide(kTestAppID));
+  EXPECT_TRUE(AppClientsKeyExists(scope, kTestAppID));
+
+  DeleteAppClientKey(scope, base::UTF8ToWide(kTestAppID));
+  EXPECT_FALSE(AppClientsKeyExists(scope, kTestAppID));
+}
+
 struct WinUtilGetRegKeyContentsTestCase {
   const std::wstring reg_key;
   const std::wstring expected_substring;
@@ -581,6 +639,67 @@ TEST(WinUtil, GetTextForSystemError) {
   EXPECT_EQ(
       GetTextForSystemError(MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x200)),
       L"0x80040200");
+}
+
+// Covers each branch of the predicate, independently of the token of the bot.
+TEST(WinUtil, IsInteractiveMedium) {
+  constexpr DWORD kSession = 1;
+  EXPECT_TRUE(internal::IsInteractiveMedium(
+      kSession, SECURITY_MANDATORY_MEDIUM_RID, /*is_app_container=*/false));
+
+  // Session 0, or a session that could not be read.
+  EXPECT_FALSE(internal::IsInteractiveMedium(0, SECURITY_MANDATORY_MEDIUM_RID,
+                                             /*is_app_container=*/false));
+  EXPECT_FALSE(internal::IsInteractiveMedium(
+      MAXDWORD, SECURITY_MANDATORY_MEDIUM_RID, /*is_app_container=*/false));
+
+  // Any integrity level other than exactly medium, or one that could not be
+  // read.
+  constexpr DWORD kOtherIntegrityLevels[] = {
+      SECURITY_MANDATORY_UNTRUSTED_RID,   SECURITY_MANDATORY_LOW_RID,
+      SECURITY_MANDATORY_MEDIUM_PLUS_RID, SECURITY_MANDATORY_HIGH_RID,
+      SECURITY_MANDATORY_SYSTEM_RID,      MAXDWORD};
+  for (const DWORD integrity_level : kOtherIntegrityLevels) {
+    EXPECT_FALSE(internal::IsInteractiveMedium(kSession, integrity_level,
+                                               /*is_app_container=*/false))
+        << integrity_level;
+  }
+
+  // An AppContainer token, even at medium integrity.
+  EXPECT_FALSE(internal::IsInteractiveMedium(
+      kSession, SECURITY_MANDATORY_MEDIUM_RID, /*is_app_container=*/true));
+}
+
+// Lowers a copy of the token of this process through the integrity levels it
+// can reach, and checks that only medium integrity outside session 0 is
+// accepted.
+TEST(WinUtil, IsInteractiveMediumToken) {
+  const std::optional<base::win::AccessToken> process_token =
+      base::win::AccessToken::FromCurrentProcess(/*impersonation=*/false,
+                                                 TOKEN_DUPLICATE);
+  ASSERT_TRUE(process_token);
+  std::optional<base::win::AccessToken> token =
+      process_token->DuplicatePrimary(TOKEN_QUERY | TOKEN_ADJUST_DEFAULT);
+  ASSERT_TRUE(token);
+
+  const bool is_interactive = token->SessionId() != 0;
+  const DWORD integrity_level = token->IntegrityLevel();
+  ASSERT_NE(integrity_level, MAXDWORD);
+
+  if (integrity_level > SECURITY_MANDATORY_MEDIUM_RID) {
+    EXPECT_FALSE(IsInteractiveMediumToken(*token));
+    EXPECT_FALSE(IsCurrentProcessInteractiveMedium());
+    ASSERT_TRUE(token->SetIntegrityLevel(SECURITY_MANDATORY_MEDIUM_RID));
+  }
+  if (integrity_level >= SECURITY_MANDATORY_MEDIUM_RID) {
+    EXPECT_EQ(IsInteractiveMediumToken(*token), is_interactive);
+  }
+  if (integrity_level == SECURITY_MANDATORY_MEDIUM_RID) {
+    EXPECT_EQ(IsCurrentProcessInteractiveMedium(), is_interactive);
+  }
+
+  ASSERT_TRUE(token->SetIntegrityLevel(SECURITY_MANDATORY_LOW_RID));
+  EXPECT_FALSE(IsInteractiveMediumToken(*token));
 }
 
 TEST(WinUtil, GetLoggedOnUserToken) {

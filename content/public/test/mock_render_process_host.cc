@@ -416,11 +416,6 @@ void MockRenderProcessHost::ClearPriorityOverride() {}
 #if BUILDFLAG(IS_ANDROID)
 void MockRenderProcessHost::GraduateSpareToNormalRendererPriority() {}
 
-bool MockRenderProcessHost::
-    ShouldThrottleNavigationForSpareRendererGraduation() {
-  return false;
-}
-
 ChildProcessImportance MockRenderProcessHost::GetEffectiveImportance() {
   NOTIMPLEMENTED();
   return ChildProcessImportance::NORMAL;
@@ -790,7 +785,7 @@ base::ScopedClosureRunner MockRenderProcessHost::DelayProcessShutdown(
 void MockRenderProcessHost::StopTrackingProcessForShutdownDelay() {}
 
 bool MockRenderProcessHost::IsOnlyHostingPrerenderedFramesOrEmpty() {
-  return false;
+  return is_only_hosting_prerendered_frames_or_empty_;
 }
 
 bool MockRenderProcessHost::HasLoadingFrames() const {

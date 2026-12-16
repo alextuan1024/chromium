@@ -4,10 +4,13 @@
 
 #include "components/live_caption/views/caption_bubble_model.h"
 
+#include <string_view>
+
 #include "base/feature_list.h"
 #include "base/logging.h"
 #include "base/metrics/field_trial_params.h"
 #include "base/metrics/histogram_functions.h"
+#include "base/strings/utf_string_conversions.h"
 #include "components/live_caption/caption_bubble_context.h"
 #include "components/live_caption/views/caption_bubble.h"
 #include "media/base/media_switches.h"
@@ -18,7 +21,7 @@ namespace {
 // 8 lines in its expanded size, so the maximum number of lines before
 // truncating is 9.
 // For scrollable caption bubble the number of lines in text is limited by
-// `kLiveCaptionScrollableMaxLines` feature parameter (see below).
+// `media::kLiveCaptionScrollableMaxLines`.
 constexpr int kMaxLines = 9;
 
 // Returns the length of the longest common prefix between two strings.
@@ -38,14 +41,6 @@ int GetLongestCommonPrefixLength(const std::string& str1,
 }  // namespace
 
 namespace captions {
-
-BASE_FEATURE(kLiveCaptionScrollable, base::FEATURE_DISABLED_BY_DEFAULT);
-
-BASE_FEATURE_PARAM(size_t,
-                   kLiveCaptionScrollableMaxLines,
-                   &kLiveCaptionScrollable,
-                   "live_caption_scrollable_max_lines",
-                   250);
 
 CaptionBubbleModel::CaptionBubbleModel(CaptionBubbleContext* context,
                                        OnCaptionBubbleClosedCallback callback)
@@ -179,28 +174,37 @@ void CaptionBubbleModel::CommitPartialText() {
   if (!observer_)
     return;
 
-  const size_t max_lines = base::FeatureList::IsEnabled(kLiveCaptionScrollable)
-                               ? kLiveCaptionScrollableMaxLines.Get()
-                               : kMaxLines;
+  const size_t max_lines =
+      base::FeatureList::IsEnabled(media::kLiveCaptionScrollable)
+          ? media::kLiveCaptionScrollableMaxLines.Get()
+          : kMaxLines;
 
   // Truncate the final text to max_lines lines long. This time, alert the
   // observer that the text has changed.
   const size_t num_lines = observer_->GetNumLinesInLabel();
   if (num_lines > max_lines) {
+    // GetTextIndexOfLineInLabel returns a UTF-16 code-unit index, whereas
+    // `final_text_` is UTF-8. Slice in UTF-16 space to avoid mid-codepoint
+    // truncation and keep scroll anchoring intact on non-ASCII captions.
     const size_t truncate_index =
         observer_->GetTextIndexOfLineInLabel(num_lines - max_lines);
-    final_text_.erase(0, truncate_index);
+    const std::u16string final_text_u16 = base::UTF8ToUTF16(final_text_);
+    final_text_ =
+        truncate_index < final_text_u16.size()
+            ? base::UTF16ToUTF8(
+                  std::u16string_view(final_text_u16).substr(truncate_index))
+            : std::string();
     OnTextChanged();
   }
 }
 
 void CaptionBubbleModel::SetLanguage(const std::string& language_code) {
-  if (!observer_) {
-    return;
-  }
-
   auto_detected_language_code_ = language_code;
   OnAutoDetectedLanguageChanged();
+}
+
+void CaptionBubbleModel::ClearAutoDetectedLanguage() {
+  auto_detected_language_code_.clear();
 }
 
 // static

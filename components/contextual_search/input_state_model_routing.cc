@@ -20,6 +20,7 @@
 #include "components/omnibox/common/composebox_features.h"
 #include "components/omnibox/common/input_state.h"
 #include "net/base/url_util.h"
+#include "third_party/omnibox_proto/aim_eligibility_response.pb.h"
 #include "third_party/omnibox_proto/tool_config.pb.h"
 #include "third_party/omnibox_proto/url_param.pb.h"
 #include "url/gurl.h"
@@ -63,17 +64,17 @@ void MergeParams(
 
 // Returns the config for `tool`, or null if there's none.
 const omnibox::ToolConfig* FindToolConfig(const omnibox::InputState& state,
-                                          omnibox::ToolMode tool) {
-  auto it =
-      std::ranges::find(state.tool_configs, tool, &omnibox::ToolConfig::tool);
+                                          omnibox::ToolKey tool) {
+  auto it = std::ranges::find(state.tool_configs, tool,
+                              &omnibox::ToolConfig::tool_key);
   return it != state.tool_configs.end() ? &*it : nullptr;
 }
 
 // Returns the config for `model`, or null if there's none.
 const omnibox::ModelConfig* FindModelConfig(const omnibox::InputState& state,
-                                            omnibox::ModelMode model) {
+                                            omnibox::ModelKey model) {
   auto it = std::ranges::find(state.model_configs, model,
-                              &omnibox::ModelConfig::model);
+                              &omnibox::ModelConfig::model_key);
   return it != state.model_configs.end() ? &*it : nullptr;
 }
 
@@ -145,6 +146,18 @@ SrpInputMode SrpInputModeFromFeatureParams() {
       .value_or(SrpInputMode::kSingleImage);
 }
 
+std::optional<SrpInputMode> ServerSrpInputModeFromResponse(
+    const omnibox::AimEligibilityResponse& response) {
+  if (!response.has_srp_input_mode()) {
+    return std::nullopt;
+  }
+  if (!omnibox::AimEligibilityResponse::SrpInputMode_IsValid(
+          response.srp_input_mode())) {
+    return SrpInputMode::kAnyCombinationAllTypes;
+  }
+  return static_cast<SrpInputMode>(response.srp_input_mode());
+}
+
 AttachmentCounts CountAttachments(const std::vector<FileInfo>& file_infos,
                                   size_t pending_tab_count) {
   AttachmentCounts counts;
@@ -199,8 +212,7 @@ FulfillmentDecision ComputeFulfillment(const omnibox::InputState& state,
                                        const AttachmentCounts& attachments,
                                        const SrpEligibleAttachments& eligible,
                                        bool has_valid_config) {
-  const bool has_tool =
-      state.active_tool != omnibox::ToolMode::TOOL_MODE_UNSPECIFIED;
+  const bool has_tool = state.active_tool != omnibox::kUnspecifiedToolKey;
   const omnibox::ToolConfig* tool_config =
       has_tool ? FindToolConfig(state, state.active_tool) : nullptr;
   UrlParams params;
@@ -211,10 +223,6 @@ FulfillmentDecision ComputeFulfillment(const omnibox::InputState& state,
   // A tool goes by its params, or to AIM if it has no config.
   const bool tool_needs_aim =
       has_tool && (!tool_config || ParamsRouteToAim(params));
-  // A tool with attachments (e.g. editing an image) isn't currently supported
-  // by AIO on SRP, so it goes to AIM.
-  const bool tool_with_attachments =
-      has_tool && attachments != AttachmentCounts();
   const bool attachments_need_aim =
       !AttachmentsCanGoToSrp(attachments, eligible);
 
@@ -222,8 +230,7 @@ FulfillmentDecision ComputeFulfillment(const omnibox::InputState& state,
   decision.will_fulfill_in_aim =
       !has_valid_config ||
       // Whether AI Mode was activated by the current composition.
-      aim_mode_active || tool_needs_aim || tool_with_attachments ||
-      attachments_need_aim;
+      aim_mode_active || tool_needs_aim || attachments_need_aim;
   if (!decision.will_fulfill_in_aim) {
     decision.url_params = std::move(params);
     return decision;

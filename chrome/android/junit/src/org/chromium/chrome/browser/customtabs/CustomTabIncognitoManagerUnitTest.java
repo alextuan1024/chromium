@@ -8,6 +8,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -25,6 +26,7 @@ import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 import org.robolectric.Robolectric;
+import org.robolectric.shadows.ShadowLooper;
 
 import org.chromium.base.supplier.OneshotSupplierImpl;
 import org.chromium.base.test.BaseRobolectricTestRunner;
@@ -33,6 +35,7 @@ import org.chromium.chrome.browser.browserservices.intents.BrowserServicesIntent
 import org.chromium.chrome.browser.customtabs.content.CustomTabActivityNavigationController;
 import org.chromium.chrome.browser.flags.CustomTabProfileType;
 import org.chromium.chrome.browser.lifecycle.ActivityLifecycleDispatcher;
+import org.chromium.chrome.browser.profiles.OtrProfileId;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.profiles.ProfileManager;
 import org.chromium.chrome.browser.profiles.ProfileManagerJni;
@@ -49,6 +52,8 @@ public class CustomTabIncognitoManagerUnitTest {
     @Mock private BrowserServicesIntentDataProvider mIntentDataProvider;
     @Mock private ActivityLifecycleDispatcher mLifecycleDispatcher;
     @Mock private ProfileProvider mProfileProvider;
+    @Mock private Profile mRegularProfile;
+    @Mock private Profile mOtherRegularProfile;
     @Mock private Profile mOtrProfile;
     @Mock private ProfileManager.Natives mProfileManagerJni;
 
@@ -65,10 +70,14 @@ public class CustomTabIncognitoManagerUnitTest {
 
         mProfileProviderSupplier = new OneshotSupplierImpl<>();
         mProfileProviderSupplier.set(mProfileProvider);
+        doReturn(mRegularProfile).when(mProfileProvider).getOriginalProfile();
         doReturn(mOtrProfile).when(mProfileProvider).getOffTheRecordProfile();
         doReturn(mOtrProfile).when(mProfileProvider).getOffTheRecordProfile(any(Boolean.class));
-        // Derive usesPrimaryOtrProfile() from the stubbed profile type, UI type and opener.
+        doReturn(true).when(mOtrProfile).isOffTheRecord();
+        // Derive `usesPrimaryOtrProfile()` from the stubbed profile type, UI type, FedCM ID and
+        // opener.
         doCallRealMethod().when(mIntentDataProvider).usesPrimaryOtrProfile();
+        doCallRealMethod().when(mIntentDataProvider).getFedCmId();
 
         mIncognitoManager = createIncognitoManager();
     }
@@ -110,7 +119,7 @@ public class CustomTabIncognitoManagerUnitTest {
         doReturn(true).when(mOtrProfile).isPrimaryOtrProfile();
 
         IncognitoTabHost otherHost = mock(IncognitoTabHost.class);
-        doReturn(true).when(otherHost).hasIncognitoTabs();
+        doReturn(true).when(otherHost).hasIncognitoTabs(mOtrProfile);
         IncognitoTabHostRegistry.getInstance().register(otherHost);
 
         mActivity.finish();
@@ -124,8 +133,8 @@ public class CustomTabIncognitoManagerUnitTest {
         doReturn(true).when(mOtrProfile).isPrimaryOtrProfile();
 
         IncognitoTabHost otherHost = mock(IncognitoTabHost.class);
-        doReturn(false).when(otherHost).hasIncognitoTabs();
-        doReturn(true).when(otherHost).isActiveModel();
+        doReturn(false).when(otherHost).hasIncognitoTabs(mOtrProfile);
+        doReturn(true).when(otherHost).isActiveModel(mOtrProfile);
         IncognitoTabHostRegistry.getInstance().register(otherHost);
 
         mActivity.finish();
@@ -154,8 +163,9 @@ public class CustomTabIncognitoManagerUnitTest {
         // Registered without onFinishNativeInitialization() having run.
         assertEquals(1, IncognitoTabHostRegistry.getInstance().getHosts().size());
         IncognitoTabHost host = IncognitoTabHostRegistry.getInstance().getHosts().get(0);
-        assertTrue(host.hasIncognitoTabs());
-        assertTrue(host.isActiveModel());
+        assertTrue(host.hasIncognitoTabs(/* otrProfile= */ null));
+        assertTrue(host.hasIncognitoTabs(mOtrProfile));
+        assertTrue(host.isActiveModel(mOtrProfile));
 
         mActivity.finish();
         manager.onDestroy();
@@ -186,6 +196,40 @@ public class CustomTabIncognitoManagerUnitTest {
     }
 
     @Test
+    public void testConstructor_incognitoFedCmOpenedByChrome_registersHostBeforeNativeInit() {
+        doReturn(CustomTabProfileType.INCOGNITO).when(mIntentDataProvider).getCustomTabMode();
+        doReturn(CustomTabsUiType.DEFAULT).when(mIntentDataProvider).getUiType();
+        doReturn(42).when(mIntentDataProvider).getFedCmId();
+        doReturn(true).when(mIntentDataProvider).isOpenedByChrome();
+        doReturn(true).when(mOtrProfile).isPrimaryOtrProfile();
+
+        CustomTabIncognitoManager manager = createIncognitoManager();
+
+        assertEquals(1, IncognitoTabHostRegistry.getInstance().getHosts().size());
+        IncognitoTabHost host = IncognitoTabHostRegistry.getInstance().getHosts().get(0);
+        assertTrue(host.hasIncognitoTabs(/* otrProfile= */ null));
+        assertTrue(host.hasIncognitoTabs(mOtrProfile));
+        assertTrue(host.isActiveModel(mOtrProfile));
+
+        mActivity.finish();
+        manager.onDestroy();
+
+        assertEquals(0, IncognitoTabHostRegistry.getInstance().getHosts().size());
+    }
+
+    @Test
+    public void testConstructor_fedCmNotOpenedByChrome_doesNotRegisterHostBeforeNativeInit() {
+        doReturn(CustomTabProfileType.INCOGNITO).when(mIntentDataProvider).getCustomTabMode();
+        doReturn(CustomTabsUiType.DEFAULT).when(mIntentDataProvider).getUiType();
+        doReturn(42).when(mIntentDataProvider).getFedCmId();
+        doReturn(false).when(mIntentDataProvider).isOpenedByChrome();
+
+        createIncognitoManager();
+
+        assertEquals(0, IncognitoTabHostRegistry.getInstance().getHosts().size());
+    }
+
+    @Test
     public void testHost_whileFinishing_reportsNoTabsButActiveModelUntilDestroyed() {
         stubIncognitoPopupOpenedByChrome();
         CustomTabIncognitoManager manager = createIncognitoManager();
@@ -194,8 +238,9 @@ public class CustomTabIncognitoManagerUnitTest {
         // A finishing popup has no tabs but keeps the incognito model active until destroyed.
         mActivity.finish();
         assertTrue(mActivity.isFinishing());
-        assertFalse(host.hasIncognitoTabs());
-        assertTrue(host.isActiveModel());
+        assertFalse(host.hasIncognitoTabs(/* otrProfile= */ null));
+        assertFalse(host.hasIncognitoTabs(mOtrProfile));
+        assertTrue(host.isActiveModel(mOtrProfile));
 
         manager.onDestroy();
         assertEquals(0, IncognitoTabHostRegistry.getInstance().getHosts().size());
@@ -223,5 +268,121 @@ public class CustomTabIncognitoManagerUnitTest {
         mIncognitoManager.onDestroy();
 
         verify(mProfileManagerJni, never()).destroyWhenAppropriate(any());
+    }
+
+    @Test
+    public void testOnDestroy_shutdownStarted_doesNotDestroyProfile() {
+        doReturn(false).when(mOtrProfile).isPrimaryOtrProfile();
+        doReturn(true).when(mOtrProfile).shutdownStarted();
+
+        mActivity.finish();
+        mIncognitoManager.onDestroy();
+
+        verify(mProfileManagerJni, never()).destroyWhenAppropriate(any());
+    }
+
+    @Test
+    public void testMultiProfileIsolation() {
+        stubIncognitoPopupOpenedByChrome();
+        Profile otherOtrProfile = mock(Profile.class);
+        doReturn(true).when(otherOtrProfile).isOffTheRecord();
+        doReturn(true).when(otherOtrProfile).isPrimaryOtrProfile();
+        Profile nonPrimaryOtr = mock(Profile.class);
+        doReturn(true).when(nonPrimaryOtr).isOffTheRecord();
+
+        CustomTabIncognitoManager manager = createIncognitoManager();
+        IncognitoTabHost host = IncognitoTabHostRegistry.getInstance().getHosts().get(0);
+        assertTrue(host.hasIncognitoTabs(mOtrProfile));
+        assertTrue(host.isActiveModel(mOtrProfile));
+        assertFalse(host.hasIncognitoTabs(otherOtrProfile));
+        assertFalse(host.isActiveModel(otherOtrProfile));
+
+        // Fail closed for primary OTR queries while ProfileProvider is still pending.
+        OneshotSupplierImpl<ProfileProvider> delayedSupplier = new OneshotSupplierImpl<>();
+        CustomTabIncognitoManager delayedManager =
+                new CustomTabIncognitoManager(
+                        mActivity,
+                        mNavigationController,
+                        mIntentDataProvider,
+                        delayedSupplier,
+                        mLifecycleDispatcher);
+        IncognitoTabHost delayedHost = IncognitoTabHostRegistry.getInstance().getHosts().get(1);
+        assertTrue(delayedHost.hasIncognitoTabs(mOtrProfile));
+        assertTrue(delayedHost.isActiveModel(mOtrProfile));
+        assertFalse(delayedHost.hasIncognitoTabs(nonPrimaryOtr));
+        assertFalse(delayedHost.isActiveModel(nonPrimaryOtr));
+        delayedManager.onDestroy();
+
+        // onDestroy destroys mOtrProfile even when another host is active for a different profile.
+        IncognitoTabHost otherHost = mock(IncognitoTabHost.class);
+        doReturn(true).when(otherHost).hasIncognitoTabs(/* otrProfile= */ null);
+        doReturn(true).when(otherHost).hasIncognitoTabs(otherOtrProfile);
+        doReturn(true).when(otherHost).isActiveModel(otherOtrProfile);
+        IncognitoTabHostRegistry.getInstance().register(otherHost);
+
+        mActivity.finish();
+        manager.onDestroy();
+        verify(mProfileManagerJni).destroyWhenAppropriate(mOtrProfile);
+    }
+
+    @Test
+    public void testCloseAllIncognitoTabs_profileIsolation() {
+        stubIncognitoPopupOpenedByChrome();
+
+        CustomTabIncognitoManager manager = createIncognitoManager();
+        IncognitoTabHost host = IncognitoTabHostRegistry.getInstance().getHosts().get(0);
+
+        host.closeAllIncognitoTabs(mOtherRegularProfile, OtrProfileId.getPrimaryOtrProfileId());
+        host.closeAllIncognitoTabs(mRegularProfile, new OtrProfileId("cct::unique"));
+        verify(mNavigationController, never()).finish(anyInt());
+
+        host.closeAllIncognitoTabs(mRegularProfile, OtrProfileId.getPrimaryOtrProfileId());
+        verify(mNavigationController)
+                .finish(CustomTabActivityNavigationController.FinishReason.OTHER);
+        manager.onDestroy();
+    }
+
+    @Test
+    public void testCloseAllIncognitoTabs_deferredUntilProfileProviderAvailable() {
+        stubIncognitoPopupOpenedByChrome();
+
+        OneshotSupplierImpl<ProfileProvider> delayedSupplier = new OneshotSupplierImpl<>();
+        CustomTabIncognitoManager delayedManager =
+                new CustomTabIncognitoManager(
+                        mActivity,
+                        mNavigationController,
+                        mIntentDataProvider,
+                        delayedSupplier,
+                        mLifecycleDispatcher);
+        IncognitoTabHost delayedHost = IncognitoTabHostRegistry.getInstance().getHosts().get(0);
+        delayedHost.closeAllIncognitoTabs(mRegularProfile, OtrProfileId.getPrimaryOtrProfileId());
+        verify(mNavigationController, never()).finish(anyInt());
+
+        delayedSupplier.set(mProfileProvider);
+        ShadowLooper.idleMainLooper();
+        verify(mNavigationController)
+                .finish(CustomTabActivityNavigationController.FinishReason.OTHER);
+        delayedManager.onDestroy();
+    }
+
+    @Test
+    public void testCloseAllIncognitoTabsOnInit_canceledOnDestroy() {
+        stubIncognitoPopupOpenedByChrome();
+
+        OneshotSupplierImpl<ProfileProvider> canceledSupplier = new OneshotSupplierImpl<>();
+        CustomTabIncognitoManager canceledManager =
+                new CustomTabIncognitoManager(
+                        mActivity,
+                        mNavigationController,
+                        mIntentDataProvider,
+                        canceledSupplier,
+                        mLifecycleDispatcher);
+        IncognitoTabHost canceledHost = IncognitoTabHostRegistry.getInstance().getHosts().get(0);
+        canceledHost.closeAllIncognitoTabsOnInit(
+                mRegularProfile, OtrProfileId.getPrimaryOtrProfileId());
+        canceledManager.onDestroy();
+        canceledSupplier.set(mProfileProvider);
+        ShadowLooper.idleMainLooper();
+        verify(mNavigationController, never()).finish(anyInt());
     }
 }

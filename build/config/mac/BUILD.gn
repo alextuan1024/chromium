@@ -2,10 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/apple/compile_entitlements.gni")
 import("//build/config/apple/arch.gni")
 import("//build/config/apple/symbols.gni")
 import("//build/config/c++/c++.gni")
 import("//build/config/mac/mac_sdk.gni")
+import("//build/config/mac/memory_tagging.gni")
 import("//build/config/sysroot.gni")
 import("//build/toolchain/rbe.gni")
 import("//build/toolchain/siso.gni")
@@ -15,6 +17,18 @@ import("//build/toolchain/siso.gni")
 config("compiler") {
   # These flags are shared between the C compiler and linker.
   common_mac_flags = []
+  swiftflags = [
+    "-swift-version=6",
+
+    # macOS 13.0 already ships the Swift 5.7 runtime in the OS; the only
+    # static compatibility archive Swift autolinks for macOS 13 is
+    # libswiftCompatibilityPacks.a (for Swift 5.9 parameter packs on macOS
+    # < 14), which Chromium's hermetic macOS Xcode strips and the Linux
+    # Swift toolchain does not ship. Disable compatibility autolinking;
+    # macOS shims must not use parameter packs unguarded below macOS 14.
+    "-runtime-compatibility-version",
+    "none",
+  ]
 
   # CPU architecture.
   if (defined(archs_mapping[current_os])) {
@@ -23,6 +37,10 @@ config("compiler") {
       _archs_mapping_os_cpu = _archs_mapping_os[current_cpu]
       clang_arch = _archs_mapping_os_cpu.clang_arch
       common_mac_flags += [ "--target=$clang_arch-apple-macos" ]
+      swiftflags += [
+        "-target",
+        "$clang_arch-apple-macos$mac_deployment_target",
+      ]
     }
   }
 
@@ -59,10 +77,20 @@ config("runtime_library") {
   asmflags = common_flags
   cflags = common_flags
   ldflags = common_flags
+  swiftflags = [
+    "-sdk",
+    rebase_path(sysroot, root_build_dir),
+  ]
 
   # TODO(https://crbug.com/442128549): see if we can convince upstream rust to
   # add an -isysroot flag instead.
   rustenv = [ "SDKROOT=" + rebase_path(sysroot, root_build_dir) ]
+}
+
+# Lets binaries that link Swift code find the Swift runtime libraries, which
+# ship with macOS. The SDK has their link stubs.
+config("swift_runtime") {
+  lib_dirs = [ "$mac_sdk_path/usr/lib/swift" ]
 }
 
 # On Mac, this is used for everything except static libraries.
@@ -121,5 +149,36 @@ if (use_system_xcode && current_toolchain == host_toolchain) {
     if (use_system_xcode) {
       public_deps = [ ":sdk_inputs($host_toolchain)" ]
     }
+  }
+}
+
+if (is_mac && mac_adhoc_codesign_mte_entitlements) {
+  compile_entitlements("mte_entitlements_plist") {
+    visibility = [ ":mte_entitlements" ]
+    entitlements_templates = [ "entitlements_mte.plist" ]
+    if (mac_memory_tagging_soft_mode) {
+      entitlements_templates += [ "entitlements_mte_soft_mode.plist" ]
+    }
+    output_name = "$target_gen_dir/mte-entitlements.plist"
+  }
+
+  config("mte_entitlements_config") {
+    visibility = [ ":mte_entitlements" ]
+    _entitlements_files = get_target_outputs(":mte_entitlements_plist")
+    inputs = _entitlements_files
+    ldflags = [ "-Wcrl,entitlements," +
+                rebase_path(_entitlements_files[0], root_build_dir) ]
+  }
+}
+
+# Adds ad-hoc MTE entitlements at link time when enabled (a no-op otherwise).
+# Must be depended on directly by executable targets (never shared_library,
+# loadable_module, or private deps of a source_set). Bundles signed post-link
+# (for example via sign_chrome.py) should merge entitlements_mte.plist into
+# their own signing entitlements instead.
+group("mte_entitlements") {
+  if (is_mac && mac_adhoc_codesign_mte_entitlements) {
+    public_deps = [ ":mte_entitlements_plist" ]
+    public_configs = [ ":mte_entitlements_config" ]
   }
 }

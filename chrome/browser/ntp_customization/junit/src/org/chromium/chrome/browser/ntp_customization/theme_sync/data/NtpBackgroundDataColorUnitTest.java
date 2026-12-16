@@ -79,7 +79,7 @@ public class NtpBackgroundDataColorUnitTest {
 
     @Test
     public void testEquals() {
-        assertNotNull(mDailyAqua.getImageDrawable());
+        assertNotNull(mDailyAqua.createImageDrawable(mContext));
 
         NtpBackgroundDataColor dailyAquaCopy =
                 createColor(
@@ -124,11 +124,10 @@ public class NtpBackgroundDataColorUnitTest {
         boolean isChromeColorDailyRefreshEnabled = true;
 
         NtpBackgroundDataColor data =
-                new NtpBackgroundDataColor(
-                        mContext, platformType, colorId, isChromeColorDailyRefreshEnabled);
+                new NtpBackgroundDataColor(platformType, colorId, isChromeColorDailyRefreshEnabled);
 
         JSONObject json = data.toJson();
-        NtpBackgroundDataColor restored = NtpBackgroundDataColor.fromJson(mContext, json);
+        NtpBackgroundDataColor restored = NtpBackgroundDataColor.fromJson(json);
 
         assertEquals(platformType, restored.getPlatformType());
         assertEquals(NtpBackgroundType.CHROME_COLOR, restored.getBackgroundType());
@@ -158,18 +157,18 @@ public class NtpBackgroundDataColorUnitTest {
     @Test
     public void testSetContentDescription() {
         NtpBackgroundDataBase baseData = new NtpBackgroundDataBase(PlatformType.ANDROID);
-        assertNull(baseData.getContentDescription());
+        assertNull(baseData.getContentDescription(mContext));
 
         String description = "Test Description";
         baseData.setContentDescription(description);
-        assertEquals(description, baseData.getContentDescription());
+        assertEquals(description, baseData.getContentDescription(mContext));
     }
 
     private void testContentDescriptionImpl(
             @NtpThemeColorId int colorId, @Nullable String expectedDescription) {
         NtpBackgroundDataColor data =
                 createColor(PlatformType.ANDROID, colorId, /* isDailyRefreshEnabled= */ false);
-        assertEquals(expectedDescription, data.getContentDescription());
+        assertEquals(expectedDescription, data.getContentDescription(mContext));
     }
 
     /** Creates a Chrome color with the given platform, color ID and daily refresh setting. */
@@ -177,6 +176,6 @@ public class NtpBackgroundDataColorUnitTest {
             @PlatformType int platformType,
             @NtpThemeColorId int colorId,
             boolean isDailyRefreshEnabled) {
-        return new NtpBackgroundDataColor(mContext, platformType, colorId, isDailyRefreshEnabled);
+        return new NtpBackgroundDataColor(platformType, colorId, isDailyRefreshEnabled);
     }
 }

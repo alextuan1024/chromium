@@ -19,6 +19,7 @@
 #include "base/i18n/case_conversion.h"
 #include "base/memory/raw_ptr.h"
 #include "base/metrics/histogram.h"
+#include "base/metrics/histogram_functions.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/strings/strcat.h"
 #include "base/strings/string_util.h"
@@ -219,7 +220,14 @@ void ShortcutsProvider::Start(const AutocompleteInput& input,
 
   if (input.IsZeroSuggest() ||
       input.type() == metrics::OmniboxInputType::EMPTY ||
-      input.text().empty() || !initialized_) {
+      input.text().empty()) {
+    return;
+  }
+  if (backend_) {
+    base::UmaHistogramBoolean("ShortcutsProvider.Start.Initialized",
+                              initialized_);
+  }
+  if (!initialized_) {
     return;
   }
   DoAutocomplete(input,
@@ -401,10 +409,8 @@ void ShortcutsProvider::DoAutocomplete(const AutocompleteInput& input,
         // This is a bit hacky, but accurately reflects how
         // `HistoryClusterProvider` constructed the original match.
         std::string matching_string = base::UTF16ToUTF8(match.description);
-        // Shortcut-generated HC matches have empty `ClusterKeywordData()`s,
-        // because it wasn't generated via an entity match in the first place.
-        HistoryClusterProvider::CompleteHistoryClustersMatch(
-            matching_string, history::ClusterKeywordData(), &match);
+        HistoryClusterProvider::CompleteHistoryClustersMatch(matching_string,
+                                                             &match);
 #endif  // !BUILDFLAG(IS_IOS)
 
         return match;

@@ -60,6 +60,7 @@
 
 namespace cc {
 struct BrowserControlsOffsetTags;
+struct BrowserControlsSnapHint;
 }
 
 namespace cc::slim {
@@ -205,6 +206,7 @@ class CONTENT_EXPORT RenderWidgetHostViewAndroid
 
   int GetMouseWheelMinimumGranularity() const override;
   void UpdateCursor(const ui::Cursor& cursor) override;
+  void UpdateBrowserCursor(const ui::Cursor& cursor) override;
   void DisplayCursor(const ui::Cursor& cursor) override;
   input::CursorManager* GetCursorManager() override;
   void SetIsLoading(bool is_loading) override;
@@ -219,6 +221,7 @@ class CONTENT_EXPORT RenderWidgetHostViewAndroid
   void RenderProcessGone() override;
   void ShowWithVisibility(PageVisibilityState page_visibility) final;
   void WasOccluded() override;
+  void OnFocusedWidgetChanged() override;
   void DestroyImpl() override;
   void OnDestroyOrDefer() override;
   void CreateUnboundedSurface(
@@ -313,6 +316,7 @@ class CONTENT_EXPORT RenderWidgetHostViewAndroid
   // ui::ViewAndroidObserver implementation:
   void OnAttachedToWindow() override;
   void OnDetachedFromWindow() override;
+  void OnContentOffsetXChanged() override;
 
   // ui::GestureProviderClient implementation.
   void OnGestureEvent(const ui::GestureEventData& gesture) override;
@@ -345,6 +349,7 @@ class CONTENT_EXPORT RenderWidgetHostViewAndroid
   std::unique_ptr<ui::TouchHandleDrawable> CreateDrawable() override;
   void DidScroll() override;
   void ShowTouchSelectionContextMenu(const gfx::Point& location) override;
+  bool IsClientFocused() override;
 
   // Non-virtual methods
   void UpdateNativeViewTree(gfx::NativeView parent_native_view,
@@ -445,6 +450,8 @@ class CONTENT_EXPORT RenderWidgetHostViewAndroid
       const gfx::PointF& root_scroll_offset) override;
   void OnReportScrollJankStats(uint32_t total_frames,
                                uint32_t janky_frames) override;
+  void OnReportBrowserControlsSnapHint(
+      const cc::BrowserControlsSnapHint& hint) override;
 
   void WasEvicted();
   bool IsClosing() const { return in_shutdown_; }
@@ -459,6 +466,7 @@ class CONTENT_EXPORT RenderWidgetHostViewAndroid
   void SendStateOnTouchTransfer(const ui::MotionEvent& event,
                                 bool browser_would_have_handled) override;
   bool IsMojoRIRDelegateConnectionSetup() override;
+  bool HasActiveUnboundedSurface() const override;
 
   // Methods called from Java
   bool IsReady(JNIEnv* env);
@@ -490,7 +498,10 @@ class CONTENT_EXPORT RenderWidgetHostViewAndroid
     return delegated_frame_host_.get();
   }
 
-  void SetNeedsBeginFrameForFlingProgress();
+  // Requests a synchronous-compositor BeginFrame to progress a touch fling for
+  // `fling_host` (either this root view's host or a descendant OOPIF host).
+  void SetNeedsBeginFrameForFlingProgress(
+      base::WeakPtr<RenderWidgetHostImpl> fling_host);
 
   const cc::slim::SurfaceLayer* GetSurfaceLayer() const;
 

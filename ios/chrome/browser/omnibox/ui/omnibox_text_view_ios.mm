@@ -175,7 +175,7 @@ const CGFloat kVerticalOffset = 1;
       UITraitHorizontalSizeClass.class,
       UITraitVerticalSizeClass.class,
     ]
-                       withAction:@selector(updateTextProperitesOnTraitChange)];
+                       withAction:@selector(updateTextPropertiesOnTraitChange)];
   }
   return self;
 }
@@ -720,11 +720,9 @@ const CGFloat kVerticalOffset = 1;
 }
 
 - (void)cut:(id)sender {
-  if ([self isPreEditing]) {
-    [self copy:sender];
-    [self exitPreEditState];
-    NSAttributedString* emptyString = [[NSAttributedString alloc] init];
-    [self setText:emptyString userTextLength:0];
+  id<OmniboxTextInputDelegate> delegate = self.omniboxTextInputDelegate;
+  if ([delegate respondsToSelector:@selector(textInputDidCut:)]) {
+    [delegate textInputDidCut:self];
   } else {
     [super cut:sender];
   }
@@ -1196,7 +1194,7 @@ const CGFloat kVerticalOffset = 1;
 
 // Resets the font, cached line height, and container insets when size class or
 // content size category traits change.
-- (void)updateTextProperitesOnTraitChange {
+- (void)updateTextPropertiesOnTraitChange {
   UIFont* newFont = self.currentFont;
   BOOL fontChanged = ![_appliedTraitFont isEqual:newFont];
   if (fontChanged) {

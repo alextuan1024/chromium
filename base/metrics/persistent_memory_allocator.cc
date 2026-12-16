@@ -90,8 +90,8 @@ namespace base {
 // The block-header is placed at the top of every allocation within the
 // segment to describe the data that follows it.
 struct PersistentMemoryAllocator::BlockHeader {
-  uint32_t size;    // Number of bytes in this block, including header.
-  uint32_t cookie;  // Constant value indicating completed allocation.
+  std::atomic<uint32_t> size;     // Bytes in this block, including header.
+  std::atomic<uint32_t> cookie;   // Constant marking completed allocation.
   std::atomic<uint32_t> type_id;  // Arbitrary number indicating data type.
   std::atomic<uint32_t> next;     // Pointer to the next block when iterating.
 };
@@ -101,16 +101,21 @@ struct PersistentMemoryAllocator::BlockHeader {
 // structure must be a multiple of 64-bits to ensure compatibility between
 // architectures.
 struct PersistentMemoryAllocator::SharedMetadata {
-  uint32_t cookie;     // Some value that indicates complete initialization.
-  uint32_t size;       // Total size of memory segment.
-  uint32_t page_size;  // Paging size within memory segment.
-  uint32_t version;    // Version code so upgrades don't break.
-  uint64_t id;         // Arbitrary ID number given by creator.
-  uint32_t name;       // Reference to stored name string.
-  uint32_t padding1;   // Pad-out read-only data to 64-bit alignment.
+  volatile std::atomic<uint32_t> cookie;     // Marks initialized segment.
+  volatile std::atomic<uint32_t> size;       // Total size of memory segment.
+  volatile std::atomic<uint32_t> page_size;  // Paging size within segment.
+  volatile std::atomic<uint32_t> version;    // Version code for upgrades.
+  // Kept as plain `uint64_t` and read via `AtomicLoadPossiblyTearing64()` so
+  // 32-bit read-only mappings never issue a 64-bit RMW load (e.g. cmpxchg8b).
+  uint64_t id;                          // Arbitrary ID given by creator.
+  volatile std::atomic<uint32_t> name;  // Reference to name string.
+  uint32_t padding1;  // Pad-out read-only data to 64-bit alignment.
 
-  // Above is read-only after first construction. Below may be changed and
-  // so must be marked "volatile" to provide correct inter-process behavior.
+  // Above is read-only after first construction, though still accessed
+  // atomically because a compromised process sharing the segment may modify it
+  // concurrently. Below may be changed during normal operation. All shared
+  // atomic fields are marked "volatile" to provide correct inter-process
+  // behavior.
 
   // State of the memory, plus some padding to keep alignment.
   volatile std::atomic<uint8_t> memory_state;  // MemoryState enum values.
@@ -346,6 +351,10 @@ PersistentMemoryAllocator::PersistentMemoryAllocator(Memory memory,
                 "BlockHeader is not a multiple of kAllocAlignment");
   static_assert(sizeof(SharedMetadata) % kAllocAlignment == 0,
                 "SharedMetadata is not a multiple of kAllocAlignment");
+  static_assert(alignof(BlockHeader) <= kAllocAlignment,
+                "BlockHeader alignment exceeds kAllocAlignment");
+  static_assert(alignof(SharedMetadata) <= kAllocAlignment,
+                "SharedMetadata alignment exceeds kAllocAlignment");
   static_assert(kReferenceQueue % kAllocAlignment == 0,
                 "\"queue\" is not aligned properly; must be at end of struct");
 
@@ -354,15 +363,18 @@ PersistentMemoryAllocator::PersistentMemoryAllocator(Memory memory,
   CHECK(IsMemoryAcceptable(memory.base, size, page_size, readonly));
 
   // These atomics operate inter-process and so must be lock-free.
-  DCHECK(SharedMetadata().freeptr.is_lock_free());
-  DCHECK(SharedMetadata().flags.is_lock_free());
-  DCHECK(BlockHeader().next.is_lock_free());
+  static_assert(std::atomic<uint8_t>::is_always_lock_free,
+                "inter-process atomics must be lock-free");
+  static_assert(std::atomic<uint32_t>::is_always_lock_free,
+                "inter-process atomics must be lock-free");
   CHECK(corrupt_.is_lock_free());
 
   // When calling SetCorrupt() during initialization, don't write to the memory
   // in kReadOnly and kReadWriteExisting modes.
   const bool allow_write_for_set_corrupt = (access_mode == kReadWrite);
-  if (shared_meta()->cookie != kGlobalCookie) {
+  const uint32_t meta_cookie =
+      shared_meta()->cookie.load(std::memory_order_acquire);
+  if (meta_cookie != kGlobalCookie) {
     if (access_mode != kReadWrite) {
       SetCorrupt(allow_write_for_set_corrupt);
       return;
@@ -370,26 +382,31 @@ PersistentMemoryAllocator::PersistentMemoryAllocator(Memory memory,
 
     // This block is only executed when a completely new memory segment is
     // being initialized. It's unshared and single-threaded...
-    volatile BlockHeader* const first_block =
-        UNSAFE_TODO(reinterpret_cast<volatile BlockHeader*>(
-            mem_base_ + sizeof(SharedMetadata)));
-    if (shared_meta()->cookie != 0 || shared_meta()->size != 0 ||
+    bool is_corrupt =
+        meta_cookie != 0 || shared_meta()->size != 0 ||
         shared_meta()->version != 0 ||
         shared_meta()->freeptr.load(std::memory_order_relaxed) != 0 ||
         shared_meta()->flags.load(std::memory_order_relaxed) != 0 ||
-        shared_meta()->id != 0 || shared_meta()->name != 0 ||
-        shared_meta()->tailptr != 0 || shared_meta()->queue.cookie != 0 ||
-        shared_meta()->queue.next.load(std::memory_order_relaxed) != 0 ||
-        first_block->size != 0 || first_block->cookie != 0 ||
-        first_block->type_id.load(std::memory_order_relaxed) != 0 ||
-        first_block->next != 0) {
+        AtomicLoadPossiblyTearing64(shared_meta()->id) != 0 ||
+        shared_meta()->name != 0 || shared_meta()->tailptr != 0 ||
+        shared_meta()->queue.cookie != 0 ||
+        shared_meta()->queue.next.load(std::memory_order_relaxed) != 0;
+    if (!is_corrupt &&
+        mem_size_ >= sizeof(SharedMetadata) + sizeof(BlockHeader)) {
+      volatile BlockHeader* const first_block =
+          UNSAFE_TODO(reinterpret_cast<volatile BlockHeader*>(
+              mem_base_ + sizeof(SharedMetadata)));
+      is_corrupt = first_block->size != 0 || first_block->cookie != 0 ||
+                   first_block->type_id.load(std::memory_order_relaxed) != 0 ||
+                   first_block->next != 0;
+    }
+    if (is_corrupt) {
       // ...or something malicious has been playing with the metadata.
       CHECK(allow_write_for_set_corrupt);
       SetCorrupt(allow_write_for_set_corrupt);
     }
 
     // This is still safe to do even if corruption has been detected.
-    shared_meta()->cookie = kGlobalCookie;
     shared_meta()->size = mem_size_;
     shared_meta()->page_size = mem_page_;
     shared_meta()->version = kGlobalVersion;
@@ -408,24 +425,31 @@ PersistentMemoryAllocator::PersistentMemoryAllocator(Memory memory,
     shared_meta()->queue.cookie = kBlockCookieQueue;
     shared_meta()->queue.next.store(kReferenceQueue, std::memory_order_release);
     shared_meta()->tailptr.store(kReferenceQueue, std::memory_order_release);
+    shared_meta()->cookie.store(kGlobalCookie, std::memory_order_release);
 
     // Allocate space for the name so other processes can learn it.
     if (!name.empty()) {
       const size_t name_length = name.length() + 1;
-      shared_meta()->name = Allocate(name_length, 0);
-      char* name_cstr = GetAsArray<char>(shared_meta()->name, 0, name_length);
+      const Reference name_ref = Allocate(name_length, 0);
+      char* name_cstr = GetAsArray<char>(name_ref, 0, name_length);
       if (name_cstr) {
         UNSAFE_TODO(memcpy(name_cstr, name.data(), name.length()));
       }
+      shared_meta()->name.store(name_ref, std::memory_order_release);
     }
 
     shared_meta()->memory_state.store(MEMORY_INITIALIZED,
                                       std::memory_order_release);
   } else {
-    if (shared_meta()->size == 0 ||
-        (shared_meta()->version != kGlobalVersion &&
-         !std::ranges::contains(kOldCompatibleVersions,
-                                shared_meta()->version)) ||
+    const uint32_t meta_size =
+        shared_meta()->size.load(std::memory_order_relaxed);
+    const uint32_t meta_page_size =
+        shared_meta()->page_size.load(std::memory_order_relaxed);
+    const uint32_t meta_version =
+        shared_meta()->version.load(std::memory_order_relaxed);
+    if (meta_size == 0 || meta_page_size == 0 ||
+        (meta_version != kGlobalVersion &&
+         !std::ranges::contains(kOldCompatibleVersions, meta_version)) ||
         shared_meta()->freeptr.load(std::memory_order_relaxed) == 0 ||
         shared_meta()->tailptr == 0 || shared_meta()->queue.cookie == 0 ||
         shared_meta()->queue.next.load(std::memory_order_relaxed) == 0) {
@@ -440,15 +464,18 @@ PersistentMemoryAllocator::PersistentMemoryAllocator(Memory memory,
       // Because the fields are const to ensure that no code other than the
       // constructor makes changes to them as well as to give optimization hints
       // to the compiler, it's necessary to const-cast them for changes here.
-      if (shared_meta()->size < mem_size_) {
-        *const_cast<uint32_t*>(&mem_size_) = shared_meta()->size;
-      }
-      if (shared_meta()->page_size < mem_page_) {
-        *const_cast<uint32_t*>(&mem_page_) = shared_meta()->page_size;
-      }
+      const uint32_t candidate_size = std::min(meta_size, mem_size_);
+      const uint32_t candidate_page_size = std::min(meta_page_size, mem_page_);
 
-      // Ensure that settings are still valid after the above adjustments.
-      if (!IsMemoryAcceptable(memory.base, mem_size_, mem_page_, readonly)) {
+      // Ensure that settings are still valid before applying the adjustments so
+      // `mem_size_` and `mem_page_` are never clobbered to invalid values such
+      // as 0.
+      if (candidate_page_size != 0 &&
+          IsMemoryAcceptable(memory.base, candidate_size, candidate_page_size,
+                             readonly)) {
+        *const_cast<uint32_t*>(&mem_size_) = candidate_size;
+        *const_cast<uint32_t*>(&mem_page_) = candidate_page_size;
+      } else {
         SetCorrupt(allow_write_for_set_corrupt);
       }
     }
@@ -462,11 +489,11 @@ PersistentMemoryAllocator::PersistentMemoryAllocator(Memory memory,
 PersistentMemoryAllocator::~PersistentMemoryAllocator() = default;
 
 uint64_t PersistentMemoryAllocator::Id() const {
-  return shared_meta()->id;
+  return AtomicLoadPossiblyTearing64(shared_meta()->id);
 }
 
 std::string_view PersistentMemoryAllocator::Name() const {
-  Reference name_ref = shared_meta()->name;
+  Reference name_ref = shared_meta()->name.load(std::memory_order_acquire);
   size_t alloc_size = 0;
   const char* name_cstr = GetAsArray<char>(
       name_ref, 0, PersistentMemoryAllocator::kSizeAny, &alloc_size);
@@ -486,7 +513,21 @@ void PersistentMemoryAllocator::CreateTrackingHistograms(
 }
 
 void PersistentMemoryAllocator::Flush(bool sync) {
-  FlushPartial(used(), sync);
+  const size_t used_bytes = used();
+  if (used_bytes > 0) {
+    FlushPartialRange(0, used_bytes, sync);
+  }
+}
+
+void PersistentMemoryAllocator::FlushBlock(Reference ref, bool sync) {
+  size_t alloc_size = 0;
+  const volatile BlockHeader* block =
+      GetBlock(ref, kTypeIdAny, /*size=*/0, /*queue_ok=*/false,
+               /*free_ok=*/false, &alloc_size);
+  if (!block) {
+    return;
+  }
+  FlushPartialRange(ref, sizeof(BlockHeader) + alloc_size, sync);
 }
 
 span<const uint8_t> PersistentMemoryAllocator::bytes() const {
@@ -495,7 +536,7 @@ span<const uint8_t> PersistentMemoryAllocator::bytes() const {
 
 void PersistentMemoryAllocator::SetMemoryState(uint8_t memory_state) {
   shared_meta()->memory_state.store(memory_state, std::memory_order_relaxed);
-  FlushPartial(sizeof(SharedMetadata), false);
+  FlushPartialRange(0, sizeof(SharedMetadata), false);
 }
 
 uint8_t PersistentMemoryAllocator::GetMemoryState() const {
@@ -542,8 +583,10 @@ bool PersistentMemoryAllocator::ChangeType(Reference ref,
                                            uint32_t from_type_id,
                                            bool clear) {
   DCHECK_NE(access_mode_, kReadOnly);
-  volatile BlockHeader* const block = GetBlock(
-      ref, /*type_id=*/0, /*size=*/0, /*queue_ok=*/false, /*free_ok=*/false);
+  size_t alloc_size = 0;
+  volatile BlockHeader* const block =
+      GetBlock(ref, /*type_id=*/0, /*size=*/0, /*queue_ok=*/false,
+               /*free_ok=*/false, &alloc_size);
   if (!block) {
     return false;
   }
@@ -572,9 +615,9 @@ bool PersistentMemoryAllocator::ChangeType(Reference ref,
     volatile std::atomic<int>* data =
         UNSAFE_TODO(reinterpret_cast<volatile std::atomic<int>*>(
             reinterpret_cast<volatile char*>(block) + sizeof(BlockHeader)));
-    const uint32_t words = (block->size - sizeof(BlockHeader)) / sizeof(int);
-    DCHECK_EQ(0U, (block->size - sizeof(BlockHeader)) % sizeof(int));
-    for (uint32_t i = 0; i < words; ++i) {
+    const size_t words = alloc_size / sizeof(int);
+    DCHECK_EQ(0U, alloc_size % sizeof(int));
+    for (size_t i = 0; i < words; ++i) {
       data->store(0, std::memory_order_release);
       UNSAFE_TODO(++data);
     }
@@ -658,7 +701,11 @@ PersistentMemoryAllocator::Reference PersistentMemoryAllocator::AllocateImpl(
       return kReferenceNull;
     }
 
-    if (freeptr + size > mem_size_) {
+    if (freeptr > mem_size_) {
+      SetCorrupt();
+      return kReferenceNull;
+    }
+    if (size > mem_size_ - freeptr) {
       SetFlag(&shared_meta()->flags, kFlagFull);
       return kReferenceNull;
     }
@@ -715,7 +762,7 @@ PersistentMemoryAllocator::Reference PersistentMemoryAllocator::AllocateImpl(
     // minimum required by requested-size + header + alignment.
     if (page_free - size < sizeof(BlockHeader) + kAllocAlignment) {
       size = page_free;
-      if (freeptr + size > mem_size_) {
+      if (size > mem_size_ - freeptr) {
         SetCorrupt();
         return kReferenceNull;
       }
@@ -740,7 +787,8 @@ PersistentMemoryAllocator::Reference PersistentMemoryAllocator::AllocateImpl(
     // full of zeros. If we find anything in the block header that is NOT a
     // zero then something must have previously run amuck through memory,
     // writing beyond the allocated space and into unallocated space.
-    if (block->size != 0 || block->cookie != kBlockCookieFree ||
+    if (block->size.load(std::memory_order_relaxed) != 0 ||
+        block->cookie.load(std::memory_order_relaxed) != kBlockCookieFree ||
         block->type_id.load(std::memory_order_relaxed) != 0 ||
         block->next.load(std::memory_order_relaxed) != 0) {
       SetCorrupt();
@@ -770,14 +818,13 @@ PersistentMemoryAllocator::Reference PersistentMemoryAllocator::AllocateImpl(
       *memory = 0;
     }
 
-    // Load information into the block header. There is no "release" of the
-    // data here because this memory can, currently, be seen only by the thread
-    // performing the allocation. When it comes time to share this, the thread
-    // will call MakeIterable() which does the release operation.
+    // Load information into the block header. Store `size` and `type_id` before
+    // releasing `cookie` so any concurrent reader observing
+    // `kBlockCookieAllocated` sees a consistent header.
     // `size` is at most kSegmentMaxSize, so this cast is safe.
-    block->size = static_cast<uint32_t>(size);
-    block->cookie = kBlockCookieAllocated;
+    block->size.store(static_cast<uint32_t>(size), std::memory_order_relaxed);
     block->type_id.store(type_id, std::memory_order_relaxed);
+    block->cookie.store(kBlockCookieAllocated, std::memory_order_release);
 
     // Return the allocation size if requested.
     if (alloc_size) {
@@ -788,9 +835,10 @@ PersistentMemoryAllocator::Reference PersistentMemoryAllocator::AllocateImpl(
 }
 
 void PersistentMemoryAllocator::GetMemoryInfo(MemoryInfo* meminfo) const {
-  uint32_t remaining = std::max(
-      mem_size_ - shared_meta()->freeptr.load(std::memory_order_relaxed),
-      (uint32_t)sizeof(BlockHeader));
+  const uint32_t freeptr = std::min(
+      shared_meta()->freeptr.load(std::memory_order_relaxed), mem_size_);
+  const uint32_t remaining =
+      std::max(mem_size_ - freeptr, static_cast<uint32_t>(sizeof(BlockHeader)));
   meminfo->total = mem_size_;
   meminfo->free = remaining - sizeof(BlockHeader);
 }
@@ -819,7 +867,20 @@ void PersistentMemoryAllocator::MakeIterable(Reference ref) {
   // If so, tail will be automatically updated with a more recent value during
   // compare-exchange operations.
   uint32_t tail = shared_meta()->tailptr.load(std::memory_order_acquire);
-  for (;;) {
+  // Track a power-of-2 checkpoint (Brent's cycle detection) to catch static
+  // cycles in O(cycle_length) iterations, plus a lazy `max_records` cap to
+  // bound dynamic tampering.
+  uint32_t cycle_anchor = tail;
+  uint32_t cycle_power = 1;
+  uint32_t max_records = 0;
+  for (uint32_t iterations = 0;; ++iterations) {
+    // `ref` has not been linked into the queue yet, so `tailptr` pointing to
+    // it indicates corruption and would otherwise link `ref` to itself.
+    if (tail == ref) {
+      SetCorrupt();
+      return;
+    }
+
     // Acquire the current tail-pointer released by previous call to this
     // method and validate it.
     block = GetBlock(/*ref=*/tail, /*type_id=*/0, /*size=*/0, /*queue_ok=*/true,
@@ -848,14 +909,53 @@ void PersistentMemoryAllocator::MakeIterable(Reference ref) {
           tail, ref, std::memory_order_release, std::memory_order_relaxed);
       return;
     }
+
+    if (IsCorrupt()) {
+      return;
+    }
+
+    // Reject null or trivial self/pre-linked references before advancing
+    // `tailptr`, and bound total retries by the maximum number of blocks that
+    // could fit before `freeptr` (`used()`). `used()` must be read inside the
+    // retry path (after the acquire failure on `block->next`) so concurrent
+    // allocations made since loop entry are reflected.
+    if (next == kReferenceNull || next == tail || next == ref) {
+      SetCorrupt();
+      return;
+    }
+    if (iterations >= max_records) {
+      max_records = static_cast<uint32_t>(
+          used() / (sizeof(BlockHeader) + kAllocAlignment));
+      if (iterations >= max_records) {
+        SetCorrupt();
+        return;
+      }
+    }
+
     // In the unlikely case that a thread crashed or was killed between the
     // update of "next" and the update of "tailptr", it is necessary to
     // perform the operation that would have been done. There's no explicit
     // check for crash/kill which means that this operation may also happen
     // even when the other thread is in perfect working order which is what
     // necessitates the CompareAndSwap above.
-    shared_meta()->tailptr.compare_exchange_strong(
-        tail, next, std::memory_order_acq_rel, std::memory_order_acquire);
+    if (shared_meta()->tailptr.compare_exchange_strong(
+            tail, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      // `compare_exchange_strong` leaves `tail` unchanged on success; advance
+      // it to `next` so the next iteration does not redundantly retry the old
+      // tail and so `tail` strictly progresses on every iteration.
+      tail = next;
+    }
+
+    // In a valid append-only queue, `tail` advances strictly forward on every
+    // retry, so revisiting `cycle_anchor` proves a cycle or backward tampering.
+    if (tail == cycle_anchor) {
+      SetCorrupt();
+      return;
+    }
+    if (iterations + 1 == cycle_power) {
+      cycle_anchor = tail;
+      cycle_power *= 2;
+    }
   }
 }
 
@@ -919,7 +1019,9 @@ PersistentMemoryAllocator::GetBlock(Reference ref,
   if (ref % kAllocAlignment != 0) {
     return nullptr;
   }
-  size += sizeof(BlockHeader);
+  if (!base::CheckAdd(size, sizeof(BlockHeader)).AssignIfValid(&size)) {
+    return nullptr;
+  }
   uint32_t total_size;
   if (!base::CheckAdd(ref, size).AssignIfValid(&total_size)) {
     return nullptr;
@@ -933,10 +1035,11 @@ PersistentMemoryAllocator::GetBlock(Reference ref,
 
   // Validation of referenced block-header.
   if (!free_ok) {
-    if (block->cookie != kBlockCookieAllocated) {
+    if (block->cookie.load(std::memory_order_acquire) !=
+        kBlockCookieAllocated) {
       return nullptr;
     }
-    const uint32_t block_size = block->size;
+    const uint32_t block_size = block->size.load(std::memory_order_relaxed);
     if (block_size < size || block_size <= sizeof(BlockHeader) ||
         block_size % kAllocAlignment != 0) {
       // The serialized `block_size` either underflows or misaligns the block.
@@ -966,7 +1069,9 @@ PersistentMemoryAllocator::GetBlock(Reference ref,
   return block;
 }
 
-void PersistentMemoryAllocator::FlushPartial(size_t length, bool sync) {
+void PersistentMemoryAllocator::FlushPartialRange(size_t offset,
+                                                  size_t length,
+                                                  bool sync) {
   // Generally there is nothing to do as every write is done through volatile
   // memory with atomic instructions to guarantee consistency. This (virtual)
   // method exists so that derived classes can do special things, such as tell
@@ -1225,10 +1330,18 @@ void FilePersistentMemoryAllocator::Cache() {
   debug::Alias(&total);
 }
 
-void FilePersistentMemoryAllocator::FlushPartial(size_t length, bool sync) {
-  if (IsReadonly()) {
+void FilePersistentMemoryAllocator::FlushPartialRange(size_t offset,
+                                                      size_t length,
+                                                      bool sync) {
+#if BUILDFLAG(IS_FUCHSIA)
+  // Fuchsia's POSIX compatibility layer does not implement msync().
+  return;
+#else
+  if (IsReadonly() || length == 0) {
     return;
   }
+  DCHECK_LE(offset, size());
+  DCHECK_LE(length, size() - offset);
 
   std::optional<base::ScopedBlockingCall> scoped_blocking_call;
   if (sync) {
@@ -1238,7 +1351,8 @@ void FilePersistentMemoryAllocator::FlushPartial(size_t length, bool sync) {
 #if BUILDFLAG(IS_WIN)
   // Windows doesn't support asynchronous flush.
   scoped_blocking_call.emplace(FROM_HERE, base::BlockingType::MAY_BLOCK);
-  BOOL success = ::FlushViewOfFile(data(), length);
+  const span<const uint8_t> range = bytes().subspan(offset, length);
+  BOOL success = ::FlushViewOfFile(range.data(), range.size());
   DPCHECK(success);
   // FlushViewOfFile() writes modified pages only to the operating system's
   // file cache, not to physical storage. For synchronous flushes, commit the
@@ -1248,21 +1362,27 @@ void FilePersistentMemoryAllocator::FlushPartial(size_t length, bool sync) {
       base::FeatureList::IsEnabled(features::kFlushFileBuffersOnSyncFlush)) {
     ::FlushFileBuffers(mapped_file_->file().GetPlatformFile());
   }
-#elif BUILDFLAG(IS_FUCHSIA)
-  // Fuchsia's POSIX compatibility layer does not implement msync().
 #elif BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_POSIX)
+  // msync() requires the start address to be aligned to the OS page size.
+  // Round `offset` down and `offset + length` up to page boundaries, clamped
+  // to `size()`.
+  const size_t aligned_offset = bits::AlignDown(offset, vm_page_size_);
+  const size_t aligned_end =
+      std::min(bits::AlignUp(offset + length, vm_page_size_), size());
+  const span<uint8_t> range = mapped_file_->mutable_bytes().subspan(
+      aligned_offset, aligned_end - aligned_offset);
   // MS_INVALIDATE is omitted because it forces cached mapped pages to be
   // dropped, triggering unnecessary page faults and re-reads on subsequent
   // accesses. On POSIX and Apple platforms (Linux, ChromeOS, Android, macOS,
   // iOS), MAP_SHARED mappings operate directly on the kernel's unified page
   // cache, so other processes already observe writes without requiring cache
   // invalidation.
-  int result =
-      ::msync(const_cast<void*>(data()), length, sync ? MS_SYNC : MS_ASYNC);
+  int result = ::msync(range.data(), range.size(), sync ? MS_SYNC : MS_ASYNC);
   DPCHECK(result == 0);
 #else
 #error Unsupported OS.
 #endif
+#endif  // BUILDFLAG(IS_FUCHSIA)
 }
 
 //----- DelayedPersistentAllocation --------------------------------------------

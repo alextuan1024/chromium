@@ -195,21 +195,12 @@
       },
     },
   },
-  'litert_e2e_tests_gpu': {
+  'litert_conversation_e2e_tests_gpu': {
     'modifications': {
-      # TODO(crbug.com/547936735): Make blocking again once
-      # VK_ERROR_DEVICE_LOST on Linux Intel GPUs is fixed.
+      # TODO(b/590575538): Make blocking once Linux NVIDIA RTX 4070 SUPER
+      # TestConversationClone failures are resolved.
       'optimization_guide-linux': {
         'experiment_percentage': 100,
-      },
-    },
-  },
-  'model_validation_tests MODEL_VALIDATION_BASE': {
-    'modifications': {
-      'optimization_guide-win32': {
-        'args': [
-          '--target-platform=win32',
-        ],
       },
     },
   },
@@ -226,38 +217,6 @@
       # all these bots run Windows 7.
       'ToTWinOfficial',
       'ToTWinOfficial64',
-    ],
-  },
-  'ondevice_stability_tests AMD RX 5500 XT or RX 9070 XT': {
-    'modifications': {
-      'optimization_guide-win32': {
-        'args': [
-          '--target-platform=win32',
-        ],
-      },
-    },
-  },
-  'ondevice_stability_tests Intel UHD 630': {
-    'modifications': {
-      'optimization_guide-win32': {
-        'args': [
-          '--target-platform=win32',
-        ],
-      },
-    },
-  },
-  'ondevice_stability_tests NVIDIA GTX 1660 or RTX 4070 or RTX 5070': {
-    'modifications': {
-      'optimization_guide-win32': {
-        'args': [
-          '--target-platform=win32',
-        ],
-      },
-    },
-  },
-  'openscreen_unittests': {
-    'remove_from': [
-      'chromium_win_x64',
     ],
   },
   'ozone_unittests': {
@@ -443,13 +402,6 @@
         },
       },
     },
-  },
-  'webgl2_conformance_d3d11_passthrough_tests': {
-    'remove_from': [
-      # Removed from V8 builder since WebGL 1 should provide reasonable
-      # upstream test coverage without the capacity hit from WebGL 2.
-      'Win V8 FYI Release (NVIDIA)',
-    ],
   },
   'webgl2_conformance_gl_passthrough_ganesh_tests': {
     'remove_from': [

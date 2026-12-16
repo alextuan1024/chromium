@@ -21,6 +21,7 @@
 #include "third_party/blink/renderer/modules/ai/abort_manager.h"
 #include "third_party/blink/renderer/modules/ai/ai_interface_proxy.h"
 #include "third_party/blink/renderer/modules/ai/ai_metrics.h"
+#include "third_party/blink/renderer/modules/ai/ai_session_metrics.h"
 #include "third_party/blink/renderer/modules/ai/ai_utils.h"
 #include "third_party/blink/renderer/modules/ai/ai_writing_assistance_create_client.h"
 #include "third_party/blink/renderer/modules/ai/availability.h"
@@ -182,11 +183,15 @@ class AIWritingAssistanceBase : public ExecutionContextClient {
     CHECK(options);
     if (!ValidateAndCanonicalizeOptionLanguages(script_state->GetIsolate(),
                                                 options)) {
+      AISessionCreateRecorder::RecordImmediateFailure(
+          GetSessionType(), AISessionCreateResult::kInvalidOptions);
       return ScriptPromise<V8SessionObjectType>();
     }
 
     AbortSignal* signal = options->getSignalOr(nullptr);
     if (HandleAbortSignal(signal, script_state, exception_state)) {
+      AISessionCreateRecorder::RecordImmediateFailure(
+          GetSessionType(), AISessionCreateResult::kAbortedOrContextDestroyed);
       return EmptyPromise();
     }
 
@@ -198,6 +203,8 @@ class AIWritingAssistanceBase : public ExecutionContextClient {
 
     // Block access if the Permission Policy is not enabled.
     if (!execution_context->IsFeatureEnabled(GetPermissionsPolicy())) {
+      AISessionCreateRecorder::RecordImmediateFailure(
+          GetSessionType(), AISessionCreateResult::kPermissionsPolicyBlocked);
       resolver->Reject(MakeGarbageCollected<DOMException>(
           DOMExceptionCode::kNotAllowedError,
           kExceptionMessagePermissionPolicy));
@@ -208,6 +215,9 @@ class AIWritingAssistanceBase : public ExecutionContextClient {
         AIInterfaceProxy::GetAIManagerRemote(execution_context);
 
     if (!ai_manager_remote.is_connected()) {
+      AISessionCreateRecorder::RecordImmediateFailure(
+          GetSessionType(),
+          AISessionCreateResult::kUnavailableServiceCrashedOrNotRunning);
       RejectPromiseWithInternalError(resolver);
       return promise;
     }
@@ -265,7 +275,8 @@ class AIWritingAssistanceBase : public ExecutionContextClient {
         base::DoNothingWithBoundArgs(WrapPersistent(this)),
         BindOnce(&RejectPromiseOnError<IDLString>, WrapPersistent(resolver)),
         BindOnce(&RejectPromiseOnAbort<IDLString>, WrapPersistent(resolver),
-                 WrapPersistent(signal), WrapPersistent(script_state)));
+                 WrapPersistent(signal), WrapPersistent(script_state)),
+        IsAdScriptInStack(GetExecutionContext()));
     remoteExecute(trimmed_input, trimmed_context, std::move(pending_remote));
     return promise;
   }
@@ -309,7 +320,8 @@ class AIWritingAssistanceBase : public ExecutionContextClient {
         CreateModelExecutionStreamingResponder(
             script_state, signal, task_runner_, metric_session_type_,
             base::DoNothingWithBoundArgs(WrapPersistent(this)),
-            base::DoNothingWithBoundArgs(WrapPersistent(this)));
+            base::DoNothingWithBoundArgs(WrapPersistent(this)),
+            IsAdScriptInStack(GetExecutionContext()));
     remoteExecute(trimmed_input, trimmed_context, std::move(pending_remote));
     return readable_stream;
   }

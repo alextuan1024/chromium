@@ -6,12 +6,14 @@
 #import "ios/chrome/app/tests_hook.h"
 // clang-format on
 
+#import "base/memory/scoped_refptr.h"
 #import "base/time/time.h"
 #import "build/branding_buildflags.h"
 #import "components/commerce/core/shopping_service.h"
 #import "components/feature_engagement/public/feature_activation.h"
 #import "components/signin/internal/identity_manager/profile_oauth2_token_service_delegate.h"
 #import "ios/chrome/browser/shared/public/snackbar/snackbar_constants.h"
+#import "services/network/public/cpp/shared_url_loader_factory.h"
 
 #if !BUILDFLAG(GOOGLE_CHROME_BRANDING)
 #import "ios/chrome/app/tests_hook_helper.h"  // nogncheck
@@ -56,6 +58,13 @@ std::unique_ptr<ProfileOAuth2TokenService> GetOverriddenTokenService(
     std::unique_ptr<ProfileOAuth2TokenServiceDelegate> delegate) {
   return nullptr;
 }
+std::unique_ptr<GaiaAuthFetcher> CreateGaiaAuthFetcher(
+    GaiaAuthConsumer* consumer,
+    const gaia::GaiaSource& source,
+    scoped_refptr<network::SharedURLLoaderFactory> url_loader_factory,
+    ProfileIOS& profile) {
+  return nullptr;
+}
 bool DisableFullscreenSigninPromo() {
   return false;
 }
@@ -97,10 +106,6 @@ std::unique_ptr<tab_groups::TabGroupSyncService> CreateTabGroupSyncService(
   return nullptr;
 }
 std::unique_ptr<commerce::ShoppingService> CreateShoppingService(
-    ProfileIOS& profile) {
-  return nullptr;
-}
-std::unique_ptr<gcm::GCMProfileService> CreateGCMProfileService(
     ProfileIOS& profile) {
   return nullptr;
 }

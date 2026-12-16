@@ -11,12 +11,6 @@
 // Handles what happens when the signin promo changes visibility in the NTP.
 - (void)signinPromoHasChangedVisibility:(BOOL)visible;
 
-// Signals to the receiver that omnibox edit state should be cancelled.
-- (void)cancelOmniboxEdit;
-
-// Signals to the receiver that the Fakebox is blurring.
-- (void)onFakeboxBlur;
-
 // Signal to the Omnibox to enter the focused state.
 - (void)focusOmnibox;
 

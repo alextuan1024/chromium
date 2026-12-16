@@ -5,7 +5,7 @@
 #ifndef COMPONENTS_ON_DEVICE_TRANSLATION_INSTALLER_H_
 #define COMPONENTS_ON_DEVICE_TRANSLATION_INSTALLER_H_
 
-#include <set>
+#include <optional>
 
 #include "base/functional/callback.h"
 #include "base/functional/callback_forward.h"
@@ -24,6 +24,13 @@ enum class InstallError {
   kFailed,
   // There is not enough free disk space for the download.
   kNotEnoughDiskSpace,
+
+  // The device is offline, so the download didn't start.
+  kOffline,
+  // Data Saver is enabled, so the download didn't start.
+  kDataSaverEnabled,
+  // The connection is metered and metered downloads are blocked.
+  kMeteredConnectionBlocked,
 };
 
 // This is a singleton interface, the actual instance should be obtained through
@@ -57,8 +64,10 @@ class OnDeviceTranslationInstaller {
     // started failed. A later `Init()` call retries the install.
     virtual void OnLibraryInstallFailed(InstallError error) {}
     // Called when a download of a language pack that `InstallLanguagePack()`
-    // started failed. The language pack stays registered, and a later
-    // `InstallLanguagePack()` call retries the download.
+    // started failed. A never-installed pack whose download fails is
+    // unregistered, and pre-download rejections (such as `kOffline`) leave an
+    // unregistered pack unregistered. A later `InstallLanguagePack()` call
+    // retries the download.
     virtual void OnLanguagePackInstallFailed(LanguagePackKey language_pack,
                                              InstallError error) {}
   };
@@ -67,12 +76,18 @@ class OnDeviceTranslationInstaller {
   // `OnDeviceTranslationInstaller`.
   static OnDeviceTranslationInstaller* GetInstance();
 
+  // Returns whether the TranslateKit library can be installed and run on this
+  // device. If not, translation is unavailable.
+  virtual bool IsSupported() const = 0;
   // Returns whether the OnDeviceTranslation has completed initialization.
   virtual bool IsInit() const = 0;
+  // Runs `callback` once `IsSupported()` and `IsInit()` reflect the resolved
+  // library state. Some platforms find this out asynchronously the first time.
+  virtual void LoadLibraryState(base::OnceClosure callback);
   // Returns the set of registered language packs.
-  virtual std::set<LanguagePackKey> RegisteredLanguagePacks() const = 0;
+  virtual LanguagePackKeySet RegisteredLanguagePacks() const = 0;
   // Returns the set of installed language packs.
-  virtual std::set<LanguagePackKey> InstalledLanguagePacks() const = 0;
+  virtual LanguagePackKeySet InstalledLanguagePacks() const = 0;
 
   // Returns the library installation path.
   virtual base::FilePath GetLibraryPath() const = 0;
@@ -87,6 +102,15 @@ class OnDeviceTranslationInstaller {
   virtual void InstallLanguagePack(LanguagePackKey language_pack) = 0;
   // Start uninstallation of a language pack.
   virtual void UnInstallLanguagePack(LanguagePackKey language_pack) = 0;
+  // Checks whether starting the requested downloads is currently blocked by
+  // Data Saver, metered-connection policy, or low disk space. Runs `callback`
+  // with `kDataSaverEnabled`, `kMeteredConnectionBlocked`,
+  // `kNotEnoughDiskSpace`, or `std::nullopt` when eligible (never `kFailed` or
+  // `kOffline`).
+  virtual void CheckDownloadEligibility(
+      bool needs_library,
+      bool needs_language_packs,
+      base::OnceCallback<void(std::optional<InstallError>)> callback) = 0;
 
   // Subscribes a new observer to be notified of events.
   virtual void AddObserver(Observer* observer) = 0;

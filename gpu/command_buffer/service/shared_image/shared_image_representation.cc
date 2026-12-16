@@ -7,6 +7,7 @@
 #include <tuple>
 #include <utility>
 
+#include "base/logging.h"
 #include "base/notreached.h"
 #include "base/strings/stringprintf.h"
 #include "build/build_config.h"
@@ -39,23 +40,26 @@
 namespace gpu {
 
 namespace {
+using GaneshTextureHolder = SkiaImageRepresentation::GaneshTextureHolder;
 using GraphiteTextureHolder = SkiaImageRepresentation::GraphiteTextureHolder;
 
 // Wrap the original release proc in a newer release proc that will release
-// the given GraphiteTextureHolder refs.
+// the given texture holder refs.
+template <typename TextureHolderType>
 std::tuple<SkImages::TextureReleaseProc, SkImages::ReleaseContext>
-CreateGraphiteSkImageReleaseProc(
+CreateSkImageReleaseProc(
     SkImages::TextureReleaseProc texture_release_proc,
     SkImages::ReleaseContext release_context,
-    std::vector<scoped_refptr<GraphiteTextureHolder>> texture_holders) {
-  SkImages::TextureReleaseProc wrapped_release_proc;
-  SkImages::ReleaseContext wrapped_release_context;
+    std::vector<scoped_refptr<TextureHolderType>> texture_holders) {
+  if (texture_holders.empty()) {
+    return {texture_release_proc, release_context};
+  }
 
-  // Keep the GraphiteTextureHolder refs until the wrapped_release_proc is
-  // called. This will keep the GraphiteTextureHolder alive until Graphite is
-  // done with the SkImage.
+  // Keep the texture holder refs until the wrapped_release_proc is called.
+  // This keeps the underlying backend textures alive until Skia is done with
+  // the SkImage.
   struct WrappedReleaseContext {
-    std::vector<scoped_refptr<GraphiteTextureHolder>> texture_holders;
+    std::vector<scoped_refptr<TextureHolderType>> texture_holders;
     SkImages::TextureReleaseProc original_release_proc;
     SkImages::ReleaseContext original_context;
   };
@@ -65,20 +69,26 @@ CreateGraphiteSkImageReleaseProc(
   wrapped_context_ptr->original_release_proc = texture_release_proc;
   wrapped_context_ptr->original_context = release_context;
 
-  wrapped_release_proc = [](SkImages::ReleaseContext context) {
-    auto* wrapped_context = static_cast<WrappedReleaseContext*>(context);
-    if (wrapped_context->original_release_proc) {
-      wrapped_context->original_release_proc(wrapped_context->original_context);
-    }
+  SkImages::TextureReleaseProc wrapped_release_proc =
+      [](SkImages::ReleaseContext context) {
+        auto* wrapped_context = static_cast<WrappedReleaseContext*>(context);
+        if (wrapped_context->original_release_proc) {
+          wrapped_context->original_release_proc(
+              wrapped_context->original_context);
+        }
 
-    delete wrapped_context;
-  };
+        delete wrapped_context;
+      };
 
-  wrapped_release_context = wrapped_context_ptr;
-
-  return {wrapped_release_proc, wrapped_release_context};
+  return {wrapped_release_proc, wrapped_context_ptr};
 }
 }  // namespace
+
+SkiaImageRepresentation::GaneshTextureHolder::GaneshTextureHolder(
+    GrBackendTexture texture)
+    : texture_(std::move(texture)) {}
+
+SkiaImageRepresentation::GaneshTextureHolder::~GaneshTextureHolder() = default;
 
 SkiaImageRepresentation::GraphiteTextureHolder::GraphiteTextureHolder(
     skgpu::graphite::BackendTexture texture)
@@ -296,10 +306,14 @@ SkiaImageRepresentation::ScopedWriteAccess::ScopedWriteAccess(
 
 SkiaImageRepresentation::ScopedWriteAccess::ScopedWriteAccess(
     SkiaImageRepresentation* representation,
-    std::vector<sk_sp<GrPromiseImageTexture>> promise_image_textures)
+    std::vector<sk_sp<GrPromiseImageTexture>> promise_image_textures,
+    std::vector<scoped_refptr<GaneshTextureHolder>> ganesh_textures)
     : ScopedAccessBase(representation, AccessMode::kWrite),
-      promise_image_textures_(std::move(promise_image_textures)) {
+      promise_image_textures_(std::move(promise_image_textures)),
+      ganesh_texture_holders_(std::move(ganesh_textures)) {
   CHECK(!promise_image_textures_.empty());
+  CHECK(ganesh_texture_holders_.empty() ||
+        ganesh_texture_holders_.size() == promise_image_textures_.size());
   CHECK(graphite_texture_holders_.empty());
 }
 
@@ -325,10 +339,14 @@ bool SkiaImageRepresentation::ScopedWriteAccess::NeedGraphiteContextSubmit() {
 
 SkiaImageRepresentation::ScopedReadAccess::ScopedReadAccess(
     SkiaImageRepresentation* representation,
-    std::vector<sk_sp<GrPromiseImageTexture>> promise_image_textures)
+    std::vector<sk_sp<GrPromiseImageTexture>> promise_image_textures,
+    std::vector<scoped_refptr<GaneshTextureHolder>> ganesh_textures)
     : ScopedAccessBase(representation, AccessMode::kRead),
-      promise_image_textures_(std::move(promise_image_textures)) {
+      promise_image_textures_(std::move(promise_image_textures)),
+      ganesh_texture_holders_(std::move(ganesh_textures)) {
   CHECK(!promise_image_textures_.empty());
+  CHECK(ganesh_texture_holders_.empty() ||
+        ganesh_texture_holders_.size() == promise_image_textures_.size());
   CHECK(graphite_texture_holders_.empty());
 }
 
@@ -374,8 +392,11 @@ SkiaGaneshImageRepresentation::ScopedGaneshWriteAccess::ScopedGaneshWriteAccess(
     base::PassKey<SkiaGaneshImageRepresentation> /* pass_key */,
     SkiaImageRepresentation* representation,
     std::vector<sk_sp<GrPromiseImageTexture>> promise_image_textures,
+    std::vector<scoped_refptr<GaneshTextureHolder>> ganesh_textures,
     std::unique_ptr<skgpu::MutableTextureState> end_state)
-    : ScopedWriteAccess(representation, std::move(promise_image_textures)),
+    : ScopedWriteAccess(representation,
+                        std::move(promise_image_textures),
+                        std::move(ganesh_textures)),
       end_state_(std::move(end_state)) {
   DCHECK(!promise_image_textures_.empty());
 }
@@ -466,7 +487,8 @@ SkiaGaneshImageRepresentation::BeginScopedWriteAccess(
 
   return std::make_unique<ScopedGaneshWriteAccess>(
       base::PassKey<SkiaGaneshImageRepresentation>(), this,
-      std::move(promise_image_textures), std::move(end_state));
+      std::move(promise_image_textures), GetGaneshTextureHolders(),
+      std::move(end_state));
 }
 
 std::unique_ptr<SkiaImageRepresentation::ScopedWriteAccess>
@@ -497,8 +519,11 @@ SkiaGaneshImageRepresentation::ScopedGaneshReadAccess::ScopedGaneshReadAccess(
     base::PassKey<SkiaGaneshImageRepresentation> /* pass_key */,
     SkiaImageRepresentation* representation,
     std::vector<sk_sp<GrPromiseImageTexture>> promise_image_textures,
+    std::vector<scoped_refptr<GaneshTextureHolder>> ganesh_textures,
     std::unique_ptr<skgpu::MutableTextureState> end_state)
-    : ScopedReadAccess(representation, std::move(promise_image_textures)),
+    : ScopedReadAccess(representation,
+                       std::move(promise_image_textures),
+                       std::move(ganesh_textures)),
       end_state_(std::move(end_state)) {
   DCHECK(!promise_image_textures_.empty());
 }
@@ -524,6 +549,10 @@ SkiaGaneshImageRepresentation::ScopedGaneshReadAccess::CreateSkImage(
   const bool is_packed_yuv =
       format.is_single_plane() &&
       ToSkYUVAPlaneConfig(format) != SkYUVAInfo::PlaneConfig::kUnknown;
+  auto [wrapped_release_proc, wrapped_release_context] =
+      CreateSkImageReleaseProc(texture_release_proc, release_context,
+                               ganesh_texture_holders_);
+
   if ((format.is_single_plane() && !is_packed_yuv) ||
       format.PrefersExternalSampler()) {
     DCHECK_EQ(static_cast<int>(promise_image_textures_.size()), 1);
@@ -534,7 +563,7 @@ SkiaGaneshImageRepresentation::ScopedGaneshReadAccess::CreateSkImage(
     return SkImages::BorrowTextureFrom(
         context_state->gr_context(), promise_image_texture()->backendTexture(),
         surface_origin, color_type, alpha_type, sk_color_space,
-        texture_release_proc, release_context);
+        wrapped_release_proc, wrapped_release_context);
   } else {
     DCHECK_EQ(static_cast<int>(promise_image_textures_.size()),
               format.NumberOfPlanes());
@@ -557,7 +586,7 @@ SkiaGaneshImageRepresentation::ScopedGaneshReadAccess::CreateSkImage(
                                                 surface_origin);
     return SkImages::TextureFromYUVATextures(
         context_state->gr_context(), yuva_backend_textures, sk_color_space,
-        texture_release_proc, release_context);
+        wrapped_release_proc, wrapped_release_context);
   }
 }
 
@@ -572,14 +601,22 @@ SkiaGaneshImageRepresentation::ScopedGaneshReadAccess::CreateSkImageForPlane(
   DCHECK_EQ(static_cast<int>(promise_image_textures_.size()),
             format.NumberOfPlanes());
 
+  std::vector<scoped_refptr<GaneshTextureHolder>> texture_holders;
+  if (auto holder = ganesh_texture_holder(plane_index)) {
+    texture_holders.push_back(std::move(holder));
+  }
+  auto [wrapped_release_proc, wrapped_release_context] =
+      CreateSkImageReleaseProc(texture_release_proc, release_context,
+                               std::move(texture_holders));
+
   auto surface_origin = representation()->surface_origin();
   auto alpha_type = SkAlphaType::kOpaque_SkAlphaType;
   auto color_type = viz::ToClosestSkColorType(format, plane_index);
   return SkImages::BorrowTextureFrom(
       context_state->gr_context(),
       promise_image_texture(plane_index)->backendTexture(), surface_origin,
-      color_type, alpha_type, /*sk_color_space=*/nullptr, texture_release_proc,
-      release_context);
+      color_type, alpha_type, /*colorSpace=*/nullptr, wrapped_release_proc,
+      wrapped_release_context);
 }
 
 bool SkiaGaneshImageRepresentation::ScopedGaneshReadAccess::
@@ -626,7 +663,13 @@ SkiaGaneshImageRepresentation::BeginScopedReadAccess(
 
   return std::make_unique<ScopedGaneshReadAccess>(
       base::PassKey<SkiaGaneshImageRepresentation>(), this,
-      std::move(promise_image_textures), std::move(end_state));
+      std::move(promise_image_textures), GetGaneshTextureHolders(),
+      std::move(end_state));
+}
+
+std::vector<scoped_refptr<SkiaImageRepresentation::GaneshTextureHolder>>
+SkiaGaneshImageRepresentation::GetGaneshTextureHolders() {
+  return {};
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -773,8 +816,8 @@ SkiaGraphiteImageRepresentation::ScopedGraphiteReadAccess::CreateSkImage(
   auto* recorder = context_state->gpu_main_graphite_recorder();
 
   auto [wrapped_release_proc, wrapped_release_context] =
-      CreateGraphiteSkImageReleaseProc(texture_release_proc, release_context,
-                                       graphite_texture_holders_);
+      CreateSkImageReleaseProc(texture_release_proc, release_context,
+                               graphite_texture_holders_);
 
   if (format.is_single_plane() || format.PrefersExternalSampler()) {
     CHECK_EQ(static_cast<int>(graphite_texture_holders_.size()), 1);
@@ -817,8 +860,10 @@ sk_sp<SkImage> SkiaGraphiteImageRepresentation::ScopedGraphiteReadAccess::
                           SkImages::TextureReleaseProc texture_release_proc,
                           SkImages::ReleaseContext release_context) {
   auto [wrapped_release_proc, wrapped_release_context] =
-      CreateGraphiteSkImageReleaseProc(texture_release_proc, release_context,
-                                       {graphite_texture_holder(plane_index)});
+      CreateSkImageReleaseProc(
+          texture_release_proc, release_context,
+          std::vector<scoped_refptr<GraphiteTextureHolder>>{
+              graphite_texture_holder(plane_index)});
   auto format = representation()->format();
   CHECK(format.is_multi_plane());
   CHECK_EQ(static_cast<int>(graphite_texture_holders_.size()),
@@ -1142,8 +1187,22 @@ MemoryImageRepresentation::ScopedReadAccess::~ScopedReadAccess() = default;
 
 std::unique_ptr<MemoryImageRepresentation::ScopedReadAccess>
 MemoryImageRepresentation::BeginScopedReadAccess() {
+  // Memory readers consume the raw SkPixmap directly and cannot clamp to a
+  // partial ClearedRect(), so require full initialization before read access.
+  if (!IsCleared()) {
+    DLOG(ERROR)
+        << "Attempt to read from an uninitialized SharedImage. debug_label: "
+        << debug_label();
+    return nullptr;
+  }
+
+  SkPixmap pixmap = BeginReadAccess();
+  if (pixmap.isEmpty() || !pixmap.addr()) {
+    return nullptr;
+  }
+
   return std::make_unique<ScopedReadAccess>(
-      base::PassKey<MemoryImageRepresentation>(), this, BeginReadAccess());
+      base::PassKey<MemoryImageRepresentation>(), this, std::move(pixmap));
 }
 
 ///////////////////////////////////////////////////////////////////////////////

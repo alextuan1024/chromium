@@ -28,6 +28,7 @@
 #include "base/base_paths.h"
 #include "base/byte_size.h"
 #include "base/command_line.h"
+#include "base/feature_list.h"
 #include "base/files/file_path.h"
 #include "base/logging.h"
 #include "base/metrics/histogram_macros.h"
@@ -51,6 +52,7 @@
 #include "gpu/config/gpu_mode.h"
 #include "gpu/config/gpu_preferences.h"
 #include "gpu/config/gpu_switches.h"
+#include "gpu/config/webgl_renderer_block_policy.h"
 #include "gpu/vulkan/buildflags.h"
 #include "services/webnn/public/mojom/features.mojom-features.h"
 #include "skia/buildflags.h"
@@ -174,10 +176,11 @@ GpuFeatureStatus GetGpuRasterizationFeatureStatus(
 
   // Enable gpu rasterization for vulkan, unless it is overridden by
   // commandline.
+  auto* feature_list = base::FeatureList::GetInstance();
   if (features::IsUsingVulkan() &&
-      !base::FeatureList::GetInstance()->IsFeatureOverriddenFromCommandLine(
-          features::kDefaultEnableGpuRasterization.name,
-          base::FeatureList::OVERRIDE_DISABLE_FEATURE)) {
+      (!feature_list || !feature_list->IsFeatureOverriddenFromCommandLine(
+                            features::kDefaultEnableGpuRasterization.name,
+                            base::FeatureList::OVERRIDE_DISABLE_FEATURE))) {
     return kGpuFeatureStatusEnabled;
   }
 
@@ -191,9 +194,13 @@ GpuFeatureStatus GetGpuRasterizationFeatureStatus(
 
 GpuFeatureStatus GetWebGLFeatureStatus(
     const std::set<int>& blocklisted_features,
-    bool use_swift_shader) {
+    bool use_swift_shader,
+    bool is_webgl_blocked) {
   if (use_swift_shader)
     return kGpuFeatureStatusEnabled;
+  if (is_webgl_blocked) {
+    return kGpuFeatureStatusDisabled;
+  }
   if (blocklisted_features.count(GPU_FEATURE_TYPE_ACCELERATED_WEBGL))
     return kGpuFeatureStatusBlocklisted;
   return kGpuFeatureStatusEnabled;
@@ -201,9 +208,13 @@ GpuFeatureStatus GetWebGLFeatureStatus(
 
 GpuFeatureStatus GetWebGL2FeatureStatus(
     const std::set<int>& blocklisted_features,
-    bool use_swift_shader) {
+    bool use_swift_shader,
+    bool is_webgl_blocked) {
   if (use_swift_shader)
     return kGpuFeatureStatusEnabled;
+  if (is_webgl_blocked) {
+    return kGpuFeatureStatusDisabled;
+  }
   if (blocklisted_features.count(GPU_FEATURE_TYPE_ACCELERATED_WEBGL2))
     return kGpuFeatureStatusBlocklisted;
   return kGpuFeatureStatusEnabled;
@@ -344,19 +355,21 @@ GpuFeatureStatus GetSkiaGraphiteFeatureStatus(
     return kGpuFeatureStatusDisabled;
   }
 #if BUILDFLAG(SKIA_USE_DAWN)
-  bool is_win_intel = false;
+  const bool is_graphite_enabled = [&] {
 #if BUILDFLAG(IS_WIN)
-  is_win_intel = (gpu_info.active_gpu().vendor_id == 0x8086);
+    if (!command_line->HasSwitch(switches::kDisableSkiaGraphite) &&
+        !command_line->HasSwitch(switches::kEnableSkiaGraphite)) {
+      const uint32_t vendor_id = gpu_info.active_gpu().vendor_id;
+      if (vendor_id == 0x8086) {
+        return features::IsSkiaGraphiteWinIntelEnabled();
+      }
+      if (vendor_id == 0x4d4f4351) {
+        return features::IsSkiaGraphiteWinQualcommEnabled();
+      }
+    }
 #endif
-
-  bool is_graphite_enabled = false;
-  if (is_win_intel &&
-      !command_line->HasSwitch(switches::kDisableSkiaGraphite) &&
-      !command_line->HasSwitch(switches::kEnableSkiaGraphite)) {
-    is_graphite_enabled = features::IsSkiaGraphiteWinIntelEnabled();
-  } else {
-    is_graphite_enabled = features::IsSkiaGraphiteEnabled(command_line);
-  }
+    return features::IsSkiaGraphiteEnabled(command_line);
+  }();
 
   if (is_graphite_enabled) {
     return kGpuFeatureStatusEnabled;
@@ -667,10 +680,13 @@ GpuFeatureInfo ComputeGpuFeatureInfo(const GPUInfo& gpu_info,
       GetGpuRasterizationFeatureStatus(blocklisted_features, *command_line,
                                        /*use_software_gl=*/false);
 #endif
+  const bool is_webgl_blocked = !use_software_gl && IsWebGLBlocked(gpu_info);
   gpu_feature_info.status_values[GPU_FEATURE_TYPE_ACCELERATED_WEBGL] =
-      GetWebGLFeatureStatus(blocklisted_features, use_software_gl);
+      GetWebGLFeatureStatus(blocklisted_features, use_software_gl,
+                            is_webgl_blocked);
   gpu_feature_info.status_values[GPU_FEATURE_TYPE_ACCELERATED_WEBGL2] =
-      GetWebGL2FeatureStatus(blocklisted_features, use_software_gl);
+      GetWebGL2FeatureStatus(blocklisted_features, use_software_gl,
+                             is_webgl_blocked);
   gpu_feature_info.status_values[GPU_FEATURE_TYPE_ACCELERATED_WEBGPU] =
       GetWebGPUFeatureStatus(blocklisted_features, gpu_preferences,
                              use_software_gl);
@@ -954,6 +970,20 @@ gl::GLDisplay* InitializeGLThreadSafe(base::CommandLine* command_line,
 }
 #endif  // BUILDFLAG(IS_ANDROID)
 
+bool NeedsSoftwareGLFallback(const GpuFeatureInfo& gpu_feature_info) {
+  // Falling back to software GL (SwiftShader or WARP) moves the whole GPU
+  // process to software and disables GPU compositing. WebGL explicitly disabled
+  // (e.g. by `features::kBlockWebGL`) must not trigger that; WebGL is blocked
+  // instead.
+  const GpuFeatureStatus webgl_status =
+      gpu_feature_info.status_values[GPU_FEATURE_TYPE_ACCELERATED_WEBGL];
+  const bool webgl_needs_software = webgl_status != kGpuFeatureStatusEnabled &&
+                                    webgl_status != kGpuFeatureStatusDisabled;
+  return webgl_needs_software ||
+         gpu_feature_info.status_values[GPU_FEATURE_TYPE_ACCELERATED_GL] !=
+             kGpuFeatureStatusEnabled;
+}
+
 bool EnableSwiftShaderIfNeeded(base::CommandLine* command_line,
                                const GpuFeatureInfo& gpu_feature_info,
                                bool disable_software_rasterizer,
@@ -972,10 +1002,7 @@ bool EnableSwiftShaderIfNeeded(base::CommandLine* command_line,
           .has_value()) {
     return false;
   }
-  if (gpu_feature_info.status_values[GPU_FEATURE_TYPE_ACCELERATED_WEBGL] !=
-          kGpuFeatureStatusEnabled ||
-      gpu_feature_info.status_values[GPU_FEATURE_TYPE_ACCELERATED_GL] !=
-          kGpuFeatureStatusEnabled) {
+  if (NeedsSoftwareGLFallback(gpu_feature_info)) {
     gl::SetSoftwareWebGLCommandLineSwitches(command_line);
     return true;
   }
@@ -1204,8 +1231,6 @@ void RecordDevicePerfInfoHistograms() {
   UMA_HISTOGRAM_COUNTS_1000("Hardware.TotalDiskSpace",
                             device_perf_info->total_disk_space_mb / 1024);
 #if BUILDFLAG(IS_WIN)
-  UMA_HISTOGRAM_COUNTS_100("Memory.Total.SystemCommitLimit",
-                           device_perf_info->system_commit_limit_mb / 1024);
   UMA_HISTOGRAM_ENUMERATION("GPU.D3D11FeatureLevel",
                             ConvertToHistogramD3D11FeatureLevel(
                                 device_perf_info->d3d11_feature_level));

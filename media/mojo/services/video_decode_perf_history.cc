@@ -11,7 +11,6 @@
 #include "base/memory/ptr_util.h"
 #include "base/metrics/field_trial_params.h"
 #include "base/strings/stringprintf.h"
-#include "base/task/bind_post_task.h"
 #include "base/task/single_thread_task_runner.h"
 #include "media/base/key_systems.h"
 #include "media/base/media_switches.h"
@@ -91,9 +90,7 @@ void VideoDecodePerfHistory::InitDatabase() {
   if (db_init_status_ == PENDING)
     return;
 
-  // DB should be initialized only once! We hand out references to the
-  // initialized DB via GetVideoDecodeStatsDB(). Dependents expect DB to remain
-  // initialized during their lifetime.
+  // DB should be initialized only once!
   CHECK_EQ(db_init_status_, UNINITIALIZED, base::NotFatalUntil::M163);
 
   db_->Initialize(base::BindOnce(&VideoDecodePerfHistory::OnDatabaseInit,
@@ -125,7 +122,9 @@ void VideoDecodePerfHistory::GetPerfInfo(mojom::PredictionFeaturesPtr features,
 
   CHECK_NE(features->profile, VIDEO_CODEC_PROFILE_UNKNOWN,
            base::NotFatalUntil::M163);
-  CHECK_GT(features->frames_per_sec, 0, base::NotFatalUntil::M163);
+  // TODO(crbug.com/588413835): CHECK-exclusion: Convert to a CHECK once we are
+  // confident it won't be triggered.
+  DCHECK_GT(features->frames_per_sec, 0);
   // TODO(crbug.com/582485473): CHECK-exclusion: Convert to a CHECK once we are
   // confident it won't be triggered.
   DCHECK(features->video_size.width() > 0 && features->video_size.height() > 0);
@@ -415,31 +414,6 @@ void VideoDecodePerfHistory::OnClearedHistory(base::OnceClosure clear_done_cb) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
 
   std::move(clear_done_cb).Run();
-}
-
-void VideoDecodePerfHistory::GetVideoDecodeStatsDB(GetCB get_db_cb) {
-  DVLOG(3) << __func__;
-  CHECK(get_db_cb, base::NotFatalUntil::M163);
-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-
-  if (db_init_status_ == FAILED) {
-    std::move(get_db_cb).Run(nullptr);
-    return;
-  }
-
-  // Defer this request until the DB is initialized.
-  if (db_init_status_ != COMPLETE) {
-    init_deferred_api_calls_.push_back(
-        base::BindOnce(&VideoDecodePerfHistory::GetVideoDecodeStatsDB,
-                       weak_ptr_factory_.GetWeakPtr(), std::move(get_db_cb)));
-    InitDatabase();
-    return;
-  }
-
-  // DB is already initialized. base::BindPostTaskToCurrentDefault to avoid
-  // reentrancy.
-  std::move(base::BindPostTaskToCurrentDefault(std::move(get_db_cb)))
-      .Run(db_.get());
 }
 
 }  // namespace media

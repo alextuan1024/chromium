@@ -12,6 +12,7 @@
 #include <string_view>
 #include <utility>
 
+#include "base/check.h"
 #include "base/functional/bind.h"
 #include "base/memory/raw_ptr.h"
 #include "base/metrics/user_metrics.h"
@@ -32,6 +33,7 @@
 #include "chrome/browser/ui/tab_contents/core_tab_helper.h"
 #include "chrome/browser/ui/tabs/alert/tab_alert_controller.h"
 #include "chrome/browser/ui/tabs/saved_tab_groups/collaboration_messaging_tab_data.h"
+#include "chrome/browser/ui/tabs/tab_accessibility.h"
 #include "chrome/browser/ui/tabs/tab_change_type.h"
 #include "chrome/browser/ui/tabs/tab_data.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
@@ -47,7 +49,6 @@
 #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
 #include "chrome/browser/ui/views/tabs/tab/alert_indicator_button.h"
 #include "chrome/browser/ui/views/tabs/tab/glow_hover_controller.h"
-#include "chrome/browser/ui/views/tabs/tab/tab_accessibility.h"
 #include "chrome/browser/ui/views/tabs/tab/tab_close_button.h"
 #include "chrome/browser/ui/views/tabs/tab/tab_icon.h"
 #include "chrome/browser/ui/views/tabs/tab/tab_title.h"
@@ -157,8 +158,7 @@ bool IsLockedForOnTask(BrowserWindowInterface* browser_window_interface) {
 
 class TabStyleHighlightPathGenerator : public views::HighlightPathGenerator {
  public:
-  explicit TabStyleHighlightPathGenerator(TabStyleViews* tab_style_views)
-      : tab_style_views_(tab_style_views) {}
+  TabStyleHighlightPathGenerator() = default;
   TabStyleHighlightPathGenerator(const TabStyleHighlightPathGenerator&) =
       delete;
   TabStyleHighlightPathGenerator& operator=(
@@ -166,11 +166,11 @@ class TabStyleHighlightPathGenerator : public views::HighlightPathGenerator {
 
   // views::HighlightPathGenerator:
   SkPath GetHighlightPath(const views::View* view) override {
-    return tab_style_views_->GetPath(TabStyle::PathType::kHighlight, 1.0, {});
+    const Tab* const tab = views::AsViewClass<Tab>(view);
+    CHECK(tab);
+    return tab->tab_style_views()->GetPath(TabStyle::PathType::kHighlight, 1.0,
+                                           {});
   }
-
- private:
-  const raw_ptr<TabStyleViews, AcrossTasksDanglingUntriaged> tab_style_views_;
 };
 
 class TabStyleViewDelegateImpl : public TabStyleViewDelegate {
@@ -254,6 +254,7 @@ class TabStyleViewDelegateImpl : public TabStyleViewDelegate {
   }
 
   bool IsPinned() const override { return tab_->data().pinned; }
+  bool HasAgentActivityEffect() const override { return false; }
 
   bool ShouldPaintTabBackgroundColor() const override {
     return tab_->should_fill_background_tab_color();
@@ -333,9 +334,9 @@ class Tab::TabCloseButtonObserver : public views::ViewObserver {
   base::ScopedObservation<views::View, views::ViewObserver>
       tab_close_button_observation_{this};
 
-  raw_ptr<Tab, DanglingUntriaged> tab_;
-  raw_ptr<views::View, DanglingUntriaged> close_button_;
-  raw_ptr<TabSlotController, DanglingUntriaged> controller_;
+  raw_ptr<Tab> tab_;
+  raw_ptr<views::View> close_button_;
+  raw_ptr<TabSlotController> controller_;
 };
 
 // Tab -------------------------------------------------------------------------
@@ -422,8 +423,7 @@ Tab::Tab(tabs::TabHandle handle, TabSlotController* controller)
   SetFocusBehavior(FocusBehavior::ACCESSIBLE_ONLY);
   views::FocusRing::Install(this);
   views::HighlightPathGenerator::Install(
-      this,
-      std::make_unique<TabStyleHighlightPathGenerator>(tab_style_views()));
+      this, std::make_unique<TabStyleHighlightPathGenerator>());
 
   SetProperty(views::kElementIdentifierKey, kTabElementId);
 
@@ -1004,11 +1004,11 @@ void Tab::SetSplit(std::optional<split_tabs::SplitTabId> split) {
 
 // This function updates the accessible name for the tab whenever any of the
 // parameters that influence the accessible name change. It ultimately calls
-// BrowserView::GetAccessibleTabLabel to get the updated accessible name.
+// tabs::GetAccessibleTabLabel to get the updated accessible name.
 //
 // Note: If any new parameters are added or existing ones are removed that
 // affect the accessible name, ensure that the corresponding logic in
-// BrowserView::GetAccessibleTabLabel is updated accordingly to maintain
+// tabs::GetAccessibleTabLabel is updated accordingly to maintain
 // consistency.
 void Tab::UpdateAccessibleName() {
   std::u16string name = controller_->GetAccessibleTabName(this);
@@ -1047,8 +1047,7 @@ std::optional<SkColor> Tab::GetGroupColor() const {
     return std::nullopt;
   }
 
-  return controller_->GetPaintedGroupColor(
-      controller_->GetGroupColorId(group().value()));
+  return controller_->GetPaintedGroupColorForGroup(group().value());
 }
 
 bool Tab::NeedsToShowThumbnail() const {
@@ -1128,33 +1127,6 @@ void Tab::StepLoadingAnimation(const base::TimeDelta& elapsed_time) {
   // frequent enough in other cases since the state can be updated and the tab
   // painted before the animation is stepped.
   icon_->SetCanPaintToLayer(controller_->CanPaintThrobberToLayer());
-}
-
-void Tab::CreateFreezingVote(FreezingVoteReason reason,
-                             content::WebContents* contents) {
-  auto& vote = GetFreezingVote(reason);
-  if (!vote.has_value()) {
-    vote.emplace(contents);
-  }
-}
-
-void Tab::ReleaseFreezingVote(FreezingVoteReason reason) {
-  GetFreezingVote(reason).reset();
-}
-
-bool Tab::HasFreezingVote(FreezingVoteReason reason) const {
-  switch (reason) {
-    case FreezingVoteReason::kCollapsedGroup:
-      return collapsed_freezing_vote_.has_value();
-    case FreezingVoteReason::kFocusedGroup:
-      return focus_mode_freezing_vote_.has_value();
-  }
-  NOTREACHED();
-}
-
-bool Tab::HasFreezingVote() const {
-  return collapsed_freezing_vote_.has_value() ||
-         focus_mode_freezing_vote_.has_value();
 }
 
 void Tab::ShowHover(TabStyle::ShowHoverStyle style) {
@@ -1376,7 +1348,7 @@ void Tab::UpdateIconVisibility() {
   if (IsActive()) {
     const bool active_tab_declutter_eligible =
         declutter_eligible &&
-        features::kTabStripDeclutterActiveTabCloseHideEnabled.Get();
+        features::IsTabStripDeclutterActiveTabCloseHideEnabled();
     if (!active_tab_declutter_eligible) {
       // Close button is shown on active tabs regardless of the size.
       showing_close_button_ = should_show_close_button;
@@ -1419,7 +1391,7 @@ void Tab::UpdateIconVisibility() {
     showing_close_button_ =
         should_show_close_button && large_enough_for_close_button &&
         !(declutter_eligible &&
-          features::kTabStripDeclutterInactiveTabCloseHideEnabled.Get() &&
+          features::IsTabStripDeclutterInactiveTabCloseHideEnabled() &&
           available_width <=
               features::kTabStripDeclutterMaxTabWidthForCloseHide.Get());
     if (showing_close_button_) {
@@ -1637,17 +1609,6 @@ void Tab::OnTabDataChanged(TabChangeType tab_change_type,
 // static
 std::unique_ptr<TabStyleViewDelegate> Tab::CreateStyleDelegate(const Tab* tab) {
   return std::make_unique<TabStyleViewDelegateImpl>(tab);
-}
-
-std::optional<performance_manager::freezing::FreezingVote>&
-Tab::GetFreezingVote(FreezingVoteReason reason) {
-  switch (reason) {
-    case FreezingVoteReason::kCollapsedGroup:
-      return collapsed_freezing_vote_;
-    case FreezingVoteReason::kFocusedGroup:
-      return focus_mode_freezing_vote_;
-  }
-  NOTREACHED();
 }
 
 BEGIN_METADATA(Tab)

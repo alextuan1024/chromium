@@ -1324,8 +1324,8 @@ void DrawImageOp::RasterWithFlags(const DrawImageOp* op,
   SkPaint paint = flags ? flags->ToSkPaint() : SkPaint();
 
   if (params.image_provider && op->image.IsDeferredPaintRecord()) {
-    ImageProvider::ScopedResult result =
-        params.image_provider->GetRasterContent(DrawImage(op->image));
+    std::optional<PaintRecord> record =
+        params.image_provider->GetPaintRecord(op->image);
 
     // Check that we are not using loopers with paint worklets, since converting
     // PaintFlags to SkPaint drops loopers.
@@ -1340,8 +1340,8 @@ void DrawImageOp::RasterWithFlags(const DrawImageOp* op,
     // because a navigation is happening). In that case the PaintWorklet jobs
     // will fail and there will be no result to raster here. This state is
     // transient as the next main frame commit will remove the PaintWorklets.
-    if (result && result.has_paint_record()) {
-      result.ReleaseAsRecord().Playback(canvas, params);
+    if (record) {
+      record->Playback(canvas, params);
     }
     return;
   }
@@ -1440,8 +1440,8 @@ void DrawImageRectOp::RasterWithFlags(const DrawImageRectOp* op,
     // we should draw nothing.
     if (!params.image_provider)
       return;
-    ImageProvider::ScopedResult result =
-        params.image_provider->GetRasterContent(DrawImage(op->image));
+    std::optional<PaintRecord> record =
+        params.image_provider->GetPaintRecord(op->image);
 
     // Check that we are not using loopers with paint worklets, since converting
     // PaintFlags to SkPaint drops loopers.
@@ -1463,8 +1463,8 @@ void DrawImageRectOp::RasterWithFlags(const DrawImageRectOp* op,
     // because a navigation is happening). In that case the PaintWorklet jobs
     // will fail and there will be no result to raster here. This state is
     // transient as the next main frame commit will remove the PaintWorklets.
-    if (result && result.has_paint_record()) {
-      result.ReleaseAsRecord().Playback(canvas, params);
+    if (record) {
+      record->Playback(canvas, params);
     }
     return;
   }
@@ -1581,8 +1581,12 @@ void DrawLineOp::RasterWithFlags(const DrawLineOp* op,
                                  const PaintFlags* flags,
                                  SkCanvas* canvas,
                                  const PlaybackParams& params) {
-  flags->DrawToSk(canvas, [op](SkCanvas* c, const SkPaint& p) {
-    if (op->draw_as_path) {
+  const bool draw_as_path =
+      op->draw_as_path &&
+      !(params.avoid_draw_line_as_path && flags->isAntiAlias() &&
+        flags->getStyle() == PaintFlags::kStroke_Style);
+  flags->DrawToSk(canvas, [op, draw_as_path](SkCanvas* c, const SkPaint& p) {
+    if (draw_as_path) {
       c->drawPath(SkPath::Line({op->x0, op->y0}, {op->x1, op->y1}), p);
     } else {
       c->drawLine(op->x0, op->y0, op->x1, op->y1, p);
@@ -2558,6 +2562,10 @@ bool DrawRecordOp::HasReadBackDisallowedContentIgnoringFlags() const {
   return record.has_read_back_disallowed_content();
 }
 
+bool DrawRecordOp::HasDeferredPropertyKeys() const {
+  return record.has_deferred_property_keys();
+}
+
 void DrawRecordOp::UnionColorVolumeInto(
     gfx::ContentColorVolume& color_volume) const {
   color_volume.UnionWith(record.content_color_volume());
@@ -2592,6 +2600,10 @@ bool DrawScrollingContentsOp::HasDiscardableImages() const {
 bool DrawScrollingContentsOp::HasReadBackDisallowedContentIgnoringFlags()
     const {
   return display_item_list->has_read_back_disallowed_content();
+}
+
+bool DrawScrollingContentsOp::HasDeferredPropertyKeys() const {
+  return display_item_list->has_deferred_property_keys();
 }
 
 void DrawScrollingContentsOp::UnionColorVolumeInto(
@@ -2695,8 +2707,8 @@ DrawImageRectOp::~DrawImageRectOp() = default;
 
 DrawRecordOp::DrawRecordOp(PaintRecord record, bool local_ctm)
     : PaintOpBaseInternal(kType),
-      record(std::move(record)),
-      local_ctm(local_ctm) {}
+      local_ctm(local_ctm),
+      record(std::move(record)) {}
 
 DrawRecordOp::~DrawRecordOp() = default;
 

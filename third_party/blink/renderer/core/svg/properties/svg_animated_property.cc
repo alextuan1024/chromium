@@ -31,6 +31,7 @@
 #include "third_party/blink/renderer/core/svg/properties/svg_animated_property.h"
 
 #include "third_party/blink/renderer/core/svg/svg_element.h"
+#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
 
 namespace blink {
 
@@ -39,12 +40,12 @@ SVGAnimatedPropertyBase::SVGAnimatedPropertyBase(
     SVGElement* context_element,
     const QualifiedName& attribute_name,
     CSSPropertyID css_property_id,
-    unsigned initial_value)
+    uint32_t initial_value)
     : type_(type),
       // Cast to avoid warnings about unsafe bitfield truncations of the CSS
       // property enum. CSS properties that don't fit in this bitfield are never
       // used here. See static_assert in header.
-      css_property_id_(static_cast<unsigned>(css_property_id)),
+      css_property_id_(static_cast<uint32_t>(css_property_id)),
       initial_value_storage_(initial_value),
       content_attribute_state_(kNotSet),
       context_element_(context_element),
@@ -92,7 +93,16 @@ void SVGAnimatedPropertyBase::BaseValueChanged(
 }
 
 bool SVGAnimatedPropertyBase::IsSpecified() const {
-  return HasContentAttribute() || IsAnimating();
+  if (RuntimeEnabledFeatures::SvgLengthNegativeValueHandlingEnabled()) {
+    if (HasValidContentAttribute()) {
+      return true;
+    }
+  } else {
+    if (HasContentAttribute()) {
+      return true;
+    }
+  }
+  return IsAnimating();
 }
 
 }  // namespace blink

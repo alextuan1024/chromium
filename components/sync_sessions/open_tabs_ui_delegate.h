@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "base/containers/flat_map.h"
-#include "base/memory/raw_ptr.h"
 #include "base/memory/ref_counted_memory.h"
 #include "base/time/time.h"
 #include "components/favicon_base/favicon_types.h"
@@ -34,49 +33,56 @@ class OpenTabsUIDelegate {
     // New Tab Page URLs), and sessions hidden via `SessionSyncPrefs`. Sessions
     // with an empty session name are excluded because they represent
     // incomplete/orphan entries that have only received tab specifics without
-    // a `SessionHeader` entity.
+    // a `SessionHeader` entity. Subject to the 14-day recency filter documented
+    // on `GetAllForeignSessions()` when `syncer::kSyncCrossDevice14DayExpiry`
+    // is enabled.
     kAll,
   };
 
-  // Builds a list of foreign sessions matching `filter`, ordered from most
-  // recent to least recent. Caller does NOT own `SyncedSession` objects.
-  // Returns true if foreign sessions were found, false otherwise.
-  virtual bool GetAllForeignSessions(
-      std::vector<raw_ptr<const SyncedSession, DanglingUntriaged>>* sessions,
+  // Returns foreign sessions matching `filter`, ordered from most recent to
+  // least recent. When `syncer::kSyncCrossDevice14DayExpiry` is enabled,
+  // excludes sessions not modified within the last 14 days. Caller does NOT own
+  // `SyncedSession` objects.
+  virtual std::vector<const SyncedSession*> GetAllForeignSessions(
       ForeignSessionFilter filter) = 0;
 
   // Returns the timestamp of each foreign session, keyed by its session tag.
+  // When `syncer::kSyncCrossDevice14DayExpiry` is enabled, excludes sessions
+  // not modified within the last 14 days.
   virtual base::flat_map<std::string, base::Time>
   GetAllForeignSessionLastModifiedTimes() const = 0;
 
-  // Looks up the foreign tab identified by |tab_id| and belonging to foreign
-  // session |tag|. Caller does NOT own the SessionTab object.
-  // Returns true if the foreign session and tab were found, false otherwise.
-  virtual bool GetForeignTab(const std::string& tag,
-                             SessionID tab_id,
-                             const sessions::SessionTab** tab) = 0;
+  // Looks up the foreign tab identified by `tab_id` and belonging to foreign
+  // session `tag`. Excludes the local session (including recent local cache
+  // GUIDs); callers needing local session data should use `GetLocalSession()`.
+  // Caller does NOT own the returned SessionTab. Returns nullptr if the foreign
+  // session or tab was not found.
+  virtual const sessions::SessionTab* GetForeignTab(const std::string& tag,
+                                                    SessionID tab_id) = 0;
 
   // Delete a foreign session and all its sync data.
   virtual void DeleteForeignSession(const std::string& tag) = 0;
 
   // Returns the foreign session windows associated with session tag `tag`.
-  // Returns an empty vector if no windows for `tag`. Caller does NOT own
+  // Excludes the local session (including recent local cache GUIDs); callers
+  // needing local session data should use `GetLocalSession()`. Returns an
+  // empty vector if no foreign windows exist for `tag`. Caller does NOT own
   // SessionWindow objects.
   virtual std::vector<const sessions::SessionWindow*> GetForeignSession(
       const std::string& tag) = 0;
 
-  // Loads all tabs for a foreign session, ignoring window grouping, and
-  // ordering by recency (most recent to least recent). Will automatically
-  // prune those tabs that are not syncable or are the NTP. Caller does NOT own
+  // Returns all syncable tabs for a foreign session, ignoring window grouping,
+  // ordered by recency (most recent to least recent). Excludes the local
+  // session (including recent local cache GUIDs) and automatically prunes tabs
+  // that are not syncable or are the NTP. Returns an empty vector if the
+  // foreign session was not found or has no syncable tabs. Caller does NOT own
   // SessionTab objects.
-  // Returns true if the foreign session was found, false otherwise.
-  virtual bool GetForeignSessionTabs(
-      const std::string& tag,
-      std::vector<const sessions::SessionTab*>* tabs) = 0;
+  virtual std::vector<const sessions::SessionTab*> GetForeignSessionTabs(
+      const std::string& tag) = 0;
 
-  // Sets |*local| to point to the sessions sync representation of the
-  // local machine.
-  virtual bool GetLocalSession(const SyncedSession** local) = 0;
+  // Returns the sessions sync representation of the local machine, or nullptr
+  // if not available. Caller does NOT own the returned SyncedSession.
+  virtual const SyncedSession* GetLocalSession() = 0;
 
  protected:
   virtual ~OpenTabsUIDelegate();

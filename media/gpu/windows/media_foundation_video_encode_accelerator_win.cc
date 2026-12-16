@@ -27,6 +27,8 @@
 #include "base/memory/unsafe_shared_memory_region.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/native_library.h"
+#include "base/numerics/clamped_math.h"
+#include "base/numerics/safe_conversions.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/stringprintf.h"
 #include "base/strings/utf_string_conversions.h"
@@ -38,6 +40,8 @@
 #include "base/win/scoped_variant.h"
 #include "base/win/win_util.h"
 #include "build/build_config.h"
+#include "gpu/command_buffer/common/scheduling_priority.h"
+#include "gpu/command_buffer/service/scheduler.h"
 #include "gpu/command_buffer/service/shared_context_state.h"
 #include "gpu/ipc/common/dxgi_helpers.h"
 #include "gpu/ipc/service/shared_image_stub.h"
@@ -48,6 +52,7 @@
 #include "media/base/video_codecs.h"
 #include "media/base/video_encoder.h"
 #include "media/base/video_frame.h"
+#include "media/base/video_types.h"
 #include "media/base/video_util.h"
 #include "media/base/win/color_space_util_win.h"
 #include "media/base/win/mf_helpers.h"
@@ -100,6 +105,29 @@ uint32_t GetDistanceToNextTemporalBaseLayer(uint32_t frame_number,
              : pattern_count - (frame_number % pattern_count);
 }
 
+bool CloneAndSetMediaTypeColorSpace(IMFMediaType* source_type,
+                                    MFVideoPrimaries primary,
+                                    MFVideoTransferFunction transfer,
+                                    MFVideoTransferMatrix matrix,
+                                    MFNominalRange range,
+                                    ComMFMediaType* out_type) {
+  ComMFMediaType cloned_type;
+  HRESULT hr = MFCreateMediaType(&cloned_type);
+  RETURN_ON_HR_FAILURE(hr, "Couldn't create media type for color space", false);
+  hr = source_type->CopyAllItems(cloned_type.Get());
+  RETURN_ON_HR_FAILURE(hr, "Couldn't clone media type for color space", false);
+  hr = cloned_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, primary);
+  RETURN_ON_HR_FAILURE(hr, "Couldn't set primaries", false);
+  hr = cloned_type->SetUINT32(MF_MT_TRANSFER_FUNCTION, transfer);
+  RETURN_ON_HR_FAILURE(hr, "Couldn't set transfer", false);
+  hr = cloned_type->SetUINT32(MF_MT_YUV_MATRIX, matrix);
+  RETURN_ON_HR_FAILURE(hr, "Couldn't set matrix", false);
+  hr = cloned_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, range);
+  RETURN_ON_HR_FAILURE(hr, "Couldn't set range", false);
+  *out_type = std::move(cloned_type);
+  return true;
+}
+
 // Per
 // https://learn.microsoft.com/en-us/windows/win32/medfound/handling-stream-changes,
 // encoders should only accept an input type that matches the currently
@@ -125,6 +153,21 @@ uint32_t AdjustBitrateToFrameRate(uint32_t bitrate,
   }
 
   return bitrate * configured_framerate / requested_framerate;
+}
+
+// Computes the maximum CBR bitrate for AMD HMFT encoders (3 bits per pixel at
+// `configured_framerate`) so CBR filler padding stays within internal driver
+// buffer limits (https://crbug.com/593747923, https://crbug.com/596678254).
+uint32_t MaxAmdCbrBitrate(const gfx::Size& frame_size,
+                          uint32_t configured_framerate) {
+  if (frame_size.IsEmpty() || configured_framerate == 0u) {
+    return 0u;
+  }
+  constexpr uint64_t kMaxAmdCbrBitsPerPixel = 3;
+  const uint64_t width = base::checked_cast<uint64_t>(frame_size.width());
+  const uint64_t height = base::checked_cast<uint64_t>(frame_size.height());
+  return base::ClampedNumeric<uint64_t>(width) * height *
+         kMaxAmdCbrBitsPerPixel * configured_framerate;
 }
 
 VideoRateControlWrapper::RateControlConfig CreateRateControllerConfig(
@@ -304,8 +347,11 @@ struct MediaFoundationVideoEncodeAccelerator::PendingInput {
   PendingInput(PendingInput&&) = default;
   PendingInput& operator=(PendingInput&&) = default;
   // If true, output bits should be discarded and the rate control object
-  // shouldn't be let known about the encode.
+  // shouldn't be let known about the encode. No client callback is generated.
   bool discard_output = false;
+  // If true, report a drop to the client instead of encoded output, unless
+  // discard_output is set.
+  bool dropped_frame = false;
   EncodeOptions options;
   base::TimeDelta timestamp;
   gfx::ColorSpace color_space;
@@ -355,8 +401,10 @@ struct MediaFoundationVideoEncodeAccelerator::BitstreamBufferRef {
 MediaFoundationVideoEncodeAccelerator::MediaFoundationVideoEncodeAccelerator(
     const gpu::GpuPreferences& gpu_preferences,
     const gpu::GpuDriverBugWorkarounds& gpu_workarounds,
-    CHROME_LUID luid)
+    CHROME_LUID luid,
+    gpu::Scheduler* gpu_scheduler)
     : task_runner_(base::SingleThreadTaskRunner::GetCurrentDefault()),
+      gpu_scheduler_(gpu_scheduler),
       luid_(luid),
       gpu_preferences_(gpu_preferences),
       workarounds_(gpu_workarounds) {
@@ -368,7 +416,17 @@ MediaFoundationVideoEncodeAccelerator::
     ~MediaFoundationVideoEncodeAccelerator() {
   DVLOG(3) << __func__;
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (codec_ == VideoCodec::kVP9 && vendor_ == DriverVendor::kIntel &&
+      has_intel_vp9_non_keyframe_output_) {
+    base::UmaHistogramCounts1000(
+        "Media.VideoEncode.MFVEA.Intel.VP9.UnsolicitedKeyFrameCount",
+        intel_vp9_unsolicited_keyframe_count_);
+  }
   pending_input_queue_.clear();
+  if (!wait_sequence_id_.is_null()) {
+    gpu_scheduler_->DestroySequence(wait_sequence_id_);
+    wait_sequence_id_ = gpu::SequenceId();
+  }
 }
 
 void MediaFoundationVideoEncodeAccelerator::InitializeForTesting(
@@ -381,6 +439,54 @@ void MediaFoundationVideoEncodeAccelerator::InitializeForTesting(
   state_ = kEncoding;
   input_visible_size_ = input_visible_size;
   dxgi_device_manager_ = std::move(dxgi_device_manager);
+}
+
+void MediaFoundationVideoEncodeAccelerator::SetEncoderForTesting(
+    ComMFTransform encoder,
+    ComMFMediaEventGenerator event_generator,
+    ComMFMediaType input_media_type,
+    ComMFMediaType output_media_type,
+    DriverVendor vendor,
+    int num_temporal_layers,
+    VideoCodecProfile profile) {
+  encoder_ = std::move(encoder);
+  encoder_.As(&codec_api_);
+  event_generator_ = std::move(event_generator);
+  imf_input_media_type_ = std::move(input_media_type);
+  imf_output_media_type_ = std::move(output_media_type);
+  vendor_ = vendor;
+  profile_ = profile;
+  codec_ = VideoCodecProfileToVideoCodec(profile);
+  num_temporal_layers_ = num_temporal_layers;
+  if (num_temporal_layers_ > 1) {
+    svc_parser_ = std::make_unique<TemporalScalabilityIdExtractor>(
+        codec_, num_temporal_layers_);
+  }
+  input_format_ = PIXEL_FORMAT_NV12;
+  encoder_needs_input_counter_ = 0;
+  min_resolution_ = GetMinResolution(codec_, vendor_);
+  max_framerate_and_resolutions_ = {kDefaultMaxFramerateAndResolution};
+}
+
+bool MediaFoundationVideoEncodeAccelerator::
+    ConfigureEncoderModesAndParametersForTesting(
+        const Bitrate& bitrate,
+        uint32_t framerate,
+        VideoCodecProfile output_profile,
+        bool is_constrained_h264) {
+  frame_rate_ = framerate > 0
+                    ? framerate
+                    : kDefaultFrameRateNumerator / kDefaultFrameRateDenominator;
+  bitrate_allocation_ = BitrateToBitrateAllocation(bitrate);
+  SetSWRateControl();
+  return SetEncoderModes() &&
+         InitializeInputOutputParameters(output_profile, is_constrained_h264);
+}
+
+void MediaFoundationVideoEncodeAccelerator::TriggerMediaEventForTesting(
+    MediaEventType event_type,
+    HRESULT status) {
+  MediaEventHandler(event_type, status);
 }
 
 VideoEncodeAccelerator::SupportedProfiles
@@ -901,26 +1007,31 @@ void MediaFoundationVideoEncodeAccelerator::QueueInput(
       return;
     }
 
-    gpu_task_runner_->PostTask(
-        FROM_HERE,
-        base::BindOnce(
-            &GenerateResourceFromSharedImageVideoFrame, std::move(frame),
-            std::move(d3d_device), command_buffer_helper_,
-            base::BindPostTask(
-                task_runner_,
-                base::BindOnce(&MediaFoundationVideoEncodeAccelerator::
-                                   OnSharedImageResourceAvailable,
-                               weak_ptr_))));
+    CHECK(gpu_scheduler_);
+    CHECK(gpu_task_runner_);
+    if (wait_sequence_id_.is_null()) {
+      wait_sequence_id_ = gpu_scheduler_->CreateSequence(
+          gpu::SchedulingPriority::kNormal, gpu_task_runner_);
+    }
+
+    GenerateResourceFromSharedImageVideoFrame(
+        std::move(frame), std::move(d3d_device), command_buffer_helper_,
+        gpu_scheduler_, wait_sequence_id_,
+        base::BindPostTask(
+            task_runner_,
+            base::BindOnce(&MediaFoundationVideoEncodeAccelerator::
+                               OnSharedImageResourceAvailable,
+                           weak_ptr_)));
     return;
   }
 
   hr = PopulateInputSampleBuffer(result, std::move(frame));
   if (IsKeyedMutexTimeout(hr)) {
     DVLOG(1) << "Frame dropped because of keyed mutex timeout";
-    DropFrame(result.timestamp);
-    return;
-  }
-  if (FAILED(hr)) {
+    result.dropped_frame = true;
+    result.input_sample.Reset();
+    result.si_lock.Reset();
+  } else if (FAILED(hr)) {
     NotifyErrorStatus({EncoderStatus::Codes::kEncoderFailedEncode,
                        "Failed to populate input sample buffer"});
     return;
@@ -939,11 +1050,7 @@ void MediaFoundationVideoEncodeAccelerator::EncodeInternal(
   switch (state_) {
     case kEncoding: {
       QueueInput(std::move(frame), options, discard_output);
-      // Check the status of METransformNeedInput counter, only feed input when
-      // MFT is ready.
-      if (encoder_needs_input_counter_ > 0) {
-        FeedInputs();
-      }
+      FeedInputs();
       break;
     }
     case kInitializingWithCommandBuffer:
@@ -951,6 +1058,15 @@ void MediaFoundationVideoEncodeAccelerator::EncodeInternal(
     case kWaitingForCommandBuffer:
       [[fallthrough]];
     case kInitializing: {
+      QueueInput(std::move(frame), options, discard_output);
+      break;
+    }
+    case kDrainingForColorSpaceChange: {
+      if (flush_callback_) {
+        NotifyErrorStatus({EncoderStatus::Codes::kEncoderFailedEncode,
+                           "Unexpected encoder state"});
+        break;
+      }
       QueueInput(std::move(frame), options, discard_output);
       break;
     }
@@ -1109,8 +1225,8 @@ void MediaFoundationVideoEncodeAccelerator::RequestEncodingParametersChange(
     HRESULT hr;
     switch (bitrate_allocation_.GetMode()) {
       case Bitrate::Mode::kVariable:
-        var.ulVal = AdjustBitrateToFrameRate(bitrate_allocation_.GetPeakBps(),
-                                             configured_frame_rate_, framerate);
+        var.ulVal = GetAdjustedBitrate(bitrate_allocation_.GetPeakBps(),
+                                       configured_frame_rate_);
         DVLOG(3) << "bitrate_allocation_.GetPeakBps() is "
                  << bitrate_allocation_.GetPeakBps();
         DVLOG(3) << "configured_frame_rate_ is " << configured_frame_rate_;
@@ -1124,8 +1240,8 @@ void MediaFoundationVideoEncodeAccelerator::RequestEncodingParametersChange(
         }
         [[fallthrough]];
       case Bitrate::Mode::kConstant:
-        var.ulVal = AdjustBitrateToFrameRate(bitrate_allocation_.GetSumBps(),
-                                             configured_frame_rate_, framerate);
+        var.ulVal = GetAdjustedBitrate(bitrate_allocation_.GetSumBps(),
+                                       configured_frame_rate_);
         DVLOG(3) << "bitrate_allocation_.GetSumBps() is "
                  << bitrate_allocation_.GetSumBps();
         DVLOG(3) << "configured_frame_rate_ is " << configured_frame_rate_;
@@ -1187,7 +1303,6 @@ bool MediaFoundationVideoEncodeAccelerator::UpdateFrameSize(
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DCHECK(imf_output_media_type_);
   DCHECK(imf_input_media_type_);
-  DCHECK(activate_);
   DCHECK(encoder_);
   DCHECK_NE(input_visible_size_, frame_size);
 
@@ -1211,63 +1326,30 @@ bool MediaFoundationVideoEncodeAccelerator::UpdateFrameSize(
   }
   input_visible_size_ = frame_size;
 
-  HRESULT hr = S_OK;
-  // As this method is expected to be called after Flush(), it's safe to send
-  // MFT_MESSAGE_COMMAND_FLUSH here. Without MFT_MESSAGE_COMMAND_FLUSH, MFT may
-  // either:
-  // - report 0x80004005 (Unspecified error) when encode the first frame after
-  //   resolution change on Intel platform.
-  // - report issues with SPS/PPS in the NALU analyzer phase of the tests on
-  //   Qualcomm platform.
-  if (vendor_ == DriverVendor::kIntel || vendor_ == DriverVendor::kQualcomm) {
-    hr = encoder_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-    if (FAILED(hr)) {
-      NotifyErrorStatus(
-          {EncoderStatus::Codes::kSystemAPICallError,
-           "Couldn't set ProcessMessage MFT_MESSAGE_COMMAND_FLUSH: " +
-               PrintHr(hr)});
-      return false;
-    }
-  }
-  // Reset the need input counter since MFT was notified to end stream.
-  encoder_needs_input_counter_ = 0;
-  hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-  if (FAILED(hr)) {
+  if (auto error = StopStreamingAndClearMediaTypes()) {
     NotifyErrorStatus(
-        {EncoderStatus::Codes::kSystemAPICallError,
-         "Couldn't set ProcessMessage MFT_MESSAGE_NOTIFY_END_OF_STREAM: " +
-             PrintHr(hr)});
+        {EncoderStatus::Codes::kSystemAPICallError, std::move(*error)});
     return false;
   }
-  hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-  if (FAILED(hr)) {
-    NotifyErrorStatus(
-        {EncoderStatus::Codes::kSystemAPICallError,
-         "Couldn't set ProcessMessage MFT_MESSAGE_NOTIFY_END_STREAMING: " +
-             PrintHr(hr)});
-    return false;
-  }
-  hr = encoder_->SetInputType(input_stream_id_, nullptr, 0);
-  if (FAILED(hr)) {
-    NotifyErrorStatus(
-        {EncoderStatus::Codes::kSystemAPICallError,
-         "Couldn't set input stream type to nullptr: " + PrintHr(hr)});
-    return false;
-  }
-  hr = encoder_->SetOutputType(output_stream_id_, nullptr, 0);
-  if (FAILED(hr)) {
-    NotifyErrorStatus(
-        {EncoderStatus::Codes::kSystemAPICallError,
-         "Couldn't set output stream type to nullptr: " + PrintHr(hr)});
-    return false;
-  }
-  hr = MFSetAttributeSize(imf_output_media_type_.Get(), MF_MT_FRAME_SIZE,
-                          input_visible_size_.width(),
-                          input_visible_size_.height());
+  HRESULT hr = MFSetAttributeSize(imf_output_media_type_.Get(),
+                                  MF_MT_FRAME_SIZE, input_visible_size_.width(),
+                                  input_visible_size_.height());
   if (FAILED(hr)) {
     NotifyErrorStatus({EncoderStatus::Codes::kSystemAPICallError,
                        "Couldn't set output frame size: " + PrintHr(hr)});
     return false;
+  }
+  if (ShouldClampAmdCbrBitrate()) {
+    UINT32 bitrate = GetAdjustedBitrate(bitrate_allocation_.GetSumBps(),
+                                        configured_frame_rate_);
+    if (bitrate > 0) {
+      hr = imf_output_media_type_->SetUINT32(MF_MT_AVG_BITRATE, bitrate);
+      if (FAILED(hr)) {
+        NotifyErrorStatus({EncoderStatus::Codes::kSystemAPICallError,
+                           "Couldn't set output bitrate: " + PrintHr(hr)});
+        return false;
+      }
+    }
   }
   hr = encoder_->SetOutputType(output_stream_id_, imf_output_media_type_.Get(),
                                0);
@@ -1290,20 +1372,9 @@ bool MediaFoundationVideoEncodeAccelerator::UpdateFrameSize(
                        "Couldn't set input media type: " + PrintHr(hr)});
     return false;
   }
-  hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-  if (FAILED(hr)) {
+  if (auto error = StartStreaming()) {
     NotifyErrorStatus(
-        {EncoderStatus::Codes::kSystemAPICallError,
-         "Couldn't set ProcessMessage MFT_MESSAGE_NOTIFY_BEGIN_STREAMING: " +
-             PrintHr(hr)});
-    return false;
-  }
-  hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-  if (FAILED(hr)) {
-    NotifyErrorStatus(
-        {EncoderStatus::Codes::kSystemAPICallError,
-         "Couldn't set ProcessMessage MFT_MESSAGE_NOTIFY_START_OF_STREAM: " +
-             PrintHr(hr)});
+        {EncoderStatus::Codes::kSystemAPICallError, std::move(*error)});
     return false;
   }
 
@@ -1313,9 +1384,12 @@ bool MediaFoundationVideoEncodeAccelerator::UpdateFrameSize(
   bitstream_buffer_queue_.clear();
   sample_metadata_queue_.clear();
   has_not_accepted_sample_ = false;
+  has_encoded_frames_ = false;
+  force_keyframe_after_color_space_restart_ = false;
   // Reset the input frame counter since MFT was notified to end the streaming
   // and restart with new frame size.
   input_since_keyframe_count_ = 0;
+  expect_implicit_keyframe_ = true;
   client_->RequireBitstreamBuffers(kNumInputBuffers, input_visible_size_,
                                    bitstream_buffer_size_);
 
@@ -1353,12 +1427,192 @@ void MediaFoundationVideoEncodeAccelerator::DrainEncoder() {
   SetState(kFlushing);
 }
 
+std::optional<std::string>
+MediaFoundationVideoEncodeAccelerator::StopStreamingAndClearMediaTypes() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  DCHECK(encoder_);
+
+  HRESULT hr = S_OK;
+  // As this method is expected to be called when no frames are in flight
+  // (after Flush()/drain or before the first input), it's safe to send
+  // MFT_MESSAGE_COMMAND_FLUSH here. Without MFT_MESSAGE_COMMAND_FLUSH, MFT may
+  // either:
+  // - report 0x80004005 (Unspecified error) when encode the first frame after
+  //   resolution change on Intel platform.
+  // - report issues with SPS/PPS in the NALU analyzer phase of the tests on
+  //   Qualcomm platform.
+  if (vendor_ == DriverVendor::kIntel || vendor_ == DriverVendor::kQualcomm) {
+    hr = encoder_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    if (FAILED(hr)) {
+      return "Couldn't set ProcessMessage MFT_MESSAGE_COMMAND_FLUSH: " +
+             PrintHr(hr);
+    }
+  }
+  // Reset the need input counter since MFT was notified to end stream.
+  encoder_needs_input_counter_ = 0;
+  hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+  if (FAILED(hr)) {
+    return "Couldn't set ProcessMessage MFT_MESSAGE_NOTIFY_END_OF_STREAM: " +
+           PrintHr(hr);
+  }
+  hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+  if (FAILED(hr)) {
+    return "Couldn't set ProcessMessage MFT_MESSAGE_NOTIFY_END_STREAMING: " +
+           PrintHr(hr);
+  }
+  hr = encoder_->SetInputType(input_stream_id_, nullptr, 0);
+  if (FAILED(hr)) {
+    return "Couldn't set input stream type to nullptr: " + PrintHr(hr);
+  }
+  hr = encoder_->SetOutputType(output_stream_id_, nullptr, 0);
+  if (FAILED(hr)) {
+    return "Couldn't set output stream type to nullptr: " + PrintHr(hr);
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string>
+MediaFoundationVideoEncodeAccelerator::StartStreaming() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  DCHECK(encoder_);
+
+  HRESULT hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+  if (FAILED(hr)) {
+    return "Couldn't set ProcessMessage MFT_MESSAGE_NOTIFY_BEGIN_STREAMING: " +
+           PrintHr(hr);
+  }
+  hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+  if (FAILED(hr)) {
+    return "Couldn't set ProcessMessage MFT_MESSAGE_NOTIFY_START_OF_STREAM: " +
+           PrintHr(hr);
+  }
+  return std::nullopt;
+}
+
+void MediaFoundationVideoEncodeAccelerator::FailColorSpaceChange(
+    std::string message) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  auto flush_cb = std::move(flush_callback_);
+  NotifyErrorStatus(
+      {EncoderStatus::Codes::kSystemAPICallError, std::move(message)});
+  if (flush_cb) {
+    std::move(flush_cb).Run(/*success=*/false);
+  }
+}
+
+void MediaFoundationVideoEncodeAccelerator::DrainForColorSpaceChange(
+    const gfx::ColorSpace& color_space) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  DCHECK(color_space.IsValid());
+  DCHECK(!pending_color_space_.has_value());
+  DCHECK(encoder_);
+
+  HRESULT hr = encoder_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+  if (FAILED(hr)) {
+    FailColorSpaceChange(
+        "Couldn't set ProcessMessage MFT_MESSAGE_COMMAND_DRAIN: " +
+        PrintHr(hr));
+    return;
+  }
+  pending_color_space_ = color_space;
+  SetState(kDrainingForColorSpaceChange);
+}
+
+// static
+MediaFoundationVideoEncodeAccelerator::MediaTypeColorValues
+MediaFoundationVideoEncodeAccelerator::MediaTypeColorValues::FromColorSpace(
+    const gfx::ColorSpace& color_space) {
+  MediaTypeColorValues values;
+  GetMediaTypeColorValues(color_space, &values.primaries, &values.transfer,
+                          &values.matrix, &values.range);
+  return values;
+}
+
+bool MediaFoundationVideoEncodeAccelerator::SetEncoderColorSpace(
+    const gfx::ColorSpace& color_space) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  DCHECK(color_space.IsValid());
+  DCHECK(!has_encoded_frames_);
+  DCHECK(encoder_);
+  DCHECK(imf_output_media_type_);
+  DCHECK(imf_input_media_type_);
+
+  const MediaTypeColorValues color_values =
+      MediaTypeColorValues::FromColorSpace(color_space);
+
+  ComMFMediaType new_output_type;
+  ComMFMediaType new_input_type;
+  if (!CloneAndSetMediaTypeColorSpace(
+          imf_output_media_type_.Get(), color_values.primaries,
+          color_values.transfer, color_values.matrix, color_values.range,
+          &new_output_type) ||
+      !CloneAndSetMediaTypeColorSpace(
+          imf_input_media_type_.Get(), color_values.primaries,
+          color_values.transfer, color_values.matrix, color_values.range,
+          &new_input_type)) {
+    FailColorSpaceChange("Couldn't clone media type for color space change");
+    return false;
+  }
+
+  if (auto error = StopStreamingAndClearMediaTypes()) {
+    FailColorSpaceChange(std::move(*error));
+    return false;
+  }
+
+  // Set input and output color spaces to the same value so we don't
+  // inadvertently enable any kind of color space conversion. If the MFT
+  // rejects the color space attributes, restore the previous media types.
+  HRESULT hr =
+      encoder_->SetOutputType(output_stream_id_, new_output_type.Get(), 0);
+  if (SUCCEEDED(hr)) {
+    hr = encoder_->SetInputType(input_stream_id_, new_input_type.Get(), 0);
+    if (FAILED(hr)) {
+      (void)encoder_->SetOutputType(output_stream_id_, nullptr, 0);
+    }
+  }
+  if (SUCCEEDED(hr)) {
+    imf_output_media_type_ = std::move(new_output_type);
+    imf_input_media_type_ = std::move(new_input_type);
+    DVLOG(1) << "Set encoder color space to: " << color_space.ToString();
+  } else {
+    MEDIA_LOG(WARNING, media_log_)
+        << "Couldn't set encoder color space to " << color_space.ToString()
+        << ": " << PrintHr(hr) << "; restoring previous media types.";
+    hr = encoder_->SetOutputType(output_stream_id_,
+                                 imf_output_media_type_.Get(), 0);
+    if (FAILED(hr)) {
+      FailColorSpaceChange("Couldn't restore output media type: " +
+                           PrintHr(hr));
+      return false;
+    }
+    hr = encoder_->SetInputType(input_stream_id_, imf_input_media_type_.Get(),
+                                0);
+    if (FAILED(hr)) {
+      FailColorSpaceChange("Couldn't restore input media type: " + PrintHr(hr));
+      return false;
+    }
+  }
+
+  if (auto error = StartStreaming()) {
+    FailColorSpaceChange(std::move(*error));
+    return false;
+  }
+
+  // Reset the input frame counter since the MFT was restarted.
+  input_since_keyframe_count_ = 0;
+  encoder_color_values_ = color_values;
+  force_keyframe_after_color_space_restart_ = true;
+  return true;
+}
+
 void MediaFoundationVideoEncodeAccelerator::Flush(
     FlushCallback flush_callback) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DCHECK(flush_callback);
 
-  if (state_ != kEncoding || !encoder_) {
+  if ((state_ != kEncoding &&
+       (state_ != kDrainingForColorSpaceChange || flush_callback_)) ||
+      !encoder_) {
     DCHECK(false) << "Called Flush() with unexpected state."
                   << " State: " << static_cast<int>(state_);
     std::move(flush_callback).Run(/*success=*/false);
@@ -1366,6 +1620,12 @@ void MediaFoundationVideoEncodeAccelerator::Flush(
   }
 
   flush_callback_ = std::move(flush_callback);
+  if (state_ == kDrainingForColorSpaceChange) {
+    // Once the color space drain completes, METransformDrainComplete will
+    // transition to kPreFlushing so remaining queued inputs are encoded and
+    // drained before invoking `flush_callback_`.
+    return;
+  }
   if (pending_input_queue_.empty()) {
     // There are no pending inputs we can just ask MF encoder to drain without
     // having to wait for any more METransformNeedInput requests.
@@ -1581,8 +1841,8 @@ bool MediaFoundationVideoEncodeAccelerator::InitializeInputOutputParameters(
   RETURN_ON_HR_FAILURE(hr, "Couldn't set video format", false);
 
   if (!rate_ctrl_) {
-    UINT32 bitrate = AdjustBitrateToFrameRate(bitrate_allocation_.GetSumBps(),
-                                              frame_rate_, frame_rate_);
+    UINT32 bitrate =
+        GetAdjustedBitrate(bitrate_allocation_.GetSumBps(), frame_rate_);
     DVLOG(3) << "MF_MT_AVG_BITRATE is " << bitrate;
     // Setting MF_MT_AVG_BITRATE to zero will make some encoders upset
     if (bitrate > 0) {
@@ -1675,7 +1935,7 @@ void MediaFoundationVideoEncodeAccelerator::SetSWRateControl() {
   }
 
   if (codec_ == VideoCodec::kH264) {
-    // H264 SW BRC supports up to two temporal layers.
+    // The H264 SW BRC is not used with more than two temporal layers.
     if (num_temporal_layers_ > 2) {
       return;
     }
@@ -1713,7 +1973,7 @@ void MediaFoundationVideoEncodeAccelerator::SetSWRateControl() {
 
 #if BUILDFLAG(ENABLE_PLATFORM_HEVC)
   if (codec_ == VideoCodec::kHEVC) {
-    // H265 SW BRC supports up to two temporal layers.
+    // The H265 SW BRC is not used with more than two temporal layers.
     if (num_temporal_layers_ > 2) {
       return;
     }
@@ -1749,6 +2009,32 @@ void MediaFoundationVideoEncodeAccelerator::SetSWRateControl() {
     rate_ctrl_ = H264RateControl::Create(rate_config);
 #endif  // BUILDFLAG(ENABLE_PLATFORM_HEVC)
   }
+}
+
+bool MediaFoundationVideoEncodeAccelerator::ShouldClampAmdCbrBitrate() const {
+  return vendor_ == DriverVendor::kAMD && !rate_ctrl_ &&
+         bitrate_allocation_.GetMode() == Bitrate::Mode::kConstant;
+}
+
+uint32_t MediaFoundationVideoEncodeAccelerator::GetAdjustedBitrate(
+    uint32_t bitrate_bps,
+    uint32_t configured_framerate) const {
+  if (!ShouldClampAmdCbrBitrate()) {
+    return AdjustBitrateToFrameRate(bitrate_bps, configured_framerate,
+                                    frame_rate_);
+  }
+
+  if (frame_rate_ == 0u) {
+    return 0u;
+  }
+
+  // Use 64-bit saturated scaling in the AMD CBR path to avoid 32-bit overflow
+  // when scaling bitrates across framerate drops (fixing overflow in
+  // AdjustBitrateToFrameRate() globally is deferred to a follow-up CL).
+  const uint32_t adjusted = base::saturated_cast<uint32_t>(
+      uint64_t{bitrate_bps} * configured_framerate / frame_rate_);
+  return std::min(adjusted,
+                  MaxAmdCbrBitrate(input_visible_size_, configured_framerate));
 }
 
 bool MediaFoundationVideoEncodeAccelerator::SetEncoderModes() {
@@ -1825,8 +2111,14 @@ bool MediaFoundationVideoEncodeAccelerator::SetEncoderModes() {
 
   if (!rate_ctrl_ &&
       bitrate_allocation_.GetMode() != Bitrate::Mode::kExternal) {
-    var.ulVal = AdjustBitrateToFrameRate(bitrate_allocation_.GetSumBps(),
-                                         configured_frame_rate_, frame_rate_);
+    // For AMD CBR, use `frame_rate_` since `configured_frame_rate_` has not
+    // been updated by `InitializeInputOutputParameters()` yet; otherwise the
+    // bitrate cap would use the default 30 fps instead of the configured output
+    // framerate.
+    const uint32_t effective_configured_framerate =
+        ShouldClampAmdCbrBitrate() ? frame_rate_ : configured_frame_rate_;
+    var.ulVal = GetAdjustedBitrate(bitrate_allocation_.GetSumBps(),
+                                   effective_configured_framerate);
     DVLOG(3) << "bitrate_allocation_.GetSumBps() is "
              << bitrate_allocation_.GetSumBps();
     DVLOG(3) << "configured_frame_rate_ is " << configured_frame_rate_;
@@ -1837,8 +2129,8 @@ bool MediaFoundationVideoEncodeAccelerator::SetEncoderModes() {
   }
 
   if (bitrate_allocation_.GetMode() == Bitrate::Mode::kVariable) {
-    var.ulVal = AdjustBitrateToFrameRate(bitrate_allocation_.GetPeakBps(),
-                                         configured_frame_rate_, frame_rate_);
+    var.ulVal = GetAdjustedBitrate(bitrate_allocation_.GetPeakBps(),
+                                   configured_frame_rate_);
     DVLOG(3) << "bitrate_allocation_.GetPeakBps() is "
              << bitrate_allocation_.GetPeakBps();
     DVLOG(3) << "configured_frame_rate_ is " << configured_frame_rate_;
@@ -1918,19 +2210,59 @@ void MediaFoundationVideoEncodeAccelerator::NotifyErrorStatus(
 }
 
 void MediaFoundationVideoEncodeAccelerator::FeedInputs() {
-  bool is_drop_frame;
-  do {
-    if (pending_input_queue_.empty()) {
-      return;
-    }
-
-    // There's no point in trying to feed more than one input here,
-    // because MF encoder never accepts more than one input in a row.
+  bool fed_input = false;
+  while (!pending_input_queue_.empty()) {
     auto& next_input = pending_input_queue_.front();
     if (next_input.resolving_shared_image) {
       return;
     }
 
+    if (next_input.dropped_frame) {
+      if (!next_input.discard_output) {
+        sample_metadata_queue_.push_back(
+            {.dropped_frame = true, .timestamp = next_input.timestamp});
+      }
+      pending_input_queue_.pop_front();
+      MaybeSendDroppedFrames();
+      continue;
+    }
+    // There's no point in trying to feed more than one input here,
+    // because MF encoder never accepts more than one input in a row.
+    if (fed_input || encoder_needs_input_counter_ == 0) {
+      return;
+    }
+
+    if (force_keyframe_after_color_space_restart_ &&
+        next_input.discard_output) {
+      // Drop stale internal padding frames queued before the MFT restart so
+      // they do not consume the post-restart keyframe.
+      pending_input_queue_.pop_front();
+      continue;
+    }
+
+    if (base::FeatureList::IsEnabled(kMediaFoundationEncodeColorSpace) &&
+        next_input.color_space.IsValid()) {
+      const MediaTypeColorValues color_values =
+          MediaTypeColorValues::FromColorSpace(next_input.color_space);
+      if (encoder_color_values_ != color_values) {
+        DCHECK(!has_not_accepted_sample_);
+        if (has_encoded_frames_) {
+          DrainForColorSpaceChange(next_input.color_space);
+        } else {
+          SetEncoderColorSpace(next_input.color_space);
+        }
+        return;
+      }
+    }
+
+    if (force_keyframe_after_color_space_restart_) {
+      next_input.options.key_frame = true;
+      if (pending_input_queue_.size() == 1) {
+        last_frame_was_keyframe_request_ = true;
+      }
+    }
+
+    bool is_drop_frame;
     HRESULT hr = ProcessInput(next_input, is_drop_frame);
     if (hr == MF_E_NOTACCEPTING) {
       return;
@@ -1943,10 +2275,26 @@ void MediaFoundationVideoEncodeAccelerator::FeedInputs() {
     }
 
     pending_input_queue_.pop_front();
+    if (!is_drop_frame) {
+      has_encoded_frames_ = true;
+      force_keyframe_after_color_space_restart_ = false;
+      expect_implicit_keyframe_ = false;
+    }
     input_since_keyframe_count_++;
-  } while (is_drop_frame);
+    if (!is_drop_frame) {
+      encoder_needs_input_counter_--;
+      fed_input = true;
+    }
+  }
+}
 
-  encoder_needs_input_counter_--;
+void MediaFoundationVideoEncodeAccelerator::FeedInputsAndMaybeDrain() {
+  FeedInputs();
+  if (state_ == kPreFlushing && pending_input_queue_.empty()) {
+    // All pending inputs are sent to the MF encoder, it's time to tell it
+    // to drain and produce all outputs.
+    DrainEncoder();
+  }
 }
 
 HRESULT MediaFoundationVideoEncodeAccelerator::ProcessInput(
@@ -2019,7 +2367,9 @@ HRESULT MediaFoundationVideoEncodeAccelerator::ProcessInput(
 
     if (is_drop_frame) {
       DVLOG(3) << "Frame dropped by software rate control";
-      DropFrame(input.timestamp);
+      sample_metadata_queue_.push_back(
+          {.dropped_frame = true, .timestamp = input.timestamp});
+      MaybeSendDroppedFrames();
       VideoRateControlWrapper::FrameParams drop_frame_params{};
       drop_frame_params.frame_type =
           input.options.key_frame
@@ -2057,9 +2407,8 @@ HRESULT MediaFoundationVideoEncodeAccelerator::ProcessInput(
                            hr);
     }
 
-    // We don't actually tell the MFT about the color space since all current
-    // MFT implementations just write UNSPECIFIED in the bitstream, and setting
-    // it can actually break some encoders; see https://crbug.com/1446081.
+    // Carry the input color space out of band as well for MFTs that ignore the
+    // media type attributes and write UNSPECIFIED in the bitstream.
     sample_metadata_queue_.push_back(OutOfBandMetadata{
         .color_space = input.color_space,
         .discard_output = input.discard_output,
@@ -2067,7 +2416,9 @@ HRESULT MediaFoundationVideoEncodeAccelerator::ProcessInput(
         .frame_id = input_since_keyframe_count_,
         .timestamp = input.timestamp,
         .frame_encode_start_time = input.frame_encode_start_time,
-        .keyframe_request = input.options.key_frame});
+        .keyframe_request = input.options.key_frame,
+        .implicit_first_frame =
+            expect_implicit_keyframe_ && !input.options.key_frame});
   }
 
   {
@@ -2268,20 +2619,36 @@ HRESULT MediaFoundationVideoEncodeAccelerator::PopulateInputSampleBuffer(
         .BindFlags = D3D11_BIND_VIDEO_ENCODER,
         .CPUAccessFlags = 0,
         .MiscFlags = 0};
-    D3D11_SUBRESOURCE_DATA init_data = {
-        .pSysMem = scoped_buffer.as_span().data(),
-        .SysMemPitch = static_cast<UINT>(dst_y_stride),
-        .SysMemSlicePitch = 0};
     ComD3D11Texture2D input_texture;
-    hr = dxgi_device_manager_->GetDevice()->CreateTexture2D(
-        &input_desc, &init_data, &input_texture);
-    RETURN_ON_HR_FAILURE(hr, "Failed to create input texture for frame", hr);
-    if (vendor_ == DriverVendor::kNvidia) {
-      // When passing an initialized texture to the Nvidia MFT, it may not
-      // "see" the data unless the device is flushed.
+    if (workarounds_.dont_use_d3d11_initial_data) {
+      // Workaround for Intel D3D11 drivers: create the texture without
+      // initial data and upload the frame contents afterwards.
+      hr = dxgi_device_manager_->GetDevice()->CreateTexture2D(
+          &input_desc, nullptr, &input_texture);
+      RETURN_ON_HR_FAILURE(hr, "Failed to create input texture for frame", hr);
       ComD3D11DeviceContext device_context;
       dxgi_device_manager_->GetDevice()->GetImmediateContext(&device_context);
+      device_context->UpdateSubresource(
+          input_texture.Get(), 0, nullptr, scoped_buffer.as_span().data(),
+          static_cast<UINT>(dst_y_stride), static_cast<UINT>(written_size));
+      // The upload is queued on the immediate context; flush it so the MFT
+      // sees the data when the sample is processed.
       device_context->Flush();
+    } else {
+      D3D11_SUBRESOURCE_DATA init_data = {
+          .pSysMem = scoped_buffer.as_span().data(),
+          .SysMemPitch = static_cast<UINT>(dst_y_stride),
+          .SysMemSlicePitch = 0};
+      hr = dxgi_device_manager_->GetDevice()->CreateTexture2D(
+          &input_desc, &init_data, &input_texture);
+      RETURN_ON_HR_FAILURE(hr, "Failed to create input texture for frame", hr);
+      if (vendor_ == DriverVendor::kNvidia) {
+        // When passing an initialized texture to the Nvidia MFT, it may not
+        // "see" the data unless the device is flushed.
+        ComD3D11DeviceContext device_context;
+        dxgi_device_manager_->GetDevice()->GetImmediateContext(&device_context);
+        device_context->Flush();
+      }
     }
     ComMFMediaBuffer input_texture_buffer;
     hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D),
@@ -2465,6 +2832,16 @@ HRESULT MediaFoundationVideoEncodeAccelerator::PopulateInputSampleBufferGpu(
     hr = vp_output_sample->GetBufferByIndex(0, &vp_output_buffer);
     RETURN_ON_HR_FAILURE(hr, "Failed to get output buffer from sample", hr);
     hr = input_sample->AddBuffer(vp_output_buffer.Get());
+    RETURN_ON_HR_FAILURE(hr, "Failed to add buffer to sample", hr);
+    // MediaFoundationVideoProcessorAccelerator leaves MF_MT_VIDEO_NOMINAL_RANGE
+    // unset on its input and output media types, so Media Foundation defaults
+    // to full-range RGB -> limited-range NV12 conversion. Keep `input` metadata
+    // in limited range so the encoder bitstream VUI matches the converted YUV.
+    if (IsRGB(frame->format()) && input.color_space.IsValid() &&
+        input.color_space.GetRangeID() == gfx::ColorSpace::RangeID::FULL) {
+      input.color_space = input.color_space.GetWithMatrixAndRange(
+          input.color_space.GetMatrixID(), gfx::ColorSpace::RangeID::LIMITED);
+    }
     return S_OK;
   }
 
@@ -2595,14 +2972,15 @@ void MediaFoundationVideoEncodeAccelerator::ProcessOutput() {
   if (SUCCEEDED(hr)) {
     timestamp =
         base::Microseconds(sample_time / kOneMicrosecondInMFSampleTimeUnits);
-    if (std::ranges::any_of(sample_metadata_queue_,
-                            [timestamp](const OutOfBandMetadata& md) {
-                              return md.timestamp == timestamp;
-                            })) {
+    if (std::ranges::any_of(
+            sample_metadata_queue_, [timestamp](const OutOfBandMetadata& md) {
+              return !md.dropped_frame && md.timestamp == timestamp;
+            })) {
       // Hardware MFTs may drop frames internally without emitting an
       // METransformHaveOutput event. Pop any skipped metadata entries preceding
       // the output sample's timestamp and notify the client of dropped frames.
-      while (sample_metadata_queue_.front().timestamp != timestamp) {
+      while (sample_metadata_queue_.front().dropped_frame ||
+             sample_metadata_queue_.front().timestamp != timestamp) {
         const auto dropped_metadata = sample_metadata_queue_.front();
         sample_metadata_queue_.pop_front();
         if (!dropped_metadata.discard_output) {
@@ -2611,9 +2989,37 @@ void MediaFoundationVideoEncodeAccelerator::ProcessOutput() {
       }
     }
   }
+  MaybeSendDroppedFrames();
+  if (state_ == kError) {
+    return;
+  }
+  if (sample_metadata_queue_.empty()) {
+    NotifyErrorStatus({EncoderStatus::Codes::kEncoderHardwareDriverError,
+                       "No input metadata for encoded output"});
+    return;
+  }
   const auto metadata = sample_metadata_queue_.front();
+  DCHECK(!metadata.dropped_frame);
+  DWORD output_buffer_size = 0;
+  if (!metadata.discard_output) {
+    hr = output_buffer->GetCurrentLength(&output_buffer_size);
+    RETURN_ON_HR_FAILURE(hr, "Couldn't get buffer length", );
+    DCHECK_NE(output_buffer_size, 0u);
+  }
   sample_metadata_queue_.pop_front();
+
+  const bool keyframe = MFGetAttributeUINT32(
+      output_data_buffer.pSample, MFSampleExtension_CleanPoint, false);
+  if (codec_ == VideoCodec::kVP9 && vendor_ == DriverVendor::kIntel &&
+      !metadata.keyframe_request && !metadata.implicit_first_frame) {
+    has_intel_vp9_non_keyframe_output_ = true;
+    if (keyframe) {
+      ++intel_vp9_unsolicited_keyframe_count_;
+    }
+  }
+
   if (metadata.discard_output) {
+    MaybeSendDroppedFrames();
     return;
   }
 
@@ -2649,18 +3055,11 @@ void MediaFoundationVideoEncodeAccelerator::ProcessOutput() {
     client_->NotifyEncoderInfoChange(encoder_info_);
   }
 
-  const bool keyframe = MFGetAttributeUINT32(
-      output_data_buffer.pSample, MFSampleExtension_CleanPoint, false);
-
   if (metadata.keyframe_request) {
     base::UmaHistogramBoolean(
         GetEncoderKeyFrameFullfilledHistogramName(profile_), keyframe);
   }
 
-  DWORD output_buffer_size = 0;
-  hr = output_buffer->GetCurrentLength(&output_buffer_size);
-  RETURN_ON_HR_FAILURE(hr, "Couldn't get buffer length", );
-  DCHECK_NE(output_buffer_size, 0u);
   MediaBufferScopedPointer scoped_buffer(output_buffer.Get());
   auto output_buffer_span = scoped_buffer.as_span().first(output_buffer_size);
 
@@ -2781,6 +3180,7 @@ void MediaFoundationVideoEncodeAccelerator::ProcessOutput() {
 
   // If no bit stream buffer presents, queue the output first.
   SendOutputBuffer(md, output_buffer_span);
+  MaybeSendDroppedFrames();
 }
 
 void MediaFoundationVideoEncodeAccelerator::MediaEventHandler(
@@ -2804,20 +3204,19 @@ void MediaFoundationVideoEncodeAccelerator::MediaEventHandler(
         // METransformNeedInput event is published.
         client_->RequireBitstreamBuffers(kNumInputBuffers, input_visible_size_,
                                          bitstream_buffer_size_);
+        if (state_ == kError) {
+          return;
+        }
         if (state_ == kInitializing) {
           SetState(kEncoding);
+          FeedInputs();
         } else {
           SetState(kWaitingForCommandBuffer);
         }
       } else if (state_ == kEncoding) {
         FeedInputs();
       } else if (state_ == kPreFlushing) {
-        FeedInputs();
-        if (pending_input_queue_.empty()) {
-          // All pending inputs are sent to the MF encoder, it's time to tell it
-          // to drain and produce all outputs.
-          DrainEncoder();
-        }
+        FeedInputsAndMaybeDrain();
       }
       break;
     }
@@ -2826,7 +3225,9 @@ void MediaFoundationVideoEncodeAccelerator::MediaEventHandler(
       break;
     }
     case METransformDrainComplete: {
-      DCHECK(pending_input_queue_.empty());
+      if (state_ == kError) {
+        return;
+      }
       // Hardware MFTs may drop frames internally or complete drain without
       // producing a 1:1 output sample for every input frame. Notify the client
       // of any non-discarded dropped frames and clear leftover metadata so
@@ -2839,9 +3240,25 @@ void MediaFoundationVideoEncodeAccelerator::MediaEventHandler(
         }
       }
       has_not_accepted_sample_ = false;
-      DCHECK_EQ(state_, kFlushing);
+      has_encoded_frames_ = false;
       // Reset the need input counter after drain complete.
       encoder_needs_input_counter_ = 0;
+
+      if (state_ == kDrainingForColorSpaceChange) {
+        DCHECK(pending_color_space_.has_value());
+        const gfx::ColorSpace next_color_space = *pending_color_space_;
+        pending_color_space_.reset();
+        if (!SetEncoderColorSpace(next_color_space)) {
+          return;
+        }
+        DCHECK(!pending_input_queue_.empty());
+        SetState(flush_callback_ ? kPreFlushing : kEncoding);
+        break;
+      }
+
+      DCHECK(pending_input_queue_.empty());
+      DCHECK_EQ(state_, kFlushing);
+      force_keyframe_after_color_space_restart_ = false;
       auto hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
       if (FAILED(hr)) {
         SetState(kError);
@@ -2925,6 +3342,19 @@ void MediaFoundationVideoEncodeAccelerator::SendOutputBuffer(
   }
 
   client_->BitstreamBufferReady(buffer_ref->id, metadata);
+}
+
+void MediaFoundationVideoEncodeAccelerator::MaybeSendDroppedFrames() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (state_ == kError) {
+    return;
+  }
+  while (!sample_metadata_queue_.empty() &&
+         sample_metadata_queue_.front().dropped_frame) {
+    const auto metadata = sample_metadata_queue_.front();
+    sample_metadata_queue_.pop_front();
+    DropFrame(metadata.timestamp);
+  }
 }
 
 void MediaFoundationVideoEncodeAccelerator::DropFrame(
@@ -3316,16 +3746,17 @@ void MediaFoundationVideoEncodeAccelerator::OnSharedImageResourceAvailable(
   hr = PopulateInputSampleBuffer(*it, std::move(frame));
   if (IsKeyedMutexTimeout(hr)) {
     DVLOG(1) << "Frame dropped because of keyed mutex timeout";
-    DropFrame(it->timestamp);
-    pending_input_queue_.erase(it);
+    it->dropped_frame = true;
+    it->input_sample.Reset();
+    it->si_lock.Reset();
   } else if (FAILED(hr)) {
     NotifyErrorStatus({EncoderStatus::Codes::kEncoderFailedEncode,
                        "Failed to populate input sample buffer"});
     return;
   }
 
-  if (encoder_needs_input_counter_ > 0 && state_ == kEncoding) {
-    FeedInputs();
+  if (state_ == kEncoding || state_ == kPreFlushing) {
+    FeedInputsAndMaybeDrain();
   }
 }
 

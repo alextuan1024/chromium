@@ -5,6 +5,7 @@
 #include "content/browser/browser_context_impl.h"
 
 #include <utility>
+#include <vector>
 
 #include "base/check_is_test.h"
 #include "base/debug/crash_logging.h"
@@ -40,6 +41,7 @@
 #include "content/public/browser/content_browser_client.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/shared_worker_service.h"
+#include "content/public/common/child_process_id.h"
 #include "content/public/common/content_client.h"
 #include "content/public/common/content_features.h"
 #include "media/capabilities/webrtc_video_stats_db_impl.h"
@@ -64,11 +66,6 @@ void NotifyContextWillBeDestroyed(StoragePartition* partition) {
   static_cast<StoragePartitionImpl*>(partition)
       ->OnBrowserContextWillBeDestroyed();
 }
-
-// Kill switch that controls whether to cancel navigations as part of
-// BrowserContext shutdown. See https://crbug.com/40274462.
-BASE_FEATURE(kCancelNavigationsDuringBrowserContextShutdown,
-             base::FEATURE_ENABLED_BY_DEFAULT);
 
 }  // namespace
 
@@ -123,6 +120,8 @@ BrowserContextImpl::BrowserContextImpl(BrowserContext* self) : self_(self) {
 
 BrowserContextImpl::~BrowserContextImpl() {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
+  CHECK(!prefetch_service_, base::NotFatalUntil::M163)
+      << "PrefetchService is not shut down properly";
   DCHECK(!storage_partition_map_)
       << "StoragePartitionMap is not shut down properly";
 
@@ -185,18 +184,24 @@ void BrowserContextImpl::NotifyWillBeDestroyed() {
 
   // Cancel navigations that are happening in the BrowserContext that's going
   // away.
-  if (base::FeatureList::IsEnabled(
-          kCancelNavigationsDuringBrowserContextShutdown)) {
-    RenderFrameHostImpl::CancelAllNavigationsForBrowserContextShutdown(self_);
-  }
+  RenderFrameHostImpl::CancelAllNavigationsForBrowserContextShutdown(self_);
 
   // Also forcibly release keep alive refcounts on RenderProcessHosts, to ensure
   // they destruct before the BrowserContext does.
+  // `DisableRefCounts()` may run observers synchronously, which could create
+  // new RenderProcessHosts. Since that isn't allowed while iterating over all
+  // hosts, collect their IDs first.
+  std::vector<ChildProcessId> process_ids;
   for (RenderProcessHost::iterator host_iterator =
            RenderProcessHost::AllHostsIterator();
        !host_iterator.IsAtEnd(); host_iterator.Advance()) {
     RenderProcessHost* host = host_iterator.GetCurrentValue();
     if (host->GetBrowserContext() == self_) {
+      process_ids.push_back(host->GetID());
+    }
+  }
+  for (ChildProcessId id : process_ids) {
+    if (RenderProcessHost* host = RenderProcessHost::FromID(id)) {
       // This will also clean up spare RPH references.
       host->DisableRefCounts();
     }
@@ -276,12 +281,24 @@ media::WebrtcVideoPerfHistory* BrowserContextImpl::GetWebrtcVideoPerfHistory() {
 void BrowserContextImpl::ShutdownStoragePartitions() {
   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
 
+  // `NotifyWillBeDestroyed()` must be called first (see
+  // `BrowserContext::ShutdownStoragePartitions()`).
+  CHECK(will_be_destroyed_soon_);
+
   // The BackgroundSyncScheduler keeps raw pointers to partitions; clear it
   // first.
   CHECK(background_sync_scheduler_->HasOneRef(), base::NotFatalUntil::M159);
   background_sync_scheduler_.reset();
 
+  // `PrefetchService` (and its owned `PrefetchContainer`s, cookie listeners,
+  // and origin probers) accesses the default `StoragePartition`; shut it down
+  // before resetting `storage_partition_map_` so pending callbacks cannot
+  // recreate `storage_partition_map_`. Set `storage_partitions_shut_down_`
+  // before `prefetch_service_.reset()` so any re-entrant
+  // `GetPrefetchService()` call during `~PrefetchService()` (when
+  // `prefetch_service_` is already null) cannot recreate `PrefetchService`.
   storage_partitions_shut_down_ = true;
+  prefetch_service_.reset();
   storage_partition_map_.reset();
 
   // Delete the BtmService, causing its SQLite database file to be closed. This
@@ -361,6 +378,19 @@ storage::ExternalMountPoints* BrowserContextImpl::GetMountPoints() {
 }
 
 PrefetchService* BrowserContextImpl::GetPrefetchService() {
+  // `prefetch_service_` is destroyed in `ShutdownStoragePartitions()` and must
+  // not be recreated afterwards (e.g. because creating and using it could
+  // recreate `storage_partition_map_`). This must not be called when
+  // `ShutdownStarted()` is `true` (or after `ShutdownStoragePartitions()`),
+  // but temporarily returns null in those cases before M163 in official
+  // builds, where the `CHECK()`s below are non-fatal.
+  // TODO(crbug.com/582909503): Remove the early return once the `CHECK()`s
+  // become fatal in M163.
+  CHECK(!will_be_destroyed_soon_, base::NotFatalUntil::M163);
+  CHECK(!storage_partitions_shut_down_, base::NotFatalUntil::M163);
+  if (will_be_destroyed_soon_ || storage_partitions_shut_down_) {
+    return nullptr;
+  }
   if (!prefetch_service_) {
     base::ElapsedTimer timer;
     prefetch_service_ = std::make_unique<PrefetchService>(self_);
@@ -389,6 +419,7 @@ void BrowserContextImpl::SetPrefetchServiceForTesting(
     std::unique_ptr<PrefetchService> prefetch_service) {
   CHECK(prefetch_service);
   CHECK_EQ(prefetch_service->GetBrowserContext(), self_.get());
+  CHECK(!storage_partitions_shut_down_);
   CHECK(!prefetch_service_);
   prefetch_service_ = std::move(prefetch_service);
 }
@@ -510,6 +541,11 @@ void BrowserContextImpl::SetSitesForEmbedderShard(
     CHECK(!site.opaque()) << "Opaque sites can't be put in a shard.";
     CHECK(site.GetURL().SchemeIsHTTPOrHTTPS())
         << "Only HTTP(S) sites can be put in a shard: " << site;
+    // SiteInfo::GetShardForUrlInfo() strips trailing dots before looking up
+    // the shard, so that https://foo.com. is in the same shard as
+    // https://foo.com. A site with a trailing dot would never match.
+    CHECK(!site.GetURL().host().ends_with('.'))
+        << "Sites with a trailing dot can't be put in a shard: " << site;
   }
   embedder_shard_sites_ = sites;
 }
@@ -558,8 +594,12 @@ SiteShard BrowserContextImpl::GetShardForSite(
                                               : SiteShard::kDefault;
 }
 
+size_t BrowserContextImpl::GetShardCount() const {
+  return embedder_shard_sites_.empty() ? 1u : kSiteShardCount;
+}
+
 bool BrowserContextImpl::HasShards() const {
-  return !embedder_shard_sites_.empty();
+  return GetShardCount() > 1u;
 }
 
 }  // namespace content

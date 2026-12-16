@@ -16,13 +16,9 @@
 #include "base/time/time.h"
 #include "base/values.h"
 #include "components/ttc/app/public/error_codes.h"
-#include "components/ttc/app/public/tab_context_info.h"
+#include "components/ttc/app/public/page_context_types.h"
 #include "components/ttc/app/public/tool_types.h"
 #include "components/ttc/app/public/turn_state_update.h"
-
-namespace optimization_guide::proto {
-class AnnotatedPageContent;
-}  // namespace optimization_guide::proto
 
 namespace ttc {
 
@@ -61,8 +57,6 @@ class TtcBackend {
     virtual void OnModelTurnStateUpdate(ModelTurnStateUpdate update,
                                         int64_t generation_id) = 0;
     virtual void OnUserTurnStateUpdate(UserTurnStateUpdate update) = 0;
-    virtual void OnToolCall(const ToolRequest& tool_request,
-                            ToolResponseCallback response_callback) = 0;
     // Called with tool calls that the backend sent together. `tool_calls` is
     // never empty.
     virtual void OnToolCallBatch(std::vector<PendingToolCall> tool_calls) = 0;
@@ -84,14 +78,16 @@ class TtcBackend {
   // Sends a chunk of signed PCM16 audio to the backend server.
   virtual void SendAudioChunk(base::span<const int16_t> audio_data) = 0;
 
+  // Signals that the client audio input stream has paused or ended so the
+  // server can flush buffered audio and finalize any active user turn.
+  virtual void SendAudioStreamEnd() = 0;
+
   // Submits a user text query to the backend server.
   virtual void SendTextInput(const std::string& text) = 0;
 
-  // Sends active tab context update to the backend server. `apc` is empty if
-  // the page's content is unavailable.
-  virtual void SendContextUpdate(
-      const TabContextInfo& tab,
-      const optimization_guide::proto::AnnotatedPageContent& apc) = 0;
+  // Sends a page context update (shared tab context, restricted-page marker, or
+  // cleared context) to the backend server.
+  virtual void SendContextUpdate(PageContextUpdate update) = 0;
 
   // Reports the current playback status of model audio for `generation_id`.
   virtual void ReportPlaybackStatus(base::TimeDelta playback_progress,

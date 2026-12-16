@@ -10,14 +10,13 @@
 
 #include "ash/root_window_controller.h"
 #include "ash/shell.h"
+#include "base/check_deref.h"
 #include "base/check_is_test.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/metrics/histogram_functions.h"
 #include "base/system/sys_info.h"
 #include "base/task/single_thread_task_runner.h"
-#include "chrome/browser/apps/app_service/app_service_proxy.h"
-#include "chrome/browser/apps/app_service/app_service_proxy_factory.h"
 #include "chrome/browser/apps/app_service/launch_utils.h"
 #include "chrome/browser/apps/app_service/metrics/app_platform_metrics.h"
 #include "chrome/browser/ash/app_list/arc/arc_app_list_prefs.h"
@@ -47,6 +46,7 @@
 #include "components/app_restore/window_properties.h"
 #include "components/exo/wm_helper.h"
 #include "components/services/app_service/public/cpp/app_launch_util.h"
+#include "components/services/app_service/public/cpp/app_service.h"
 #include "components/services/app_service/public/cpp/app_types.h"
 #include "components/services/app_service/public/cpp/intent.h"
 #include "components/services/app_service/public/cpp/types_util.h"
@@ -90,7 +90,13 @@ constexpr char kGhostWindowPopToArcHistogram[] = "Arc.LaunchedWithGhostWindow";
 }  // namespace
 
 ArcAppQueueRestoreHandler::ArcAppQueueRestoreHandler(
-    SchedulerConfigurationManagerBase* scheduler_configuration_manager) {
+    PrefService* local_state,
+    SchedulerConfigurationManagerBase* scheduler_configuration_manager,
+    Profile* profile,
+    apps::AppService* app_service)
+    : local_state_(CHECK_DEREF(local_state)),
+      profile_(CHECK_DEREF(profile)),
+      app_service_(CHECK_DEREF(app_service)) {
   if (aura::Env::HasInstance())
     env_observer_.Observe(aura::Env::GetInstance());
 
@@ -132,14 +138,12 @@ ArcAppQueueRestoreHandler::~ArcAppQueueRestoreHandler() {
 void ArcAppQueueRestoreHandler::RestoreArcApps(
     AppLaunchHandler* app_launch_handler) {
   CHECK(app_launch_handler, base::NotFatalUntil::M160);
+  CHECK_EQ(app_launch_handler->profile(), &profile_.get());
   handler_ = app_launch_handler;
 
-  if (!arc::IsArcPlayStoreEnabledForProfile(handler_->profile()))
+  if (!arc::IsArcPlayStoreEnabledForProfile(&profile_.get())) {
     return;
-
-  CHECK(apps::AppServiceProxyFactory::IsAppServiceAvailableForProfile(
-            handler_->profile()),
-        base::NotFatalUntil::M160);
+  }
 
   LoadRestoreData();
   if (app_ids_.empty()) {
@@ -148,12 +152,10 @@ void ArcAppQueueRestoreHandler::RestoreArcApps(
   }
 
   window_handler_ =
-      AppRestoreArcTaskHandlerFactory::GetForProfile(handler_->profile())
+      AppRestoreArcTaskHandlerFactory::GetForProfile(&profile_.get())
           ->window_handler();
 
-  apps::AppRegistryCache& cache =
-      apps::AppServiceProxyFactory::GetForProfile(handler_->profile())
-          ->AppRegistryCache();
+  apps::AppRegistryCache& cache = app_service_->AppRegistryCache();
 
   // Observe AppRegistryCache to get the notification when the app is ready.
   if (!app_registry_cache_observer_.IsObserving())
@@ -399,9 +401,7 @@ void ArcAppQueueRestoreHandler::PrepareLaunchApps() {
   if (app_ids_.empty())
     return;
 
-  apps::AppRegistryCache& cache =
-      apps::AppServiceProxyFactory::GetForProfile(handler_->profile())
-          ->AppRegistryCache();
+  apps::AppRegistryCache& cache = app_service_->AppRegistryCache();
 
   // Add the app to `app_ids` if there is a launch list from the restore data
   // for the app.
@@ -465,7 +465,7 @@ void ArcAppQueueRestoreHandler::PrepareAppLaunching(const std::string& app_id) {
 
       // Update ARC app states immediately, since the app states may already
       // changed from original state.
-      ArcAppListPrefs* prefs = ArcAppListPrefs::Get(handler_->profile());
+      ArcAppListPrefs* prefs = ArcAppListPrefs::Get(&profile_.get());
       if (prefs) {
         auto app_info = prefs->GetApp(app_id);
         if (app_info)
@@ -475,7 +475,7 @@ void ArcAppQueueRestoreHandler::PrepareAppLaunching(const std::string& app_id) {
     }
     RecordArcGhostWindowLaunch(launch_ghost_window);
 
-    const auto& file_path = handler_->profile()->GetPath();
+    const auto& file_path = profile_->GetPath();
     int32_t event_flags = app_restore_data->event_flag.value();
     int64_t display_id = app_restore_data->display_id.has_value()
                              ? app_restore_data->display_id.value()
@@ -502,7 +502,8 @@ void ArcAppQueueRestoreHandler::PrepareAppLaunching(const std::string& app_id) {
       window_info->window_id = arc_session_id;
       chrome_controller->GetShelfSpinnerController()->AddSpinnerToShelf(
           app_id, std::make_unique<ArcShelfSpinnerItemController>(
-                      app_id, nullptr, app_restore_data->event_flag.value(),
+                      &local_state_.get(), app_id, /*intent=*/nullptr,
+                      app_restore_data->event_flag.value(),
                       arc::UserInteractionType::APP_STARTED_FROM_FULL_RESTORE,
                       apps::MakeArcWindowInfo(std::move(window_info))));
     }
@@ -561,8 +562,7 @@ bool ArcAppQueueRestoreHandler::IsUnderCPUUsageLimiting() {
 }
 
 bool ArcAppQueueRestoreHandler::IsAppReady(const std::string& app_id) {
-  CHECK(handler_, base::NotFatalUntil::M160);
-  ArcAppListPrefs* prefs = ArcAppListPrefs::Get(handler_->profile());
+  ArcAppListPrefs* prefs = ArcAppListPrefs::Get(&profile_.get());
   if (!prefs)
     return false;
 
@@ -642,10 +642,6 @@ void ArcAppQueueRestoreHandler::LaunchAppWindow(const std::string& app_id,
 
   first_run_ = false;
 
-  auto* proxy =
-      apps::AppServiceProxyFactory::GetForProfile(handler_->profile());
-  CHECK(proxy, base::NotFatalUntil::M160);
-
   CHECK(app_restore_data->event_flag.has_value(), base::NotFatalUntil::M160);
 
   apps::WindowInfoPtr window_info =
@@ -664,13 +660,14 @@ void ArcAppQueueRestoreHandler::LaunchAppWindow(const std::string& app_id,
   }
 
   if (app_restore_data->intent) {
-    proxy->LaunchAppWithIntent(app_id, app_restore_data->event_flag.value(),
-                               app_restore_data->intent->Clone(),
-                               apps::LaunchSource::kFromFullRestore,
-                               std::move(window_info), base::DoNothing());
+    app_service_->LaunchAppWithIntent(
+        app_id, app_restore_data->event_flag.value(),
+        app_restore_data->intent->Clone(), apps::LaunchSource::kFromFullRestore,
+        std::move(window_info), base::DoNothing());
   } else {
-    proxy->Launch(app_id, app_restore_data->event_flag.value(),
-                  apps::LaunchSource::kFromFullRestore, std::move(window_info));
+    app_service_->Launch(app_id, app_restore_data->event_flag.value(),
+                         apps::LaunchSource::kFromFullRestore,
+                         std::move(window_info));
   }
 
   if (!HasRestoreData())

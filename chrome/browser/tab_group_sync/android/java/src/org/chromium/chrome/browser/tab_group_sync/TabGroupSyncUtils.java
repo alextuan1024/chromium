@@ -8,10 +8,10 @@ import static org.chromium.chrome.browser.url_constants.UrlConstantResolver.getO
 
 import android.util.Pair;
 
+import org.jni_zero.JniPtr;
 import org.jni_zero.JniType;
 import org.jni_zero.NativeMethods;
 
-import org.chromium.base.Token;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.browser.profiles.Profile;
@@ -24,6 +24,7 @@ import org.chromium.components.tab_group_sync.SavedTabGroup;
 import org.chromium.components.tab_group_sync.TabGroupSyncService;
 import org.chromium.components.tab_groups.TabGroupId;
 import org.chromium.content_public.browser.NavigationHandle;
+import org.chromium.content_public.browser.NavigationHandle.NativeNavigationHandle;
 import org.chromium.url.GURL;
 
 import java.util.Collections;
@@ -46,7 +47,7 @@ public final class TabGroupSyncUtils {
      * @param localId The ID of the tab group.
      */
     public static boolean isInCurrentWindow(TabModel tabModel, LocalTabGroupId localId) {
-        return tabModel.containsTabGroup(TabGroupId.fromOptionalToken(localId.tabGroupId));
+        return tabModel.containsTabGroup(localId.tabGroupId);
     }
 
     private static boolean isInAnyWindow(LocalTabGroupId localId, List<TabModel> tabModelList) {
@@ -60,7 +61,7 @@ public final class TabGroupSyncUtils {
 
     /** Util method to get a {@link LocalTabGroupId} from a tab. */
     public static @Nullable LocalTabGroupId getLocalTabGroupId(Tab tab) {
-        Token tabGroupId = tab.getTabGroupId();
+        TabGroupId tabGroupId = tab.getTabGroupId();
         return tabGroupId == null ? null : new LocalTabGroupId(tabGroupId);
     }
 
@@ -179,13 +180,13 @@ public final class TabGroupSyncUtils {
                 @JniType("Profile*") Profile profile,
                 LocalTabGroupId groupId,
                 int tabId,
-                long navigationHandlePtr);
+                @Nullable JniPtr<NativeNavigationHandle> navigationHandle);
 
         void updateTabRedirectChain(
                 @JniType("Profile*") Profile profile,
                 LocalTabGroupId groupId,
                 int tabId,
-                long navigationHandlePtr);
+                @Nullable JniPtr<NativeNavigationHandle> navigationHandle);
 
         boolean isUrlInTabRedirectChain(
                 @JniType("Profile*") Profile profile,
@@ -194,6 +195,7 @@ public final class TabGroupSyncUtils {
                 @JniType("GURL") GURL url);
 
         boolean isSaveableNavigation(
-                boolean isExtensionNavigationAllowed, long navigationHandlePtr);
+                boolean isExtensionNavigationAllowed,
+                @Nullable JniPtr<NativeNavigationHandle> navigationHandle);
     }
 }

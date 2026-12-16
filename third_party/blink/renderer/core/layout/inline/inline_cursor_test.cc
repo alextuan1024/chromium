@@ -16,6 +16,7 @@
 #include "third_party/blink/renderer/core/layout/physical_box_fragment.h"
 #include "third_party/blink/renderer/core/testing/core_unit_test_helper.h"
 #include "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h"
+#include "third_party/blink/renderer/platform/wtf/text/format.h"
 
 namespace blink {
 
@@ -28,11 +29,7 @@ String ToDebugString(const InlineCursor& cursor) {
     return "#linebox";
 
   if (cursor.Current().IsLayoutGeneratedText()) {
-    StringBuilder result;
-    result.Append("#'");
-    result.Append(cursor.CurrentText());
-    result.Append("'");
-    return result.ToString();
+    return StrCat({"#'", cursor.CurrentText(), "'"});
   }
 
   if (cursor.Current().IsText())
@@ -115,11 +112,8 @@ class InlineCursorTest : public RenderingTest {
   String ToDebugStringWithBidiLevel(const InlineCursor& cursor) {
     if (!cursor.Current().IsText() && !cursor.Current().IsAtomicInline())
       return ToDebugString(cursor);
-    StringBuilder result;
-    result.Append(ToDebugString(cursor));
-    result.Append(':');
-    result.AppendNumber(cursor.Current().BidiLevel());
-    return result.ToString();
+    return Format("{}:{:d}", ToDebugString(cursor),
+                  cursor.Current().BidiLevel());
   }
 };
 
@@ -991,8 +985,9 @@ TEST_F(InlineCursorTest, NextSkippingChildren) {
   LayoutBlockFlow* block_flow =
       To<LayoutBlockFlow>(GetLayoutObjectByElementId("root"));
   InlineCursor cursor(*block_flow);
-  for (unsigned i = 0; i < 3; ++i)
+  for (wtf_size_t i = 0; i < 3; ++i) {
     cursor.MoveToNext();
+  }
   EXPECT_EQ("text2", ToDebugString(cursor));
   Vector<String> list;
   while (true) {

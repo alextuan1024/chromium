@@ -7,6 +7,7 @@
 #include "base/command_line.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/time/time.h"
+#include "base/trace_event/trace_event.h"
 #include "base/unguessable_token.h"
 #include "build/build_config.h"
 #include "cc/input/browser_controls_offset_tag_modifications.h"
@@ -25,7 +26,7 @@
 #include "third_party/blink/public/mojom/frame/frame_owner_properties.mojom-blink.h"
 #include "third_party/blink/public/mojom/frame/media_player_action.mojom-blink.h"
 #include "third_party/blink/public/mojom/opengraph/metadata.mojom-blink.h"
-#include "third_party/blink/public/mojom/timing/resource_timing.mojom-blink-forward.h"
+#include "third_party/blink/public/mojom/timing/resource_timing.mojom-blink.h"
 #include "third_party/blink/public/platform/browser_interface_broker_proxy.h"
 #include "third_party/blink/public/platform/interface_registry.h"
 #include "third_party/blink/public/platform/platform.h"
@@ -57,6 +58,7 @@
 #include "third_party/blink/renderer/core/frame/remote_frame_owner.h"
 #include "third_party/blink/renderer/core/frame/reporting_context.h"
 #include "third_party/blink/renderer/core/frame/savable_resources.h"
+#include "third_party/blink/renderer/core/frame/web_frame_serializer_impl.h"
 #include "third_party/blink/renderer/core/frame/web_local_frame_impl.h"
 #include "third_party/blink/renderer/core/fullscreen/fullscreen.h"
 #include "third_party/blink/renderer/core/html/html_element.h"
@@ -313,6 +315,7 @@ NOINLINE void SimulateBlinkWorkerOOM(
     std::unique_ptr<WorkerBackingThread> worker_thread) {
   CHECK(!IsMainThread());
   CHECK(worker_thread->BackingThread().IsCurrentThread());
+  ScopedSuppressDebugUrlStackTraces suppress_stack_traces;
   OOM_CRASH(0);
 }
 
@@ -700,10 +703,10 @@ void LocalFrameMojoHandler::StopLoading() {
   if (!frame_->IsAttached())
     return;
 
-  // Notify RenderFrame observers.
-  WebLocalFrameClient* client = frame_->Client()->GetWebFrame()->Client();
-  if (client)
-    client->OnStopLoading();
+  // Notify WebLocalFrame observers.
+  if (WebLocalFrameImpl* web_frame = WebLocalFrameImpl::FromFrame(frame_)) {
+    web_frame->OnStop();
+  }
 }
 
 void LocalFrameMojoHandler::Collapse(bool collapsed) {
@@ -1180,6 +1183,18 @@ void LocalFrameMojoHandler::GetSavableResourceLinks(
   std::move(callback).Run(std::move(reply));
 }
 
+void LocalFrameMojoHandler::GetSerializedHtmlWithLocalLinks(
+    const HashMap<KURL, base::FilePath>& url_map,
+    const HashMap<FrameToken, base::FilePath>& frame_token_map,
+    bool save_with_empty_url,
+    mojo::PendingRemote<mojom::blink::FrameHTMLSerializerHandler>
+        handler_remote) {
+  WebFrameSerializerImpl serializer(frame_, url_map, frame_token_map,
+                                    save_with_empty_url,
+                                    std::move(handler_remote));
+  serializer.Serialize();
+}
+
 void LocalFrameMojoHandler::MixedContentFound(
     const KURL& main_resource_url,
     const KURL& mixed_content_url,
@@ -1229,6 +1244,7 @@ void LocalFrameMojoHandler::HandleRendererDebugURL(const KURL& url) {
   } else if (url == kChromeUIV8OOMURL) {
     LOG(ERROR) << "Intentionally causing V8 OOM because user navigated to "
                << url;
+    ScopedSuppressDebugUrlStackTraces suppress_stack_traces;
     // Handle this here rather than in HandleChromeDebugURL() because
     // HandleChromeDebugURL() is in //third_party/blink/common, which cannot
     // depend on //third_party/blink/renderer/core without a layering violation.
@@ -1321,7 +1337,7 @@ void LocalFrameMojoHandler::DispatchNavigateEventForCrossDocumentTraversal(
       WebHistoryItem(PageState::CreateFromEncodedData(page_state));
   auto result =
       frame_->DomWindow()->navigation()->DispatchNavigateEvent(params);
-  CHECK_EQ(result, NavigationApi::DispatchResult::kContinue);
+  CHECK_NE(result, NavigationApi::DispatchResult::kIntercept);
 }
 
 void LocalFrameMojoHandler::TraverseCancelled(
@@ -1632,6 +1648,8 @@ void LocalFrameMojoHandler::UpdatePrerenderURL(
       matched_url, NavigateEventType::kPrerenderNoVarySearchActivation,
       WebFrameLoadType::kReplaceCurrentItem);
   params->is_browser_initiated = true;
+  params->has_transient_user_activation =
+      blink::LocalFrame::HasTransientUserActivation(frame_);
 
   // TODO(crbug.com/41494389): Add test for how the navigation API can intercept
   // this update.
@@ -1648,7 +1666,7 @@ void LocalFrameMojoHandler::UpdatePrerenderURL(
       /*data=*/nullptr, WebFrameLoadType::kReplaceCurrentItem,
       FirePopstate::kNo,
       /*should_skip_screenshot=*/true, params->involvement,
-      params->interaction_id,
+      params->has_transient_user_activation, params->interaction_id,
       /*is_browser_initiated=*/true);
   std::move(callback).Run();
 }

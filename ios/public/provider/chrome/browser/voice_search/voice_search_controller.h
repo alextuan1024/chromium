@@ -7,6 +7,8 @@
 
 #import <UIKit/UIKit.h>
 
+enum class VoiceSearchEntryPoint;
+
 namespace web {
 class WebState;
 }
@@ -31,6 +33,14 @@ class WebState;
 // must be presented on `viewController`.
 - (void)startRecognitionOnViewController:(UIViewController*)viewController
                                 webState:(web::WebState*)webState;
+
+// Same as `-startRecognitionOnViewController:webState:`, attributing the
+// attempt to `entryPoint` for metrics. `-startRecognitionOnViewController:
+// webState:` remains until legacy Voice Search is removed (crbug.com/549858749)
+// so stopping TTS playback does not count as an attempt.
+- (void)startRecognitionOnViewController:(UIViewController*)viewController
+                                webState:(web::WebState*)webState
+                              entryPoint:(VoiceSearchEntryPoint)entryPoint;
 
 // Dismiss the mic permission help UI if shown.
 - (void)dismissMicPermissionHelp;

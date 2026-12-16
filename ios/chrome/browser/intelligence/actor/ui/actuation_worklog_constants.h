@@ -24,13 +24,38 @@ inline constexpr NSString* const
     kActuationHeaderPauseButtonAccessibilityIdentifier =
         @"ActuationHeaderPauseButtonAccessibilityIdentifier";
 
+// Identifier of the actuation header item stopping the task.
+inline constexpr NSString* const kActuationHeaderCloseItemIdentifier =
+    @"ActuationHeaderCloseItemIdentifier";
+
+// Identifier of the actuation header item pausing the task.
+inline constexpr NSString* const kActuationHeaderPauseItemIdentifier =
+    @"ActuationHeaderPauseItemIdentifier";
+
+// Accessibility identifier for the actuation header view button.
+inline constexpr NSString* const
+    kActuationHeaderViewButtonAccessibilityIdentifier =
+        @"ActuationHeaderViewButtonAccessibilityIdentifier";
+
+// Identifier of the actuation header item revealing the pending intervention.
+inline constexpr NSString* const kActuationHeaderViewItemIdentifier =
+    @"ActuationHeaderViewItemIdentifier";
+
+// Accessibility identifier for the actuation header button triggering an action
+// of the pending intervention.
+inline constexpr NSString* const
+    kActuationHeaderInterventionActionButtonAccessibilityIdentifier =
+        @"ActuationHeaderInterventionActionButtonAccessibilityIdentifier";
+
+// Identifier of the actuation header item triggering an action of the pending
+// intervention from the minimized header, which hides the intervention.
+inline constexpr NSString* const
+    kActuationHeaderInterventionActionItemIdentifier =
+        @"ActuationHeaderInterventionActionItemIdentifier";
+
 // Accessibility identifier for the compact worklog view.
 inline constexpr NSString* const kCompactWorklogAccessibilityIdentifier =
     @"CompactWorklogAccessibilityIdentifier";
-
-// Accessibility identifier for the full worklog scroll view.
-inline constexpr NSString* const kFullWorklogScrollViewAccessibilityIdentifier =
-    @"FullWorklogScrollViewAccessibilityIdentifier";
 
 // Accessibility identifier for the actuation intervention card view.
 inline constexpr NSString* const
@@ -41,6 +66,11 @@ inline constexpr NSString* const
 inline constexpr NSString* const
     kActuationInterventionButtonStackAccessibilityIdentifier =
         @"ActuationInterventionButtonStackAccessibilityIdentifier";
+
+// Accessibility identifier for the input plate of the intervention.
+inline constexpr NSString* const
+    kActuationInterventionInputPlateAccessibilityIdentifier =
+        @"ActuationInterventionInputPlateAccessibilityIdentifier";
 
 // Accessibility identifier for the text field of the actor input plate.
 inline constexpr NSString* const
@@ -69,6 +99,9 @@ inline constexpr CGFloat kSpacingLarge = kIntelligenceSpacingLarge;
 // Layout dimension for the timeline gutter/connector lines.
 inline constexpr CGFloat kTimelineGutterWidth =
     kIntelligenceHeaderLeadingIconContainerWidth;
+
+// Size of the largest indicators centered in the timeline gutter.
+inline constexpr CGFloat kTimelineLargeIndicatorSize = 32.0;
 
 // The fixed layout height of the actor tool chip view.
 inline constexpr CGFloat kToolChipHeight = 32.0;

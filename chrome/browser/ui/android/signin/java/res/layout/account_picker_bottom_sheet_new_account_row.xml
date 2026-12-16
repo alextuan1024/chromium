@@ -23,4 +23,4 @@ found in the LICENSE file.
     android:textAppearance="@style/TextAppearance.TextAccentMediumThick.Link"
     android:clipToOutline="true"
     app:drawableStartCompat="@drawable/ic_person_add_40dp"
-    app:drawableTint="?attr/colorPrimary" />
+    app:drawableTint="@macro/default_icon_color_accent1" />

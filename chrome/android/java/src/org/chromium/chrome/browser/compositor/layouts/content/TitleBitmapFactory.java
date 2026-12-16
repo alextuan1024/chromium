@@ -21,7 +21,6 @@ import androidx.annotation.Px;
 import androidx.annotation.VisibleForTesting;
 
 import org.chromium.base.Log;
-import org.chromium.base.Token;
 import org.chromium.base.metrics.RecordHistogram;
 import org.chromium.build.annotations.NullMarked;
 import org.chromium.build.annotations.Nullable;
@@ -41,7 +40,7 @@ public class TitleBitmapFactory {
     // Canvas#drawText() seems to fail when trying to draw 4100 or more characters.
     // See https://crbug.com/40432863/ for more details. Only ~30 characters are displayed in the
     // tab strip.
-    private static final int MAX_NUM_TITLE_CHAR = 100;
+    @VisibleForTesting static final int MAX_NUM_TITLE_CHAR = 100;
 
     private final Canvas mCanvas;
     private final Paint mFaviconPaint;
@@ -59,7 +58,7 @@ public class TitleBitmapFactory {
     private final float mGroupTextYOffset;
 
     private final TextPaint mButtonTextPaint;
-    private final int mButtonTextHeight;
+    private final float mButtonTextHeight;
     private final float mButtonTextYOffset;
 
     /**
@@ -139,8 +138,7 @@ public class TitleBitmapFactory {
         enforceMaxTextHeight(mButtonTextPaint, maxButtonTextHeight);
 
         FontMetrics buttonTextFontMetrics = mButtonTextPaint.getFontMetrics();
-        mButtonTextHeight =
-                (int) Math.ceil(buttonTextFontMetrics.bottom - buttonTextFontMetrics.top);
+        mButtonTextHeight = buttonTextFontMetrics.bottom - buttonTextFontMetrics.top;
         mButtonTextYOffset = -buttonTextFontMetrics.top;
 
         // Favicon properties
@@ -214,9 +212,9 @@ public class TitleBitmapFactory {
      * @return The Bitmap with the title. {@code null} if it cannot be generated.
      */
     public @Nullable Bitmap getGroupTitleBitmap(
-            TabModel tabModel, Context context, Token groupId, String title) {
-        if (!tabModel.containsTabGroup(TabGroupId.fromOptionalToken(groupId))) return null;
-        @TabGroupColorId int colorId = tabModel.getTabGroupColor(TabGroupId.fromRawToken(groupId));
+            TabModel tabModel, Context context, TabGroupId groupId, String title) {
+        if (!tabModel.containsTabGroup(groupId)) return null;
+        @TabGroupColorId int colorId = tabModel.getTabGroupColor(groupId);
         @ColorInt
         int color =
                 TabGroupColorPickerUtils.getTabGroupColorPickerItemTextColor(
@@ -299,7 +297,13 @@ public class TitleBitmapFactory {
     }
 
     private int getTitleWidth(String titleString, TextPaint textPaint) {
-        return (int) Math.ceil(Layout.getDesiredWidth(titleString, textPaint));
+        return (int)
+                Math.ceil(
+                        Layout.getDesiredWidth(
+                                titleString,
+                                /* start= */ 0,
+                                Math.min(MAX_NUM_TITLE_CHAR, titleString.length()),
+                                textPaint));
     }
 
     @VisibleForTesting

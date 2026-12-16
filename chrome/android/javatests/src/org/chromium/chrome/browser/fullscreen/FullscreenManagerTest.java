@@ -53,11 +53,10 @@ import org.chromium.chrome.test.transit.ChromeTransitTestRules;
 import org.chromium.chrome.test.transit.FreshCtaTransitTestRule;
 import org.chromium.chrome.test.transit.page.WebPageStation;
 import org.chromium.chrome.test.transit.tabmodel.TabSelectedCondition;
-import org.chromium.chrome.test.util.ChromeTabUtils;
 import org.chromium.chrome.test.util.FullscreenTestUtils;
 import org.chromium.components.browser_ui.widget.gesture.BackPressHandler;
-import org.chromium.content_public.browser.SelectionPopupController;
 import org.chromium.content_public.browser.WebContents;
+import org.chromium.content_public.browser.selection.SelectionPopupController;
 import org.chromium.content_public.browser.test.util.JavaScriptUtils;
 import org.chromium.content_public.browser.test.util.TestTouchUtils;
 import org.chromium.content_public.browser.test.util.TouchCommon;
@@ -238,7 +237,7 @@ public class FullscreenManagerTest {
         FullscreenTestUtils.waitForPersistentFullscreen(delegate, false);
 
         // Open a new tab, which puts the tab to test background.
-        ChromeTabUtils.newTabFromMenu(InstrumentationRegistry.getInstrumentation(), activity);
+        page.openNewTabFast();
 
         // Having the background tab enter fullscreen should be delayed until it comes foreground.
         FullscreenTestUtils.togglePersistentFullscreen(tab, true);
@@ -264,7 +263,7 @@ public class FullscreenManagerTest {
         FullscreenTestUtils.waitForPersistentFullscreen(delegate, false);
 
         // Open a new tab, which puts the tab to test background.
-        ChromeTabUtils.newTabFromMenu(InstrumentationRegistry.getInstrumentation(), activity);
+        page.openNewTabFast();
 
         // Having the background tab enter fullscreen should be delayed until it comes foreground.
         FullscreenTestUtils.togglePersistentFullscreen(tab, true);
@@ -474,18 +473,18 @@ public class FullscreenManagerTest {
         View view = tab.getView();
         final TabWebContentsDelegateAndroid delegate = TabTestUtils.getTabWebContentsDelegate(tab);
 
+        FullscreenManagerTestUtils.waitForBrowserControlsPosition(activity, 0);
         TouchCommon.singleClickView(view);
         FullscreenTestUtils.waitForPersistentFullscreen(delegate, true);
 
         FullscreenManagerTestUtils.waitForBrowserControlsPosition(activity, -browserControlsHeight);
+        FullscreenTestUtils.waitForFullscreenFlag(tab, true, activity);
 
         TestTouchUtils.sleepForDoubleTapTimeout(InstrumentationRegistry.getInstrumentation());
         TouchCommon.singleClickView(view);
         FullscreenTestUtils.waitForPersistentFullscreen(delegate, false);
-        FullscreenManagerTestUtils.waitForBrowserControlsPosition(activity, 0);
-
-        FullscreenManagerTestUtils.scrollBrowserControls(activity, false);
-        FullscreenManagerTestUtils.scrollBrowserControls(activity, true);
+        FullscreenTestUtils.waitForFullscreenFlag(tab, false, activity);
+        FullscreenManagerTestUtils.waitForBrowserControlsToBeMoveable(activity);
     }
 
     @Test
@@ -761,13 +760,8 @@ public class FullscreenManagerTest {
 
         ChromeTabbedActivity activity = page.getActivity();
         Tab tab = page.getTab();
-        BrowserControlsManager browserControlsManager = activity.getBrowserControlsManager();
-        CriteriaHelper.pollUiThread(
-                () -> {
-                    return browserControlsManager.getTopControlOffset() == 0f;
-                });
-
-        FullscreenManagerTestUtils.scrollBrowserControls(activity, false);
+        FullscreenManagerTestUtils.waitForBrowserControlsToBeMoveable(
+                activity, /* showControls= */ false);
 
         final TabWebContentsDelegateAndroid delegate = TabTestUtils.getTabWebContentsDelegate(tab);
         PostTask.runOrPostTask(TaskTraits.UI_DEFAULT, delegate::rendererUnresponsive);
@@ -796,13 +790,8 @@ public class FullscreenManagerTest {
 
         ChromeTabbedActivity activity = page.getActivity();
         Tab tab = page.getTab();
-        BrowserControlsManager browserControlsManager = activity.getBrowserControlsManager();
-        CriteriaHelper.pollUiThread(
-                () -> {
-                    return browserControlsManager.getTopControlOffset() == 0f;
-                });
-
-        FullscreenManagerTestUtils.scrollBrowserControls(activity, false);
+        FullscreenManagerTestUtils.waitForBrowserControlsToBeMoveable(
+                activity, /* showControls= */ false);
 
         final TabWebContentsDelegateAndroid delegate = TabTestUtils.getTabWebContentsDelegate(tab);
         PostTask.runOrPostTask(TaskTraits.UI_DEFAULT, delegate::rendererUnresponsive);
@@ -831,13 +820,8 @@ public class FullscreenManagerTest {
 
         ChromeTabbedActivity activity = page.getActivity();
         Tab tab = page.getTab();
-        BrowserControlsManager browserControlsManager = activity.getBrowserControlsManager();
-        CriteriaHelper.pollUiThread(
-                () -> {
-                    return browserControlsManager.getTopControlOffset() == 0f;
-                });
-
-        FullscreenManagerTestUtils.scrollBrowserControls(activity, false);
+        FullscreenManagerTestUtils.waitForBrowserControlsToBeMoveable(
+                activity, /* showControls= */ false);
 
         setTabSwitcherModeAndWait(true);
         final TabWebContentsDelegateAndroid delegate = TabTestUtils.getTabWebContentsDelegate(tab);
@@ -867,13 +851,8 @@ public class FullscreenManagerTest {
 
         ChromeTabbedActivity activity = page.getActivity();
         Tab tab = page.getTab();
-        BrowserControlsManager browserControlsManager = activity.getBrowserControlsManager();
-        CriteriaHelper.pollUiThread(
-                () -> {
-                    return browserControlsManager.getTopControlOffset() == 0f;
-                });
-
-        FullscreenManagerTestUtils.scrollBrowserControls(activity, false);
+        FullscreenManagerTestUtils.waitForBrowserControlsToBeMoveable(
+                activity, /* showControls= */ false);
 
         setTabSwitcherModeAndWait(true);
         final TabWebContentsDelegateAndroid delegate = TabTestUtils.getTabWebContentsDelegate(tab);
@@ -1267,6 +1246,7 @@ public class FullscreenManagerTest {
     @MediumTest
     @Feature({"Fullscreen"})
     @DisableFeatures(ChromeFeatureList.FULLSCREEN_INSETS_API_MIGRATION)
+    @DisableIf.Device(DeviceFormFactor.AUTOMOTIVE) // https://crbug.com/572787748
     public void testFullscreenPageHeightLegacy() throws Throwable {
         launchOnFullscreenMode(LONG_HTML_TEST_PAGE, false);
         Assert.assertTrue(getPersistentFullscreenMode());

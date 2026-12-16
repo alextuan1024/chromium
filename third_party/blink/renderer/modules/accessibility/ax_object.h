@@ -617,18 +617,23 @@ class MODULES_EXPORT AXObject : public GarbageCollected<AXObject> {
 
   // Internal functions used by name and description, above.
   typedef HeapHashSet<Member<const AXObject>> AXObjectSet;
+  // Unlike aria_label_or_description_root, name_root stays fixed throughout a
+  // name computation. Null preserves per-node action exclusions for
+  // description/value computations.
   virtual String TextAlternative(bool recursive,
                                  const AXObject* aria_label_or_description_root,
                                  AXObjectSet& visited,
                                  ax::mojom::blink::NameFrom& name_from,
                                  AXRelatedObjectVector* related_objects,
-                                 NameSources* name_sources) const {
+                                 NameSources* name_sources,
+                                 const AXObject* name_root) const {
     return String();
   }
   virtual String TextFromDescendants(
       AXObjectSet& visited,
       const AXObject* aria_label_or_description_root,
-      bool recursive) const {
+      bool recursive,
+      const AXObject* name_root) const {
     return String();
   }
 
@@ -658,8 +663,8 @@ class MODULES_EXPORT AXObject : public GarbageCollected<AXObject> {
   virtual RGBA32 ColorValue() const { return Color::kTransparent.Rgb(); }
   virtual bool CanvasHasFallbackContent() const { return false; }
   virtual String CanvasAnnotation() const { return String(); }
-  virtual bool HasRequestedOCR() const { return false; }
-  virtual void ClearHasRequestedOCR() {}
+  virtual bool HasRequestedAnnotation() const { return false; }
+  virtual void ClearHasRequestedAnnotation() {}
   // Returns the font family that was cascaded onto ComputedStyle. This may
   // contain non-user-friendly internal names.
   virtual const AtomicString& ComputedFontFamily() const { return g_null_atom; }
@@ -753,10 +758,6 @@ class MODULES_EXPORT AXObject : public GarbageCollected<AXObject> {
                                        Vector<int>& word_ends,
                                        const String& text);
 
-  // For all inline text boxes and atomic text fields: Returns the length of the
-  // inline's text or the field's value respectively.
-  virtual int TextLength() const;
-
   // Supported on layout inline, layout text, layout replaced, and layout block
   // flow, provided that they are at inline-level, i.e. "display=inline" or
   // "display=inline-block". Also supported on atomic text fields. For all other
@@ -780,23 +781,6 @@ class MODULES_EXPORT AXObject : public GarbageCollected<AXObject> {
   // its internal implementation to assistive software, appearing as a single
   // leaf node in the accessibility tree. It includes <input> and <textarea>.
   virtual int TextOffsetInFormattingContext(int offset) const;
-
-  // For all inline text boxes and atomic text fields. For all other object
-  // types, returns |offset|.
-  //
-  // For inline text boxes: Translates the given character offset to the
-  // equivalent offset in the object's static text or line break parent. If this
-  // object is somehow not a descendant of a block flow in the layout tree,
-  // returns the given offset.
-  //
-  // For example, if the given offset is 0, this would return the number of
-  // characters, excluding any collapsed white space found in the DOM, from the
-  // start of the inline text box's static text parent.
-  //
-  // For atomic text fields: Simply returns |offset|, because atomic text fields
-  // have no collapsed white space and so no translation from a DOM to an
-  // accessible text offset is necessary.
-  virtual int TextOffsetInContainer(int offset) const;
 
   // Properties of interactive elements.
   ax::mojom::blink::DefaultActionVerb Action() const;
@@ -987,10 +971,6 @@ class MODULES_EXPORT AXObject : public GarbageCollected<AXObject> {
   // on an invoking element, if a details relationship should be set up.
   AXObject* GetCommandForElementForDetailsRelation() const;
 
-  // True if this element invokes a popover, either via `commandfor` with a
-  // popover command, or via `popovertarget`.
-  bool IsPopoverInvoker() const;
-
   // Returns the target of this element's `interestfor`, if that target is a
   // rich hint: a popover whose contents are not plain (see IsPlainContent()).
   // Returns null otherwise, including when the target is a plain hint, which
@@ -1045,6 +1025,8 @@ class MODULES_EXPORT AXObject : public GarbageCollected<AXObject> {
 
   bool SupportsARIAExpanded() const;
   bool SupportsARIAReadOnly() const;
+  bool SupportsARIARequired() const;
+  bool SupportsRequired() const;
 
   // Returns 0-based index.
   int IndexInParent() const;
@@ -1107,9 +1089,15 @@ class MODULES_EXPORT AXObject : public GarbageCollected<AXObject> {
                                  gfx::Transform& out_container_transform,
                                  bool* clips_children = nullptr) const;
 
-  gfx::RectF LocalBoundingBoxRectForAccessibility();
+  gfx::RectF LocalBoundingBoxRectForAccessibility() const;
+  void InvalidateCachedBoundingBox() {
+    is_cached_local_bounding_box_valid_ = false;
+  }
 
   bool IsInCanvasSubtreeWithoutCanvasTransform() const;
+  // Returns true if `node` is styled as being in the flat-tree subtree of a
+  // <canvas> element.
+  static bool IsNodeInCanvasSubtree(const Node* node);
   // Returns the parent node in the flat tree, crossing frame boundaries
   // (e.g. from a document root inside an iframe to the iframe element owner).
   static const Node* GetParentNodeAcrossFrames(const Node* node);
@@ -1567,8 +1555,6 @@ class MODULES_EXPORT AXObject : public GarbageCollected<AXObject> {
   // TODO(accessibility): Remove virtual -- the only override is in a unit test.
   virtual void ChildrenChangedWithCleanLayout();
   virtual void HandleActiveDescendantChanged() {}
-  virtual void HandleAutofillSuggestionAvailabilityChanged(
-      WebAXAutofillSuggestionAvailability) {}
   virtual void HandleAriaExpandedChanged() {}
 
   // Static helper functions.
@@ -1635,23 +1621,27 @@ class MODULES_EXPORT AXObject : public GarbageCollected<AXObject> {
   static String RecursiveTextAlternative(
       const AXObject&,
       const AXObject* aria_label_or_description_root,
-      AXObjectSet& visited);
+      AXObjectSet& visited,
+      const AXObject* name_root);
   static String RecursiveTextAlternative(
       const AXObject&,
       const AXObject* aria_label_or_description_root,
       AXObjectSet& visited,
-      ax::mojom::blink::NameFrom& name_from);
+      ax::mojom::blink::NameFrom& name_from,
+      const AXObject* name_root);
   String AriaTextAlternative(bool recursive,
                              const AXObject* aria_label_or_description_root,
                              AXObjectSet& visited,
                              ax::mojom::blink::NameFrom&,
                              AXRelatedObjectVector*,
                              NameSources*,
-                             bool* found_text_alternative) const;
+                             bool* found_text_alternative,
+                             const AXObject* name_root) const;
   String TextFromElements(bool in_aria_labelledby_traversal,
                           AXObjectSet& visited,
                           base::span<const Member<Element>> elements,
-                          AXRelatedObjectVector* related_objects) const;
+                          AXRelatedObjectVector* related_objects,
+                          const AXObject* name_root) const;
   static bool HasAriaLabelledbyElements(Element* from);
 
   // Return true if the ame is from @aria-label / @aria-labelledby.
@@ -1791,10 +1781,11 @@ class MODULES_EXPORT AXObject : public GarbageCollected<AXObject> {
   // ::scroll-marker in tabs mode (non-::column case).
   bool cached_is_ignored_as_inside_inactive_scroll_marker_tab_ : 1 = false;
   bool always_load_inline_text_boxes_ : 1 = false;  // Used for Android only.
+  mutable bool is_cached_local_bounding_box_valid_ : 1 = false;
   std::optional<bool> cached_is_on_screen_;
 
   Member<AXObject> cached_live_region_root_;
-  gfx::RectF cached_local_bounding_box_;
+  mutable gfx::RectF cached_local_bounding_box_;
 
   Member<AXObjectCacheImpl> ax_object_cache_;
 

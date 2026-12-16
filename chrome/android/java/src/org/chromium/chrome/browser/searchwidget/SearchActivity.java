@@ -17,6 +17,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 
+import androidx.annotation.ColorInt;
 import androidx.annotation.IdRes;
 import androidx.annotation.IntDef;
 import androidx.annotation.StringRes;
@@ -30,6 +31,7 @@ import org.chromium.base.IntentUtils;
 import org.chromium.base.Log;
 import org.chromium.base.ResettersForTesting;
 import org.chromium.base.ThreadUtils;
+import org.chromium.base.lifetime.Destroyable;
 import org.chromium.base.metrics.RecordHistogram;
 import org.chromium.base.metrics.RecordUserAction;
 import org.chromium.base.supplier.MonotonicObservableSupplier;
@@ -44,6 +46,8 @@ import org.chromium.build.annotations.Nullable;
 import org.chromium.chrome.R;
 import org.chromium.chrome.browser.DeferredStartupHandler;
 import org.chromium.chrome.browser.IntentHandler;
+import org.chromium.chrome.browser.app.tabmodel.ArchivedTabModelOrchestrator;
+import org.chromium.chrome.browser.app.tabmodel.ArchivedTabModelOrchestrator.LeaseReason;
 import org.chromium.chrome.browser.app.tabwindow.TabWindowManagerSingleton;
 import org.chromium.chrome.browser.back_press.BackPressManager;
 import org.chromium.chrome.browser.browserservices.intents.WebappConstants;
@@ -52,6 +56,7 @@ import org.chromium.chrome.browser.flags.ActivityType;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
 import org.chromium.chrome.browser.init.ActivityProfileProvider;
 import org.chromium.chrome.browser.init.AsyncInitializationActivity;
+import org.chromium.chrome.browser.intents.BrowserIntentUtils;
 import org.chromium.chrome.browser.locale.LocaleManager;
 import org.chromium.chrome.browser.metrics.StartupMetricsTracker;
 import org.chromium.chrome.browser.metrics.UmaActivityObserver;
@@ -66,6 +71,7 @@ import org.chromium.chrome.browser.password_manager.ManagePasswordsReferrer;
 import org.chromium.chrome.browser.password_manager.PasswordManagerLauncher;
 import org.chromium.chrome.browser.profiles.Profile;
 import org.chromium.chrome.browser.profiles.ProfileProvider;
+import org.chromium.chrome.browser.profiles.ProfileTokenUtils;
 import org.chromium.chrome.browser.search_engines.TemplateUrlServiceFactory;
 import org.chromium.chrome.browser.tabmodel.TabModelSelector;
 import org.chromium.chrome.browser.tabwindow.TabWindowInfo;
@@ -75,6 +81,7 @@ import org.chromium.chrome.browser.ui.native_page.NativePage;
 import org.chromium.chrome.browser.ui.searchactivityutils.SearchActivityExtras.IntentOrigin;
 import org.chromium.chrome.browser.ui.searchactivityutils.SearchActivityExtras.ResolutionType;
 import org.chromium.chrome.browser.ui.searchactivityutils.SearchActivityExtras.SearchType;
+import org.chromium.chrome.browser.ui.system.StatusBarColorController;
 import org.chromium.components.browser_ui.modaldialog.AppModalPresenter;
 import org.chromium.components.metrics.OmniboxEventProtosIntDef.PageClassification;
 import org.chromium.ui.AsyncViewStub;
@@ -82,6 +89,7 @@ import org.chromium.ui.base.ActivityKeyboardVisibilityDelegate;
 import org.chromium.ui.base.ActivityWindowAndroid;
 import org.chromium.ui.base.KeyNavigationUtil;
 import org.chromium.ui.base.WindowAndroid.IntentCallback;
+import org.chromium.ui.edge_to_edge.EdgeToEdgeManager;
 import org.chromium.ui.edge_to_edge.EdgeToEdgeSystemBarColorHelper;
 import org.chromium.ui.modaldialog.ModalDialogManager;
 import org.chromium.url.GURL;
@@ -208,12 +216,14 @@ public class SearchActivity extends AsyncInitializationActivity
          * Called to launch the search engine dialog if it's needed.
          *
          * @param activity Activity that is launching the dialog.
+         * @param profile The {@link Profile} to use for querying search engines.
          * @param onSearchEngineFinalized Called when the dialog has been dismissed.
          */
         void showSearchEngineDialogIfNeeded(
-                Activity activity, Callback<Boolean> onSearchEngineFinalized) {
+                Activity activity, Profile profile, Callback<Boolean> onSearchEngineFinalized) {
             LocaleManager.getInstance()
-                    .showSearchEnginePromoIfNeeded(activity, onSearchEngineFinalized);
+                    .showSearchEnginePromoIfNeeded(
+                            activity, profile.getOriginalProfile(), onSearchEngineFinalized);
         }
 
         /** Called when {@link SearchActivity#finishDeferredInitialization} is done. */
@@ -223,8 +233,9 @@ public class SearchActivity extends AsyncInitializationActivity
     /** Notified about events happening for the SearchActivity. */
     private static @Nullable SearchActivityDelegate sDelegate;
 
-    // The search session currently served by this activity. Replaced on every new intent.
-    SearchActivitySession mCurrentSession;
+    // The search session currently served by this activity. Null until the first handleNewIntent(),
+    // then replaced on every new intent.
+    @Nullable SearchActivitySession mCurrentSession;
 
     private final StartupMetricsTracker mStartupMetricsTracker;
     private final SearchUiCoordinator mSearchUiCoordinator;
@@ -239,6 +250,7 @@ public class SearchActivity extends AsyncInitializationActivity
     private final SettableMonotonicObservableSupplier<TabModelSelector> mTabModelSelectorSupplier =
             ObservableSuppliers.createMonotonic();
     private UmaActivityObserver mUmaActivityObserver;
+    private @Nullable Destroyable mArchivedTabsLease;
 
     public SearchActivity() {
         mStartupMetricsTracker =
@@ -249,6 +261,11 @@ public class SearchActivity extends AsyncInitializationActivity
     @Override
     protected boolean shouldDelayBrowserStartup() {
         return true;
+    }
+
+    @Override
+    protected boolean shouldClearIntentWhenRecreated() {
+        return false;
     }
 
     @Override
@@ -285,7 +302,11 @@ public class SearchActivity extends AsyncInitializationActivity
     @VisibleForTesting
     /* package */ @Nullable IntentCallback bindCallbackToCurrentSession(
             @Nullable IntentCallback callback) {
-        if (callback == null || !ChromeFeatureList.sOneStepAimAccess.isEnabled()) return callback;
+        if (callback == null
+                || mCurrentSession == null
+                || !ChromeFeatureList.sOneStepAimAccess.isEnabled()) {
+            return callback;
+        }
 
         SearchActivitySession launchingSession = mCurrentSession;
         return (resultCode, data) -> {
@@ -315,12 +336,13 @@ public class SearchActivity extends AsyncInitializationActivity
         setContentView(contentView);
         mStartupMetricsTracker.registerSearchActivityViewObserver(contentView);
         mSnackbarManager =
-                new SnackbarManager(this, contentView, null, null, getModalDialogManager());
+                new SnackbarManager(
+                        this,
+                        assertNonNull(contentView.findViewById(R.id.bottom_container)),
+                        null,
+                        null,
+                        getModalDialogManager());
 
-        EdgeToEdgeSystemBarColorHelper edgeToEdgeHelper =
-                getEdgeToEdgeManager() != null
-                        ? getEdgeToEdgeManager().getEdgeToEdgeSystemBarColorHelper()
-                        : null;
         // Creates {@link LocationBarCoordinator}, {@link SearchBoxDataProvider}, and {@link
         // LocationBarEmbedderUiOverrides} in addition to handling other UI specific logic.
         mSearchUiCoordinator.initialize(
@@ -337,8 +359,7 @@ public class SearchActivity extends AsyncInitializationActivity
                 this::bringTabGroupToFront,
                 createOmniboxActionDelegate(),
                 /* backPressManager= */ null,
-                getLocationBarEmbedder(),
-                edgeToEdgeHelper);
+                getLocationBarEmbedder());
         mSearchUiCoordinator.addUrlFocusChangeListener(this);
         getOnBackPressedDispatcher()
                 .addCallback(this, mSearchUiCoordinator.getBackPressManager().getCallback());
@@ -364,9 +385,9 @@ public class SearchActivity extends AsyncInitializationActivity
     @VisibleForTesting
     /* package */ void handleNewIntent(Intent intent, boolean activityPresent) {
         setIntent(intent);
-        beginSession(intent);
-        @IntentOrigin int intentOrigin = mCurrentSession.intentOrigin;
-        @SearchType int searchType = mCurrentSession.searchType;
+        SearchActivitySession session = beginSession(intent);
+        @IntentOrigin int intentOrigin = session.intentOrigin;
+        @SearchType int searchType = session.searchType;
 
         if (mUmaActivityObserver != null) mUmaActivityObserver.endUmaSession();
         mUmaActivityObserver =
@@ -382,8 +403,6 @@ public class SearchActivity extends AsyncInitializationActivity
 
         LocationBarEmbedderUiOverrides locationBarUiOverrides =
                 mSearchUiCoordinator.getLocationBarUiOverrides();
-
-        mSearchBoxDataProvider.setCurrentUrl(SearchActivityUtils.getIntentUrl(intent));
 
         switch (intentOrigin) {
             case IntentOrigin.QUICK_ACTION_SEARCH_WIDGET:
@@ -416,7 +435,7 @@ public class SearchActivity extends AsyncInitializationActivity
                 break;
         }
 
-        beginQuery();
+        beginQuery(session);
     }
 
     /**
@@ -424,35 +443,42 @@ public class SearchActivity extends AsyncInitializationActivity
      *
      * @param intent The incoming search intent.
      */
-    private void beginSession(Intent intent) {
+    private SearchActivitySession beginSession(Intent intent) {
         endSession();
-        mCurrentSession = SearchActivityUtils.getIntentSession(intent);
+        SearchActivitySession session = SearchActivityUtils.getIntentSession(intent);
+        mCurrentSession = session;
+        mSearchBoxDataProvider.setCurrentUrl(session.currentUrl);
+        maybeAcquireArchivedTabsLease();
+        return session;
     }
 
     /**
      * Ends the current session, if any.
      *
-     * <p>The draft is kept across focus loss, so it must be discarded here: otherwise it would leak
-     * into the next session, and the Omnibox would keep the active input and ignore the new
-     * session's request type.
+     * <p>Clears the active Omnibox input and Fusebox session state so drafts and prior-session
+     * controllers are torn down before the next session starts.
      */
     private void endSession() {
+        releaseArchivedTabsLease();
         if (mCurrentSession == null) return;
-        // With the feature off, focus is still cleared on top-resumed loss, so there is no draft
-        // to discard here; keep legacy behavior unchanged.
-        if (ChromeFeatureList.sOneStepAimAccess.isEnabled()) {
-            // End the Omnibox input.
-            mSearchUiCoordinator.getLocationBarCoordinator().setUrlBarFocus(null);
-        }
+        mSearchUiCoordinator.getLocationBarCoordinator().setUrlBarFocus(null);
+        mCurrentSession = null;
     }
 
     @Override
     protected OneshotSupplier<ProfileProvider> createProfileProvider() {
         boolean isIncognito = SearchActivityUtils.getIntentIncognitoStatus(getIntent());
         ActivityProfileProvider profileProvider =
-                new ActivityProfileProvider(getLifecycleDispatcher());
+                new ActivityProfileProvider(
+                        getLifecycleDispatcher(), ProfileTokenUtils.getProfileToken(getIntent()));
         profileProvider.runSyncOrOnAvailable(
                 (provider) -> {
+                    if (isActivityFinishingOrDestroyed()) return;
+                    if (provider.getOriginalProfile().shutdownStarted()) {
+                        // Close the activity if its profile is already being destroyed.
+                        finish();
+                        return;
+                    }
                     mProfileSupplier.set(ProfileProvider.getOrCreateProfile(provider, isIncognito));
                 });
         return profileProvider;
@@ -464,20 +490,22 @@ public class SearchActivity extends AsyncInitializationActivity
 
         Profile profile = mProfileSupplier.get();
         if (profile != null) {
-            finishNativeInitializationWithProfile();
+            finishNativeInitializationWithProfile(profile);
         } else {
             new OneShotCallback<>(
                     mProfileSupplier,
                     newProfile -> {
                         if (isDestroyed()) return;
-                        finishNativeInitializationWithProfile();
+                        finishNativeInitializationWithProfile(newProfile);
                     });
         }
     }
 
-    private void finishNativeInitializationWithProfile() {
+    private void finishNativeInitializationWithProfile(Profile profile) {
+        assumeNonNull(mCurrentSession);
         if (mCurrentSession.intentOrigin == IntentOrigin.HUB) {
             setHubSearchBoxUrlBarElements();
+            maybeAcquireArchivedTabsLease();
         }
 
         // Force the user to choose a search engine if they have to.
@@ -495,7 +523,7 @@ public class SearchActivity extends AsyncInitializationActivity
                 };
         getActivityDelegate()
                 .showSearchEngineDialogIfNeeded(
-                        SearchActivity.this, onSearchEngineFinalizedCallback);
+                        SearchActivity.this, profile, onSearchEngineFinalizedCallback);
     }
 
     // OverrideBackKeyBehaviorDelegate implementation.
@@ -525,6 +553,7 @@ public class SearchActivity extends AsyncInitializationActivity
     @VisibleForTesting
     void finishDeferredInitialization() {
         DeferredStartupHandler.getInstance().queueDeferredTasksOnIdleHandler();
+        assumeNonNull(mCurrentSession);
         mSearchUiCoordinator
                 .getSearchBox()
                 .onDeferredStartup(mCurrentSession.searchType, assertNonNull(getWindowAndroid()));
@@ -537,9 +566,23 @@ public class SearchActivity extends AsyncInitializationActivity
     }
 
     @Override
-    public void onNewIntent(Intent intent) {
-        super.onNewIntent(intent);
-        handleNewIntent(intent, true);
+    public void onNewIntent(Intent newIntent, Intent oldIntent) {
+        super.onNewIntent(newIntent, oldIntent);
+        if (shouldRecreateForIntent(oldIntent, newIntent)) {
+            recreate();
+            return;
+        }
+        handleNewIntent(newIntent, true);
+    }
+
+    private static boolean shouldRecreateForIntent(Intent oldIntent, Intent newIntent) {
+        if (!TextUtils.equals(
+                ProfileTokenUtils.getProfileToken(oldIntent),
+                ProfileTokenUtils.getProfileToken(newIntent))) {
+            return true;
+        }
+        return SearchActivityUtils.getIntentIncognitoStatus(oldIntent)
+                != SearchActivityUtils.getIntentIncognitoStatus(newIntent);
     }
 
     @Override
@@ -585,21 +628,41 @@ public class SearchActivity extends AsyncInitializationActivity
         return mSnackbarManager;
     }
 
-    private void beginQuery() {
+    private void beginQuery(SearchActivitySession session) {
         RecordHistogram.recordBooleanHistogram(
-                HISTOGRAM_LAUNCHED_WITH_QUERY, !TextUtils.isEmpty(mCurrentSession.query));
+                HISTOGRAM_LAUNCHED_WITH_QUERY, !TextUtils.isEmpty(session.query));
 
-        mSearchUiCoordinator.beginQuery(mCurrentSession, getWindowAndroid());
+        mSearchUiCoordinator.beginQuery(session, getWindowAndroid());
+        updateSystemBarColors();
+    }
+
+    /**
+     * Sets the status and navigation bar colors to match the background color of the search UI
+     * anchor view.
+     *
+     * <p>This lives here rather than in {@link SearchUiCoordinator} because the coordinator is also
+     * embedded in windows it does not own (e.g. the tab search overlay).
+     */
+    private void updateSystemBarColors() {
+        @ColorInt int anchorViewColor = mSearchUiCoordinator.getAnchorBackgroundColor();
+
+        EdgeToEdgeManager edgeToEdgeManager = getEdgeToEdgeManager();
+        @Nullable EdgeToEdgeSystemBarColorHelper systemBarColorHelper =
+                edgeToEdgeManager != null
+                        ? edgeToEdgeManager.getEdgeToEdgeSystemBarColorHelper()
+                        : null;
+        StatusBarColorController.setStatusBarColor(systemBarColorHelper, this, anchorViewColor);
+        if (systemBarColorHelper != null) {
+            systemBarColorHelper.setNavigationBarColor(anchorViewColor);
+        }
     }
 
     @SuppressWarnings("NullAway")
     @Override
     protected void onDestroy() {
-        if (mSearchUiCoordinator != null) {
-            endSession();
-            mSearchUiCoordinator.removeUrlFocusChangeListener(this);
-            mSearchUiCoordinator.destroy();
-        }
+        endSession();
+        mSearchUiCoordinator.removeUrlFocusChangeListener(this);
+        mSearchUiCoordinator.destroy();
         mSearchBoxDataProvider.destroy();
         mHandler.removeCallbacksAndMessages(null);
         if (mSnackbarManager != null) {
@@ -607,6 +670,48 @@ public class SearchActivity extends AsyncInitializationActivity
             mSnackbarManager = null;
         }
         super.onDestroy();
+    }
+
+    private void maybeAcquireArchivedTabsLease() {
+        if (isActivityFinishingOrDestroyed()
+                || mCurrentSession == null
+                || mCurrentSession.intentOrigin != IntentOrigin.HUB) {
+            return;
+        }
+        Profile profile = mProfileSupplier.get();
+        if (profile == null || profile.isOffTheRecord() || mArchivedTabsLease != null) {
+            return;
+        }
+        Destroyable lease =
+                ArchivedTabModelOrchestrator.acquireLease(profile, LeaseReason.SEARCH_OVERLAY);
+        if (lease == null) {
+            return;
+        }
+        ArchivedTabModelOrchestrator orchestrator =
+                ArchivedTabModelOrchestrator.getIfInstantiatedForProfile(profile);
+        if (orchestrator != null && !orchestrator.isTabStateInitialized()) {
+            Destroyable initObserver =
+                    orchestrator.runOnTabStateInitialized(this::refreshAutocompleteForArchivedTabs);
+            mArchivedTabsLease =
+                    () -> {
+                        initObserver.destroy();
+                        lease.destroy();
+                    };
+        } else {
+            mArchivedTabsLease = lease;
+        }
+    }
+
+    private void releaseArchivedTabsLease() {
+        if (mArchivedTabsLease != null) {
+            mArchivedTabsLease.destroy();
+            mArchivedTabsLease = null;
+        }
+    }
+
+    private void refreshAutocompleteForArchivedTabs() {
+        if (isActivityFinishingOrDestroyed()) return;
+        mSearchUiCoordinator.getLocationBarCoordinator().refreshAutocomplete();
     }
 
     @Override
@@ -642,13 +747,13 @@ public class SearchActivity extends AsyncInitializationActivity
         Intent intent = SearchActivityUtils.createIntentForStartActivity(params);
         if (intent == null) return;
 
-        if (mCurrentSession.intentOrigin == IntentOrigin.SEARCH_WIDGET) {
+        if (mCurrentSession != null && mCurrentSession.intentOrigin == IntentOrigin.SEARCH_WIDGET) {
             intent.putExtra(SearchWidgetProvider.EXTRA_FROM_SEARCH_WIDGET, true);
         }
 
         if (mSearchBoxDataProvider.isIncognitoBranded()) {
             intent.putExtra(Browser.EXTRA_APPLICATION_ID, getApplicationContext().getPackageName());
-            intent.putExtra(IntentHandler.EXTRA_OPEN_NEW_INCOGNITO_TAB, true);
+            intent.putExtra(BrowserIntentUtils.EXTRA_OPEN_NEW_INCOGNITO_TAB, true);
             IntentUtils.addTrustedIntentExtras(intent);
         }
 
@@ -678,11 +783,7 @@ public class SearchActivity extends AsyncInitializationActivity
 
     @VisibleForTesting
     /* package */ ViewGroup createContentView() {
-        var contentView =
-                (ViewGroup) getLayoutInflater().inflate(R.layout.search_activity, null, false);
-        contentView.setOnClickListener(
-                v -> finish(TerminationReason.TAP_OUTSIDE, /* loadUrlParams= */ null));
-        return contentView;
+        return (ViewGroup) getLayoutInflater().inflate(R.layout.search_activity, null, false);
     }
 
     /**
@@ -730,6 +831,7 @@ public class SearchActivity extends AsyncInitializationActivity
 
         super.finish();
         overridePendingTransition(0, exitAnimationRes);
+        releaseArchivedTabsLease();
     }
 
     @Override
@@ -849,8 +951,7 @@ public class SearchActivity extends AsyncInitializationActivity
                 () ->
                         PasswordManagerLauncher.showPasswordSettings(
                                 this,
-                                assumeNonNull(getProfileProviderSupplier().get())
-                                        .getOriginalProfile(),
+                                assumeNonNull(mProfileSupplier.get()).getOriginalProfile(),
                                 ManagePasswordsReferrer.CHROME_SETTINGS,
                                 getModalDialogManagerSupplier().asNonNull().get(),
                                 /* managePasskeys= */ false),
@@ -922,7 +1023,9 @@ public class SearchActivity extends AsyncInitializationActivity
         // For hub search use in split screen and multi window mode, search activity should be
         // dismissed when focus is lost to prevent focus from causing the suggestion list to flicker
         // on window toggling.
-        if (!isTopResumedActivity && mCurrentSession.intentOrigin == IntentOrigin.HUB) {
+        if (!isTopResumedActivity
+                && mCurrentSession != null
+                && mCurrentSession.intentOrigin == IntentOrigin.HUB) {
             finish(TerminationReason.ACTIVITY_FOCUS_LOST, null);
             return;
         }

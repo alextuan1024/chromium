@@ -13,13 +13,14 @@
 #include "chrome/browser/browser_process_platform_part_ash.h"
 #include "chrome/browser/ui/webui/ash/login/device_disabled_screen_handler.h"
 #include "chromeos/ash/components/policy/restriction_schedule/device_restriction_schedule_controller.h"
+#include "chromeos/ash/components/system/statistics_provider.h"
 #include "ui/chromeos/devicetype_utils.h"
 
 namespace ash {
 namespace {
 
-system::DeviceDisablingManager* DeviceDisablingManager() {
-  return g_browser_process->platform_part()->device_disabling_manager();
+system::DeviceDisabledStateTracker* DeviceDisabledStateTracker() {
+  return g_browser_process->platform_part()->device_disabled_state_tracker();
 }
 
 }  // namespace
@@ -42,11 +43,12 @@ void DeviceDisabledScreen::ShowImpl() {
   }
 
   DeviceDisabledScreenView::Params params;
-  params.serial = DeviceDisablingManager()->serial_number();
-  params.domain = DeviceDisablingManager()->enrollment_domain();
-  params.message = DeviceDisablingManager()->disabled_message();
+  params.serial = std::string(
+      system::StatisticsProvider::GetInstance()->GetMachineID().value_or(""));
+  params.domain = DeviceDisabledStateTracker()->enrollment_domain();
+  params.message = DeviceDisabledStateTracker()->disabled_message();
   params.location_tracking_enabled =
-      DeviceDisablingManager()->location_tracking_enabled();
+      DeviceDisabledStateTracker()->location_tracking_enabled();
   params.device_restriction_schedule_enabled =
       device_restriction_schedule_controller_->RestrictionScheduleEnabled();
   params.device_name = ui::GetChromeOSDeviceName();
@@ -55,7 +57,8 @@ void DeviceDisabledScreen::ShowImpl() {
   params.restriction_schedule_end_time =
       device_restriction_schedule_controller_->RestrictionScheduleEndTime();
   view_->Show(params);
-  device_disabling_manager_observation_.Observe(DeviceDisablingManager());
+  device_disabled_state_tracker_observation_.Observe(
+      DeviceDisabledStateTracker());
   restriction_schedule_observation_.Observe(
       &device_restriction_schedule_controller_.get());
 }

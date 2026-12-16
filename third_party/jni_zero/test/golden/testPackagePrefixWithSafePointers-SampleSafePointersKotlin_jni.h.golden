@@ -52,6 +52,7 @@ static void YouForgotToCallMacro_DEFINE_JNI_SampleSafePointersKotlin() {}
     /* Prevent -Wunused-function warning. */                                                       \
     YouForgotToCallMacro_DEFINE_JNI_SampleSafePointersKotlin();                                    \
                                                                                                    \
+    ::jni_zero::internal::AssumeTrustedThreadEnv(env);                                             \
     /* Lambda required to make "if constexpr" work properly. */                                    \
     auto dependent_context = [&](auto) {                                                           \
       /* Lambda required to disambiguate overloads. */                                             \
@@ -74,6 +75,7 @@ static void YouForgotToCallMacro_DEFINE_JNI_SampleSafePointersKotlin() {}
   JNI_ZERO_BOUNDARY_EXPORT jobject Java_internal_org_jni_1zero_GEN_1JNI_org_1jni_11zero_1SampleSafePointersKotlin_1createOwned( \
       JNIEnv* env,                                                                                 \
       jclass jcaller) {                                                                            \
+    ::jni_zero::internal::AssumeTrustedThreadEnv(env);                                             \
     /* Lambda required to make "if constexpr" work properly. */                                    \
     auto dependent_context = [&](auto) {                                                           \
       /* Lambda required to disambiguate overloads. */                                             \
@@ -97,6 +99,7 @@ static void YouForgotToCallMacro_DEFINE_JNI_SampleSafePointersKotlin() {}
   JNI_ZERO_BOUNDARY_EXPORT int64_t Java_internal_org_jni_1zero_GEN_1JNI_org_1jni_11zero_1SampleSafePointersKotlin_1maybeBorrowRaw( \
       JNIEnv* env,                                                                                 \
       jclass jcaller) {                                                                            \
+    ::jni_zero::internal::AssumeTrustedThreadEnv(env);                                             \
     /* Lambda required to make "if constexpr" work properly. */                                    \
     auto dependent_context = [&](auto) {                                                           \
       /* Lambda required to disambiguate overloads. */                                             \
@@ -120,6 +123,7 @@ static void YouForgotToCallMacro_DEFINE_JNI_SampleSafePointersKotlin() {}
       JNIEnv* env,                                                                                 \
       jclass jcaller,                                                                              \
       int64_t ptr) {                                                                               \
+    ::jni_zero::internal::AssumeTrustedThreadEnv(env);                                             \
     ::jni_zero::tests::KotlinNativeObj* ptr_converted = reinterpret_cast<::jni_zero::tests::KotlinNativeObj*>(ptr); \
     /* Lambda required to make "if constexpr" work properly. */                                    \
     auto dependent_context = [&](auto) {                                                           \
@@ -143,6 +147,7 @@ static void YouForgotToCallMacro_DEFINE_JNI_SampleSafePointersKotlin() {}
       JNIEnv* env,                                                                                 \
       jclass jcaller,                                                                              \
       int64_t self) {                                                                              \
+    ::jni_zero::internal::AssumeTrustedThreadEnv(env);                                             \
     ::jni_zero::tests::KotlinNativeObj* _ptr = reinterpret_cast<::jni_zero::tests::KotlinNativeObj*>(self); \
     /* Lambda required to make "if constexpr" work properly. */                                    \
     auto dependent_context = [&](auto) {                                                           \
@@ -181,47 +186,49 @@ namespace jni_zero::tests {
 // Native to Java functions
 static void Java_SampleSafePointersKotlin_onPtr(
     JNIEnv* env,
-    const ::jni_zero::JavaRef<jobject>& obj,
+    ::jni_zero::JavaRef<jobject> obj,
     ::jni_zero::tests::KotlinNativeObj* ptr,
     ::jni_zero::tests::KotlinNativeObj* nullablePtr) {
-  static std::atomic<jmethodID> cached_method_id(nullptr);
-  jclass clazz = org_jni_1zero_SampleSafePointersKotlin_clazz(env);
-  CHECK_CLAZZ(env, obj.obj(), clazz);
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.Init<::jni_zero::MethodID::TYPE_INSTANCE>(
-      env,
-      clazz,
-      "onPtr",
-      "(Linternal/org/jni_zero/JniPtr;Linternal/org/jni_zero/JniPtr;)V",
-      &cached_method_id);
   ::jni_zero::ScopedJavaLocalRef<jobject> converted_ptr = ::jni_zero::internal::CreateJavaJniPtr(env, reinterpret_cast<jlong>(ptr));
   ::jni_zero::ScopedJavaLocalRef<jobject> converted_nullablePtr = ::jni_zero::internal::CreateJavaJniPtr(env, reinterpret_cast<jlong>(nullablePtr));
-  env->CallVoidMethod(
-      obj.obj(),
-      call_context.method_id(),
-      converted_ptr.obj(),
-      converted_nullablePtr.obj());
+  {
+    static std::atomic<jmethodID> cached_method_id(nullptr);
+    jclass clazz = org_jni_1zero_SampleSafePointersKotlin_clazz(env);
+    ::jni_zero::internal::JniJavaCallContext<true> call_context;
+    call_context.Init<::jni_zero::MethodID::TYPE_INSTANCE>(
+        env,
+        clazz,
+        "onPtr",
+        "(Linternal/org/jni_zero/JniPtr;Linternal/org/jni_zero/JniPtr;)V",
+        &cached_method_id);
+    env->CallVoidMethod(
+        obj.obj(),
+        call_context.method_id(),
+        converted_ptr.obj(),
+        converted_nullablePtr.obj());
+  }
   ::jni_zero::internal::ReleaseJavaJniPtr(env, converted_ptr);
   ::jni_zero::internal::ReleaseJavaJniPtr(env, converted_nullablePtr);
 }
 
 static void Java_SampleSafePointersKotlin_onUniquePtr(
     JNIEnv* env,
-    const ::jni_zero::JavaRef<jobject>& obj,
+    ::jni_zero::JavaRef<jobject> obj,
     ::jni_zero::JniUniquePtr<::jni_zero::tests::KotlinNativeObj>&& ptr) {
-  static std::atomic<jmethodID> cached_method_id(nullptr);
-  jclass clazz = org_jni_1zero_SampleSafePointersKotlin_clazz(env);
-  CHECK_CLAZZ(env, obj.obj(), clazz);
-  ::jni_zero::internal::JniJavaCallContext<true> call_context;
-  call_context.Init<::jni_zero::MethodID::TYPE_INSTANCE>(
-      env,
-      clazz,
-      "onUniquePtr",
-      "(Linternal/org/jni_zero/JniUniquePtr;)V",
-      &cached_method_id);
   jlong converted_ptr_deleter = ptr.deleter_address();
   ::jni_zero::ScopedJavaLocalRef<jobject> converted_ptr = ::jni_zero::internal::CreateJavaJniUniquePtr(env, reinterpret_cast<jlong>(ptr.release()), converted_ptr_deleter, JNI_ZERO_SAFE_PTR_CONTEXT("passed to org.jni_zero.SampleSafePointersKotlin#onUniquePtr parameter ptr"));
-  env->CallVoidMethod(obj.obj(), call_context.method_id(), converted_ptr.obj());
+  {
+    static std::atomic<jmethodID> cached_method_id(nullptr);
+    jclass clazz = org_jni_1zero_SampleSafePointersKotlin_clazz(env);
+    ::jni_zero::internal::JniJavaCallContext<true> call_context;
+    call_context.Init<::jni_zero::MethodID::TYPE_INSTANCE>(
+        env,
+        clazz,
+        "onUniquePtr",
+        "(Linternal/org/jni_zero/JniUniquePtr;)V",
+        &cached_method_id);
+    env->CallVoidMethod(obj.obj(), call_context.method_id(), converted_ptr.obj());
+  }
 }
 
 

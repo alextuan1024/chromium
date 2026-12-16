@@ -185,12 +185,15 @@ scoped_refptr<Image> CSSGradientValue::GetImage(
       document.documentElement()->GetComputedStyle();
 
   // TODO(crbug.com/947377): Conversion is not supposed to happen here.
-  CSSToLengthConversionData::Flags ignored_flags = 0;
   CSSToLengthConversionData conversion_data(
       style, &style, root_style,
-      CSSToLengthConversionData::ViewportSize(document.GetLayoutView()),
-      container_sizes, CSSToLengthConversionData::AnchorData(),
-      style.EffectiveZoom(), ignored_flags, element);
+      {
+          .viewport_size =
+              CSSToLengthConversionData::ViewportSize(document.GetLayoutView()),
+          .container_sizes = container_sizes,
+          .zoom = style.EffectiveZoom(),
+          .element = element,
+      });
 
   std::unique_ptr<Gradient> gradient;
   switch (GetClassType()) {
@@ -2374,6 +2377,14 @@ void CSSConicGradientValue::TraceAfterDispatch(blink::Visitor* visitor) const {
   visitor->Trace(y_);
   visitor->Trace(from_angle_);
   CSSGradientValue::TraceAfterDispatch(visitor);
+}
+
+CSSConstantGradientValue::CSSConstantGradientValue(ClassType class_type,
+                                                   const CSSValue* color)
+    : CSSGradientValue(class_type, kNonRepeating, kCSSConstantGradient),
+      color_(color) {
+  CHECK(color_);
+  is_cacheable_ = ColorCSSValueIsCacheable(*color_);
 }
 
 String CSSConstantGradientValue::CustomCSSText() const {

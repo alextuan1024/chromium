@@ -47,6 +47,8 @@ import org.chromium.chrome.browser.ActivityTabProvider;
 import org.chromium.chrome.browser.ActivityTabProvider.ActivityTabTabObserver;
 import org.chromium.chrome.browser.device.DeviceClassManager;
 import org.chromium.chrome.browser.flags.ChromeFeatureList;
+import org.chromium.chrome.browser.fullscreen.ImmersiveModeMetrics.ImmersiveModeExitReason;
+import org.chromium.chrome.browser.fullscreen.ImmersiveModeMetrics.ImmersiveModeExitSnackbarShown;
 import org.chromium.chrome.browser.multiwindow.MultiWindowModeStateDispatcher;
 import org.chromium.chrome.browser.tab.Tab;
 import org.chromium.chrome.browser.tab.TabAttributeKeys;
@@ -60,8 +62,8 @@ import org.chromium.components.embedder_support.util.UrlUtilities;
 import org.chromium.components.embedder_support.view.ContentView;
 import org.chromium.content_public.browser.GestureListenerManager;
 import org.chromium.content_public.browser.NavigationHandle;
-import org.chromium.content_public.browser.SelectionPopupController;
 import org.chromium.content_public.browser.WebContents;
+import org.chromium.content_public.browser.selection.SelectionPopupController;
 import org.chromium.ui.base.ViewUtils;
 
 import java.lang.ref.WeakReference;
@@ -127,11 +129,14 @@ public abstract class FullscreenHtmlApiHandlerBase
     private boolean mNotifyOnNextExit;
 
     // Session state for Browser immersive mode metrics (NavigationsPerSession,
-    // TabSwitchesPerSession, and SessionDuration in ImmersiveModeMetrics).
+    // TabSwitchesPerSession, ExitReason, SessionDuration, and ExitSnackbarShown in
+    // ImmersiveModeMetrics).
     private boolean mIsBrowserImmersiveSessionActive;
     private long mBrowserImmersiveEnterTimeMs;
     private int mImmersiveNavigationsCount;
     private int mImmersiveTabSwitchesCount;
+    private @Nullable @ImmersiveModeExitReason Integer mPendingImmersiveExitReason;
+    private boolean mHasShownInitialImmersiveSnackbar;
 
     // Current ContentView. Updates when active tab is switched or WebContents is swapped
     // in the current Tab.
@@ -382,23 +387,40 @@ public abstract class FullscreenHtmlApiHandlerBase
 
                     @Override
                     public void onHidden(Tab tab, @TabHidingType int reason) {
+                        if (reason == TabHidingType.ACTIVITY_HIDDEN
+                                && isPersistentImmersiveModeEnabled()
+                                && mActivity.isChangingConfigurations()
+                                && mIsBrowserImmersiveSessionActive) {
+                            // Keep browser immersive mode intact when ChromeActivity#onStop hides
+                            // the tab during a configuration-change Activity recreation without tab
+                            // reparenting.
+                            return;
+                        }
                         // FullscreenManagerDelegate#onExitFullscreen exits all fullscreen modes
                         // (including browser immersive mode) when given `null`, whereas passing a
                         // non-null `tab` only exits tab-initiated fullscreen for that tab. On tab
                         // switches, pass `tab` so browser immersive mode remains active.
                         boolean isTabSwitch = reason == TabHidingType.CHANGED_TABS;
-                        mFullscreenManagerDelegate.onExitFullscreen(
-                                isPersistentImmersiveModeEnabled() && isTabSwitch ? tab : null);
-                        // Tab Switches per Session: Count all tab switches
-                        // (TabHidingType.CHANGED_TABS) that occur while remaining in a Browser
-                        // immersive mode session (does not differentiate between Ctrl + Tab,
-                        // Ctrl + T, Ctrl + W, etc.).
-                        if (mIsBrowserImmersiveSessionActive
-                                && isPersistentImmersiveModeEnabled()
-                                && isTabSwitch
-                                && getPersistentFullscreenMode()
-                                && modelSelector.getCurrentModel().getCount() > 0) {
-                            mImmersiveTabSwitchesCount++;
+                        boolean keepBrowserImmersive =
+                                isPersistentImmersiveModeEnabled() && isTabSwitch;
+                        if (keepBrowserImmersive) {
+                            mFullscreenManagerDelegate.onExitFullscreen(tab);
+                            // Tab Switches per Session: Count all tab switches
+                            // (TabHidingType.CHANGED_TABS) that occur while remaining in a Browser
+                            // immersive mode session (does not differentiate between Ctrl + Tab,
+                            // Ctrl + T, Ctrl + W, etc.).
+                            if (mIsBrowserImmersiveSessionActive
+                                    && getPersistentFullscreenMode()
+                                    && modelSelector.getCurrentModel().getCount() > 0) {
+                                mImmersiveTabSwitchesCount++;
+                            }
+                        } else {
+                            if (reason == TabHidingType.ACTIVITY_HIDDEN) {
+                                setPendingBrowserImmersiveExitReasonIfUnset(
+                                        ImmersiveModeExitReason.ACTIVITY_HIDDEN_OR_DESTROYED);
+                            }
+                            mFullscreenManagerDelegate.onExitFullscreen(null);
+                            clearPendingBrowserImmersiveExitReason();
                         }
                     }
 
@@ -734,10 +756,23 @@ public abstract class FullscreenHtmlApiHandlerBase
     }
 
     @VisibleForTesting
+    SelectionPopupController getSelectionPopupController(WebContents webContents) {
+        return SelectionPopupController.fromWebContents(webContents);
+    }
+
+    @VisibleForTesting
     /* package */ void destroySelectActionMode(Tab tab) {
         WebContents webContents = tab.getWebContents();
         if (webContents != null) {
-            SelectionPopupController.fromWebContents(webContents).destroySelectActionMode();
+            SelectionPopupController controller = getSelectionPopupController(webContents);
+            controller.destroySelectActionMode();
+            // Defensive guard: dismiss any open web-content popups (e.g., HTML <select> dropdowns)
+            // and selection dropdown menus (e.g., right-click text-selection menu) so they cannot
+            // remain floating over fullscreen if fullscreen is entered without an outside tap.
+            if (ChromeFeatureList.sAndroidZoomImmersive.isEnabled()) {
+                controller.getActionModeCallbackHelper().dismissMenu();
+                controller.hidePopupsAndPreserveSelection();
+            }
         }
     }
 
@@ -766,7 +801,12 @@ public abstract class FullscreenHtmlApiHandlerBase
      */
     private void enterPersistentFullscreenMode(FullscreenOptions options) {
         if (!shouldSkipEnterFullscreenRequest(options)) {
-            if (isDisplayEdgeToEdgeFullscreenFeatureEnabledOn2DDevice()) {
+            // Skip requesting Activity fullscreen if mDisplayEdgeToEdgeFullscreenToBeExited was
+            // already restored across Activity recreation: the Android window is already
+            // fullscreen, so requesting Activity.FULLSCREEN_MODE_REQUEST_ENTER again would fail
+            // with onError() and reset mDisplayEdgeToEdgeFullscreenToBeExited back to false.
+            if (isDisplayEdgeToEdgeFullscreenFeatureEnabledOn2DDevice()
+                    && !mDisplayEdgeToEdgeFullscreenToBeExited) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     maybeEnterActivityFullscreenMode(new EnterActivityFullscreenCallback(this));
                 }
@@ -804,7 +844,7 @@ public abstract class FullscreenHtmlApiHandlerBase
 
     /**
      * Marks the start of a Browser immersive mode session and resets the per-session navigation,
-     * tab-switch, and duration counters for {@link ImmersiveModeMetrics}.
+     * tab-switch, exit-reason, snackbar, and duration state for {@link ImmersiveModeMetrics}.
      */
     @Override
     public void onEnterBrowserImmersiveMode() {
@@ -812,6 +852,45 @@ public abstract class FullscreenHtmlApiHandlerBase
         mBrowserImmersiveEnterTimeMs = TimeUtils.elapsedRealtimeMillis();
         mImmersiveNavigationsCount = 0;
         mImmersiveTabSwitchesCount = 0;
+        mPendingImmersiveExitReason = null;
+        mHasShownInitialImmersiveSnackbar = false;
+    }
+
+    @Override
+    public void setPendingBrowserImmersiveExitReasonIfUnset(
+            @ImmersiveModeExitReason int exitReason) {
+        if (!mIsBrowserImmersiveSessionActive) return;
+        if (mPendingImmersiveExitReason == null) {
+            mPendingImmersiveExitReason = exitReason;
+        }
+    }
+
+    @Override
+    public void clearPendingBrowserImmersiveExitReason() {
+        mPendingImmersiveExitReason = null;
+    }
+
+    @Override
+    public void onBrowserFullscreenSnackbarShown() {
+        if (!mIsBrowserImmersiveSessionActive) return;
+        if (!mHasShownInitialImmersiveSnackbar) {
+            mHasShownInitialImmersiveSnackbar = true;
+            ImmersiveModeMetrics.recordExitSnackbarShown(
+                    ImmersiveModeExitSnackbarShown.INITIAL_ENTRY);
+        } else {
+            ImmersiveModeMetrics.recordExitSnackbarShown(
+                    ImmersiveModeExitSnackbarShown.RETRIGGERED);
+        }
+    }
+
+    @Override
+    public boolean shouldRestoreDesktopWindowOnExit() {
+        return mDisplayEdgeToEdgeFullscreenToBeExited;
+    }
+
+    @Override
+    public void setRestoreDesktopWindowOnExit(boolean restoreOnExit) {
+        mDisplayEdgeToEdgeFullscreenToBeExited = restoreOnExit;
     }
 
     @Override
@@ -835,18 +914,29 @@ public abstract class FullscreenHtmlApiHandlerBase
 
         if (getPersistentFullscreenMode()) {
             mPersistentModeSupplier.set(false);
-            // Navigations per Session, Tab Switches per Session, and Session Duration: Emit session
-            // histograms once when exiting a Browser immersive mode session.
+            // Navigations per Session, Tab Switches per Session, Exit Reason, and Session
+            // Duration: Emit session histograms once when exiting a Browser immersive mode
+            // session.
             if (mIsBrowserImmersiveSessionActive) {
                 long durationMs =
                         Math.max(
                                 0,
                                 TimeUtils.elapsedRealtimeMillis() - mBrowserImmersiveEnterTimeMs);
+                @ImmersiveModeExitReason
+                int exitReason =
+                        mPendingImmersiveExitReason != null
+                                ? mPendingImmersiveExitReason
+                                : ImmersiveModeExitReason.OTHER;
                 ImmersiveModeMetrics.recordSessionMetrics(
-                        mImmersiveNavigationsCount, mImmersiveTabSwitchesCount, durationMs);
+                        mImmersiveNavigationsCount,
+                        mImmersiveTabSwitchesCount,
+                        durationMs,
+                        exitReason);
                 mIsBrowserImmersiveSessionActive = false;
                 mImmersiveNavigationsCount = 0;
                 mImmersiveTabSwitchesCount = 0;
+                mPendingImmersiveExitReason = null;
+                mHasShownInitialImmersiveSnackbar = false;
             }
 
             if (mWebContentsInFullscreen != null && mTabInFullscreen != null) {
@@ -1082,11 +1172,22 @@ public abstract class FullscreenHtmlApiHandlerBase
     @Override
     public void onActivityStateChange(Activity activity, int newState) {
         if (newState == ActivityState.STOPPED && mExitFullscreenOnStop) {
+            if (isPersistentImmersiveModeEnabled()
+                    && activity.isChangingConfigurations()
+                    && mIsBrowserImmersiveSessionActive) {
+                // Keep browser immersive mode's window state intact across configuration-change
+                // Activity recreation (e.g. dark mode toggle); the recreated Activity
+                // restores browser immersive state via ExclusiveAccessManager.
+                return;
+            }
             // Exit fullscreen in onStop to ensure the system UI flags are set
             // correctly when
             // showing again (on JB MR2+ builds, the omnibox would be covered by the
             // notification bar when this was done in onStart()).
+            setPendingBrowserImmersiveExitReasonIfUnset(
+                    ImmersiveModeExitReason.ACTIVITY_HIDDEN_OR_DESTROYED);
             mFullscreenManagerDelegate.onExitFullscreen(null);
+            clearPendingBrowserImmersiveExitReason();
         } else if (newState == ActivityState.DESTROYED) {
             ApplicationStatus.unregisterActivityStateListener(this);
             ApplicationStatus.unregisterWindowFocusChangedListener(this);

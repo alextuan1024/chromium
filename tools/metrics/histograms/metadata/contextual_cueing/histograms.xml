@@ -44,6 +44,24 @@ chromium-metrics-reviews@google.com.
 
 <!-- LINT.ThenChange(//chrome/browser/contextual_cueing/contextual_cueing_helper.cc:OptType) -->
 
+<!-- LINT.IfChange(ZeroStateSuggestionsSlice) -->
+
+<variants name="ZeroStateSuggestionsSlice">
+  <variant name="BySource.PageContext"
+      summary="zero state suggestions based on shared tab page content"/>
+  <variant name="BySource.RecentPages"
+      summary="zero state suggestions based on recently visited pages"/>
+  <variant name="BySource.Static"
+      summary="static zero state suggestions (no contextual suggestions
+               returned)"/>
+  <variant name="PageType.NewTabPage"
+      summary="zero state suggestions on a New Tab Page"/>
+  <variant name="PageType.WebPage"
+      summary="zero state suggestions on a non-New Tab Page"/>
+</variants>
+
+<!-- LINT.ThenChange(//chrome/browser/glic/service/metrics/glic_instance_metrics.cc:ZeroStateSuggestionsSlice) -->
+
 <histogram name="ContextualCueing.GlicAutoOpen.Result"
     enum="GlicAutoOpenResult" expires_after="2027-01-17">
   <owner>sanaakbani@google.com</owner>
@@ -56,7 +74,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="ContextualCueing.GlicSuggestions.FocusedTabEligibleForSuggestions"
-    enum="Boolean" expires_after="2027-03-21">
+    enum="Boolean" expires_after="2027-05-23">
   <owner>sophiechang@chromium.org</owner>
   <owner>zekunjiang@google.com</owner>
   <summary>
@@ -66,20 +84,55 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram name="ContextualCueing.GlicSuggestions.FollowUpTurns.{Slice}"
+    units="turns" expires_after="2027-05-20">
+  <owner>poojita@google.com</owner>
+  <owner>sophiechang@chromium.org</owner>
+  <summary>
+    Recorded when a Glic metrics session ends after the user clicked a
+    suggestion while showing {Slice}. Records the number of turns submitted
+    after the turn started by the last clicked suggestion. Clicks on static
+    suggestions shown alongside contextual suggestions are included.
+  </summary>
+  <token key="Slice" variants="ZeroStateSuggestionsSlice"/>
+</histogram>
+
+<histogram name="ContextualCueing.GlicSuggestions.Interaction.{Slice}"
+    enum="ZeroStateSuggestionsInteraction" expires_after="2027-05-20">
+  <owner>poojita@google.com</owner>
+  <owner>sophiechang@chromium.org</owner>
+  <summary>
+    The user interaction for {Slice}. Shown is recorded immediately once per
+    zero state suggestions impression while the panel is visible before a
+    conversation starts (as soon as loading begins for PageType.*, and once
+    suggestions arrive for BySource.*), followed by at most one outcome when the
+    user submits a prompt or closes the panel. Closing before suggestions finish
+    loading is recorded as Closed before suggestions loaded (PageType.* only),
+    and closing after suggestions finish loading is recorded as Closed without
+    interaction. If the source changes while the same page is shown, BySource.*
+    records Shown again for the new source, and only the latest source records
+    the outcome. Clicks on static suggestions shown alongside contextual
+    suggestions are included.
+  </summary>
+  <token key="Slice" variants="ZeroStateSuggestionsSlice"/>
+</histogram>
+
 <histogram name="ContextualCueing.GlicSuggestions.MesFetchLatency" units="ms"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>sophiechang@chromium.org</owner>
   <owner>zekunjiang@google.com</owner>
   <summary>
     Recorded every time a suggestion response is received from Model Execution
     Service. Records the amount of time it takes to receive the response, from
-    when the corresponding suggestion request is sent.
+    when the corresponding suggestion request is sent. Starting in M160,
+    requests based on recently visited pages are recorded in
+    ContextualCueing.GlicSuggestions.RecentPages.MesFetchLatency instead.
   </summary>
 </histogram>
 
 <histogram
     name="ContextualCueing.GlicSuggestions.PageContextFetchlatency.{PageContextType}"
-    units="ms" expires_after="2027-04-11">
+    units="ms" expires_after="2027-06-13">
   <owner>zekunjiang@google.com</owner>
   <owner>rajendrant@google.com</owner>
   <owner>sophiechang@chromium.org</owner>
@@ -127,16 +180,77 @@ chromium-metrics-reviews@google.com.
   </summary>
 </histogram>
 
+<histogram name="ContextualCueing.GlicSuggestions.RecentPages.CollectorLatency"
+    units="ms" expires_after="2027-05-13">
+  <owner>poojita@google.com</owner>
+  <owner>sophiechang@chromium.org</owner>
+  <summary>
+    Recorded every time recent pages finish being collected for a zero state
+    suggestions request, from local browsing history or open tabs depending on
+    the ZSSRecentPagesSource param. Records the elapsed time from initiating the
+    request until recent pages collection completes.
+  </summary>
+</histogram>
+
+<histogram name="ContextualCueing.GlicSuggestions.RecentPages.Count"
+    units="pages" expires_after="2027-05-13">
+  <owner>poojita@google.com</owner>
+  <owner>sophiechang@chromium.org</owner>
+  <summary>
+    Recorded every time recent pages are collected for a zero state suggestions
+    request. Records the number of recent pages collected. A zero means that no
+    request was sent.
+  </summary>
+</histogram>
+
+<histogram name="ContextualCueing.GlicSuggestions.RecentPages.Eligibility"
+    enum="ZeroStateSuggestionsRecentPagesIneligibilityReason"
+    expires_after="2027-05-13">
+  <owner>poojita@google.com</owner>
+  <owner>sophiechang@chromium.org</owner>
+  <summary>
+    Recorded every time recent-pages eligibility is evaluated for a zero state
+    suggestions request while browsing-history-based suggestions are enabled.
+    Records whether recent pages can be used, and if not, the first reason they
+    cannot.
+  </summary>
+</histogram>
+
+<histogram name="ContextualCueing.GlicSuggestions.RecentPages.MesFetchLatency"
+    units="ms" expires_after="2027-05-13">
+  <owner>poojita@google.com</owner>
+  <owner>sophiechang@chromium.org</owner>
+  <summary>
+    Recorded every time a response is received from Model Execution Service for
+    a zero state suggestions request based on recent pages. Records the time it
+    takes to receive the response from when the request is sent. These requests
+    are not recorded in ContextualCueing.GlicSuggestions.MesFetchLatency.
+  </summary>
+</histogram>
+
+<histogram name="ContextualCueing.GlicSuggestions.RecentPages.Result"
+    enum="ZeroStateSuggestionsRecentPagesSuggestionsResult"
+    expires_after="2027-05-13">
+  <owner>poojita@google.com</owner>
+  <owner>sophiechang@chromium.org</owner>
+  <summary>
+    Recorded every time a zero state suggestions request based on recent pages
+    completes or is cancelled. Records whether a suggestion was returned, and if
+    not, why.
+  </summary>
+</histogram>
+
 <histogram
     name="ContextualCueing.GlicSuggestions.SuggestionsFetchLatency.{ResultType}{EngagementType}"
-    units="ms" expires_after="2027-04-11">
+    units="ms" expires_after="2027-06-13">
   <owner>sophiechang@chromium.org</owner>
   <owner>zekunjiang@google.com</owner>
   <summary>
     Recorded every time something is returned as a result of invoking the
-    suggestions fetch API. The results are split by the type of results returned
-    (e.g. results with no suggestions vs results with valid suggestions) and
-    engagement type (FRE v reengagement).
+    suggestions fetch API, including requests based on recently visited pages.
+    The results are split by the type of results returned (e.g. results with no
+    suggestions vs results with valid suggestions) and engagement type (FRE v
+    reengagement).
   </summary>
   <token key="ResultType">
     <variant name="EmptySuggestions"
@@ -152,7 +266,7 @@ chromium-metrics-reviews@google.com.
 
 <histogram
     name="ContextualCueing.NudgeDecision.{ContextualCueingOptimizationType}"
-    enum="ContextualCueingNudgeDecision" expires_after="2027-04-04">
+    enum="ContextualCueingNudgeDecision" expires_after="2027-06-06">
   <owner>sophiechang@chromium.org</owner>
   <owner>zekunjiang@google.com</owner>
   <summary>
@@ -164,7 +278,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="ContextualCueing.NudgeInteraction{CueType}"
-    enum="ContextualCueingNudgeInteraction" expires_after="2027-04-04">
+    enum="ContextualCueingNudgeInteraction" expires_after="2027-06-06">
   <owner>sophiechang@chromium.org</owner>
   <owner>zekunjiang@google.com</owner>
   <summary>
@@ -175,7 +289,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="ContextualCueing.V2.ChipClicked.CollapsedDuration" units="ms"
-    expires_after="2027-03-28">
+    expires_after="2027-05-30">
   <owner>sophiechang@chromium.org</owner>
   <owner>iwells@chromium.org</owner>
   <summary>
@@ -211,7 +325,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="ContextualCueing.V2.CueFormFactor.Shown" enum="CueFormFactor"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>sophiechang@chromium.org</owner>
   <owner>iwells@chromium.org</owner>
   <summary>
@@ -236,7 +350,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="ContextualCueing.V2.CueInteraction"
-    enum="ContextualCueingInteraction" expires_after="2027-03-28">
+    enum="ContextualCueingInteraction" expires_after="2027-05-30">
   <owner>sophiechang@chromium.org</owner>
   <owner>iwells@chromium.org</owner>
   <summary>
@@ -257,7 +371,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="ContextualCueing.V2.CueInteraction.{InteractionType}"
-    units="hash" expires_after="2027-04-11">
+    units="hash" expires_after="2027-06-13">
   <owner>sophiechang@chromium.org</owner>
   <owner>pulkitaga@google.com</owner>
   <summary>
@@ -276,7 +390,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="ContextualCueing.V2.CueShown" units="hash"
-    expires_after="2027-04-11">
+    expires_after="2027-06-13">
   <owner>sophiechang@chromium.org</owner>
   <owner>pulkitaga@google.com</owner>
   <summary>
@@ -307,7 +421,7 @@ chromium-metrics-reviews@google.com.
 </histogram>
 
 <histogram name="ContextualCueing.V2.Decision" enum="ContextualCueingDecision"
-    expires_after="2027-03-21">
+    expires_after="2027-05-23">
   <owner>sophiechang@chromium.org</owner>
   <owner>iwells@chromium.org</owner>
   <summary>
@@ -337,6 +451,39 @@ chromium-metrics-reviews@google.com.
     to execute. It tracks the target type that won the UCB scoring evaluation
     for the current page load.
   </summary>
+</histogram>
+
+<histogram name="ContextualCueing.V2.UcbSelectionOutcome"
+    enum="ContextualCueingUcbSelectionOutcome" expires_after="2027-06-01">
+  <owner>sophiechang@chromium.org</owner>
+  <owner>poojita@google.com</owner>
+  <summary>
+    Recorded once per UCB scoring evaluation in ContextualCueingController when
+    at least one cue candidate is eligible and no eligible target overrides UCB
+    scoring. Tracks whether the highest-scoring candidate won normally, was
+    suppressed by the UCB control arm baseline threshold, or was selected via
+    probabilistic re-exploration.
+  </summary>
+</histogram>
+
+<histogram name="ContextualCueing.V2.UcbVerticalAlignment.{MatchScope}"
+    enum="ContextualCueingUcbVerticalAlignment" expires_after="2027-06-01">
+  <owner>sophiechang@chromium.org</owner>
+  <owner>poojita@google.com</owner>
+  <summary>
+    Recorded when a Glic contextual cue generated by Model Execution Service is
+    about to be shown and credited to the winning UcbTargetKey ({MatchScope}).
+    Compares the winning UCB vertical key against the vertical inferred from the
+    response's suggested_cuj string to measure how often they disagree.
+  </summary>
+  <token key="MatchScope">
+    <variant name="MultiVertical"
+        summary="when the winning Glic target matched multiple vertical UCB
+                 keys on the page"/>
+    <variant name="SingleVertical"
+        summary="when the winning Glic target matched a single vertical UCB
+                 key on the page"/>
+  </token>
 </histogram>
 
 </histograms>

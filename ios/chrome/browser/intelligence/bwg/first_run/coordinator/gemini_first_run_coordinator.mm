@@ -10,33 +10,31 @@
 #import "components/feature_engagement/public/tracker.h"
 #import "components/prefs/pref_service.h"
 #import "ios/chrome/browser/feature_engagement/model/tracker_factory.h"
-#import "ios/chrome/browser/fullscreen/ui_bundled/fullscreen_controller.h"
+#import "ios/chrome/browser/fullscreen/public/fullscreen_metrics.h"
 #import "ios/chrome/browser/intelligence/bwg/first_run/coordinator/gemini_first_run_mediator.h"
 #import "ios/chrome/browser/intelligence/bwg/first_run/coordinator/gemini_first_run_mediator_delegate.h"
 #import "ios/chrome/browser/intelligence/bwg/first_run/ui/gemini_consent_configuration.h"
 #import "ios/chrome/browser/intelligence/bwg/first_run/ui/gemini_consent_view_controller.h"
 #import "ios/chrome/browser/intelligence/bwg/first_run/ui/gemini_first_run_page_view_controller.h"
 #import "ios/chrome/browser/intelligence/bwg/first_run/ui/gemini_first_run_step.h"
-#import "ios/chrome/browser/intelligence/bwg/first_run/ui/gemini_first_run_wrapper_view_controller.h"
 #import "ios/chrome/browser/intelligence/bwg/first_run/ui/gemini_lightweight_view_controller.h"
-#import "ios/chrome/browser/intelligence/bwg/first_run/ui/gemini_promo_view_controller.h"
-#import "ios/chrome/browser/intelligence/bwg/first_run/ui/gemini_visual_rich_view_controller.h"
 #import "ios/chrome/browser/intelligence/bwg/metrics/gemini_metrics.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_browser_agent.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_service_factory.h"
 #import "ios/chrome/browser/intelligence/bwg/model/gemini_tab_helper.h"
 #import "ios/chrome/browser/intelligence/features/features.h"
+#import "ios/chrome/browser/shared/model/application_context/application_context.h"
 #import "ios/chrome/browser/shared/model/browser/browser.h"
 #import "ios/chrome/browser/shared/model/prefs/pref_names.h"
 #import "ios/chrome/browser/shared/model/profile/profile_ios.h"
 #import "ios/chrome/browser/shared/model/web_state_list/web_state_list.h"
 #import "ios/chrome/browser/shared/public/commands/command_dispatcher.h"
+#import "ios/chrome/browser/shared/public/commands/fullscreen_commands.h"
 #import "ios/chrome/browser/shared/public/commands/gemini_commands.h"
 #import "ios/chrome/browser/shared/public/commands/help_commands.h"
 #import "ios/chrome/browser/shared/public/commands/scene_commands.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/signin/model/authentication_service_factory.h"
-#import "ios/chrome/browser/signin/model/identity_manager_factory.h"
 #import "ios/chrome/grit/ios_strings.h"
 #import "ios/public/provider/chrome/browser/bwg/gemini_api.h"
 #import "ios/web/public/web_state.h"
@@ -48,7 +46,7 @@
 @end
 
 @implementation GeminiFirstRunCoordinator {
-  // Mediator for handling all logic related to Gemini first run promo.
+  // Mediator for handling Gemini First Run Experience logic.
   GeminiFirstRunMediator* _mediator;
 
   // View controller for the First Run Experience UI.
@@ -124,13 +122,12 @@
 
   _mediator = [[GeminiFirstRunMediator alloc]
         initWithPrefService:_prefService
-               webStateList:self.browser->GetWebStateList()
          baseViewController:self.baseViewController
               geminiService:GeminiServiceFactory::GetForProfile(self.profile)
       authenticationService:AuthenticationServiceFactory::GetForProfile(
                                 self.profile)
-            identityManager:IdentityManagerFactory::GetForProfile(self.profile)
                     tracker:_tracker
+          variationsService:GetApplicationContext()->GetVariationsService()
                  entryPoint:_entryPoint
                firstRunType:_firstRunType
           completionHandler:_completion];
@@ -143,13 +140,8 @@
 
   GeminiConsentConfiguration* consentConfig =
       [_mediator consentConfigurationForFirstRunType:_firstRunType];
-  if (IsGeminiFRERefactorEnabled()) {
-    _viewController = [self
-        createRefactoredViewControllerWithConsentConfiguration:consentConfig];
-  } else {
-    _viewController =
-        [self createLegacyViewControllerWithConsentConfiguration:consentConfig];
-  }
+  _viewController =
+      [self createPageViewControllerWithConsentConfiguration:consentConfig];
   _viewController.sheetPresentationController.delegate = self;
 
   if (_firstRunType == GeminiFirstRunType::kLive) {
@@ -167,9 +159,15 @@
                      return;
                    }
                    [strongSelf scopeVoiceOverToFirstRunSheet];
-                   if (strongSelf->_firstRunType != GeminiFirstRunType::kLive) {
-                     // Record the First Run was shown.
-                     RecordFirstRunShown();
+                   switch (strongSelf->_firstRunType) {
+                     case GeminiFirstRunType::kNewUser:
+                       RecordFirstRunShown();
+                       break;
+                     case GeminiFirstRunType::kActor:
+                       RecordActorFirstRunShown();
+                       break;
+                     case GeminiFirstRunType::kLive:
+                       break;
                    }
                  }];
   [super start];
@@ -271,8 +269,8 @@
 
 #pragma mark - Private
 
-// Creates the refactored page view controller for the First Run Experience UI.
-- (UIViewController*)createRefactoredViewControllerWithConsentConfiguration:
+// Creates the page view controller for the First Run Experience UI.
+- (UIViewController*)createPageViewControllerWithConsentConfiguration:
     (GeminiConsentConfiguration*)consentConfig {
   std::vector<GeminiFirstRunStepIdentifier> stepTypes =
       [_mediator stepsForFirstRunType:_firstRunType];
@@ -290,43 +288,17 @@
       showBrandingHeader:showBrandingHeader];
 }
 
-// Creates the legacy wrapper view controller for the First Run Experience UI.
-- (UIViewController*)createLegacyViewControllerWithConsentConfiguration:
-    (GeminiConsentConfiguration*)consentConfig {
-  BOOL showPromo = [_mediator shouldShowPromoForFirstRunType:_firstRunType];
-  GeminiFirstRunWrapperViewController* wrapperVC =
-      [[GeminiFirstRunWrapperViewController alloc] initWithPromo:showPromo
-                                                    firstRunType:_firstRunType
-                                            consentConfiguration:consentConfig];
-  wrapperVC.mutator = _mediator;
-  return wrapperVC;
-}
-
 // Creates the corresponding step view controller for `stepType`.
 - (UIViewController<GeminiFirstRunStep>*)
     viewControllerForStepType:(GeminiFirstRunStepIdentifier)stepType
          consentConfiguration:(GeminiConsentConfiguration*)consentConfig {
   switch (stepType) {
-    case GeminiFirstRunStepIdentifier::kPromo: {
-      GeminiPromoViewController* promoVC =
-          [[GeminiPromoViewController alloc] init];
-      promoVC.mutator = _mediator;
-      return promoVC;
-    }
     case GeminiFirstRunStepIdentifier::kConsent: {
       GeminiConsentViewController* consentVC =
           [[GeminiConsentViewController alloc]
               initWithConfiguration:consentConfig];
       consentVC.mutator = _mediator;
-      consentVC.firstRunType = _firstRunType;
       return consentVC;
-    }
-    case GeminiFirstRunStepIdentifier::kVisualRich: {
-      GeminiVisualRichViewController* visualRichVC =
-          [[GeminiVisualRichViewController alloc]
-              initWithConfiguration:consentConfig];
-      visualRichVC.mutator = _mediator;
-      return visualRichVC;
     }
     case GeminiFirstRunStepIdentifier::kLightweight: {
       GeminiLightweightViewController* lightweightVC =
@@ -352,10 +324,7 @@
   geminiBrowserAgent->ShowGeminiLiveMicrophoneAlert(
       _viewController ? _viewController : self.baseViewController,
       ^(BOOL granted) {
-        __strong __typeof(weakSelf) strongSelf = weakSelf;
-        if (strongSelf) {
-          [strongSelf handleLiveMicPermissionResult:granted];
-        }
+        [weakSelf handleLiveMicPermissionResult:granted];
       });
 }
 
@@ -474,7 +443,11 @@
     // Ensures toolbar is expanded. If the toolbar is not fully expanded, the AI
     // Hub In-Product Help (IPH) bubble will be misaligned from using anchor
     // points relative to a partially expanded toolbar.
-    FullscreenController::FromBrowser(self.browser)->ExitFullscreen();
+    id<FullscreenCommands> fullscreenHandler = HandlerForProtocol(
+        self.browser->GetCommandDispatcher(), FullscreenCommands);
+    [fullscreenHandler
+        exitFullscreenWithTrigger:FullscreenModeTransitionTrigger::kForcedByCode
+                         animated:YES];
   }
 }
 

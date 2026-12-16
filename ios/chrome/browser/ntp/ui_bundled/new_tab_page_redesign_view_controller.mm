@@ -35,7 +35,6 @@
 #import "ios/chrome/browser/ntp/ui_bundled/new_tab_page_trait.h"
 #import "ios/chrome/browser/ntp/ui_bundled/new_tab_page_utils.h"
 #import "ios/chrome/browser/ntp/ui_bundled/ntp_identity_disc_button.h"
-#import "ios/chrome/browser/popup_menu/overflow_menu/public/features.h"
 #import "ios/chrome/browser/shared/public/features/features.h"
 #import "ios/chrome/browser/shared/ui/elements/extended_touch_target_button.h"
 #import "ios/chrome/browser/shared/ui/elements/new_feature_badge_view.h"
@@ -314,7 +313,7 @@ constexpr CGFloat kPadFormSheetMinHeight = 300.0;
   [_fakeLocationBar applyBackgroundTheme];
   [_fakeLocationBar updateColorsWithProgress:0.0 colorPalette:nil];
 
-  if (IsAimEnabledInNtp()) {
+  if (AreNTPQuickActionsEnabled()) {
     _quickActionsViewController =
         [[NewTabPageQuickActionsViewController alloc] init];
     _quickActionsViewController.layoutGuideCenter = self.layoutGuideCenter;
@@ -393,7 +392,7 @@ constexpr CGFloat kPadFormSheetMinHeight = 300.0;
         constraintEqualToAnchor:_fakeLocationBar.centerYAnchor],
   ]];
 
-  if (IsAimEnabledInNtp()) {
+  if (AreNTPQuickActionsEnabled()) {
     _qaTopConstraint = [_quickActionsViewController.view.topAnchor
         constraintEqualToAnchor:_fakeLocationBar.bottomAnchor
                        constant:content_suggestions::QuickActionsTopPadding(
@@ -468,44 +467,40 @@ constexpr CGFloat kPadFormSheetMinHeight = 300.0;
   }
 
   // Add customization menu button.
-  if (!IsOverflowMenuHomeCustomizationEntrypointEnabled()) {
-    ExtendedTouchTargetButton* customizationButton =
-        self.customizationMenuButton;
+  ExtendedTouchTargetButton* customizationButton = self.customizationMenuButton;
 
-    _customizationNewFeatureBadge = [[NewFeatureBadgeView alloc]
-        initWithBadgeSize:kCustomizationNewBadgeSize
-                 fontSize:kCustomizationNewBadgeFontSize];
-    _customizationNewFeatureBadge.translatesAutoresizingMaskIntoConstraints =
-        NO;
-    _customizationNewFeatureBadge.userInteractionEnabled = NO;
-    _customizationNewFeatureBadge.alpha =
-        self.useNewBadgeForCustomizationMenu ? 1.0 : 0.0;
+  _customizationNewFeatureBadge = [[NewFeatureBadgeView alloc]
+      initWithBadgeSize:kCustomizationNewBadgeSize
+               fontSize:kCustomizationNewBadgeFontSize];
+  _customizationNewFeatureBadge.translatesAutoresizingMaskIntoConstraints = NO;
+  _customizationNewFeatureBadge.userInteractionEnabled = NO;
+  _customizationNewFeatureBadge.alpha =
+      self.useNewBadgeForCustomizationMenu ? 1.0 : 0.0;
 
-    [self.view addSubview:customizationButton];
-    [self.view addSubview:_customizationNewFeatureBadge];
+  [self.view addSubview:customizationButton];
+  [self.view addSubview:_customizationNewFeatureBadge];
 
-    [NSLayoutConstraint activateConstraints:@[
-      [customizationButton.centerYAnchor
-          constraintEqualToAnchor:_identityDiscButton.centerYAnchor],
-      [customizationButton.leadingAnchor
-          constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor
-                         constant:(ntp_home::kIdentityAvatarPadding +
-                                   ntp_home::kHeaderIconMargin)],
-      [customizationButton.widthAnchor
-          constraintEqualToConstant:ntp_home::kNTPMenuButtonDimension],
-      [customizationButton.heightAnchor
-          constraintEqualToConstant:ntp_home::kNTPMenuButtonDimension],
-      [_customizationNewFeatureBadge.centerXAnchor
-          constraintEqualToAnchor:customizationButton.centerXAnchor
-                         constant:kCustomizationNewBadgeOffset],
-      [_customizationNewFeatureBadge.centerYAnchor
-          constraintEqualToAnchor:customizationButton.centerYAnchor
-                         constant:-kCustomizationNewBadgeOffset],
-    ]];
+  [NSLayoutConstraint activateConstraints:@[
+    [customizationButton.centerYAnchor
+        constraintEqualToAnchor:_identityDiscButton.centerYAnchor],
+    [customizationButton.leadingAnchor
+        constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor
+                       constant:(ntp_home::kIdentityAvatarPadding +
+                                 ntp_home::kHeaderIconMargin)],
+    [customizationButton.widthAnchor
+        constraintEqualToConstant:ntp_home::kNTPMenuButtonDimension],
+    [customizationButton.heightAnchor
+        constraintEqualToConstant:ntp_home::kNTPMenuButtonDimension],
+    [_customizationNewFeatureBadge.centerXAnchor
+        constraintEqualToAnchor:customizationButton.centerXAnchor
+                       constant:kCustomizationNewBadgeOffset],
+    [_customizationNewFeatureBadge.centerYAnchor
+        constraintEqualToAnchor:customizationButton.centerYAnchor
+                       constant:-kCustomizationNewBadgeOffset],
+  ]];
 
-    [self.layoutGuideCenter referenceView:customizationButton
-                                underName:kFeedIPHNamedGuide];
-  }
+  [self.layoutGuideCenter referenceView:customizationButton
+                              underName:kFeedIPHNamedGuide];
 
   UIBlurEffect* blurEffect =
       [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
@@ -1424,7 +1419,7 @@ constexpr CGFloat kPadFormSheetMinHeight = 300.0;
 
 // Whether the quick actions button row is visible.
 - (BOOL)quickActionsVisible {
-  return _isAIMAllowed && IsAimEnabledInNtp();
+  return _isAIMAllowed && AreNTPQuickActionsEnabled();
 }
 
 - (void)setAIMAllowed:(BOOL)allowed {

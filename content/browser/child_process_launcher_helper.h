@@ -50,7 +50,7 @@
 #endif
 
 #if BUILDFLAG(USE_ZYGOTE)
-#include "content/public/common/zygote/zygote_handle.h"  // nogncheck
+#include "content/public/common/zygote/zygote_handle.h"
 #endif
 
 namespace base {
@@ -263,8 +263,6 @@ class ChildProcessLauncherHelper
 #if BUILDFLAG(IS_ANDROID)
   void OnChildProcessStarted(JNIEnv* env, int32_t handle);
 
-  void OnSpareRendererPriorityGraduatedOnClientThread(bool is_alive);
-
   base::android::ChildBindingState GetEffectiveChildBindingState();
 
   bool HasIsolatedUid() const;
@@ -403,6 +401,9 @@ class ChildProcessLauncherHelper
 
   // Histogram shared memory region. Ownership of the memory region object is
   // shared with the process host which runs, and is destroyed, asynchronously.
+  // Released once the child has its own handle (except for elevated Windows
+  // launches, where the child duplicates the handle from this process after
+  // launch).
   scoped_refptr<base::RefCountedData<base::UnsafeSharedMemoryRegion>>
       histogram_memory_region_;
 

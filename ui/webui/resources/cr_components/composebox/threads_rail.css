@@ -17,29 +17,31 @@
   height: 100%;
 }
 
+/* Search: google3/java/com/google/search/next/aim/ui/lhspanel/lhs_panel.scss
+ * &ColumnIcons */
 #rail {
   align-items: center;
   box-sizing: border-box;
   cursor: e-resize;
-  display: inline-flex;
+  display: flex;
   flex-direction: column;
-  gap: 18px;
   height: 100%;
-  padding: 30px 12px 20px 12px;
-}
-
-:host([suppress-pointer-hover_]) #rail,
-:host([suppress-pointer-hover_]) cr-icon-button {
-  pointer-events: none;
+  inline-size: var(--lhs-folded-rail-width, 64px);
+  padding-block: 0 24px;
+  position: relative;
 }
 
 :host-context([dir='rtl']) #rail {
   cursor: w-resize;
 }
 
+/* Search: lhs_panel.scss &MinimizedTopGroup */
 #iconsContainer {
+  align-items: center;
   display: flex;
   flex-direction: column;
+  gap: 0;
+  margin-block-start: 88px;
 }
 
 cr-icon-button {
@@ -55,6 +57,14 @@ cr-icon-button {
   display: flex;
   justify-content: center;
   margin: 0;
+  pointer-events: var(--lhs-folded-pointer-events, auto);
+}
+
+cr-icon-button[data-multicolor] {
+  --cr-icon-button-fill-color: transparent;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: var(--threads-rail-icon-size) var(--threads-rail-icon-size);
 }
 
 #logoButton {
@@ -65,11 +75,20 @@ cr-icon-button {
   background-position: center;
   background-repeat: no-repeat;
   background-size: 26px;
+  inset-block-start: 30px;
+  inset-inline-start: 12px;
+  position: absolute;
 }
 
 @media (forced-colors: active) {
   #logoButton {
     --cr-icon-image:
         url(chrome://resources/cr_components/searchbox/icons/google_g_gradient.svg);
+  }
+
+  /* Suppress cr-icon-button's ButtonText #maskedImage overlay so the
+   * full-color multicolor background-image remains visible. */
+  cr-icon-button[data-multicolor] {
+    --cr-icon-image: linear-gradient(transparent, transparent);
   }
 }

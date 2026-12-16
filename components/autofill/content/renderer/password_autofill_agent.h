@@ -7,6 +7,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -41,8 +42,9 @@
 #endif
 
 namespace blink {
+class WebDocument;
 class WebInputElement;
-}
+}  // namespace blink
 
 namespace autofill {
 // Used in UMA histogram, please do NOT reorder.
@@ -109,6 +111,8 @@ class PasswordAutofillAgent : public content::RenderFrameObserver,
 
   // Callers should not store the returned value longer than a function scope.
   mojom::PasswordManagerDriver* unsafe_driver();
+
+  blink::WebDocument GetDocument() const;
 
   // mojom::PasswordAutofillAgent:
   void ApplyFillDataOnParsingCompletion(
@@ -333,10 +337,23 @@ class PasswordAutofillAgent : public content::RenderFrameObserver,
     kFillingOnUserTrigger = 1,
   };
 
+  // Fill information that the browser sent for one form
+  // (via ApplyFillDataOnParsingCompletion()).
   struct PasswordInfo {
+    // The password field that belongs to this entry. Initially it equals
+    // `fill_data.password_element_renderer_id`, received from the browser.
+    // This is null for single-username forms and for fallback data. When the
+    // user accepts a suggestion on a password field, it is replaced by that
+    // field, which may differ from the parsed one (e.g. when the entry was
+    // found through `last_supplied_password_info_id_`).
+    // `FindPasswordInfoForElement()` uses it to find the password element when
+    // the user focuses a username field. `HasAcceptedSuggestionOnOtherField()`
+    // uses it to suppress the popup on other password fields.
     FieldRendererId password_field_id;
+    // The credentials and form metadata sent by the browser.
     PasswordFormFillData fill_data;
-    // The user accepted a suggestion from a dropdown on a password field.
+    // True once the user has accepted a suggestion on a password field.
+    // `password_field_id` then refers to that field.
     bool password_field_suggestion_was_accepted = false;
   };
 
@@ -392,7 +409,7 @@ class PasswordAutofillAgent : public content::RenderFrameObserver,
 
     // Call this to notify the gatekeeper that the user interacted with the
     // page.
-    void OnUserGesture();
+    void OnUserGesture(const blink::WebDocument& document);
 
     // Call this to reset the gatekeeper on a new page navigation.
     void Reset();
@@ -449,36 +466,34 @@ class PasswordAutofillAgent : public content::RenderFrameObserver,
       AutofillSuggestionTriggerSource trigger_source,
       const SynchronousFormCache& form_cache);
 
-  // Finds the PasswordInfo, username and password fields corresponding to the
-  // passed in `element`, which can refer to either a username or a password
-  // element. If a PasswordInfo was found, returns `true` and assigns the
-  // corresponding username, password elements and PasswordInfo into
-  // `username_element`, `password_element` and `pasword_info`, respectively.
-  // Note, that `username_element->IsNull()` can be true if `element` is a
-  // password. Callers have the chance to restrict the usage of fallback data
-  // by setting `use_fallback_data` to false. In that case data provided via
-  // MaybeStoreFallbackData will be ignored and the function returns early.
-  bool FindPasswordInfoForElement(const blink::WebInputElement& element,
-                                  UseFallbackData use_fallback_data,
-                                  blink::WebInputElement* username_element,
-                                  blink::WebInputElement* password_element,
-                                  PasswordInfo** password_info);
+  struct PasswordInfoLookupResult {
+    // The username element associated with the queried element, if any
+    // (may be null, e.g., for a password-only field).
+    blink::WebInputElement username_element;
+    // The password element associated with the queried element, if any
+    // (may be null, e.g., for a single-username field).
+    blink::WebInputElement password_element;
+    // Key into `field_id_to_password_info_`, if a `PasswordInfo` was found.
+    // Note that `FieldRendererId()` is a valid key for fallback data, and
+    // `username_element` / `password_element` may still be populated even when
+    // this is `std::nullopt` (e.g., to support popups without saved passwords).
+    std::optional<FieldRendererId> password_info_id;
+  };
+
+  // Finds the `PasswordInfo` key (for the map `field_id_to_password_info_`),
+  // username and password fields corresponding to the passed in `element`,
+  // which can refer to either a username or a password element.
+  // Callers can restrict the usage of fallback data by setting
+  // `use_fallback_data` to false. In that case, the function ignores data
+  // provided via MaybeStoreFallbackData() and returns early.
+  PasswordInfoLookupResult FindPasswordInfoForElement(
+      const blink::WebInputElement& element,
+      UseFallbackData use_fallback_data);
 
   // Returns true if at least one of the found username or password field is
   // fillable.
   bool IsUsernameOrPasswordFillable(
-      const blink::WebInputElement& username_element,
-      const blink::WebInputElement& password_element,
-      PasswordInfo* password_info);
-
-  // Finds the PasswordInfo, username and password fields corresponding to the
-  // passed in `element` and returns true if there is at least one field that
-  // can be filled by a password suggestion.
-  bool HasElementsToFill(const blink::WebInputElement& trigger_element,
-                         UseFallbackData use_fallback_data,
-                         blink::WebInputElement* username_element,
-                         blink::WebInputElement* password_element,
-                         PasswordInfo** password_info);
+      const PasswordInfoLookupResult& lookup) const;
 
   // Cleans up the state when document is shut down, e.g. when committing a new
   // document or closing the frame.
@@ -543,16 +558,16 @@ class PasswordAutofillAgent : public content::RenderFrameObserver,
   std::pair<blink::WebInputElement, blink::WebInputElement>
   FindUsernamePasswordElements(const PasswordFormFillData& form_data);
 
-  // Populates `web_input_to_password_info_` and `password_to_username_` in
+  // Populates `field_id_to_password_info_` and `password_to_username_` in
   // order to provide fill on account select on `username_element` and
   // `password_element` with credentials from `form_data`.
   void StoreDataForFillOnAccountSelect(const PasswordFormFillData& form_data,
                                        blink::WebInputElement username_element,
                                        blink::WebInputElement password_element);
 
-  // In case when `web_input_to_password_info_` is empty (i.e. no fill on
+  // In case when `field_id_to_password_info_` is empty (i.e. no fill on
   // account select data yet) this function populates
-  // `web_input_to_password_info_` in order to provide fill on account select on
+  // `field_id_to_password_info_` in order to provide fill on account select on
   // any password field (aka filling fallback) with credentials from
   // `form_data`.
   void MaybeStoreFallbackData(const PasswordFormFillData& form_data);
@@ -610,19 +625,29 @@ class PasswordAutofillAgent : public content::RenderFrameObserver,
     return autofill_agent_->field_data_manager();
   }
 
-  // A map from WebInput elements to `PasswordInfo` for all elements that
-  // password manager has fill information for.
+  // Fill data for each form the browser sent fill data for, keyed by that
+  // form's "main" field:
+  // - the username field if one exists (username+password and single-username
+  //   forms),
+  // - otherwise the password field (password-only forms),
+  // - `FieldRendererId()` for fallback data (see MaybeStoreFallbackData()),
+  //   used when the browser's fields could not be found in the DOM.
+  // For username+password forms the password field is NOT a key. Use
+  // `password_to_username_` to get from it to the key.
   //
-  // After any mutation, `last_supplied_password_info_iter_` must be updated.
-  std::map<FieldRendererId, PasswordInfo> web_input_to_password_info_;
+  // After any mutation, `last_supplied_password_info_id_` must be updated.
+  std::map<FieldRendererId, PasswordInfo> field_id_to_password_info_;
 
-  // A (sort-of) reverse map to `web_input_to_password_info_`.
+  // A (sort-of) reverse map to `field_id_to_password_info_`.
+  // Maps the password field of a username+password form to its username
+  // field, which is that form's key in `field_id_to_password_info_`. Only
+  // populated when both fields exist.
   std::map<FieldRendererId, FieldRendererId> password_to_username_;
 
-  // The chronologically last insertion into `web_input_to_password_info_`.
-  // This iterator always points to `web_input_to_password_info_`.
-  std::map<FieldRendererId, PasswordInfo>::iterator
-      last_supplied_password_info_iter_ = web_input_to_password_info_.end();
+  // Key of the chronologically last insertion into
+  // `field_id_to_password_info_`, if any. Note that `FieldRendererId()` is a
+  // valid key when fallback data is stored via `MaybeStoreFallbackData()`.
+  std::optional<FieldRendererId> last_supplied_password_info_id_;
 
   // Set of fields that are reliably identified as non-credential fields.
   base::flat_set<FieldRendererId> suggestion_banned_fields_;

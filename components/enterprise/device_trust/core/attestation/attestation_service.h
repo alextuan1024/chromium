@@ -6,12 +6,10 @@
 #define COMPONENTS_ENTERPRISE_DEVICE_TRUST_CORE_ATTESTATION_ATTESTATION_SERVICE_H_
 
 #include <memory>
-#include <set>
 #include <string>
 
 #include "base/functional/callback.h"
 #include "base/values.h"
-#include "components/enterprise/device_trust/core/attestation/signals_type.h"
 #include "components/enterprise/device_trust/core/common_types.h"
 
 namespace enterprise_connectors {
@@ -36,7 +34,7 @@ class AttestationService {
   virtual void BuildChallengeResponseForVAChallenge(
       const std::string& challenge,
       base::DictValue signals,
-      const std::set<DTCPolicyLevel>& levels,
+      DTCPolicyLevelSet levels,
       AttestationCallback callback) = 0;
 };
 

@@ -13,7 +13,9 @@
 #include "ui/color/color_mixer.h"
 #include "ui/color/color_provider.h"
 #include "ui/color/color_recipe.h"
+#include "ui/color/color_transform.h"
 #include "ui/gfx/color_palette.h"
+#include "ui/gfx/color_utils.h"
 
 namespace {
 
@@ -108,7 +110,7 @@ void AddMaterialNewTabPageColorMixer(ui::ColorProvider* provider,
   mixer[kColorNewTabPageThreadsRailFlyoutMenuBackground] = {
       ui::kColorMenuBackground};
   mixer[kColorNewTabPageThreadsRailContainerBackground] = {
-      ui::kColorSysBaseContainerElevated};
+      kColorNewTabPageThreadsRailSurfaceContainer};
   mixer[kColorNewTabPageThreadsRailSurfaceContainer] = {
       ui::kColorSysBaseContainerElevated};
   mixer[kColorNewTabPageThreadsRailSurfaceContainerHigh] = {
@@ -130,13 +132,14 @@ void AddMaterialNewTabPageColorMixer(ui::ColorProvider* provider,
       kColorNewTabPageThreadsRailHoverBackground};
   mixer[kColorNewTabPageThreadsRailDivider] = {ui::kColorSysNeutralOutline};
   mixer[kColorNewTabPageThreadsRailScrim] = {ui::kColorSysStateScrim};
-  // In light mode, swap SurfaceVariant (base) and Surface2 (highlight) so the
-  // shimmer sweeps a lighter band across a darker bar, matching dark mode and
-  // Search's default loader direction.
-  mixer[kColorNewTabPageThreadsRailLoaderBase] = {
-      dark_mode ? ui::kColorSysSurface2 : ui::kColorSysSurfaceVariant};
-  mixer[kColorNewTabPageThreadsRailLoaderHighlight] = {
-      dark_mode ? ui::kColorSysSurfaceVariant : ui::kColorSysSurface2};
+  // The loader stacks these colors in several layers. Blend the translucent
+  // state colors with the rail background so that the layers do not compound.
+  mixer[kColorNewTabPageThreadsRailLoaderBase] =
+      ui::GetResultingPaintColor(ui::kColorSysStateHoverBrightBlendProtection,
+                                 kColorNewTabPageThreadsRailBackground);
+  mixer[kColorNewTabPageThreadsRailLoaderHighlight] =
+      ui::GetResultingPaintColor(ui::kColorSysStateRippleNeutralOnProminent,
+                                 kColorNewTabPageThreadsRailBackground);
   mixer[kColorNewTabPageThreadsRailScrollbarThumb] = {
       ui::kColorOverlayScrollbarFill};
   mixer[kColorNewTabPageThreadsRailUpdateDot] = {ui::kColorSysPrimary};
@@ -161,6 +164,74 @@ void AddMaterialNewTabPageColorMixer(ui::ColorProvider* provider,
   mixer[kColorNewTabPageModuleCalendarAttachmentScrollbarThumb] = {
       ui::kColorSysTonalOutline};
   mixer[kColorNewTabPageModuleCalendarDividerColor] = {ui::kColorSysDivider};
+
+  // Drive module hero card colors.
+  mixer[kColorNewTabPageModuleDriveHeroSheetBackground] =
+      ui::SelectBasedOnDarkInput(kColorNewTabPageModuleItemBackground,
+                                 SkColorSetRGB(0x18, 0x4A, 0x27),
+                                 SkColorSetRGB(0xC4, 0xEE, 0xD0));
+  mixer[kColorNewTabPageModuleDriveHeroSheetForeground] =
+      ui::SelectBasedOnDarkInput(kColorNewTabPageModuleDriveHeroSheetBackground,
+                                 ui::kColorSysOnSurface,
+                                 SkColorSetRGB(0x07, 0x27, 0x11));
+  mixer[kColorNewTabPageModuleDriveHeroDocBackground] =
+      ui::SelectBasedOnDarkInput(kColorNewTabPageModuleItemBackground,
+                                 SkColorSetRGB(0x1B, 0x3A, 0x6B),
+                                 SkColorSetRGB(0xD3, 0xE3, 0xFD));
+  mixer[kColorNewTabPageModuleDriveHeroDocForeground] =
+      ui::SelectBasedOnDarkInput(kColorNewTabPageModuleDriveHeroDocBackground,
+                                 ui::kColorSysOnSurface,
+                                 SkColorSetRGB(0x04, 0x1E, 0x49));
+  mixer[kColorNewTabPageModuleDriveHeroSlideBackground] =
+      ui::SelectBasedOnDarkInput(kColorNewTabPageModuleItemBackground,
+                                 SkColorSetRGB(0x4A, 0x38, 0x00),
+                                 gfx::kGoogleYellow100);
+  mixer[kColorNewTabPageModuleDriveHeroSlideForeground] =
+      ui::SelectBasedOnDarkInput(kColorNewTabPageModuleDriveHeroSlideBackground,
+                                 ui::kColorSysOnSurface,
+                                 SkColorSetRGB(0x2D, 0x1F, 0x00));
+  mixer[kColorNewTabPageModuleDriveHeroPdfBackground] =
+      ui::SelectBasedOnDarkInput(kColorNewTabPageModuleItemBackground,
+                                 SkColorSetRGB(0x5C, 0x1B, 0x18),
+                                 SkColorSetRGB(0xF9, 0xDE, 0xDC));
+  mixer[kColorNewTabPageModuleDriveHeroPdfForeground] =
+      ui::SelectBasedOnDarkInput(kColorNewTabPageModuleDriveHeroPdfBackground,
+                                 ui::kColorSysOnSurface,
+                                 SkColorSetRGB(0x41, 0x0E, 0x0B));
+  mixer[kColorNewTabPageModuleDriveHeroOtherBackground] = {
+      ui::kColorSysTonalContainer};
+  mixer[kColorNewTabPageModuleDriveHeroOtherForeground] = {
+      ui::kColorSysOnTonalContainer};
+
+  mixer[kColorNewTabPageModuleLaunchpadErrorForeground] = {ui::kColorSysError};
+  mixer[kColorNewTabPageModuleLaunchpadSuccessBackground] =
+      ui::SelectBasedOnDarkInput(
+          kColorNewTabPageModuleItemBackground,
+          ui::AlphaBlend(gfx::kGoogleGreen300,
+                         kColorNewTabPageModuleItemBackground,
+                         /* 16% opacity */ 0.16f * SK_AlphaOPAQUE),
+          gfx::kGoogleGreen050);
+  mixer[kColorNewTabPageModuleLaunchpadSuccessForeground] =
+      ui::PickGoogleColorTwoBackgrounds(
+          gfx::kGoogleGreen700, kColorNewTabPageModuleBackground,
+          kColorNewTabPageModuleLaunchpadSuccessBackground,
+          color_utils::kMinimumReadableContrastRatio);
+
+  // Onboarding banner colors.
+  mixer[kColorNewTabPageOnboardingBannerBackground] = {
+      ui::kColorSysBaseContainer};
+  mixer[kColorNewTabPageOnboardingBannerCardBackground] = {
+      ui::kColorSysSurface};
+  mixer[kColorNewTabPageOnboardingBannerPrimaryForeground] = {
+      ui::kColorSysOnSurface};
+  mixer[kColorNewTabPageOnboardingBannerSecondaryForeground] = {
+      ui::kColorSysOnSurfaceSubtle};
+  mixer[kColorNewTabPageOnboardingBannerAccent] = {ui::kColorSysPrimary};
+  mixer[kColorNewTabPageOnboardingBannerOutline] = {ui::kColorSysTonalOutline};
+  mixer[kColorNewTabPageOnboardingBannerPrimaryButtonForeground] = {
+      ui::kColorSysOnPrimary};
+  mixer[kColorNewTabPageOnboardingBannerPrimaryButtonHoverBackground] = {
+      ui::kColorSysStateHoverOnProminent};
 
   // Tab group colors.
   mixer[kColorNewTabPageModuleTabGroupsGrey] = {kColorTabGroupBookmarkBarGrey};

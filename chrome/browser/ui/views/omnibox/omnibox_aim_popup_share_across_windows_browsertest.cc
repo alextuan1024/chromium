@@ -6,6 +6,7 @@
 
 #include "base/callback_list.h"
 #include "base/functional/bind.h"
+#include "base/i18n/language_tag.h"
 #include "base/test/run_until.h"
 #include "base/test/scoped_feature_list.h"
 #include "chrome/browser/autocomplete/aim_eligibility_service_factory.h"
@@ -50,7 +51,8 @@ std::unique_ptr<KeyedService> BuildMockAimEligibilityService(
       /*url_loader_factory=*/nullptr, /*identity_manager=*/nullptr,
       AimEligibilityService::Configuration{});
   ON_CALL(*service, IsAimEligible()).WillByDefault(testing::Return(true));
-  ON_CALL(*service, GetLocaleImpl()).WillByDefault(testing::Return("en-US"));
+  ON_CALL(*service, GetLocaleImpl())
+      .WillByDefault(testing::Return(base::i18n::GetKnownLanguageTag("en-US")));
   return service;
 }
 
@@ -162,6 +164,70 @@ IN_PROC_BROWSER_TEST_F(OmniboxAimPopupShareAcrossWindowsBrowserTest,
 
   EXPECT_EQ(GetContents(GetAimPresenter(other_browser)), contents);
   EXPECT_FALSE(GetAimPresenter(browser())->GetWebUIContent());
+}
+
+// The page of an AI Mode popup that moved to another window replaces its app
+// element with one that uses the handlers for the new window.
+IN_PROC_BROWSER_TEST_F(OmniboxAimPopupShareAcrossWindowsBrowserTest,
+                       MovedPageRebuildsItsApp) {
+  BrowserWindowInterface* other_browser =
+      CreateBrowser(browser()->GetProfile());
+  content::WebContents* contents = ShowLoadedAimPopup(browser());
+  ASSERT_TRUE(content::ExecJs(
+      contents, "document.querySelector('omnibox-aim-app').marked = true;"));
+  HideAimPopup(browser());
+  ASSERT_TRUE(base::test::RunUntil(
+      [&]() { return GetAimPresenter(browser())->CanReleaseWebUIContents(); }));
+
+  SetPopupState(other_browser, OmniboxPopupState::kAim);
+  GetAimPresenter(other_browser)->Show();
+
+  ASSERT_EQ(GetContents(GetAimPresenter(other_browser)), contents);
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return content::EvalJs(contents, R"(
+      (() => {
+        const app = document.querySelector('omnibox-aim-app');
+        return !!app && !app.marked;
+      })();
+    )")
+        .ExtractBool();
+  }));
+  OmniboxPopupUI* popup_ui = GetPopupUI(contents);
+  EXPECT_TRUE(popup_ui->popup_aim_handler());
+  EXPECT_TRUE(popup_ui->composebox_handler());
+  // The rebuilt element's composebox uses the new composebox and searchbox
+  // endpoints.
+  EXPECT_TRUE(content::EvalJs(contents, R"(
+    (async () => {
+      const app = document.querySelector('omnibox-aim-app');
+      await app.updateComplete;
+      const {canShow} =
+          await app.$.composebox.getPageHandler().canShowNextboxAnimation();
+      return typeof canShow === 'boolean';
+    })();
+  )")
+                  .ExtractBool());
+  ASSERT_TRUE(content::ExecJs(contents, R"(
+    const composebox = document.querySelector('omnibox-aim-app').$.composebox;
+    composebox.input = 'hello';
+    composebox.queryAutocomplete(/*clearMatches=*/true);
+  )"));
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return content::EvalJs(contents, R"(
+      (() => {
+        const composebox =
+            document.querySelector('omnibox-aim-app').$.composebox;
+        return composebox.result ? composebox.result.input : '';
+      })();
+    )")
+               .ExtractString() == "hello";
+  }));
+  // The new app element replies to the `ClearPopup()` that hiding sends
+  // through the handler of its window.
+  HideAimPopup(other_browser);
+  EXPECT_TRUE(base::test::RunUntil([&]() {
+    return GetAimPresenter(other_browser)->CanReleaseWebUIContents();
+  }));
 }
 
 // The classic popup's context menu needs the AI Mode page, and takes an idle

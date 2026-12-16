@@ -2,36 +2,32 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import 'chrome://resources/cr_elements/cr_button/cr_button.js';
 import 'chrome://resources/cr_elements/cr_collapse/cr_collapse.js';
 import 'chrome://resources/cr_elements/cr_expand_button/cr_expand_button.js';
 import 'chrome://resources/cr_elements/cr_icon/cr_icon.js';
 import '../controls/settings_toggle_button.js';
+import '../glic_page/glic_web_actuation_section.js';
 import '../icons.html.js';
-// <if expr="not is_chromeos">
-import '../relaunch_confirmation_dialog.js';
-// </if>
 import '../settings_page/settings_subpage.js';
+import './geic_assistant_switcher.js';
 // <if expr="_google_chrome">
 import '../internal/icons.html.js';
 
 // </if>
 
 import {I18nMixinLit} from 'chrome://resources/cr_elements/i18n_mixin_lit.js';
-import {loadTimeData} from 'chrome://resources/js/load_time_data.js';
+import {WebUiListenerMixinLit} from 'chrome://resources/cr_elements/web_ui_listener_mixin_lit.js';
 import {OpenWindowProxyImpl} from 'chrome://resources/js/open_window_proxy.js';
 import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
 
-import {GlicAssistantSelection} from '../ai_page/constants.js';
 import {GlicBrowserProxyImpl} from '../glic_page/glic_browser_proxy.js';
-import {RelaunchMixinLit, RestartType} from '../relaunch_mixin_lit.js';
 import {SettingsViewMixinLit} from '../settings_page/settings_view_mixin_lit.js';
 
 import {getCss} from './geic_subpage.css.js';
 import {getHtml} from './geic_subpage.html.js';
 
 const SettingsGeicSubpageElementBase =
-    SettingsViewMixinLit(RelaunchMixinLit(I18nMixinLit(CrLitElement)));
+    SettingsViewMixinLit(I18nMixinLit(WebUiListenerMixinLit(CrLitElement)));
 
 export class SettingsGeicSubpageElement extends SettingsGeicSubpageElementBase {
   static get is() {
@@ -49,26 +45,20 @@ export class SettingsGeicSubpageElement extends SettingsGeicSubpageElementBase {
   static override get properties() {
     return {
       defaultTabAccessToggleExpanded_: {type: Boolean},
-      devicePolicyButtonDisabled_: {type: Boolean},
       showDevicePolicyToggle_: {type: Boolean},
     };
   }
 
   protected accessor defaultTabAccessToggleExpanded_: boolean = false;
-  protected accessor devicePolicyButtonDisabled_: boolean = false;
-  protected accessor showDevicePolicyToggle_: boolean =
-      loadTimeData.getBoolean('showGeicDevicePolicyToggle');
+  protected accessor showDevicePolicyToggle_: boolean = false;
 
-  override onRelaunchDialogClose(event: Event) {
-    super.onRelaunchDialogClose(event);
-    this.devicePolicyButtonDisabled_ = false;
-  }
-
-  protected onDevicePolicyButtonClick_() {
-    this.devicePolicyButtonDisabled_ = true;
-    GlicBrowserProxyImpl.getInstance().switchAssistantSelection(
-        GlicAssistantSelection.CONSUMER);
-    this.performRestart(RestartType.RESTART);
+  override connectedCallback() {
+    super.connectedCallback();
+    GlicBrowserProxyImpl.getInstance().getShowGeicDevicePolicyToggle().then(
+        (show: boolean) => this.showDevicePolicyToggle_ = show);
+    this.addWebUiListener(
+        'show-geic-device-policy-toggle-changed',
+        (show: boolean) => this.showDevicePolicyToggle_ = show);
   }
 
   protected onDefaultTabAccessExpandClick_() {
@@ -87,12 +77,16 @@ export class SettingsGeicSubpageElement extends SettingsGeicSubpageElementBase {
   //
   // GEiC is only available to enterprise accounts whose data is protected, so
   // the data-protected variant of the glic string always applies.
-  protected getDefaultTabAccessSubLabel_(): string {
-    return this.i18nAdvanced('glicDefaultTabAccessToggleSublabelDataProtected')
-        .toString();
+  protected getDefaultTabAccessSubLabel_(): TrustedHTML {
+    return this.i18nAdvanced('glicDefaultTabAccessToggleSublabelDataProtected');
   }
 
-  protected onDefaultTabAccessToggleSubLabelLinkClicked_() {
+  protected onDefaultTabAccessSubLabelClick_(e: Event) {
+    if ((e.target as HTMLElement).tagName !== 'A') {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
     OpenWindowProxyImpl.getInstance().openUrl(
         this.i18n('geicDefaultTabAccessToggleLearnMoreUrl'));
   }

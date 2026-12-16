@@ -9,8 +9,12 @@ import '//resources/cr_elements/cr_radio_group/cr_radio_group.js';
 import '//resources/cr_elements/cr_toggle/cr_toggle.js';
 import '//resources/cr_elements/policy/cr_policy_indicator.js';
 
+import {I18nMixinLit} from '//resources/cr_elements/i18n_mixin_lit.js';
 import {WebUiListenerMixinLit} from '//resources/cr_elements/web_ui_listener_mixin_lit.js';
 import {assert} from '//resources/js/assert.js';
+// <if expr="is_chromeos">
+import {htmlEscape} from '//resources/js/util.js';
+// </if>
 import {CrLitElement} from '//resources/lit/v3_0/lit.rollup.js';
 import type {PropertyValues} from '//resources/lit/v3_0/lit.rollup.js';
 import type {SyncBrowserProxy, SyncPrefs, SyncStatus} from '/shared/settings/people_page/sync_browser_proxy.js';
@@ -29,6 +33,7 @@ import {RouteObserverMixinLit} from '../router.js';
 
 import {PluralStringProxyImpl} from 'chrome://resources/js/plural_string_proxy.js';
 import {sanitizeInnerHtml} from 'chrome://resources/js/parse_html_subset.js';
+import type {BrowserProxy as BatchUploadPromoBrowserProxy} from 'chrome://resources/js/batch_upload_promo.mojom-webui.js';
 import {browserProxyFactory as batchUploadPromoProxyFactory} from 'chrome://resources/js/batch_upload_promo.mojom-webui.js';
 
 // clang-format on
@@ -50,7 +55,7 @@ type SyncPrefsBooleanKey = keyof Omit<SyncPrefs, 'explicitPassphraseTime'>;
  */
 
 const SettingsSyncControlsElementBase =
-    RouteObserverMixinLit(WebUiListenerMixinLit(CrLitElement));
+    I18nMixinLit(RouteObserverMixinLit(WebUiListenerMixinLit(CrLitElement)));
 
 export class SettingsSyncControlsElement extends
     SettingsSyncControlsElementBase {
@@ -115,8 +120,11 @@ export class SettingsSyncControlsElement extends
   accessor showSyncDisabledInformation: boolean = false;
   protected accessor isAccountSettingsPage_: boolean = false;
   private readonly showBatchUploadPromo_: boolean =
-      !loadTimeData.valueExists('unoPhase2FollowUp') ||
-      loadTimeData.getBoolean('unoPhase2FollowUp');
+      loadTimeData.getBoolean('showBatchUploadPromo');
+  protected readonly settingsRefresh2026Enabled_: boolean =
+      loadTimeData.getString('settingsRefresh2026') !== '';
+  private batchUploadPromoProxy_: BatchUploadPromoBrowserProxy|null = null;
+  private batchUploadPromoListenerId_: number|null = null;
   protected accessor batchUploadPromoHTML_: TrustedHTML =
       window.trustedTypes!.emptyHTML;
 
@@ -126,19 +134,6 @@ export class SettingsSyncControlsElement extends
     this.addWebUiListener(
         'sync-prefs-changed', this.handleSyncPrefsChanged_.bind(this));
 
-    if (this.showBatchUploadPromo_) {
-      batchUploadPromoProxyFactory.getInstance()
-          .callbackRouter.onLocalDataCountChanged.addListener(
-              (localDataCount: number) => {
-                this.batchUploadPromoLocalDataCountChanged_(localDataCount);
-              });
-      batchUploadPromoProxyFactory.getInstance()
-          .handler.getBatchUploadPromoLocalDataCount()
-          .then(({localDataCount}) => {
-            this.batchUploadPromoLocalDataCountChanged_(localDataCount);
-          });
-    }
-
     const router = Router.getInstance();
     const currentRoute = router.getCurrentRoute();
     if (currentRoute === routes.SYNC_ADVANCED) {
@@ -147,6 +142,17 @@ export class SettingsSyncControlsElement extends
     if (currentRoute === routes.ACCOUNT) {
       this.isAccountSettingsPage_ = true;
       this.syncBrowserProxy_.didNavigateToAccountSettingsPage();
+    }
+  }
+
+  override disconnectedCallback() {
+    super.disconnectedCallback();
+    if (this.batchUploadPromoListenerId_ !== null) {
+      assert(this.batchUploadPromoProxy_);
+      this.batchUploadPromoProxy_.callbackRouter.removeListener(
+          this.batchUploadPromoListenerId_);
+      this.batchUploadPromoListenerId_ = null;
+      this.batchUploadPromoProxy_ = null;
     }
   }
 
@@ -176,9 +182,25 @@ export class SettingsSyncControlsElement extends
     this.syncPrefs = syncPrefs;
   }
 
+  private initBatchUploadPromo_() {
+    assert(this.showBatchUploadPromo_);
+    assert(this.batchUploadPromoListenerId_ === null);
+
+    this.batchUploadPromoProxy_ = batchUploadPromoProxyFactory.getInstance();
+    this.batchUploadPromoListenerId_ =
+        this.batchUploadPromoProxy_.callbackRouter.onLocalDataCountChanged
+            .addListener((localDataCount: number) => {
+              this.batchUploadPromoLocalDataCountChanged_(localDataCount);
+            });
+    this.batchUploadPromoProxy_.handler.getBatchUploadPromoLocalDataCount()
+        .then(({localDataCount}) => {
+          this.batchUploadPromoLocalDataCountChanged_(localDataCount);
+        });
+  }
+
   private async batchUploadPromoLocalDataCountChanged_(localDataCount: number):
       Promise<void> {
-    if (!this.showBatchUploadPromo_) {
+    if (!this.showBatchUploadPromo_ || !this.isConnected) {
       return;
     }
 
@@ -198,6 +220,19 @@ export class SettingsSyncControlsElement extends
         batchUploadPromoString.replace(
             '<a ', '<a aria-labelledby="batchUploadPromo" '),
         {tags: ['a'], attrs: ['id', 'aria-labelledby']});
+  }
+
+  protected getAccountDataTypesBody_(): string {
+    const username = this.syncStatus?.signedInUsername;
+    if (!this.settingsRefresh2026Enabled_ || !username) {
+      return this.i18n('accountDataTypesBody');
+    }
+    // <if expr="is_chromeos">
+    return this.i18n('accountDataTypesBodyWithEmail', htmlEscape(username));
+    // </if>
+    // <if expr="not is_chromeos">
+    return this.i18n('accountDataTypesBodyWithEmail', username);
+    // </if>
   }
 
   protected shouldShowBatchUploadPromo_(): boolean {
@@ -223,8 +258,8 @@ export class SettingsSyncControlsElement extends
       // Prevent navigation to href='#' and open the batch upload dialog
       // instead.
       event.preventDefault();
-      batchUploadPromoProxyFactory.getInstance()
-          .handler.onBatchUploadPromoClicked();
+      assert(this.batchUploadPromoProxy_);
+      this.batchUploadPromoProxy_.handler.onBatchUploadPromoClicked();
     }
   }
 
@@ -254,6 +289,10 @@ export class SettingsSyncControlsElement extends
 
     if (this.isAccountSettingsPage_ && oldRoute !== routes.ACCOUNT) {
       this.syncBrowserProxy_.didNavigateToAccountSettingsPage();
+      if (this.showBatchUploadPromo_ &&
+          this.batchUploadPromoListenerId_ === null) {
+        this.initBatchUploadPromo_();
+      }
     }
   }
 
@@ -411,6 +450,7 @@ export class SettingsSyncControlsElement extends
     // state here. However, the controls should be hidden if there is a generic
     // sync error (e.g. a passphrase is required), or if the user has local sync
     // enabled.
+    // LINT.IfChange(SyncControlsHidden)
     if (this.isAccountSettingsPage_) {
       return (!!this.syncStatus.hasError &&
               this.syncStatus.statusAction !== StatusAction.UPGRADE_CLIENT &&
@@ -426,6 +466,7 @@ export class SettingsSyncControlsElement extends
 
     return !!this.syncStatus.hasError &&
         !shouldShowSyncTogglesForStatusAction(this.syncStatus.statusAction);
+    // LINT.ThenChange(//chrome/browser/ui/webui/settings/search/people_section.cc:SyncControlsVisibility)
   }
 }
 
