@@ -15,6 +15,7 @@
 #include "chrome/browser/ui/tabs/tab_strip_user_gesture_details.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/tabs/overview/tab_overview_view.h"
+#include "components/tabs/public/tab_interface.h"
 #include "components/viz/common/frame_sinks/copy_output_result.h"
 #include "content/public/browser/page.h"
 #include "content/public/browser/render_frame_host.h"
@@ -97,7 +98,8 @@ void TabOverviewController::OnTabStripModelChanged(
     const TabStripModelChange& change,
     const TabStripSelectionChange& selection) {
   if (selection.active_tab_changed()) {
-    ObserveContents(selection.new_contents);
+    tabs::TabInterface* const new_tab = selection.new_state.active_tab();
+    ObserveContents(new_tab ? new_tab->GetContents() : nullptr);
   }
   if (!widget_) {
     return;
