@@ -141,6 +141,7 @@ BrowserFrameViewMac::~BrowserFrameViewMac() {
 // BrowserFrameViewMac, BrowserFrameView implementation:
 
 void BrowserFrameViewMac::OnFullscreenStateChanged() {
+  UpdateAutoHideControlsVisibility();
   if (GetBrowserView()->IsFullscreen()) {
     PictureInPictureWindowManager::GetInstance()
         ->OnAnyBrowserEnteredFullscreen();
@@ -537,6 +538,20 @@ void BrowserFrameViewMac::OnPaint(gfx::Canvas* canvas) {
   }
 }
 
+void BrowserFrameViewMac::UpdateAutoHideControlsVisibility() {
+  const bool enabled = GetBrowserView()->IsAutoHideControlsEnabled();
+  if (!enabled && !auto_hide_controls_active_) {
+    return;
+  }
+  auto_hide_controls_active_ = enabled;
+  NSWindow* window = GetWidget()->GetNativeWindow().GetNativeNSWindow();
+  const bool hidden = enabled && !GetBrowserView()->IsToolbarVisible();
+  for (NSWindowButton button :
+       {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton}) {
+    [[window standardWindowButton:button] setHidden:hidden];
+  }
+}
+
 void BrowserFrameViewMac::Layout(PassKey) {
   if (GetBrowserView()->IsWindowControlsOverlayEnabled()) {
     LayoutWindowControlsOverlay();
@@ -573,11 +588,11 @@ int BrowserFrameViewMac::TopUIFullscreenYOffset() const {
 
   CGFloat menu_bar_height =
       NSApplication.sharedApplication.mainMenu.menuBarHeight;
-  // If there's a camera notch, the window is already below where the menu bar
-  // will be, so we shouldn't account for it.
+  // Native fullscreen stays below the notch; borderless browser fullscreen
+  // extends into the menu bar area.
   NSScreen* screen = GetWidget()->GetNativeWindow().GetNativeNSWindow().screen;
   NSEdgeInsets insets = screen.safeAreaInsets;
-  if (insets.top != 0) {
+  if (insets.top != 0 && !GetBrowserView()->GetIsNormalType()) {
     menu_bar_height = 0;
   }
 

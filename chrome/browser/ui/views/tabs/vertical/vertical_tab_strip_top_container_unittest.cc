@@ -4,6 +4,7 @@
 
 #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_top_container.h"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -182,18 +183,11 @@ TEST_F(VerticalTabStripTopContainerTest, LayoutWithoutExclusionZone) {
 
   const gfx::Rect container_bounds = top_container()->bounds();
   const gfx::Rect combo_bounds = combo_button()->bounds();
-  const gfx::Rect collapse_bounds = collapse_button()->bounds();
 
-  // The combo button should be right aligned to the container and
-  // vertically centered. Due to rounding, there is an off-by-one error
-  // with the vertical centering of the button.
+  EXPECT_EQ(nullptr, top_container()->GetCollapseButton());
   EXPECT_EQ(combo_bounds.top_right().x(), container_bounds.top_right().x());
   EXPECT_NEAR(combo_bounds.right_center().y(),
               container_bounds.right_center().y(), 1);
-
-  // The collapse button should be to the left of the combo button.
-  EXPECT_LT(collapse_bounds.CenterPoint().x(), combo_bounds.CenterPoint().x());
-  EXPECT_EQ(collapse_bounds.CenterPoint().y(), combo_bounds.CenterPoint().y());
 }
 
 TEST_F(VerticalTabStripTopContainerTest, LayoutWithFullWidthExclusionZone) {
@@ -209,9 +203,8 @@ TEST_F(VerticalTabStripTopContainerTest, LayoutWithFullWidthExclusionZone) {
   LayoutView();
 
   const gfx::Rect combo_bounds = combo_button()->bounds();
-  const gfx::Rect collapse_bounds = collapse_button()->bounds();
 
-  // Both buttons are shifted down to match the height of the bookmarks bar.
+  // The combo button is shifted down to match the height of the bookmarks bar.
   const int expected_y_center =
       kExclusionHeight +
       (GetLayoutConstant(LayoutConstant::kBookmarkBarHeight) -
@@ -220,9 +213,7 @@ TEST_F(VerticalTabStripTopContainerTest, LayoutWithFullWidthExclusionZone) {
 
   EXPECT_EQ(combo_bounds.top_right().x(), initial_combo_bounds.top_right().x());
   EXPECT_EQ(combo_bounds.right_center().y(), expected_y_center);
-
-  EXPECT_EQ(collapse_bounds.x(), 0);
-  EXPECT_EQ(collapse_bounds.right_center().y(), expected_y_center);
+  EXPECT_EQ(nullptr, top_container()->GetCollapseButton());
 }
 
 TEST_F(VerticalTabStripTopContainerTest, LayoutWithPartialWidthExclusionZone) {
@@ -232,18 +223,11 @@ TEST_F(VerticalTabStripTopContainerTest, LayoutWithPartialWidthExclusionZone) {
 
   const gfx::Rect container_bounds = top_container()->bounds();
   const gfx::Rect combo_bounds = combo_button()->bounds();
-  const gfx::Rect collapse_bounds = collapse_button()->bounds();
 
-  // The combo button should be right aligned to the container and
-  // vertically centered. Due to rounding, there is an off-by-one error
-  // with the vertical centering of the button.
+  EXPECT_EQ(nullptr, top_container()->GetCollapseButton());
   EXPECT_EQ(combo_bounds.top_right().x(), container_bounds.top_right().x());
   EXPECT_NEAR(combo_bounds.right_center().y(),
               container_bounds.right_center().y(), 1);
-
-  // The collapse button should be to the left of the combo button.
-  EXPECT_LT(collapse_bounds.CenterPoint().x(), combo_bounds.CenterPoint().x());
-  EXPECT_EQ(collapse_bounds.CenterPoint().y(), combo_bounds.CenterPoint().y());
 }
 
 TEST_F(VerticalTabStripTopContainerTest, DefaultShowsComboButton) {
@@ -287,8 +271,9 @@ TEST_F(VerticalTabStripTopContainerTest,
 
   // When collapsed (unhovered), combo button is hidden.
   const int collapsed_container_width =
-      tabs::kVerticalTabStripCollapsedWidth -
-      2 * GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding);
+      std::max(0, tabs::kVerticalTabStripCollapsedWidth -
+                      2 * GetLayoutConstant(
+                              LayoutConstant::kVerticalTabStripHorizontalPadding));
   LayoutView(collapsed_container_width);
   EXPECT_FALSE(combo_button()->GetVisible());
   EXPECT_EQ(top_container()->height(), collapsing_height);
@@ -354,9 +339,7 @@ TEST_F(VerticalTabStripTopContainerTest,
   controller()->SetUncollapsedWidth(300);
   controller()->SetExpandOnHoverEnabled(true);
 
-  // During the collapse animation (kCollapsing) below the snap width, the
-  // collapse button should already be positioned at 0 rather than shifted over
-  // by the caption buttons exclusion zone width.
+  // The collapse button lives in the toolbar, including during animation.
   test_delegate().SetIsCollapsing(true);
   top_container()->SetSize(
       gfx::Size(tabs::kVerticalTabStripCollapseSnapWidth - 10, 40));
@@ -364,34 +347,29 @@ TEST_F(VerticalTabStripTopContainerTest,
       views::SizeBounds(top_container()->size()));
   auto collapse_it = std::ranges::find(layout.child_layouts, collapse_button(),
                                        &views::ChildLayout::child_view);
-  ASSERT_NE(collapse_it, layout.child_layouts.end());
-  EXPECT_TRUE(collapse_it->visible);
-  EXPECT_EQ(collapse_it->bounds.x(), 0);
+  EXPECT_EQ(collapse_it, layout.child_layouts.end());
 
   test_delegate().SetIsCollapsing(false);
   controller()->RequestCollapse(true);
   EXPECT_TRUE(controller()->IsCollapsed());
 
   const int collapsed_container_width =
-      tabs::kVerticalTabStripCollapsedWidth -
-      2 * GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding);
+      std::max(0, tabs::kVerticalTabStripCollapsedWidth -
+                      2 * GetLayoutConstant(
+                              LayoutConstant::kVerticalTabStripHorizontalPadding));
   LayoutView(collapsed_container_width);
   EXPECT_FALSE(combo_button()->GetVisible());
 
-  // In collapsed mode with expand on hover enabled, the collapse button should
-  // not be shifted over by the caption buttons exclusion zone width.
+  // The tab strip has no collapse button in collapsed mode.
   top_container()->SetSize(
       gfx::Size(tabs::kVerticalTabStripCollapseSnapWidth - 10, 40));
   layout = top_container()->CalculateProposedLayout(
       views::SizeBounds(top_container()->size()));
   collapse_it = std::ranges::find(layout.child_layouts, collapse_button(),
                                   &views::ChildLayout::child_view);
-  ASSERT_NE(collapse_it, layout.child_layouts.end());
-  EXPECT_TRUE(collapse_it->visible);
-  EXPECT_EQ(collapse_it->bounds.x(), 0);
+  EXPECT_EQ(collapse_it, layout.child_layouts.end());
 
-  // When uncollapsed, the collapse button should be shifted over by the
-  // caption buttons exclusion width (if it fits on the same line).
+  // The tab strip has no collapse button in expanded mode either.
   controller()->RequestCollapse(false);
   EXPECT_FALSE(controller()->IsCollapsed());
   top_container()->SetSize(gfx::Size(300, 40));
@@ -399,9 +377,7 @@ TEST_F(VerticalTabStripTopContainerTest,
       views::SizeBounds(top_container()->size()));
   collapse_it = std::ranges::find(layout.child_layouts, collapse_button(),
                                   &views::ChildLayout::child_view);
-  ASSERT_NE(collapse_it, layout.child_layouts.end());
-  EXPECT_TRUE(collapse_it->visible);
-  EXPECT_EQ(collapse_it->bounds.x(), kCaptionButtonWidth);
+  EXPECT_EQ(collapse_it, layout.child_layouts.end());
 }
 
 TEST_F(

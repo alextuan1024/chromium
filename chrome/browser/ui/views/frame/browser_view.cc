@@ -347,6 +347,7 @@
 #include "ui/views/bubble/bubble_dialog_delegate_view.h"
 #include "ui/views/controls/button/menu_button.h"
 #include "ui/views/controls/label.h"
+#include "ui/views/controls/menu/menu_controller.h"
 #include "ui/views/controls/textfield/textfield.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/interaction/element_tracker_views.h"
@@ -511,6 +512,26 @@ bool WidgetHasChildModalDialog(views::Widget* parent_widget) {
   }
   return false;
 }
+
+#if BUILDFLAG(IS_MAC)
+class PageToolbarThemeColor
+    : public content::PageUserData<PageToolbarThemeColor> {
+ public:
+  const std::optional<SkColor>& color() const { return color_; }
+
+ private:
+  friend content::PageUserData<PageToolbarThemeColor>;
+  PageToolbarThemeColor(content::Page& page,
+                        std::optional<SkColor> color)
+      : content::PageUserData<PageToolbarThemeColor>(page),
+        color_(std::move(color)) {}
+
+  std::optional<SkColor> color_;
+  PAGE_USER_DATA_KEY_DECL();
+};
+
+PAGE_USER_DATA_KEY_IMPL(PageToolbarThemeColor);
+#endif
 
 // Overlay view that owns TopContainerView in some cases (such as during
 // immersive fullscreen reveal).
@@ -831,6 +852,12 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
 #endif
 
   registrar_.Init(GetProfile()->GetPrefs());
+#if BUILDFLAG(IS_MAC)
+  registrar_.Add(
+      prefs::kAdaptToolbarColor,
+      base::BindRepeating(&BrowserView::UpdatePageToolbarThemeColor,
+                          base::Unretained(this), true));
+#endif
   registrar_.Add(
       prefs::kFullscreenAllowed,
       base::BindRepeating(&BrowserView::UpdateFullscreenAllowedFromPolicy,
@@ -891,6 +918,7 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
 }
 
 BrowserView::~BrowserView() {
+  auto_hidden_toolbar_timer_.Stop();
   // Remove the layout manager to avoid dangling. This needs to be earlier than
   // other cleanups that destroy views referenced in the layout manager.
   SetLayoutManager(nullptr);
@@ -1234,6 +1262,17 @@ bool BrowserView::ShouldDrawTabStrokes() const {
 }
 
 bool BrowserView::ShouldDrawTabStrip() const {
+#if BUILDFLAG(IS_MAC)
+  const auto* vertical_tabs =
+      tabs::VerticalTabStripStateController::From(browser_);
+  // Hiding the top toolbar must not hide the independent vertical sidebar.
+  if (GetIsNormalType() && IsFullscreen() && vertical_tabs &&
+      vertical_tabs->ShouldDisplayVerticalTabs() &&
+      !fullscreen_utils::IsInContentFullscreen(browser())) {
+    return vertical_tab_strip_region_view_ &&
+           vertical_tab_strip_region_view_->GetTabStripView();
+  }
+#endif
   // Return false if this window does not normally display a tabstrip or if the
   // tabstrip is currently hidden, e.g. because we're in fullscreen.
   if (!WindowFeatureController::From(browser_)->SupportsWindowFeature(
@@ -1861,6 +1900,10 @@ void BrowserView::OnActiveTabChanged(content::WebContents* old_contents,
 
   WebContentsObserver::Observe(new_contents);
 
+#if BUILDFLAG(IS_MAC)
+  UpdatePageToolbarThemeColor();
+#endif
+
   // If |contents_web_view| already has the correct WebContents, we can save
   // some work.  This also prevents extra events from being reported by the
   // Visibility API under Windows, as ChangeWebContents will briefly hide
@@ -2265,6 +2308,14 @@ PinnedToolbarActions* BrowserView::GetPinnedToolbarActions() {
 }
 
 void BrowserView::SetFocusToLocationBar(bool is_user_initiated) {
+  if (is_user_initiated) {
+    RevealAutoHiddenToolbar();
+  } else if (IsAutoHideControlsEnabled() && !IsToolbarVisible()) {
+    if (auto* contents = GetActiveWebContents()) {
+      contents->Focus();
+    }
+    return;
+  }
   // On Windows, changing focus to the location bar causes the browser window to
   // become active. This can steal focus if the user has another window open
   // already. On Chrome OS, changing focus makes a view believe it has a focus
@@ -2331,6 +2382,7 @@ void BrowserView::ResetToolbarTabState(content::WebContents* contents) {
 }
 
 void BrowserView::FocusToolbar() {
+  RevealAutoHiddenToolbar();
   // Temporarily reveal the top-of-window views (if not already revealed) so
   // that the toolbar is visible and is considered focusable. If the
   // toolbar gains focus, ImmersiveModeController will keep the top-of-window
@@ -2949,6 +3001,47 @@ void BrowserView::DidFinishNavigation(
   }
 }
 
+#if BUILDFLAG(IS_MAC)
+void BrowserView::UpdatePageToolbarThemeColor(bool allow_latching) {
+  content::WebContents* contents = web_contents();
+  if (!GetProfile()->GetPrefs()->GetBoolean(prefs::kAdaptToolbarColor) ||
+      !contents) {
+    browser_widget()->SetPageThemeColor(std::nullopt);
+    return;
+  }
+
+  content::Page& page = contents->GetPrimaryPage();
+  auto* data = PageToolbarThemeColor::GetForPage(page);
+  if (data) {
+    browser_widget()->SetPageThemeColor(data->color());
+    return;
+  }
+  if (!allow_latching || !contents->CompletedFirstVisuallyNonEmptyPaint()) {
+    browser_widget()->SetPageThemeColor(std::nullopt);
+    return;
+  }
+
+  std::optional<SkColor> color = contents->GetThemeColor();
+  if (!color) {
+    color = contents->GetBackgroundColor();
+  }
+  if (color) {
+    color = SkColorSetA(*color, SK_AlphaOPAQUE);
+  }
+  PageToolbarThemeColor::CreateForPage(page, color);
+  data = PageToolbarThemeColor::GetForPage(page);
+  browser_widget()->SetPageThemeColor(data->color());
+}
+
+void BrowserView::PrimaryPageChanged(content::Page&) {
+  UpdatePageToolbarThemeColor(false);
+}
+
+void BrowserView::DidFirstVisuallyNonEmptyPaint() {
+  UpdatePageToolbarThemeColor();
+}
+#endif
+
 void BrowserView::DidStopLoading() {
   if (content::WebContents* contents = GetActiveWebContents()) {
     UpdateAccessibleURLForRootView(contents->GetURL());
@@ -3021,7 +3114,79 @@ void BrowserView::DisableTabStripEditingForTesting() {
   tab_strip_view()->DisableTabStripEditingForTesting();  // IN-TEST
 }
 
+bool BrowserView::IsAutoHideControlsEnabled() const {
+#if BUILDFLAG(IS_MAC)
+  auto* controller = tabs::VerticalTabStripStateController::From(browser_);
+  return browser_->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL &&
+         !IsFullscreen() && controller &&
+         controller->ShouldDisplayVerticalTabs();
+#else
+  return false;
+#endif
+}
+
+void BrowserView::UpdateAutoHiddenToolbar() {
+  if (!IsAutoHideControlsEnabled() || !GetWidget() ||
+      suppress_layout_for_teardown_) {
+    auto_hidden_toolbar_timer_.Stop();
+    auto_hidden_toolbar_dismissal_start_.reset();
+    return;
+  }
+  const gfx::Point cursor = display::Screen::Get()->GetCursorScreenPoint();
+  const bool hovered = GetWidget()->IsActive() &&
+                       auto_hidden_toolbar_revealed_ &&
+                       top_container_->GetBoundsInScreen().Contains(cursor);
+  const bool interacting =
+      hovered ||
+      (GetWidget()->IsActive() &&
+       toolbar_->Contains(GetFocusManager()->GetFocusedView())) ||
+      views::MenuController::GetForOwnerWidget(GetWidget());
+  if (auto_hidden_toolbar_pinned_ || interacting) {
+    auto_hidden_toolbar_dismissal_start_.reset();
+    if (hovered || auto_hidden_toolbar_pinned_) {
+      RevealAutoHiddenToolbar();
+    }
+    return;
+  }
+  if (!auto_hidden_toolbar_revealed_) {
+    return;
+  }
+  if (!auto_hidden_toolbar_dismissal_start_) {
+    auto_hidden_toolbar_dismissal_start_ = base::TimeTicks::Now();
+  } else if (base::TimeTicks::Now() - *auto_hidden_toolbar_dismissal_start_ >=
+             base::Milliseconds(250)) {
+    SetAutoHiddenToolbarRevealed(false);
+  }
+}
+
+void BrowserView::SetAutoHiddenToolbarRevealed(bool revealed) {
+  if (auto_hidden_toolbar_revealed_ == revealed) {
+    return;
+  }
+  auto_hidden_toolbar_revealed_ = revealed;
+  auto_hidden_toolbar_dismissal_start_.reset();
+  if (revealed) {
+    // Continue checking when the pointer leaves the app or a menu closes.
+    auto_hidden_toolbar_timer_.Start(FROM_HERE, base::Milliseconds(50), this,
+                                     &BrowserView::UpdateAutoHiddenToolbar);
+  } else {
+    auto_hidden_toolbar_timer_.Stop();
+  }
+  InvalidateLayout();
+  GetWidget()->GetRootView()->DeprecatedLayoutImmediately();
+}
+
+void BrowserView::RevealAutoHiddenToolbar() {
+  if (IsAutoHideControlsEnabled() && toolbar_ && GetWidget()) {
+    SetAutoHiddenToolbarRevealed(true);
+  }
+}
+
 bool BrowserView::IsToolbarVisible() const {
+  if (IsAutoHideControlsEnabled() && !auto_hidden_toolbar_revealed_) {
+    return false;
+  }
+
 #if BUILDFLAG(IS_MAC)
   // Immersive full screen makes it possible to display the toolbar when
   // kShowFullscreenToolbar is not set.
@@ -4176,6 +4341,7 @@ views::View* BrowserView::CreateMacOverlayView() {
 #endif  // IS_MAC
 
 void BrowserView::OnWidgetDestroying(views::Widget* widget) {
+  auto_hidden_toolbar_timer_.Stop();
   CHECK(widget_observation_.IsObservingSource(widget),
         base::NotFatalUntil::M162);
   widget_observation_.Reset();
@@ -4684,6 +4850,14 @@ views::CloseRequestResult BrowserView::OnWindowCloseRequested() {
 }
 
 int BrowserView::NonClientHitTest(const gfx::Point& point) {
+  if (IsAutoHideControlsEnabled() && IsToolbarVisible()) {
+    gfx::Point toolbar_point(point);
+    if (ConvertedHitTest(parent(), top_container_, &toolbar_point)) {
+      return top_container_->IsPositionInWindowCaption(toolbar_point)
+                 ? HTCAPTION
+                 : HTCLIENT;
+    }
+  }
 #if BUILDFLAG(IS_MAC)
   // The top container while in immersive fullscreen on macOS lives in another
   // Widget (OverlayWidgetMac). This means that BrowserView does not need to
@@ -4997,6 +5171,37 @@ void BrowserView::Layout(PassKey) {
   }
 
   LayoutSuperclass<views::View>(this);
+
+  if (IsAutoHideControlsEnabled()) {
+    if (top_container_->parent() == this) {
+      top_container_->SetPaintToLayer();
+      top_container_->layer()->SetFillsBoundsOpaquely(false);
+      const size_t current_index = GetIndexOf(top_container_).value();
+      const size_t scrim_index = GetIndexOf(window_scrim_view_).value();
+      const size_t overlay_index =
+          scrim_index - (current_index < scrim_index ? 1 : 0);
+      if (current_index != overlay_index) {
+        ReorderChildView(top_container_, overlay_index);
+        EnsureFocusOrder();
+      }
+      auto_hidden_toolbar_overlay_ = true;
+    }
+    if (auto_hidden_toolbar_revealed_ &&
+        !auto_hidden_toolbar_timer_.IsRunning()) {
+      auto_hidden_toolbar_timer_.Start(FROM_HERE, base::Milliseconds(50), this,
+                                       &BrowserView::UpdateAutoHiddenToolbar);
+    }
+  } else {
+    auto_hidden_toolbar_timer_.Stop();
+    auto_hidden_toolbar_dismissal_start_.reset();
+    if (auto_hidden_toolbar_overlay_ && top_container_->parent() == this) {
+      top_container_->DestroyLayer();
+      ReorderChildView(top_container_, top_container_insertion_index_.value());
+      auto_hidden_toolbar_overlay_ = false;
+    }
+    top_container_->SetVisible(true);
+  }
+  GetFrameView()->UpdateAutoHideControlsVisibility();
 
   // TODO(jamescook): Why was this in the middle of layout code?
   toolbar_->location_bar()->UpdateFocusBehavior(IsToolbarVisible());
@@ -5357,6 +5562,20 @@ const views::View* BrowserView::GetViewByElementId(
 
 bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
 #if BUILDFLAG(IS_MAC)
+  if (IsAutoHideControlsEnabled() &&
+      accelerator == ui::Accelerator(ui::VKEY_K,
+                                     ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN)) {
+    auto_hidden_toolbar_pinned_ = !auto_hidden_toolbar_pinned_;
+    if (!auto_hidden_toolbar_pinned_ &&
+        toolbar_->Contains(GetFocusManager()->GetFocusedView())) {
+      if (auto* contents = GetActiveWebContents()) {
+        contents->Focus();
+      }
+    }
+    SetAutoHiddenToolbarRevealed(auto_hidden_toolbar_pinned_);
+    return true;
+  }
+
   // Forward accelerators to ExclusiveAccessManager to handle Esc press-and-hold
   // fullscreen exit when native UI has focus on macOS (crbug.com/460745767).
   NativeWebKeyboardEvent native_event(accelerator.ToKeyEvent());
@@ -5918,6 +6137,10 @@ void BrowserView::LoadAccelerators() {
   }
 
 #if BUILDFLAG(IS_MAC)
+  focus_manager->RegisterAccelerator(
+      ui::Accelerator(ui::VKEY_K, ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN),
+      ui::AcceleratorManager::kNormalPriority, this);
+
   // Register the Esc accelerators (both press and release) to ensure they are
   // sent to the ExclusiveAccessManager for press-and-hold fullscreen exit.
   // This is only needed on macOS due to AppKit fullscreen transitions leaving
@@ -6295,6 +6518,7 @@ void BrowserView::OnWillChangeFocus(View* focused_before, View* focused_now) {
 }
 void BrowserView::OnDidChangeFocus(View* focused_before, View* focused_now) {
   UpdateAccessibleNameForRootView();
+  UpdateAutoHiddenToolbar();
 }
 
 WebAppFrameToolbarView* BrowserView::web_app_frame_toolbar() {

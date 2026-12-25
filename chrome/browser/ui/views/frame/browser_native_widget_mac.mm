@@ -57,6 +57,7 @@
 #include "components/lens/lens_features.h"
 #include "components/omnibox/browser/omnibox_prefs.h"
 #import "components/omnibox/common/omnibox_feature_configs.h"
+#import "components/remote_cocoa/app_shim/browser_native_widget_window_mac.h"
 #import "components/remote_cocoa/app_shim/native_widget_mac_nswindow.h"
 #import "components/remote_cocoa/app_shim/native_widget_ns_window_bridge.h"
 #import "components/remote_cocoa/app_shim/window_touch_bar_delegate.h"
@@ -298,7 +299,8 @@ void BrowserNativeWidgetMac::GetWindowFrameTitlebarHeight(
         std::max(top_element_info.tabstrip_preferred_height,
                  top_element_info.toolbar_minimum_height) +
         browser_view_->browser_widget()->GetFrameView()->GetTopInset(true);
-    if (!browser_view_->ShouldDrawTabStrip()) {
+    if (!browser_view_->ShouldDrawTabStrip() &&
+        !browser_view_->IsAutoHideControlsEnabled()) {
       *titlebar_height += kWebAppMenuMargin * 2;
     }
   } else {
@@ -802,6 +804,10 @@ void BrowserNativeWidgetMac::CreateInProcessNSWindow(
   NativeWidgetMac::CreateInProcessNSWindow(params);
   NativeWidgetMacNSWindow* ns_window =
       GetNSWindowHost()->GetInProcessNSWindow();
+  if (browser_view_->GetIsNormalType()) {
+    base::apple::ObjCCastStrict<BrowserNativeWidgetWindow>(ns_window)
+        .usesBorderlessFullscreen = YES;
+  }
   touch_bar_delegate_ = [[BrowserWindowTouchBarViewsDelegate alloc]
       initWithBrowser:browser_view_->browser()
                window:ns_window];

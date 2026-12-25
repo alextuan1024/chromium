@@ -508,6 +508,11 @@ inline constexpr char kOOMKillsDailySample[] = "oomkills.daily_sample";
 // visible on the toolbar.
 inline constexpr char kShowHomeButton[] = "browser.show_home_button";
 
+#if BUILDFLAG(IS_MAC)
+// Whether the toolbar uses the active page's color.
+inline constexpr char kAdaptToolbarColor[] = "browser.adapt_toolbar_color";
+#endif
+
 // A boolean pref set to true if the Forward button should be visible on the
 // toolbar.
 inline constexpr char kShowForwardButton[] = "browser.show_forward_button";
@@ -558,8 +563,8 @@ inline constexpr char kSplitViewDragAndDropNudgeShownCount[] =
 inline constexpr char kSplitViewDragAndDropNudgeUsedCount[] =
     "browser.split_view_drag_and_drop_nudge_used_count";
 
-// A boolean pref set to true if Ctrl-Tab should switch between the two most
-// recently used tabs.
+// A boolean pref set to true if Ctrl-Tab should cycle through tabs in most
+// recently used order.
 inline constexpr char kCtrlTabMru[] = "browser.ctrl_tab_mru";
 
 // An int pref that controls the voice typing feature. This is managed by

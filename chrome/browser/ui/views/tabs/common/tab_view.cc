@@ -1452,9 +1452,10 @@ int TabView::UncollapsedMinWidth() {
 
 // static
 int TabView::CollapsedWidth() {
-  return tabs::kVerticalTabStripCollapsedWidth -
-         2 * GetLayoutConstant(
-                 LayoutConstant::kVerticalTabStripHorizontalPadding);
+  return std::max(
+      0, tabs::kVerticalTabStripCollapsedWidth -
+             2 * GetLayoutConstant(
+                     LayoutConstant::kVerticalTabStripHorizontalPadding));
 }
 
 bool TabView::IsInExpandOnHover(int width) const {

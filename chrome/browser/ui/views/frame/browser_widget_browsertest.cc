@@ -23,6 +23,7 @@
 #include "chrome/browser/themes/custom_theme_supplier.h"
 #include "chrome/browser/themes/theme_service.h"
 #include "chrome/browser/themes/theme_service_factory.h"
+#include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window_theme_observer/browser_window_theme_observer.h"
@@ -47,6 +48,7 @@
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/test/browser_test.h"
 #include "content/public/test/browser_test_utils.h"
+#include "content/public/test/theme_change_waiter.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/base/mojom/themes.mojom.h"
@@ -74,6 +76,34 @@
 #endif
 
 namespace {
+
+#if BUILDFLAG(IS_MAC)
+class FirstPaintWaiter : public content::WebContentsObserver {
+ public:
+  explicit FirstPaintWaiter(content::WebContents* web_contents)
+      : content::WebContentsObserver(web_contents) {}
+
+  void Wait() {
+    if (!did_paint_) {
+      run_loop_.Run();
+    }
+    base::RunLoop().RunUntilIdle();
+  }
+
+  void PrepareForNextPaint() { did_paint_ = false; }
+
+ private:
+  void PrimaryPageChanged(content::Page&) override { did_paint_ = false; }
+
+  void DidFirstVisuallyNonEmptyPaint() override {
+    did_paint_ = true;
+    run_loop_.Quit();
+  }
+
+  bool did_paint_ = false;
+  base::RunLoop run_loop_;
+};
+#endif
 
 constexpr SkColor kToolbarImageColor = SK_ColorGREEN;
 
@@ -345,6 +375,143 @@ class BrowserWidgetColorProviderTest : public BrowserWidgetTest {
  private:
   ui::MockOsSettingsProvider os_settings_provider_;
 };
+
+#if BUILDFLAG(IS_MAC)
+IN_PROC_BROWSER_TEST_F(BrowserWidgetColorProviderTest,
+                       PRE_PageThemeColorCanBeDisabled) {
+  auto* prefs = profile()->GetPrefs();
+  EXPECT_TRUE(prefs->GetBoolean(prefs::kAdaptToolbarColor));
+  prefs->SetBoolean(prefs::kAdaptToolbarColor, false);
+  const SkColor baseline =
+      GetBrowserWidget(browser())->GetColorProvider()->GetColor(kColorToolbar);
+  content::WebContents* contents =
+      browser()->tab_strip_model()->GetActiveWebContents();
+  FirstPaintWaiter paint_waiter(contents);
+  paint_waiter.PrepareForNextPaint();
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      browser(), GURL("data:text/html,<meta name=theme-color content=red>"
+                      "<body>page")));
+  paint_waiter.Wait();
+  EXPECT_EQ(baseline, GetBrowserWidget(browser())->GetColorProvider()->GetColor(
+                          kColorToolbar));
+
+  prefs->SetBoolean(prefs::kAdaptToolbarColor, true);
+  EXPECT_EQ(SK_ColorRED, GetBrowserWidget(browser())->GetColorProvider()->GetColor(
+                             kColorToolbar));
+  prefs->SetBoolean(prefs::kAdaptToolbarColor, false);
+  EXPECT_EQ(baseline, GetBrowserWidget(browser())->GetColorProvider()->GetColor(
+                          kColorToolbar));
+}
+
+IN_PROC_BROWSER_TEST_F(BrowserWidgetColorProviderTest,
+                       PageThemeColorCanBeDisabled) {
+  EXPECT_FALSE(profile()->GetPrefs()->GetBoolean(prefs::kAdaptToolbarColor));
+}
+
+IN_PROC_BROWSER_TEST_F(BrowserWidgetColorProviderTest,
+                       PageThemeColorIsLatchedPerPage) {
+  content::WebContents* first_contents =
+      browser()->tab_strip_model()->GetActiveWebContents();
+  FirstPaintWaiter first_paint_waiter(first_contents);
+  first_paint_waiter.PrepareForNextPaint();
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      browser(), GURL("data:text/html,<meta id=theme-color name=theme-color "
+                      "content=red><body style='background:blue'>page")));
+  first_paint_waiter.Wait();
+  EXPECT_EQ(SK_ColorRED, GetBrowserWidget(browser())
+                             ->GetColorProvider()
+                             ->GetColor(kColorToolbar));
+
+  {
+    content::ThemeChangeWaiter theme_change_waiter(first_contents);
+    ASSERT_TRUE(content::ExecJs(
+        first_contents,
+        "document.getElementById('theme-color').setAttribute('content', "
+        "'yellow')"));
+    theme_change_waiter.Wait();
+  }
+  EXPECT_EQ(SK_ColorRED, GetBrowserWidget(browser())
+                             ->GetColorProvider()
+                             ->GetColor(kColorToolbar));
+
+  const GURL second_url(
+      "data:text/html,<body style='background:green'>page");
+  content::WebContents* second_contents = chrome::AddAndReturnTabAt(
+      browser(), second_url, -1, true);
+  FirstPaintWaiter second_paint_waiter(second_contents);
+  second_paint_waiter.PrepareForNextPaint();
+  ASSERT_TRUE(content::WaitForLoadStop(second_contents));
+  second_paint_waiter.Wait();
+  EXPECT_EQ(
+      SkColorSetRGB(0, 128, 0),
+      GetBrowserWidget(browser())->GetColorProvider()->GetColor(
+          kColorToolbar));
+
+  browser()->tab_strip_model()->ActivateTabAt(0);
+  EXPECT_EQ(SK_ColorRED, GetBrowserWidget(browser())
+                             ->GetColorProvider()
+                             ->GetColor(kColorToolbar));
+
+  FirstPaintWaiter third_paint_waiter(first_contents);
+  third_paint_waiter.PrepareForNextPaint();
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      browser(), GURL("data:text/html,<body style='background:blue'>page")));
+  third_paint_waiter.Wait();
+  EXPECT_EQ(SK_ColorBLUE, GetBrowserWidget(browser())
+                              ->GetColorProvider()
+                              ->GetColor(kColorToolbar));
+}
+
+IN_PROC_BROWSER_TEST_F(BrowserWidgetColorProviderTest,
+                       PageThemeColorActivatingAlreadyPaintedPage) {
+  content::WebContents* active_contents =
+      browser()->tab_strip_model()->GetActiveWebContents();
+  FirstPaintWaiter active_paint_waiter(active_contents);
+  active_paint_waiter.PrepareForNextPaint();
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      browser(), GURL("data:text/html,<meta name=theme-color content=red>")));
+  active_paint_waiter.Wait();
+
+  const GURL inactive_url(
+      "data:text/html,<body style='background:green'>page");
+  content::WebContents* inactive_contents = chrome::AddAndReturnTabAt(
+      browser(), inactive_url, -1, false);
+  FirstPaintWaiter inactive_paint_waiter(inactive_contents);
+  inactive_paint_waiter.PrepareForNextPaint();
+  inactive_contents->WasShown();
+  ASSERT_TRUE(content::WaitForLoadStop(inactive_contents));
+  inactive_paint_waiter.Wait();
+  ASSERT_TRUE(inactive_contents->CompletedFirstVisuallyNonEmptyPaint());
+
+  browser()->tab_strip_model()->ActivateTabAt(1);
+  EXPECT_EQ(
+      SkColorSetRGB(0, 128, 0),
+      GetBrowserWidget(browser())->GetColorProvider()->GetColor(
+          kColorToolbar));
+}
+
+IN_PROC_BROWSER_TEST_F(BrowserWidgetColorProviderTest,
+                       PageThemeColorDoesNotAffectIncognito) {
+  Browser* incognito_browser = CreateIncognitoBrowser(profile());
+  const SkColor baseline_toolbar_color =
+      GetBrowserWidget(incognito_browser)->GetColorProvider()->GetColor(
+          kColorToolbar);
+
+  content::WebContents* incognito_contents =
+      incognito_browser->tab_strip_model()->GetActiveWebContents();
+  FirstPaintWaiter first_paint_waiter(incognito_contents);
+  first_paint_waiter.PrepareForNextPaint();
+  ASSERT_TRUE(ui_test_utils::NavigateToURL(
+      incognito_browser,
+      GURL("data:text/html,<meta name=theme-color content=red>"
+           "<body style='background:blue'>page")));
+  first_paint_waiter.Wait();
+
+  EXPECT_EQ(baseline_toolbar_color,
+            GetBrowserWidget(incognito_browser)->GetColorProvider()->GetColor(
+                kColorToolbar));
+}
+#endif
 
 // Verifies the BrowserWidget honors the BrowserColorScheme pref.
 IN_PROC_BROWSER_TEST_F(BrowserWidgetColorProviderTest,

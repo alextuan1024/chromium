@@ -74,6 +74,7 @@ class OverflowButton;
 class PerformanceInterventionButton;
 
 namespace views {
+class ActionViewController;
 class FlexLayout;
 class LabelButton;
 }  // namespace views
@@ -192,7 +193,11 @@ class ToolbarView : public views::AccessiblePaneView,
   ExtensionsToolbarDesktop* extensions_container_for_testing() const {
     return extensions_container_;
   }
+  ToolbarButton* back_button() const { return back_; }
   ToolbarButton* forward_button() const { return forward_; }
+  ToolbarButton* vertical_tabs_collapse_button() const {
+    return vertical_tabs_collapse_button_;
+  }
   // Returns the Views extensions (puzzle piece) button, or null if the toolbar
   // doesn't host the Views extensions container (e.g. when
   // features::IsWebUIExtensionsContainerEnabled()).
@@ -419,6 +424,7 @@ class ToolbarView : public views::AccessiblePaneView,
   // Controls. Most of these can be null, e.g. in popup windows. Only
   // |location_bar_| is guaranteed to exist. These pointers are owned by the
   // view hierarchy.
+  raw_ptr<ToolbarButton> vertical_tabs_collapse_button_ = nullptr;
   raw_ptr<ToolbarButton> back_ = nullptr;
   raw_ptr<ToolbarButton> forward_ = nullptr;
   raw_ptr<ReloadButton> reload_ = nullptr;
@@ -429,6 +435,7 @@ class ToolbarView : public views::AccessiblePaneView,
       nullptr;
   raw_ptr<CustomTabBarView> custom_tab_bar_ = nullptr;
   raw_ptr<LocationBarView> location_bar_view_ = nullptr;
+  std::unique_ptr<views::ActionViewController> action_view_controller_;
 
   // An alias for `location_bar_view_` or `toolbar_webview_->GetLocationBar()`.
   raw_ptr<LocationBar> location_bar_ = nullptr;

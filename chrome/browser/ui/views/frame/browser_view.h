@@ -160,6 +160,7 @@ class BrowserView : public BrowserWindow,
   BrowserView(const BrowserView&) = delete;
   BrowserView& operator=(const BrowserView&) = delete;
   ~BrowserView() override;
+  using views::View::OnEvent;
 
   void SetBrowserWidget(std::unique_ptr<BrowserWidget> widget);
   BrowserWidget* browser_widget() const { return browser_widget_.get(); }
@@ -584,6 +585,7 @@ class BrowserView : public BrowserWindow,
   bool IsTabStripEditable() const override;
   bool IsTabStripCloseable() const override;
   void DisableTabStripEditingForTesting() override;
+  bool IsAutoHideControlsEnabled() const;
   bool IsToolbarVisible() const override;
   bool IsToolbarShowing() const override;
   bool IsLocationBarVisible() const override;
@@ -724,6 +726,12 @@ class BrowserView : public BrowserWindow,
   void TitleWasSet(content::NavigationEntry* entry) override;
   void DidFinishNavigation(
       content::NavigationHandle* navigation_handle) override;
+#if BUILDFLAG(IS_MAC)
+  void DidFirstVisuallyNonEmptyPaint() override;
+  void PrimaryPageChanged(content::Page& page) override;
+
+  void UpdatePageToolbarThemeColor(bool allow_latching = true);
+#endif
   void DidStopLoading() override;
 
   // views::ClientView:
@@ -853,6 +861,14 @@ class BrowserView : public BrowserWindow,
  private:
   friend class BrowserViewExclusiveAccessContext;
 
+  void UpdateAutoHiddenToolbar();
+  void SetAutoHiddenToolbarRevealed(bool revealed);
+  void RevealAutoHiddenToolbar();
+  bool auto_hidden_toolbar_revealed_ = false;
+  bool auto_hidden_toolbar_pinned_ = false;
+  bool auto_hidden_toolbar_overlay_ = false;
+  std::optional<base::TimeTicks> auto_hidden_toolbar_dismissal_start_;
+  base::RepeatingTimer auto_hidden_toolbar_timer_;
   // Do not friend BrowserViewLayout. Use the BrowserViewLayoutDelegate
   // interface to keep these two classes decoupled and testable.
   friend class BrowserViewLayoutDelegateImpl;

@@ -14,7 +14,7 @@ inline constexpr int kVerticalTabStripUncollapsedMinWidth = 126;
 // TODO(crbug.com/465832180): Replace constant based width final max width for
 // view.
 inline constexpr int kVerticalTabStripUncollapsedMaxWidth = 400;
-inline constexpr int kVerticalTabStripCollapsedWidth = 56;
+inline constexpr int kVerticalTabStripCollapsedWidth = 0;
 // TODO(crbug.com/465833741): Determine snapping behavior.
 inline constexpr int kVerticalTabStripCollapseSnapWidth =
     (kVerticalTabStripUncollapsedMinWidth + kVerticalTabStripCollapsedWidth) /

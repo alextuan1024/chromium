@@ -294,6 +294,9 @@ const PrefsUtil::TypedPrefMap& PrefsUtil::GetAllowlistedKeys() {
 #if BUILDFLAG(IS_LINUX)
       {::prefs::kUseCustomChromeFrame, settings_api::PrefType::kBoolean},
 #endif
+#if BUILDFLAG(IS_MAC)
+      {::prefs::kAdaptToolbarColor, settings_api::PrefType::kBoolean},
+#endif
       {::prefs::kShowHomeButton, settings_api::PrefType::kBoolean},
       {contextual_search::kDriveConsentState, settings_api::PrefType::kNumber},
       {::prefs::kShowForwardButton, settings_api::PrefType::kBoolean},

@@ -67,9 +67,6 @@
 
 namespace {
 
-// Minimum area next to caption buttons to use as a grab handle.
-constexpr int kVerticalTabsGrabHandleSize = 40;
-
 // Maximum portion of the window a "size-restricted" contents-height side panel
 // can take up. This is not the only limit on side panel size.
 constexpr float kMaxContentsHeightSidePanelFraction = 2.f / 3.f;
@@ -298,7 +295,8 @@ BrowserViewTabbedLayoutImpl::CalculateSeparatorInfo() const {
       info.shadow_box =
           has_side_panel && (has_infobar || !is_split_view || !is_force_to_top);
       const bool suppress_separator = info.shadow_box && is_force_to_top;
-      info.multi_contents_separator = !suppress_separator && !has_infobar;
+      info.multi_contents_separator = !suppress_separator && !has_infobar &&
+                                      !delegate().IsAutoHideControlsEnabled();
       info.top_container_separator = !suppress_separator && has_infobar;
       info.side_panel_top_padding = !is_force_to_top;
       info.adjust_for_missing_separator =
@@ -710,8 +708,7 @@ BrowserViewTabbedLayoutImpl::CalculateVerticalTabStripAnimation() {
 }
 
 int BrowserViewTabbedLayoutImpl::GetMinimumGrabHandlePadding() const {
-  return kVerticalTabsGrabHandleSize -
-         GetLayoutInsets(LayoutInset::TOOLBAR_INTERIOR_MARGIN).right();
+  return 0;
 }
 
 gfx::Size BrowserViewTabbedLayoutImpl::GetMinimumMainAreaSize(
@@ -842,7 +839,24 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
 
   BrowserLayoutParams params = layout_data_->revised_params;
   bool needs_exclusion = true;
+  const bool auto_hide_controls = delegate().IsAutoHideControlsEnabled();
   const HorizontalLayout& horizontal_layout = layout_data_->horizontal_layout;
+
+  if (auto_hide_controls &&
+      IsParentedTo(views().top_container, views().browser_view)) {
+    auto& top_container_layout = layout.AddChild(
+        views().top_container, gfx::Rect(), delegate().IsToolbarVisible());
+    // Keep native caption controls in the toolbar row.
+    const auto toolbar_params =
+        browser_params.InLocalCoordinates(browser_params.visual_client_area);
+    const auto bounds = CalculateTopContainerLayout(
+        top_container_layout, toolbar_params, /*needs_exclusion=*/true);
+    top_container_layout.bounds =
+        GetTopContainerBoundsInParent(bounds, browser_params);
+    if (delegate().IsToolbarVisible()) {
+      params.SetTop(top_container_layout.bounds.bottom());
+    }
+  }
 
   const int target_organizer_width =
       layout_data_->tab_strip_type == TabStripType::kHorizontal
@@ -1047,7 +1061,7 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
 
   // When the tabstrip isn't at the top or in constrained widths, the top
   // container is laid out before all side panels.
-  if (horizontal_layout.force_top_container_to_top &&
+  if (!auto_hide_controls && horizontal_layout.force_top_container_to_top &&
       IsParentedTo(views().top_container, views().browser_view)) {
     auto& top_container_layout =
         layout.AddChild(views().top_container, gfx::Rect());
@@ -1183,7 +1197,7 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
   // Lay out top container. The top container is laid out after the
   // toolbar-height side panel with a horizontal tabstrip if the browser is wide
   // enough.
-  if (!horizontal_layout.force_top_container_to_top &&
+  if (!auto_hide_controls && !horizontal_layout.force_top_container_to_top &&
       IsParentedTo(views().top_container, views().browser_view)) {
     auto& top_container_layout =
         layout.AddChild(views().top_container, gfx::Rect());
@@ -1194,6 +1208,7 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
         GetTopContainerBoundsInParent(top_container_local_bounds, params);
     params.SetTop(top_container_layout.bounds.bottom());
   }
+
 
   // Lay out infobar container.
   const bool infobar_visible = delegate().IsInfobarVisible();
@@ -1572,6 +1587,10 @@ void BrowserViewTabbedLayoutImpl::OnGlassModeChanged() {
 void BrowserViewTabbedLayoutImpl::DoPreLayoutComputations(
     const BrowserLayoutParams& params) {
   layout_data_ = std::make_unique<TransientLayoutData>(params);
+  if (delegate().IsAutoHideControlsEnabled()) {
+    layout_data_->revised_params.leading_exclusion = {};
+    layout_data_->revised_params.trailing_exclusion = {};
+  }
   layout_data_->window_state = delegate().GetBrowserWindowState();
   layout_data_->tab_strip_type = delegate().GetTabStripType();
   layout_data_->organizer_panel_animation = CalculateOrganizerPanelAnimation();
@@ -1922,6 +1941,13 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
     }
     toolbar_background->SetCornerColor(frame_color);
     top_container_background->SetCornerColor(frame_color);
+  }
+
+  if (delegate().IsAutoHideControlsEnabled()) {
+    toolbar_background->SetCutoutFrom({});
+    top_container_background->SetCutoutFrom({});
+    top_container_background->SetPrimaryColor(
+        CustomCornersBackground::ToolbarTheme());
   }
 
   views().side_panel_content_transition_scrim->layer()->SetOpacity(

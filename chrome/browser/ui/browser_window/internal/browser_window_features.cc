@@ -160,6 +160,7 @@
 #include "chrome/browser/ui/views/side_panel/reading_list/reading_list_side_panel_coordinator.h"
 #include "chrome/browser/ui/views/side_panel/side_panel_coordinator.h"
 #include "chrome/browser/ui/views/side_panel/tabs_from_other_devices/tabs_from_other_devices_side_panel_coordinator.h"
+#include "chrome/browser/ui/views/tabs/overview/tab_overview_controller.h"
 #include "chrome/browser/ui/views/tabs/tab_strip_action_container.h"
 #include "chrome/browser/ui/views/toolbar/chrome_labs/chrome_labs_coordinator.h"
 #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
@@ -1133,6 +1134,13 @@ void BrowserWindowFeatures::InitPostWindowConstruction(
                   browser_view->multi_contents_view());
     }
 
+    if (browser_view &&
+        base::FeatureList::IsEnabled(features::kTabOverviewPinch)) {
+      tab_overview_controller_ =
+          GetUserDataFactory().CreateInstance<TabOverviewController>(
+              *browser, browser, browser_view);
+    }
+
     if (base::FeatureList::IsEnabled(
             feature_engagement::kIPHSideBySidePinnableFeature) ||
         base::FeatureList::IsEnabled(
@@ -1210,6 +1218,7 @@ void BrowserWindowFeatures::TearDownPreBrowserWindowDestruction() {
   vertical_tab_iph_controller_.reset();
   ttc_entrypoint_controller_.reset();
   split_view_iph_controller_.reset();
+  tab_overview_controller_.reset();
   split_tab_highlight_controller_.reset();
   sharing_window_controller_.reset();
   omnibox_latency_tracker_.reset();

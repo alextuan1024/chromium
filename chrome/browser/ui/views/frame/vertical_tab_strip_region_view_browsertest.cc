@@ -19,6 +19,7 @@
 #include "chrome/browser/ui/browser_actions.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_element_identifiers.h"
+#include "chrome/browser/ui/browser_window.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/tabs/features.h"
@@ -47,6 +48,7 @@
 #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_focus_swipe_controller.h"
 #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_top_container.h"
 #include "chrome/browser/ui/views/test/vertical_tabs_browser_test_mixin.h"
+#include "chrome/browser/ui/views/toolbar/toolbar_view.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/grit/generated_resources.h"
 #include "chrome/test/base/in_process_browser_test.h"
@@ -189,9 +191,11 @@ class VerticalTabStripRegionViewTest
   }
 
   void PressCollapseButton() {
-    region_view()
-        ->GetTopContainer()
-        ->GetCollapseButton()
+    BrowserWindow::FindBrowserWindowWithWebContents(
+        browser()->tab_strip_model()->GetActiveWebContents())
+        ->AsBrowserView()
+        ->toolbar()
+        ->vertical_tabs_collapse_button()
         ->button_controller()
         ->NotifyClick();
   }
@@ -444,7 +448,8 @@ IN_PROC_BROWSER_TEST_F(VerticalTabStripRegionViewTest, ResizeViewBigger) {
 
   // Grow the area beyond the snap point and tab strip will start expanding.
   {
-    const int resize_amount = 50;
+    const int resize_amount =
+        tabs::kVerticalTabStripCollapseSnapWidth - initial_width + 1;
     const int resize_width = initial_width + resize_amount;
     ASSERT_LT(tabs::kVerticalTabStripCollapseSnapWidth, resize_width);
     ASSERT_LT(resize_width, tabs::kVerticalTabStripUncollapsedMinWidth);
@@ -1916,3 +1921,22 @@ IN_PROC_BROWSER_TEST_F(VerticalTabStripFocusSwipeTest,
   EXPECT_EQ(group2, tab_strip_model()->GetFocusedGroup());
 }
 #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+
+#if BUILDFLAG(IS_MAC)
+IN_PROC_BROWSER_TEST_F(VerticalTabStripRegionViewTest,
+                       FullscreenWithHiddenToolbarKeepsVerticalTabs) {
+  browser()->GetProfile()->GetPrefs()->SetBoolean(prefs::kShowFullscreenToolbar,
+                                               false);
+  auto* browser_view = BrowserView::GetBrowserViewForBrowser(browser());
+  ui_test_utils::ToggleFullscreenModeAndWait(browser());
+  ASSERT_TRUE(browser_view->ShouldDrawVerticalTabStrip());
+  ASSERT_TRUE(region_view()->GetVisible());
+
+  const bool was_collapsed = state_controller()->IsCollapsed();
+  chrome::ExecuteCommand(browser(), IDC_TOGGLE_VERTICAL_TABS_COLLAPSE);
+  EXPECT_NE(was_collapsed, state_controller()->IsCollapsed());
+  EXPECT_TRUE(browser_view->ShouldDrawVerticalTabStrip());
+  EXPECT_TRUE(region_view()->GetVisible());
+  ui_test_utils::ToggleFullscreenModeAndWait(browser());
+}
+#endif
