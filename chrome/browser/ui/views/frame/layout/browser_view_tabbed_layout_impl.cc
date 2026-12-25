@@ -1018,9 +1018,12 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
                    views().browser_view)) {
     gfx::Rect corner_bounds;
     const double top_corner = layout_data_->vertical_tabs_top_corner();
+    // Auto-hide windows keep the page square: the toolbar spans the window
+    // above both the tab strip and the page, so a rounded page corner would
+    // leave a frame-colored wedge under it.
     const bool top_corner_visible =
         layout_data_->tab_strip_type == TabStripType::kVertical &&
-        top_corner > 0.0;
+        !auto_hide_controls && top_corner > 0.0;
 
     // The top corner is drawn when the tabstrip goes all the way to the top.
     if (top_corner_visible) {
@@ -1043,7 +1046,7 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
     const double bottom_corner = layout_data_->vertical_tabs_bottom_corner();
     const bool bottom_corner_visible =
         layout_data_->tab_strip_type == TabStripType::kVertical &&
-        bottom_corner > 0.0;
+        !auto_hide_controls && bottom_corner > 0.0;
     if (bottom_corner_visible) {
       auto preferred =
           views().vertical_tab_strip_bottom_corner->GetPreferredSize();
@@ -1609,7 +1612,8 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
   if (in_glass_mode()) {
     gfx::RoundedCornersF content_corners;
     if (layout_data_->tab_strip_type == TabStripType::kVertical &&
-        !is_fullscreen(layout_data_->window_state)) {
+        !is_fullscreen(layout_data_->window_state) &&
+        !delegate().IsAutoHideControlsEnabled()) {
       // Note that this will set a lower leading corner on the multi contents
       // view even if there's a shadow box, but since the curve is effectively
       // the same this will not produce a visual bug.
@@ -1746,13 +1750,15 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
     if (!frame_color.is_opaque()) {
       top_container_cutout_views.push_back(
           views().vertical_tab_strip_region_view);
-      if (top_corner > 0) {
+      const bool has_floating_corners =
+          !delegate().IsAutoHideControlsEnabled();
+      if (has_floating_corners && top_corner > 0) {
         top_container_cutout_views.push_back(
             views().vertical_tab_strip_top_corner);
         tab_strip_cutout_views.push_back(views().vertical_tab_strip_top_corner);
       }
       main_background_cutout_views = top_container_cutout_views;
-      if (bottom_corner > 0) {
+      if (has_floating_corners && bottom_corner > 0) {
         main_background_cutout_views.push_back(
             views().vertical_tab_strip_bottom_corner);
         tab_strip_cutout_views.push_back(

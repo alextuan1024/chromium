@@ -78,6 +78,7 @@
 #include "ui/views/controls/menu/menu_runner.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/focus/focus_manager.h"
+#include "ui/views/interaction/element_tracker_views.h"
 #include "ui/views/layout/fill_layout.h"
 #include "ui/views/view.h"
 #include "ui/views/view_class_properties.h"
@@ -1194,6 +1195,21 @@ IN_PROC_BROWSER_TEST_F(AutoHideBrowserControlsUiTest,
   EXPECT_EQ(view->GetBoundsInScreen().y(),
             browser()->tab_strip_model()->GetActiveWebContents()
                 ->GetContainerBounds().y());
+}
+
+IN_PROC_BROWSER_TEST_F(AutoHideBrowserControlsUiTest, PageCornersAreSquare) {
+  auto* view = BrowserView::GetBrowserViewForBrowser(browser());
+  RunScheduledLayouts();
+  ASSERT_TRUE(view->IsAutoHideControlsEnabled());
+  // Only visible views are registered with the element tracker.
+  auto* tracker = views::ElementTrackerViews::GetInstance();
+  const ui::ElementContext context =
+      views::ElementTrackerViews::GetContextForView(view);
+  EXPECT_FALSE(tracker->GetFirstMatchingView(
+      BrowserViewLayoutViews::kVerticalTabStripTopCornerElementId, context));
+  EXPECT_FALSE(tracker->GetFirstMatchingView(
+      BrowserViewLayoutViews::kVerticalTabStripBottomCornerElementId,
+      context));
 }
 
 IN_PROC_BROWSER_TEST_F(AutoHideBrowserControlsUiTest,
